@@ -9,7 +9,7 @@ class _RootFeed {
   final Entry entry;
   final Chat? chat;
   final void Function(Stage)? mark;
-  Timer? _poll, _retry, _merge, _directoryTimer;
+  Timer? _poll, _retry, _merge, _directoryTimer, _cooldown;
   bool _listing = false, _listAgain = false;
   StreamSubscription<void>? _stream;
   Set<String> _topics = const {};
@@ -30,6 +30,7 @@ class _RootFeed {
     _stream?.cancel();
     _stream = null;
     _merge?.cancel();
+    _cooldown?.cancel();
     _directoryTimer?.cancel();
     _listAgain = false;
     _retry?.cancel();
@@ -116,15 +117,27 @@ class _RootFeed {
           if (!valid()) return;
           if (source is! FrameTransport) observed();
           if (_merge?.isActive == true) return;
-          _merge = Timer(const Duration(milliseconds: 140), () {
-            if (!valid()) return;
-            if (chat == null) {
-              unawaited(w.refresh());
-              return;
-            }
-            unawaited(w.refresh(directory: false));
-            _scheduleDirectory();
-          });
+          // Respond quickly after a quiet spell without increasing sustained
+          // traffic. Signals during a read still share one trailing refresh.
+          const interval = Duration(milliseconds: 140);
+          final fast =
+              session &&
+              w.view?.active == true &&
+              _cooldown?.isActive != true &&
+              w.refreshing != ticket;
+          _merge = Timer(
+            fast ? const Duration(milliseconds: 32) : interval,
+            () {
+              if (!valid()) return;
+              if (session) _cooldown = Timer(interval, () {});
+              if (chat == null) {
+                unawaited(w.refresh());
+                return;
+              }
+              unawaited(w.refresh(directory: false));
+              _scheduleDirectory();
+            },
+          );
         },
         onError: ended,
         onDone: ended,

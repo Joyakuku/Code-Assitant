@@ -4,6 +4,7 @@ import 'package:code_assistant/side_page.dart';
 import 'side_fixture.dart';
 import 'dart:async';
 import 'package:code_assistant/chat_timeline.dart';
+import 'package:code_assistant/conversation.dart';
 import 'package:code_assistant/main.dart';
 import 'package:code_assistant/reading.dart';
 import 'package:code_assistant/turn_folding.dart';
@@ -58,6 +59,43 @@ void main() {
       await port.flow.events.close();
     },
   );
+  testWidgets('live updates reuse unchanged prose but render revised text', (
+    t,
+  ) async {
+    await t.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const AssistantApp(),
+      ),
+    );
+    await t.pumpAndSettle();
+    ChatBody firstComment() => t
+        .widgetList<ChatBody>(find.byType(ChatBody))
+        .firstWhere((body) => body.row['phase'] == 'commentary');
+    final original = firstComment();
+    io.stage(count: 45);
+    await w.refresh(directory: false);
+    await t.pump();
+    expect(firstComment(), same(original));
+    await t.pump(const Duration(milliseconds: 150));
+    await t.pumpAndSettle();
+    expect(io.pages, 4);
+    expect(firstComment(), same(original));
+    // The first item is now inside the latest page. Even a matching item
+    // key cannot stand in for the text or the live animation settings.
+    io.stage(count: 8);
+    io.steps.first['text'] = '更新后的第一段';
+    await w.refresh(directory: false);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 150));
+    await t.pumpAndSettle();
+    expect(firstComment().text, '更新后的第一段');
+    expect(
+      find.text(FlowFixture.comments.first, findRichText: true),
+      findsNothing,
+    );
+    await t.pumpWidget(const SizedBox.shrink());
+  });
   test('a paged final answer must be verified before folding', () async {
     io.stage(done: true);
     io.messages.last['truncated'] = true;

@@ -102,6 +102,16 @@ class RecentDelta {
     'reasoningCount',
     'processAlert',
   ];
+  // Avoid serializing every scalar in the index. Keep wire equality for
+  // structured values and distinct numeric representations (1 vs 1.0).
+  static bool _equal(Object? a, Object? b) =>
+      identical(a, b) ||
+      a is String && a == b ||
+      (a is List && b is List ||
+              a is Map && b is Map ||
+              a is num && b is num) &&
+          jsonEncode(a) == jsonEncode(b);
+
   Snapshot? merge(Chat chat, Json wire) {
     if (wire['reset'] == true) throw ReadingRevoked();
     if (wire['pending'] == true) return null;
@@ -153,11 +163,11 @@ class RecentDelta {
           : null;
       if (source == null ||
           !_valid(source) ||
-          _fixed.any((k) => jsonEncode(source[k]) != jsonEncode(item[k]))) {
+          _fixed.any((k) => !_equal(source[k], item[k]))) {
         return null;
       }
       if (!reuse) {
-        if (_dynamic.any((k) => jsonEncode(item[k]) != jsonEncode(source[k]))) {
+        if (_dynamic.any((k) => !_equal(item[k], source[k]))) {
           return null;
         }
         output.add(source);
@@ -170,15 +180,21 @@ class RecentDelta {
       ].any((k) => source.containsKey(k) && !item.containsKey(k))) {
         return null;
       }
-      final copy = {...source};
+      Json? copy;
       for (final field in _dynamic) {
-        if (item.containsKey(field)) {
+        final present = item.containsKey(field);
+        if (present == source.containsKey(field) &&
+            (!present || _equal(item[field], source[field]))) {
+          continue;
+        }
+        copy ??= {...source};
+        if (present) {
           copy[field] = item[field];
         } else {
           copy.remove(field);
         }
       }
-      output.add(copy);
+      output.add(copy ?? source);
     }
     if (i != changed.length || !seen.containsAll(same)) return null;
     return Snapshot(chat, {...wire, 'rows': output});

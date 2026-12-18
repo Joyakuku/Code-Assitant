@@ -153,6 +153,27 @@ void main() {
     await step(t, const Duration(milliseconds: 500));
     expect(io.directoryReads, initial + 2);
   });
+  check('active chat starts promptly and bounds continuous signals', (t) async {
+    io.active = true;
+    await w.refresh(directory: false);
+    final reads = io.reads;
+    io.signal(60);
+    await step(t, const Duration(milliseconds: 32));
+    expect(io.reads, reads + 1);
+    io.signal(60);
+    await step(t, const Duration(milliseconds: 139));
+    expect(io.reads, reads + 1);
+    io.text = '最新进度';
+    io.signal(60);
+    await step(t, const Duration(milliseconds: 1));
+    expect(io.reads, reads + 2);
+    expect(w.messages.single['text'], io.text);
+    await step(t);
+    io.signal();
+    await step(t, const Duration(milliseconds: 32));
+    expect(io.reads, reads + 3);
+    expect(io.maxReads, 1);
+  });
   check('slow sync leaves one dirty read for a burst', (t) async {
     final gate = io.readGate = Completer<void>();
     io.signal();

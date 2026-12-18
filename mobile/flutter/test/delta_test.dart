@@ -53,6 +53,47 @@ void main() {
       },
     );
   }
+  test('reuse requires unchanged metadata including absent vs null', () async {
+    final original = w.messages.first;
+    io.changed = true;
+    await w.refresh(directory: false);
+    expect(w.messages.first, same(original));
+    io.alter = (p) => p['index'][0]['timestamp'] = null;
+    await w.refresh(directory: false);
+    expect(w.messages.first, isNot(same(original)));
+    expect(w.messages.first.containsKey('timestamp'), isTrue);
+    expect(original.containsKey('timestamp'), isFalse);
+    io.alter = null;
+    await w.refresh(directory: false);
+    expect(w.messages.first.containsKey('timestamp'), isFalse);
+  });
+  test(
+    'retained rows lose file grants when the source stamp disappears',
+    () async {
+      io.changed = true;
+      io.alter = (p) {
+        p['sourceVersion'] = 'a' * 24;
+        p['rows'].last['text'] = '[note](note.md)';
+        p['files'] = [
+          {
+            'id': 'host-${'c' * 64}',
+            'name': 'note.md',
+            'reference': 'note.md',
+            'scope': 'host',
+            'path': '/demo/Atlas/note.md',
+            'image': false,
+          },
+        ];
+      };
+      await w.refresh(directory: false);
+      final original = w.messages.last;
+      expect(w.replyFiles.files(original), hasLength(1));
+      io.alter = (p) => p.remove('sourceVersion');
+      await w.refresh(directory: false);
+      expect(w.messages.last, same(original));
+      expect(w.replyFiles.files(original), isEmpty);
+    },
+  );
   test('side reader uses delta only for refresh', () async {
     final side = SideDeltaFixture();
     final root = Workbench(side);

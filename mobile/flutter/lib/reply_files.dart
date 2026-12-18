@@ -204,7 +204,11 @@ class ReplyFiles {
   void update(Snapshot s, Json wire, List<Json> page, List<Json> merged) {
     final live = Set<Json>.identity()..addAll(merged);
     _bound.removeWhere((k, v) => !live.contains(k));
-    if (s.deep || !_version.hasMatch(str(s.wire['sourceVersion']))) return;
+    if (s.deep || !_version.hasMatch(str(s.wire['sourceVersion']))) {
+      // An unchanged row can survive a delta, but its grant cannot.
+      page.forEach(_bound.remove);
+      return;
+    }
     final index = FileIndex(wire, str(s.meta['cwd']));
     for (final row in page) {
       final files = index.bind(row);

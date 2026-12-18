@@ -67,6 +67,10 @@ class _InlineProcessState extends State<InlineProcess> {
   bool get open => choice ?? widget.turnOpen;
   bool get wanted => open || automatic && (choice == null || steps != null);
   final expanded = <String, bool>{};
+
+  // Complete commentary needs no paging, detail callbacks or file grants.
+  // Keep its display subtree local to this mounted process group.
+  final _comments = <String, ({ChatBody body, Arrival view})>{};
   List<TimelineSegment> segments = [];
   bool stale = false;
   String? arriving;
@@ -169,6 +173,7 @@ class _InlineProcessState extends State<InlineProcess> {
     if (!retain) {
       steps = null;
       segments = [];
+      _comments.clear();
       _summaries.clear();
     }
     failed = loading = false;
@@ -183,7 +188,7 @@ class _InlineProcessState extends State<InlineProcess> {
   }
 
   void schedule() {
-    if (queued || !mounted) return;
+    if (queued || !mounted || steps != null && !stale && !loading) return;
     queued = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       queued = false;
@@ -195,7 +200,9 @@ class _InlineProcessState extends State<InlineProcess> {
       if (steps != null && !stale || failed || inFlight || timer != null) {
         return;
       }
-      final delay = lastStart + 180 - clock.elapsedMilliseconds;
+      // A live main-chat group follows the session feed's steady cadence.
+      final interval = reading.mainChat && live ? 140 : 180;
+      final delay = lastStart + interval - clock.elapsedMilliseconds;
       if (delay <= 0) {
         load();
       } else {
@@ -243,6 +250,7 @@ class _InlineProcessState extends State<InlineProcess> {
         );
       }
       final kept = parts.map((p) => p.key).toSet();
+      _comments.removeWhere((k, _) => !kept.contains(k));
       _summaries.removeWhere((k, _) => !kept.contains(k));
       expanded.removeWhere((k, _) => !kept.contains(k));
       stale = false;
@@ -362,6 +370,37 @@ class _InlineProcessState extends State<InlineProcess> {
 
   Widget segment(TimelineSegment part) {
     final item = part.items.first;
+    if (part.kind == TimelineKind.commentary && item['truncated'] != true) {
+      final cached = _comments[part.key];
+      final follow = widget.follow && live && part == segments.last;
+      final size = reading.w.preferences.fontSize.toDouble();
+      final animate = arriving == part.key;
+      if (cached != null &&
+          cached.view.animate == animate &&
+          cached.body.fontSize == size &&
+          cached.body.follow == follow &&
+          samePayload(cached.body.row, item)) {
+        return cached.view;
+      }
+      final body = ChatBody(
+        row: item,
+        text: str(item['text']),
+        follow: follow,
+        arrival: false,
+        fontSize: size,
+      );
+      final view = Arrival(
+        key: ValueKey(part.key),
+        animate: animate,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+          child: body,
+        ),
+      );
+      _comments[part.key] = (body: body, view: view);
+      return view;
+    }
+    _comments.remove(part.key);
     final visible = expanded[part.key] ?? open;
     final warning =
         part.items.map(processWarning).where((s) => s.isNotEmpty).firstOrNull ??
