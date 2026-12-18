@@ -7,6 +7,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'reading.dart';
+import 'workbench.dart' show ReadingRecovery;
+import 'passive_scope.dart' show safeDetail;
 import 'activity_sections.dart';
 import 'activity_copy.dart';
 import 'transport.dart';
@@ -113,12 +115,27 @@ class _InlineProcessState extends State<InlineProcess> {
   void didUpdateWidget(InlineProcess old) {
     super.didUpdateWidget(old);
     final before = old.reading;
+    final changedPage =
+        before.snapshot.wire['sourceVersion'] !=
+        reading.snapshot.wire['sourceVersion'];
+    final sameScope =
+        reading.mainChat &&
+        before.mainChat &&
+        RegExp(r'^process-[a-f0-9]{24}$').hasMatch(str(root['key'])) &&
+        [before, reading].every(
+          (r) =>
+              r.root['processCursor'] == r.root['key'] &&
+              str(r.root['turnId']).isNotEmpty &&
+              str(r.root['version']).isNotEmpty &&
+              r.snapshot.wire['gaps'] != true &&
+              r.snapshot.wire['hasNewer'] != true &&
+              safeDetail(r.snapshot, r.snapshot.wire),
+        );
     if (before.snapshot.binding != reading.snapshot.binding ||
         before.ticket != reading.ticket ||
         before.auxiliary != reading.auxiliary ||
         before.side != reading.side ||
-        before.snapshot.wire['sourceVersion'] !=
-            reading.snapshot.wire['sourceVersion'] ||
+        changedPage && !sameScope ||
         before.root['turnId'] != root['turnId'] ||
         before.root['key'] != root['key']) {
       expanded.clear();
@@ -128,11 +145,12 @@ class _InlineProcessState extends State<InlineProcess> {
     } else if (before.root['version'] != root['version'] ||
         before.root['turnStatus'] != root['turnStatus'] ||
         old.turnOpen != widget.turnOpen ||
-        before.snapshot.active != reading.snapshot.active ||
+        before.root['processCount'] != root['processCount'] ||
+        changedPage && (loading || failed) ||
+        before.snapshot.active != reading.snapshot.active && !sameScope ||
         before.auxiliary != null && before.snapshot != reading.snapshot) {
       final retain =
-          before.snapshot.wire['sourceVersion'] ==
-              reading.snapshot.wire['sourceVersion'] &&
+          (sameScope || !changedPage) &&
           before.snapshot.meta['attachedParent']?.toString() ==
               reading.snapshot.meta['attachedParent']?.toString() &&
           reading.snapshot.meta['readable'] != false &&
@@ -216,6 +234,14 @@ class _InlineProcessState extends State<InlineProcess> {
           : null;
       steps = result;
       segments = parts;
+      if (source.mainChat) {
+        source.w.screenComments(
+          source.ticket,
+          source.snapshot.binding,
+          source.root,
+          result,
+        );
+      }
       final kept = parts.map((p) => p.key).toSet();
       _summaries.removeWhere((k, _) => !kept.contains(k));
       expanded.removeWhere((k, _) => !kept.contains(k));
@@ -610,7 +636,17 @@ class _CommentState extends State<_Comment> {
       if (!text.toString().startsWith(str(row['text']))) {
         throw StateError('正文已变化');
       }
-      if (valid()) setState(() => full = text.toString());
+      if (valid()) {
+        setState(() => full = text.toString());
+        if (source.mainChat) {
+          source.w.completeScreenComment(
+            source.ticket,
+            source.root,
+            row,
+            full!,
+          );
+        }
+      }
     } catch (_) {
       if (valid()) setState(() => failed = true);
     }

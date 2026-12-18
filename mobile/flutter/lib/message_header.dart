@@ -76,3 +76,28 @@ class MessageHeader extends StatelessWidget {
     );
   }
 }
+
+class ContextCompaction extends StatelessWidget {
+  const ContextCompaction({super.key});
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = theme.colorScheme.onSurfaceVariant;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 16),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(Icons.compress, size: 16, color: color),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              '已整理上下文',
+              style: theme.textTheme.bodySmall?.copyWith(color: color),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

@@ -1015,6 +1015,7 @@ class _SideConversationState extends State<SideConversation>
   }
 
   Widget row(BuildContext context, Json item, bool turnOpen, bool arrival) {
+    if (isContextCompaction(item)) return const ContextCompaction();
     final user = item['role'] == 'user', body = str(item['text']);
     final reader = r;
     final answer = reader.answers[str(item['key'])];

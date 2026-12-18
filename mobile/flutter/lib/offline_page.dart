@@ -2,6 +2,7 @@ import 'search_controls.dart';
 import 'search_mark.dart';
 import 'message_paths.dart';
 import 'message_header.dart';
+import 'reading.dart' show isContextCompaction;
 import 'package:flutter/material.dart';
 import 'app_theme.dart';
 import 'activity_sections.dart';
@@ -1043,6 +1044,12 @@ class _OfflineReaderState extends State<_OfflineReader>
         final item = items[index],
             text = str(item['text']),
             output = str(item['output']);
+        if (isContextCompaction(item)) {
+          return KeyedSubtree(
+            key: keys.putIfAbsent(item, () => GlobalKey()),
+            child: const ContextCompaction(),
+          );
+        }
         final steps = rows(item['steps']);
         final open = expanded.contains(item['key']);
         final label = switch (item['role']) {

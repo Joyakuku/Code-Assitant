@@ -98,6 +98,37 @@ class BodyShelf {
     _saved.clear();
   }
 
+  // Only a validated recent delta can attest that a completed message is
+  // unchanged. Never transfer partial reads, file grants or live jobs.
+  void acceptUnchanged(Snapshot previous, Snapshot fresh) {
+    if (_saved.isEmpty ||
+        previous.binding != fresh.binding ||
+        previous.meta['attachedParent'] != null ||
+        fresh.meta['attachedParent'] != null ||
+        previous.wire['sourceVersion'] == fresh.wire['sourceVersion']) {
+      return;
+    }
+    final same = (fresh.wire['unchanged'] as List).toSet();
+    for (final row in rows(fresh.wire['rows'])) {
+      if (!same.contains(row['key']) ||
+          row['turnStatus'] != 'completed' ||
+          !_plainTail(fresh, row)) {
+        continue;
+      }
+      final oldId = _identity(previous, row);
+      final body = _saved[oldId];
+      if (oldId != null &&
+          body != null &&
+          body.complete &&
+          body.textOnly &&
+          body.files.isEmpty &&
+          _matches(previous, oldId, row['key'])) {
+        _saved.remove(oldId);
+        _keep(_identity(fresh, row)!, body);
+      }
+    }
+  }
+
   void retain(Snapshot s) {
     if (_saved.isEmpty) return;
     final ids = rows(s.wire['rows']).map((e) => _identity(s, e)).toSet();

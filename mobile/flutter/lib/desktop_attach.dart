@@ -1,7 +1,7 @@
 part of 'workbench.dart';
 
 // A detached desktop follower has no runtime. Keep that field in the regular
-// binding and allow only the explicit null -> desktop transition here.
+// binding so passive reading never authorizes attachment or draft migration.
 extension AttachmentIdentity on Snapshot {
   String? get attachmentIdentity {
     final wsl = chat.entry.wsl;
@@ -47,6 +47,34 @@ extension AttachmentIdentity on Snapshot {
         ])
           r[k],
     ]);
+  }
+
+  // Only the last binding component may change during passive recovery.
+  // Keep draft keys, grants and action proofs scoped to the full binding.
+  bool _desktopReadingTransition(String prior) {
+    if (chat.entry.wsl ||
+        attachmentIdentity == null ||
+        !access.containsKey('runtime') ||
+        meta['origin'] != null && meta['origin'] != 'desktop' ||
+        [wire, meta, chat.row].any(
+          (m) =>
+              m['readable'] == false ||
+              m['available'] == false ||
+              m['temporary'] == true ||
+              m['attachedParent'] != null ||
+              m['sideChat'] == true ||
+              m['archived'] == true ||
+              m['preview'] == true,
+        ) ||
+        wire['reset'] == true ||
+        wire['pending'] == true ||
+        access['readable'] == false ||
+        meta['connected'] != (access['runtime'] == 'desktop')) {
+      return false;
+    }
+    final other = jsonDecode(binding) as List;
+    other.last = access['runtime'] == null ? 'desktop' : null;
+    return jsonEncode(other) == prior;
   }
 
   bool get canAttachSession =>

@@ -29,6 +29,18 @@ class LaunchReading {
     ],
   });
 
+  static String _excerpt(String text, int limit, {bool partial = false}) {
+    if (!partial && text.length <= limit) return text;
+    if (limit < 2) return '';
+    if (text.length < limit) return '$text…';
+    final out = StringBuffer();
+    for (final cluster in text.characters) {
+      if (out.length + cluster.length >= limit) break;
+      out.write(cluster);
+    }
+    return out.isEmpty ? '' : '$out…';
+  }
+
   static LaunchReading? capture(Workbench w) {
     final s = w.view;
     if (s == null ||
@@ -57,13 +69,21 @@ class LaunchReading {
     final start = anchor == null ? -1 : items.indexWhere(anchor.matches);
     final list = <Json>[];
     int remaining = 24000;
-    for (final r in start < 0 ? items.reversed : items.skip(start)) {
-      if (list.length == 10) break;
-      final text = str(r['text']);
+    final backwards = start < 0;
+    final roots = backwards ? items.reversed : items.skip(start);
+    final projected = roots.expand<Json>((row) {
+      final comments = w._screenComments[_groupKey(row)];
+      if (comments == null) return [row];
+      return backwards ? comments.reversed : comments;
+    });
+    final seen = <String>{};
+    for (final r in projected) {
+      if (list.length == 10 || remaining < 2) break;
+      var text = str(r['text']);
       if (!['assistant', 'user'].contains(r['role']) ||
           text.trim().isEmpty ||
           r['interaction'] == 'response' ||
-          r['truncated'] == true ||
+          r['truncated'] == true && r['role'] != 'assistant' ||
           ![null, '', 'commentary', 'final_answer'].contains(r['phase']) ||
           [
             'plan',
@@ -73,7 +93,15 @@ class LaunchReading {
           ].contains(r['kind'])) {
         continue;
       }
-      if (text.length > remaining) break;
+      final key = str(r['key']);
+      if (key.isEmpty || !seen.add(key)) continue;
+      final body = r['truncated'] == true ? w.bodies.lookup(s, r) : null;
+      text = _excerpt(
+        body?.text ?? text,
+        remaining,
+        partial: r['truncated'] == true && body?.complete != true,
+      );
+      if (text.trim().isEmpty) continue;
       remaining -= text.length;
       list.add({
         'key': str(r['key']),
@@ -165,7 +193,69 @@ class LaunchReading {
 String _screenKey(String host) => 'launch-reading:v1:$host';
 const _enabledKey = 'local:launch-reading:v1';
 
+(String, String, String) _groupKey(Json row) =>
+    (str(row['key']), str(row['version']), str(row['turnId']));
+
 extension ReadingRecovery on Workbench {
+  // Called only after the entire process group has passed its digest check.
+  // Keep bounded display text, never steps, attachments or control payloads.
+  void screenComments(int ticket, String binding, Json root, List<Json> steps) {
+    if (!localLaunchEnabled ||
+        !archiveAvailable ||
+        ticket != generation ||
+        _screenSuppressed == generation ||
+        view?.binding != binding ||
+        !RegExp(r'^process-[a-f0-9]{24}$').hasMatch(str(root['key']))) {
+      return;
+    }
+    final key = _groupKey(root);
+    final comments = <Json>[];
+    var remaining = 24000;
+    for (final r in steps.reversed) {
+      if (remaining < 2 || comments.length == 10) break;
+      if (r['role'] != 'assistant' ||
+          r['phase'] != 'commentary' ||
+          r['kind'] != 'agentMessage' ||
+          r['interaction'] != null ||
+          r['turnId'] != root['turnId'] ||
+          str(r['text']).trim().isEmpty) {
+        continue;
+      }
+      final text = LaunchReading._excerpt(
+        str(r['text']),
+        remaining,
+        partial: r['truncated'] == true,
+      );
+      remaining -= text.length;
+      comments.add({
+        'key': r['key'],
+        'version': r['version'],
+        'role': 'assistant',
+        'text': text,
+      });
+    }
+    _screenComments.removeWhere((k, _) => k.$1 == key.$1);
+    if (comments.isEmpty) return;
+    _screenComments[key] = comments.reversed.toList();
+    while (_screenComments.length > 10) {
+      _screenComments.remove(_screenComments.keys.first);
+    }
+    scheduleScreen();
+  }
+
+  void completeScreenComment(int ticket, Json root, Json item, String text) {
+    if (ticket != generation || !localLaunchEnabled) return;
+    final comments = _screenComments[_groupKey(root)];
+    if (comments == null) return;
+    for (final row in comments) {
+      if (row['key'] == item['key'] && row['version'] == item['version']) {
+        row['text'] = LaunchReading._excerpt(text, 24000);
+        scheduleScreen();
+        return;
+      }
+    }
+  }
+
   bool get localLaunchEnabled => _screenEnabled && recoveryError.isEmpty;
   Future<void> _readScreenOption() async {
     try {
@@ -188,6 +278,7 @@ extension ReadingRecovery on Workbench {
 
   Future<void> clearLaunchReading({bool all = false}) async {
     _screenTimer?.cancel();
+    _screenComments.clear();
     _screenSuppressed = generation;
     _lastScreen = null;
     launchReading = null;

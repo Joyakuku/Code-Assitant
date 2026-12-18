@@ -768,6 +768,7 @@ class Message extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
+    if (isContextCompaction(item)) return const ContextCompaction();
     final user = item['role'] == 'user', text = str(item['text']);
     final process = isProcess(item);
     final answer = window == null ? w.answers[str(item['key'])] : null;

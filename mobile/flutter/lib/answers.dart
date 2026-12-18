@@ -51,7 +51,9 @@ Map<String, Answer> collectAnswers(
       if (!_question(row) && row['truncated'] == true) turn = '';
       continue;
     }
-    if (role == 'event' || role == 'fileChanges' && kind == 'fileChanges') {
+    if (role == 'event' ||
+        isContextCompaction(row) ||
+        role == 'fileChanges' && kind == 'fileChanges') {
       continue;
     }
     if (isProcess(row) ||
@@ -91,7 +93,8 @@ Map<String, Answer> collectAnswers(
     parts.add(row);
     var next = i + 1;
     while (next < messages.length &&
-        messages[next]['role'] == 'event' &&
+        (messages[next]['role'] == 'event' ||
+            isContextCompaction(messages[next])) &&
         messages[next]['turnId'] == turn &&
         _completed(messages[next])) {
       next++;

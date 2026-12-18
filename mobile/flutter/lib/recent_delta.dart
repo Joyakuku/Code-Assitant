@@ -7,7 +7,8 @@ import 'transport.dart';
 // Only display refreshes opt in. Controls always re-read an unconditional
 // snapshot. No message content, paths or attachment names enter the URL.
 class ReadingRevoked extends StateError {
-  ReadingRevoked() : super('会话或权限已变化');
+  ReadingRevoked([this.changedBinding]) : super('会话或权限已变化');
+  final Snapshot? changedBinding;
 }
 
 void checkReading(Snapshot fresh, Snapshot? previous) {
@@ -15,11 +16,15 @@ void checkReading(Snapshot fresh, Snapshot? previous) {
       fresh.wire['readable'] == false ||
       fresh.access['readable'] == false ||
       previous != null &&
-          (fresh.binding != previous.binding ||
-              fresh.meta['temporary'] != previous.meta['temporary'] ||
+          (fresh.meta['temporary'] != previous.meta['temporary'] ||
               jsonEncode(fresh.meta['attachedParent']) !=
                   jsonEncode(previous.meta['attachedParent']))) {
     throw ReadingRevoked();
+  }
+  if (previous != null && previous.binding != fresh.binding) {
+    // Never merge a delta across bindings. Only the main reader can decide
+    // whether to start a new passive read of a detached desktop session.
+    throw ReadingRevoked(fresh);
   }
 }
 
@@ -209,6 +214,7 @@ extension DisplayRefresh on Gateway {
     final merged = plan.merge(chat, wire);
     if (merged != null) {
       if (requested) tail!.accept(merged);
+      bodies?.acceptUnchanged(plan.previous, merged);
       return merged;
     }
     // One ordinary read repairs an incomplete delta. Never merge partial

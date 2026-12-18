@@ -112,6 +112,7 @@ class Workbench extends ChangeNotifier {
   bool _screenEnabled = false, savingScreen = false, resumingScreen = false;
   int? _screenSuppressed;
   List<Json>? _screenItems;
+  final _screenComments = <(String, String, String), List<Json>>{};
   Map<String, String> _headers = const {};
   List<(String, String)> _expanded = const [], restoredTurns = const [];
   Timer? _screenTimer;
@@ -797,6 +798,7 @@ class Workbench extends ChangeNotifier {
   void _cancel() {
     _screenTimer?.cancel();
     _screenItems = null;
+    _screenComments.clear();
     _headers = const {};
     _expanded = const [];
     restoredTurns = const [];
@@ -1246,8 +1248,13 @@ class Workbench extends ChangeNotifier {
                 !fresh.writable)) {
           throw ReadingRevoked();
         }
-        if ((_expectedBinding != null && _expectedBinding != fresh.binding) ||
-            (view != null && view!.binding != fresh.binding)) {
+        final expected = _expectedBinding;
+        if (view != null && view!.binding != fresh.binding) {
+          checkReading(fresh, view);
+        }
+        if (expected != null &&
+            expected != fresh.binding &&
+            !fresh._desktopReadingTransition(expected)) {
           if (view?.account != fresh.account &&
               archiveAvailable &&
               io is PreviewTransport) {
@@ -1364,7 +1371,10 @@ class Workbench extends ChangeNotifier {
           _visit = null;
         }
         previewRows = const [];
-        if (first && launchReading?.binding == fresh.binding) {
+        if (first &&
+            launchReading != null &&
+            (launchReading!.binding == fresh.binding ||
+                fresh._desktopReadingTransition(launchReading!.binding))) {
           restoredTurns = launchReading!.open;
           launchReading = null;
         }
@@ -1405,9 +1415,26 @@ class Workbench extends ChangeNotifier {
         _scheduleSync();
       }
       if (error.startsWith('更新失败') || error.startsWith('读取对话失败')) error = '';
-    } on ReadingRevoked {
+    } on ReadingRevoked catch (failure) {
       if (current()) {
         terminalEditors.clear();
+        final next = failure.changedBinding, old = view;
+        if (attached == null &&
+            old != null &&
+            next != null &&
+            next._desktopReadingTransition(old.binding) &&
+            old._desktopReadingTransition(next.binding) &&
+            old.attachmentIdentity == next.attachmentIdentity) {
+          // Invalidate the old feed and editor before reading the new scope.
+          await _open(selected!, expectedBinding: next.binding);
+          return;
+        }
+        if (next != null &&
+            old?.account != next.account &&
+            archiveAvailable &&
+            io is PreviewTransport) {
+          unawaited(library.forgetPreviews(host).catchError((Object _) {}));
+        }
         _cancel();
         _forgetScreen(host);
         error = '会话身份或读取权限已变化，请重新选择';

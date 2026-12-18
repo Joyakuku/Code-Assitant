@@ -6,6 +6,9 @@ import 'gateway.dart';
 import 'transport.dart';
 import 'workbench.dart';
 
+bool isContextCompaction(Json row) =>
+    row['role'] == 'activity' && row['kind'] == 'contextCompaction';
+
 bool isProcess(Json row) =>
     row['role'] == 'process' ||
     row['kind'] == 'processPage' ||

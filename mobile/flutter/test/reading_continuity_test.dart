@@ -1,0 +1,306 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:code_assistant/conversation.dart';
+import 'package:code_assistant/transport.dart';
+import 'package:code_assistant/workbench.dart';
+import 'package:code_assistant/answers.dart';
+import 'package:code_assistant/draft_usage.dart';
+import 'package:code_assistant/message_header.dart';
+import 'startup_fixture.dart';
+import 'fixture.dart';
+
+class Probe extends StartupFixture {
+  Probe(this.frames);
+  final List frames;
+  int update = 0, bodiesRead = 0, processesRead = 0, deltas = 0;
+  bool detached = false;
+  final overrides = <String, dynamic>{};
+  Completer<void>? barrier;
+  @override
+  Future<Json> request(String path, [Json? body]) async {
+    final q = Uri.parse(path).queryParameters;
+    final mode = q['mode'];
+    final frame = frames[update];
+    if (mode == 'body' || mode == 'process') {
+      if (mode == 'body') {
+        bodiesRead++;
+      } else {
+        processesRead++;
+      }
+      await barrier?.future;
+      return frame[mode][q['key']];
+    }
+    final data = await super.request(path, body);
+    if (mode != 'recent') return data;
+    final meta = data['meta'];
+    if (q.containsKey('known')) deltas++;
+    return {
+      ...frame[q.containsKey('known') ? 'delta' : 'full'],
+      'meta': <String, dynamic>{
+        ...meta,
+        'status': 'active',
+        'liveActivity': {'turnId': 't', 'phase': 'output'},
+        'connected': !detached,
+        'access': <String, dynamic>{
+          ...meta['access'],
+          'source': 'desktop',
+          'runtime': detached ? null : 'desktop',
+        },
+        ...overrides,
+      },
+    };
+  }
+}
+
+void main() {
+  late List long, two;
+  setUpAll(() async {
+    final result = await Process.run('python3', [
+      '-B',
+      '-c',
+      r'''
+import json
+from bridge.features.sessions import sync
+from bridge.features.sessions.timeline import Timeline
+
+def turn(n,answer=None,comments=()):
+    messages=[dict(id='q'+n,role='user',kind='userMessage',text='question'+n)]
+    for i,c in enumerate(comments):
+        messages.append(dict(id=str(i),role='assistant',kind='agentMessage',phase='commentary',text=c))
+    if answer:
+        messages.append(dict(id='a'+n,role='assistant',kind='agentMessage',phase='final_answer',text=answer))
+    return dict(id=n,status='completed' if answer else 'inProgress',messages=messages)
+for case in ['long','two']:
+    timeline = Timeline()
+    previous = {}
+    out=[]
+    for i in range(2):
+        turns=[turn('t',comments=['stable-comment','writing'+str(i)])]
+        if case=='long':
+            turns.insert(0,turn('old','中'*2000+'EXTRA_BODY'))
+        else:
+            turns.insert(0,dict(turn('old',comments=['earlier-comment']),status='interrupted'))
+        timeline.update(dict(id='11111111-1111-4111-8111-111111111111',sequence=i+1,connected=True,status='active',turns=turns),conversation=True)
+        full=sync.read(timeline,'recent',limit=50)
+        delta=sync.read(timeline,'recent',limit=50,known=previous)
+        previous={x['key']:x['version'] for x in full['index']}
+        data=dict(full=full,delta=delta,process={},body={})
+        for row in full['rows']:
+            if row.get('processCursor'):
+                data['process'][row['key']]=sync.read(timeline,'process',key=row['key'],limit=50)
+            if row.get('truncated'):
+                data['body'][row['key']]=sync.read(timeline,'body',key=row['key'],offset=0,version=row['version'],wide=True)
+        out.append(data)
+    print(json.dumps(out))
+''',
+    ], workingDirectory: '../..');
+    expect(result.exitCode, 0, reason: result.stderr.toString());
+    final frames = const LineSplitter()
+        .convert(result.stdout)
+        .map(jsonDecode)
+        .toList();
+    long = frames.first;
+    two = frames.last;
+  });
+  for (final cold in [false, true]) {
+    test(
+      'passive desktop resume and live refresh isolate editors cold=$cold',
+      () async {
+        final io = Probe(two);
+        var w = Workbench(io);
+        await w.connect(machine);
+        await w.edit('live draft');
+        final original = w.view!.binding;
+        await w.disconnect(pause: true);
+        await w.screenSaved;
+        expect(w.launchReading, isNotNull);
+        io.detached = true;
+        if (cold) {
+          w.dispose();
+          w = Workbench(io);
+          await w.startSavedComputer(() => true);
+        } else {
+          w.suspended = false;
+          await w.connect(machine, resuming: true);
+        }
+        expect(w.error, isEmpty);
+        expect(w.launchReading, isNull);
+        expect(w.view!.binding, isNot(original));
+        expect(w.view!.writable, isFalse);
+        expect(w.draft, isEmpty);
+        final ticket = w.generation;
+        io.detached = false;
+        await w.refresh(directory: false);
+        expect(w.generation, greaterThan(ticket));
+        expect(w.error, isEmpty);
+        expect(w.view!.binding, original);
+        expect(w.draft, 'live draft');
+        io.detached = true;
+        await w.refresh(directory: false);
+        expect(w.view!.writable, isFalse);
+        expect(w.draft, isEmpty);
+        expect(io.writes, isEmpty);
+        w.dispose();
+        await io.events.close();
+      },
+    );
+  }
+  for (final field in [
+    'owner',
+    'provider',
+    'auth',
+    'cwd',
+    'readable',
+    'temporary',
+    'sideChat',
+    'origin',
+  ]) {
+    test('desktop detach still rejects changed $field', () async {
+      final io = Probe(two);
+      final w = Workbench(io);
+      await w.connect(machine);
+      expect(w.saveScreen(), isNotNull);
+      io.detached = true;
+      io.overrides[field] = switch (field) {
+        'readable' => false,
+        'temporary' || 'sideChat' => true,
+        _ => 'other',
+      };
+      await w.refresh(directory: false);
+      expect(w.view, isNull);
+      expect(w.error, contains('会话身份'));
+      await w.screenSaved;
+      expect(
+        io.vault.keys.where((k) => k.startsWith('launch-reading:')),
+        isEmpty,
+      );
+      expect(io.writes, isEmpty);
+      w.dispose();
+      await io.events.close();
+    });
+  }
+  test(
+    'preview marks partial replies and respects grapheme boundaries',
+    () async {
+      final io = StartupFixture();
+      final w = Workbench(io);
+      io.messages
+        ..clear()
+        ..add({
+          'key': 'a',
+          'role': 'assistant',
+          'text': '部分内容',
+          'truncated': true,
+        });
+      await w.connect(machine);
+      expect(w.saveScreen()!.rows.single['text'], '部分内容…');
+      io.messages.single['text'] = 'a' * 23998 + '🌙more';
+      await w.refresh(directory: false);
+      expect(w.saveScreen()!.rows.single['text'], 'a' * 23998 + '…');
+      w.dispose();
+      await io.events.close();
+    },
+  );
+  for (final name in ['long', 'two']) {
+    testWidgets('retain unchanged replies during a delayed $name update', (
+      t,
+    ) async {
+      t.view.physicalSize = const Size(1080, 3400);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      final io = Probe(name == 'long' ? long : two);
+      final w = Workbench(io);
+      await w.connect(machine);
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: w,
+              builder: (_, _) => Conversation(w),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      List<String> displayed() => t
+          .widgetList<ChatBody>(find.byType(ChatBody))
+          .map((m) => m.text)
+          .toList();
+      final earlier = name == 'long'
+          ? '中' * 2000 + 'EXTRA_BODY'
+          : 'earlier-comment';
+      final screen = w.saveScreen()!;
+      expect(screen.rows.map((m) => m['text']), [
+        'questionold',
+        earlier,
+        'questiont',
+        'stable-comment',
+        'writing0',
+      ]);
+      expect(displayed(), containsAll([earlier, 'stable-comment', 'writing0']));
+      await w.screenSaved;
+      final restored = await LaunchReading.read(
+        io,
+        w.host,
+        DraftUsage.owner(w.scope),
+      );
+      expect(restored!.rows, screen.rows);
+      final initial = io.processesRead;
+      io.barrier = Completer<void>();
+      io.update = 1;
+      await w.refresh(directory: false);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 250));
+      expect(io.deltas, 1);
+      expect(displayed(), containsAll([earlier, 'stable-comment', 'writing0']));
+      expect(io.processesRead, initial + 1);
+      io.barrier!.complete();
+      await t.pumpAndSettle();
+      expect(displayed(), containsAll([earlier, 'stable-comment', 'writing1']));
+      expect(displayed(), isNot(contains('writing0')));
+      expect(w.saveScreen()!.rows.last['text'], 'writing1');
+      if (name == 'long') expect(io.bodiesRead, 1);
+      await t.pumpWidget(const SizedBox());
+      expect(io.writes, isEmpty);
+      w.dispose();
+      await io.events.close();
+    });
+  }
+  testWidgets('compaction is a status and preserves the complete answer', (
+    t,
+  ) async {
+    final w = Workbench(StartupFixture());
+    const common = {'turnId': 't', 'turnStatus': 'completed'};
+    const event = <String, dynamic>{
+      ...common,
+      'role': 'activity',
+      'kind': 'contextCompaction',
+      'key': 'c',
+      'text': '',
+      'title': '已整理上下文',
+    };
+    const answer = <String, dynamic>{
+      ...common,
+      'role': 'assistant',
+      'phase': 'final_answer',
+      'text': '正文',
+      'key': 'a',
+    };
+    final found = collectAnswers([
+      {...common, 'role': 'user', 'key': 'q'},
+      answer,
+      event,
+    ]);
+    expect(found['a']!.parts, [answer]);
+    await t.pumpWidget(MaterialApp(home: Scaffold(body: Message(w, event))));
+    expect(find.byType(ContextCompaction), findsOneWidget);
+    expect(find.text('已整理上下文'), findsOneWidget);
+    expect(find.byType(IconButton), findsNothing);
+    expect(find.byType(ChatBody), findsNothing);
+    w.dispose();
+  });
+}
