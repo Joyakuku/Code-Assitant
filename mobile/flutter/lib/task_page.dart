@@ -43,12 +43,12 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
   bool get current =>
       mounted &&
       foreground &&
-      widget.reader.current &&
+      _reader.current &&
       ModalRoute.of(context)?.isCurrent == true;
 
   void leave([TaskSelection? child]) {
     if (!current || loading || !Navigator.canPop(context)) return;
-    final reader = widget.reader;
+    final reader = _reader;
     if (widget.row != null) {
       if (detail != null && widget.canReturn) {
         Navigator.pop(
@@ -71,12 +71,8 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     final result = await Navigator.push<TaskSelection>(
       context,
       MaterialPageRoute<TaskSelection>(
-        builder: (_) => TaskPage(
-          widget.reader,
-          row: row,
-          selection: position,
-          canReturn: true,
-        ),
+        builder: (_) =>
+            TaskPage(_reader, row: row, selection: position, canReturn: true),
       ),
     );
     if (!mounted || !current) return;
@@ -89,23 +85,52 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _reader.w.removeListener(_resumeRoute);
     WidgetsBinding.instance.removeObserver(this);
     scroll.dispose();
     super.dispose();
   }
 
+  late TaskReader _reader = widget.reader;
+  late final String _originalKey;
+  void _resumeRoute() {
+    final w = _reader.w;
+    if (w.suspended) {
+      visibility++;
+      return;
+    }
+    if (_reader.ticket == w.generation || !w.resumedTarget(_originalKey)) {
+      return;
+    }
+    final next = TaskReader(w);
+    if (!next.current ||
+        next.snapshot.chat.row['readOnly'] !=
+            _reader.snapshot.chat.row['readOnly']) {
+      return;
+    }
+    _reader = next;
+    if (loading) {
+      loading = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && next.current) load();
+      });
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _originalKey = _reader.w.draftKey;
+    _reader.w.addListener(_resumeRoute);
     WidgetsBinding.instance.addObserver(this);
     load(first: true);
   }
 
   Future<void> load({bool first = false}) async {
-    if (loading || !widget.reader.current) return;
+    if (loading || !_reader.current) return;
     final ticket = visibility;
     final oldList = list, oldDetail = detail;
-    final reader = widget.reader;
+    final reader = _reader;
     final resume = first && widget.row == null
         ? reader.w.taskReturns.take(reader.w.scope, reader.snapshot)
         : null;
@@ -120,14 +145,18 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     final row = widget.row;
     try {
       if (row == null) {
-        list = await widget.reader.list();
+        final result = await reader.list();
+        if (reader != _reader || !reader.current) return;
+        list = result;
       } else {
-        detail = await widget.reader.detail(row);
+        final result = await reader.detail(row);
+        if (reader != _reader || !reader.current) return;
+        detail = result;
       }
     } catch (_) {
       // No record from a previous read is displayed after validation fails.
     }
-    if (!mounted) return;
+    if (!mounted || reader != _reader || !reader.current) return;
     // A row number alone is not an identity. The gateway may replace the
     // entire recent-turn window or rotate a background log between reads.
     final before = oldDetail?.blocks, after = detail?.blocks;
@@ -171,7 +200,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
       final result = detail ?? list;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted ||
-            !widget.reader.current ||
+            !_reader.current ||
             loading ||
             result != (detail ?? list) ||
             !scroll.hasClients ||
@@ -185,7 +214,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
   }
 
   Future<void> stop(TaskRow row) async {
-    final reader = widget.reader, w = reader.w;
+    final reader = _reader, w = reader.w;
     final s = w.view!;
     if (!await confirm(
           context,
@@ -216,10 +245,10 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final reader = widget.reader;
     return ListenableBuilder(
-      listenable: reader.w,
+      listenable: _reader.w,
       builder: (context, _) {
+        final reader = _reader;
         final valid = reader.current,
             items = list?.items,
             blocks = detail?.blocks;
@@ -252,147 +281,153 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
             ],
           ),
           body: SafeArea(
-            child: !valid
-                ? const Center(child: Text('会话已变化，请返回聊天'))
-                : loading
-                ? const Center(child: CircularProgressIndicator())
-                : items == null && blocks == null
-                ? Center(
-                    child: TextButton(
-                      onPressed: load,
-                      child: const Text('无法核对任务，点按重试'),
-                    ),
-                  )
-                : ListView.builder(
-                    key: ObjectKey(list ?? detail),
-                    controller: scroll,
-                    padding: const EdgeInsets.only(bottom: 32),
-                    itemCount: 1 + max(1, items?.length ?? blocks!.length),
-                    itemBuilder: (context, index) {
-                      if (index == 0) {
-                        return Padding(
-                          padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
-                          child: Text(
-                            notice.isNotEmpty
-                                ? notice
-                                : list?.note ?? detail!.note,
-                            style: Theme.of(context).textTheme.labelLarge
-                                ?.copyWith(color: colors.onSurfaceVariant),
-                          ),
-                        );
-                      }
-                      if (items != null) {
-                        if (items.isEmpty) {
-                          return const ListTile(title: Text('此会话暂无任务记录'));
-                        }
-                        final row = items[index - 1];
-                        return Padding(
-                          padding: EdgeInsets.only(
-                            left: min(4, row.depth) * 14.0,
-                          ),
-                          child: ListTile(
-                            leading: Icon(
-                              row.depth == 0
-                                  ? Icons.account_tree_outlined
-                                  : Icons.subdirectory_arrow_right,
+            child: Visibility(
+              visible: valid || !reader.w.recovering,
+              maintainState: true,
+              child: !valid && !reader.w.recovering
+                  ? const Center(child: Text('会话已变化，请返回聊天'))
+                  : loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : items == null && blocks == null
+                  ? Center(
+                      child: TextButton(
+                        onPressed: load,
+                        child: const Text('无法核对任务，点按重试'),
+                      ),
+                    )
+                  : ListView.builder(
+                      key: ObjectKey(list ?? detail),
+                      controller: scroll,
+                      padding: const EdgeInsets.only(bottom: 32),
+                      itemCount: 1 + max(1, items?.length ?? blocks!.length),
+                      itemBuilder: (context, index) {
+                        if (index == 0) {
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
+                            child: Text(
+                              notice.isNotEmpty
+                                  ? notice
+                                  : list?.note ?? detail!.note,
+                              style: Theme.of(context).textTheme.labelLarge
+                                  ?.copyWith(color: colors.onSurfaceVariant),
                             ),
-                            title: Text(row.title),
-                            subtitle: Text(row.subtitle),
-                            trailing:
-                                row.stoppable && reader.w.view!.deepControl
-                                ? IconButton(
-                                    onPressed:
-                                        reader.w.busy ||
-                                            reader.w.projectBusy ||
-                                            reader.w.pending.isNotEmpty
-                                        ? null
-                                        : () => stop(row),
-                                    tooltip: '停止后台任务 · ${row.title}',
-                                    icon: const Icon(
-                                      Icons.stop_circle_outlined,
-                                    ),
-                                  )
-                                : row.expandable
-                                ? const Icon(Icons.chevron_right)
-                                : null,
-                            onTap: row.expandable
-                                ? () => openDetail(row)
-                                : null,
-                          ),
-                        );
-                      }
-                      if (blocks!.isEmpty) {
-                        return const ListTile(title: Text('暂无正文'));
-                      }
-                      final block = blocks[index - 1];
-                      final open = expanded.contains(index);
-                      final visible = !block.output || open;
-                      return Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 4, 16, 12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: block.output
-                                      ? Align(
-                                          alignment: Alignment.centerLeft,
-                                          child: Semantics(
-                                            expanded: open,
-                                            child: TextButton.icon(
-                                              icon: Icon(
-                                                open
-                                                    ? Icons.expand_less
-                                                    : Icons.expand_more,
+                          );
+                        }
+                        if (items != null) {
+                          if (items.isEmpty) {
+                            return const ListTile(title: Text('此会话暂无任务记录'));
+                          }
+                          final row = items[index - 1];
+                          return Padding(
+                            padding: EdgeInsets.only(
+                              left: min(4, row.depth) * 14.0,
+                            ),
+                            child: ListTile(
+                              leading: Icon(
+                                row.depth == 0
+                                    ? Icons.account_tree_outlined
+                                    : Icons.subdirectory_arrow_right,
+                              ),
+                              title: Text(row.title),
+                              subtitle: Text(row.subtitle),
+                              trailing:
+                                  row.stoppable && reader.w.view!.deepControl
+                                  ? IconButton(
+                                      onPressed:
+                                          reader.w.busy ||
+                                              reader.w.projectBusy ||
+                                              reader.w.pending.isNotEmpty
+                                          ? null
+                                          : () => stop(row),
+                                      tooltip: '停止后台任务 · ${row.title}',
+                                      icon: const Icon(
+                                        Icons.stop_circle_outlined,
+                                      ),
+                                    )
+                                  : row.expandable
+                                  ? const Icon(Icons.chevron_right)
+                                  : null,
+                              onTap: row.expandable
+                                  ? () => openDetail(row)
+                                  : null,
+                            ),
+                          );
+                        }
+                        if (blocks!.isEmpty) {
+                          return const ListTile(title: Text('暂无正文'));
+                        }
+                        final block = blocks[index - 1];
+                        final open = expanded.contains(index);
+                        final visible = !block.output || open;
+                        return Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 4, 16, 12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: block.output
+                                        ? Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: Semantics(
+                                              expanded: open,
+                                              child: TextButton.icon(
+                                                icon: Icon(
+                                                  open
+                                                      ? Icons.expand_less
+                                                      : Icons.expand_more,
+                                                ),
+                                                label: Text(
+                                                  '${open ? '收起' : '展开'} ${block.label}',
+                                                ),
+                                                onPressed: () => setState(() {
+                                                  if (!expanded.remove(index)) {
+                                                    expanded.add(index);
+                                                  }
+                                                }),
                                               ),
-                                              label: Text(
-                                                '${open ? '收起' : '展开'} ${block.label}',
-                                              ),
-                                              onPressed: () => setState(() {
-                                                if (!expanded.remove(index)) {
-                                                  expanded.add(index);
-                                                }
-                                              }),
+                                            ),
+                                          )
+                                        : Text(
+                                            block.label,
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.w600,
+                                              color: colors.primary,
                                             ),
                                           ),
-                                        )
-                                      : Text(
-                                          block.label,
-                                          style: TextStyle(
-                                            fontWeight: FontWeight.w600,
-                                            color: colors.primary,
-                                          ),
-                                        ),
-                                ),
-                                if (visible)
-                                  copyButton(
-                                    context,
-                                    block.body,
-                                    resolve: () =>
-                                        reader.current &&
-                                            detail?.blocks == blocks &&
-                                            (!block.output ||
-                                                expanded.contains(index))
-                                        ? block.body
+                                  ),
+                                  if (visible)
+                                    copyButton(
+                                      context,
+                                      block.body,
+                                      resolve: () =>
+                                          reader.current &&
+                                              detail?.blocks == blocks &&
+                                              (!block.output ||
+                                                  expanded.contains(index))
+                                          ? block.body
+                                          : null,
+                                    ),
+                                ],
+                              ),
+                              if (visible)
+                                SelectableText(
+                                  block.body,
+                                  style: TextStyle(
+                                    height: 1.55,
+                                    fontSize: block.output ? 14 : 16,
+                                    fontFamily: block.output
+                                        ? 'monospace'
                                         : null,
                                   ),
-                              ],
-                            ),
-                            if (visible)
-                              SelectableText(
-                                block.body,
-                                style: TextStyle(
-                                  height: 1.55,
-                                  fontSize: block.output ? 14 : 16,
-                                  fontFamily: block.output ? 'monospace' : null,
                                 ),
-                              ),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
           ),
         );
       },

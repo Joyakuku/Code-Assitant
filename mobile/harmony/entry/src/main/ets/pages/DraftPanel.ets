@@ -14,6 +14,27 @@ import { PageMetrics, TypeScale } from './TypeScale';
 @Component
 export struct DraftPanel {
   model: NativeDraft | null = null;
+  @Prop paused: boolean = false;
+  registerPreview: (adopt: (model: NativeDraft, same: boolean) => void) => void = () => {};
+  private localStart: number = 0;
+  private localEnd: number = 0;
+  private localEdit: boolean = false;
+  private attachPreview(model: NativeDraft, same: boolean): void {
+    if (!this.active || this.model) { return; }
+    this.model = model;
+    const edited = same && this.localEdit && !model.needsReview() && !model.pending().length;
+    if (edited) {
+      model.fields.text = this.text;
+      model.fields.select(this.localStart, this.localEnd);
+    }
+    this.sync();
+    if (edited) { this.changed(); }
+    this.localEdit = false;
+  }
+  @Prop resumeAction: string = '';
+  @Prop pendingReview: boolean = false;
+  reviewReturned: () => void = () => {};
+  resumeTap: () => void = () => {};
   @Prop canManage: boolean = false;
   @Prop canStop: boolean = false;
   manage: () => void = () => {};
@@ -74,6 +95,7 @@ export struct DraftPanel {
     }, 0);
   }
   private chooseCommand(name: string, source: string, fromInput: boolean = true): void {
+    if (this.paused) { return; }
     const model = this.model;
     if (!this.active || !model || source !== this.text || this.review || this.editing || this.sending ||
         this.commandBusy || this.outbox.length || this.extra) { return; }
@@ -103,13 +125,14 @@ export struct DraftPanel {
     this.openTool(name === 'reasoning' ? 'effort' : name);
   }
   private sendOrChoose(mode: string): void {
+    if (this.paused) { return; }
     const name = commandName(this.text);
     if (name) { this.chooseCommand(name, this.text); return; }
     if (this.text === '/') { return; }
     this.submit(mode);
   }
   private canAct(action: string): boolean {
-    if (!this.model || this.commandBusy || this.sending || this.review || !this.commandVersion ||
+    if (this.paused || !this.model || this.commandBusy || this.sending || this.review || !this.commandVersion ||
         this.commandVersion !== this.model.composerVersion || this.commandSource !== this.text) { return false; }
     if (action === 'compact') { return this.model.canCompact; }
     if (action === 'resume' && this.goalState === 'paused' && this.objective.trim() !== this.goalText) { return false; }
@@ -216,6 +239,7 @@ export struct DraftPanel {
   private sourcePng: ArrayBuffer | null = null;
   private leaveBoard: () => void = () => {};
   private beginBoard(source: ArrayBuffer | null): void {
+    if (this.paused) { return; }
     if (!this.active || !this.model?.canUpload || this.board) { return; }
     this.closeSheet(); this.sourcePng = source; this.board = true; this.writing(true);
   }
@@ -237,6 +261,7 @@ export struct DraftPanel {
     if (notify) { this.activity(); }
   }
   private openTool(tool: string): void {
+    if (this.paused) { return; }
     if (!this.active || this.sending || this.review || this.editing) { return; }
     this.closeSheet(false);
     if (tool === 'tools') { this.toolsOpen = true; }
@@ -303,7 +328,8 @@ export struct DraftPanel {
   @State modified: boolean = false;
   aboutToAppear(): void {
     this.active = true;
-    this.sync();
+    if (this.model) { this.sync(); }
+    else { this.registerPreview((model, same) => this.attachPreview(model, same)); }
     if (this.inline && this.prefilled) { this.changed(); }
     this.registerBack(() => {
       if (this.commandBusy) { return true; }
@@ -340,15 +366,18 @@ export struct DraftPanel {
     this.modes = model.onlineModes(); this.ready = model.canQueue(); this.syncCommands(model);
   }
   private removeFile(id: string): void {
+    if (this.paused) { return; }
     if (!this.active || this.sending || this.review || this.editing) { return; }
     this.model!.removeFile(id); this.syncOptions(); this.changed();
     if (this.inline) { this.flush(); }
   }
   private togglePlan(): void {
+    if (this.paused) { return; }
     if (!this.active || this.sending || this.review || !this.model?.canPlan) { return; }
     this.model.plan = !this.plan; this.syncOptions(); this.changed();
   }
   private toggleSkill(id: string): void {
+    if (this.paused) { return; }
     if (!this.active || this.sending || this.review || this.skillLoading || !this.result || !this.skillsOpen) { return; }
     try {
       this.model!.toggleSkill(id, this.result);
@@ -387,6 +416,7 @@ export struct DraftPanel {
     if (this.skillsOpen) { this.closeSheet(); } else { this.openTool('skills'); }
   }
   private quote(text: string, key: string): void {
+    if (this.paused) { return; }
     if (!this.active || this.editing || this.sending || this.review) { return; }
     try {
       this.model!.addQuote(text, key);
@@ -399,6 +429,7 @@ export struct DraftPanel {
     catch { /* The quote is retained even if the editor lost focus. */ }
   }
   private remove(index: number): void {
+    if (this.paused) { return; }
     if (this.sending || this.review || this.editing) { return; }
     this.model!.fields.quotes.splice(index, 1);
     this.quotes = this.model!.fields.quotes.slice(); this.openQuote = -1; this.changed();
@@ -448,6 +479,7 @@ export struct DraftPanel {
     } finally { this.busy = false; }
   }
   private async enqueue(): Promise<void> {
+    if (this.paused) { return; }
     if (!this.active || this.editing || this.sending || !this.ready || this.review) { return; }
     clearTimeout(this.timer); this.sending = true;
     try {
@@ -455,7 +487,7 @@ export struct DraftPanel {
       // Drain it first. A complete draft must survive a lost queue result.
       if (this.worker && !await this.worker) { return; }
       if (this.modified && !await this.persist()) { return; }
-      if (!this.active || !this.model!.canQueue()) { return; }
+      if (this.paused || !this.active || !this.model!.canQueue()) { return; }
       if (this.model!.fields.serialized().length > 100000) {
         this.error = '正文与引用合计超过 100000 字符，请缩短后存入'; return;
       }
@@ -484,12 +516,14 @@ export struct DraftPanel {
     }
   }
   private beginEdit(): void {
+    if (this.paused) { return; }
     const item = this.outbox[this.outboxIndex];
     if (!this.active || this.sending || this.editing || !item || !this.model!.editable(item)) { return; }
     this.original = (item['body'] as ArchiveObject)['text'] as string;
     this.replacement = this.original; this.editing = item['id'] as string;
   }
   private async amend(remove: boolean): Promise<void> {
+    if (this.paused) { return; }
     const item = this.outbox[this.outboxIndex];
     if (!this.active || this.sending || !item || !this.model!.editable(item) ||
         (remove ? !!this.editing : this.editing !== item['id'])) { return; }
@@ -499,7 +533,7 @@ export struct DraftPanel {
       if (this.worker && !await this.worker) { return; }
       if (this.modified && !await this.persist()) { return; }
       if (remove && !await this.confirm('移除本机待发消息？', '此操作保留输入框里的草稿。', '移除')) { return; }
-      if (!this.active || this.outbox[this.outboxIndex]?.['id'] !== id) { return; }
+      if (this.paused || !this.active || this.outbox[this.outboxIndex]?.['id'] !== id) { return; }
       await this.model!.changePending(id, remove ? null : text);
       this.editing = ''; this.replacement = ''; this.original = ''; this.error = ''; this.sync();
     } catch {
@@ -510,7 +544,7 @@ export struct DraftPanel {
   }
   private focus(): void {
     this.focused = true; this.activity();
-    if (!this.restoreSelection) { return; }
+    if (!this.restoreSelection || !this.model) { return; }
     this.restoreSelection = false;
     const fields = this.model!.fields, revision = this.version;
     const start = fields.start, end = fields.end;
@@ -525,6 +559,7 @@ export struct DraftPanel {
     return this.outbox[0]['state'] === 'pending' && this.model.modes.includes('send') ? 'pending' : '';
   }
   private dispatchPending(action: string): void {
+    if (this.paused) { return; }
     const model = this.model;
     if (!this.active || !model || !action || action !== this.pendingAction()) { return; }
     const current = model.pending()[0], shown = this.outbox[0];
@@ -541,7 +576,7 @@ export struct DraftPanel {
   private drawing() {
     SketchBoard({ initial: this.sourcePng, close: () => this.closeBoard(), back: cb => { this.leaveBoard = cb; },
       attach: async (data: ArrayBuffer): Promise<boolean> => {
-        if (!this.board || !this.active || !this.model?.canUpload || this.model.files.length >= 10 ||
+        if (this.paused || !this.board || !this.active || !this.model?.canUpload || this.model.files.length >= 10 ||
             data.byteLength > this.model.remainingBytes()) { return false; }
         return this.uploadSketch(data);
       } })
@@ -603,7 +638,7 @@ export struct DraftPanel {
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(8) } }) {
         ActionButton({ label: (index === this.openQuote ? '收起引用 ' : '查看引用 ') + (index + 1), secondary: true,
           action: () => { this.openQuote = index === this.openQuote ? -1 : index; } })
-        ActionButton({ label: '移除', secondary: true, available: !this.sending && !this.review && !this.editing, action: () => this.remove(index) })
+        ActionButton({ label: '移除', secondary: true, available: !this.paused && !this.sending && !this.review && !this.editing, action: () => this.remove(index) })
       }.width('100%')
       if (index === this.openQuote) {
         Text(item['text'] as string).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.ink'))
@@ -796,11 +831,11 @@ export struct DraftPanel {
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
         }.width('100%')
       }
-      if (this.commandRows().length) {
+      if (!this.paused && this.commandRows().length) {
         CommandMenu({ names: this.commandRows(), query: this.text, choose: (name, query) => this.chooseCommand(name, query) })
       }
       Column() {
-        TextArea({ text: this.text, controller: this.controller, placeholder: this.model?.online() ? '撰写消息' : '撰写本机草稿' })
+        TextArea({ text: this.text, controller: this.controller, placeholder: this.paused ? '正在恢复连接，可继续撰写' : this.model?.online() ? '撰写消息' : '撰写本机草稿' })
           .id('native-draft').width('100%').constraintSize({ minHeight: PageMetrics.touch, maxHeight: PageMetrics.editorLimit })
             .animation(Motion.timing(Motion.press))
           .padding({ left: PageMetrics.group, right: PageMetrics.group, top: PageMetrics.control, bottom: PageMetrics.control })
@@ -810,11 +845,14 @@ export struct DraftPanel {
           .accessibilityText(this.model?.online() ? '撰写消息，回车换行' : '本机草稿，回车换行').onFocus(() => this.focus()).onBlur(() => this.inputBlur())
           .onChange((text: string) => {
             if (!this.active || this.review || this.sending || this.text === text) { return; }
-            this.text = text; this.model!.fields.text = text; this.commandError = ''; this.changed();
+            this.text = text;
+            if (!this.model) { this.localEdit = true; this.localStart = text.length; this.localEnd = text.length; return; }
+            this.model.fields.text = text; this.commandError = ''; this.changed();
           })
           .onTextSelectionChange((start: number, end: number) => {
             if (!this.active || this.review || this.sending || start < 0 || end < start) { return; }
-            const fields = this.model!.fields;
+            if (!this.model) { this.localStart = start; this.localEnd = end; return; }
+            const fields = this.model.fields;
             if (fields.start !== start || fields.end !== end) { fields.select(start, end); this.changed(); }
           })
         Row({ space: 2 }) {
@@ -846,21 +884,29 @@ export struct DraftPanel {
             }
             if (this.modified && this.error) {
               ActionButton({ label: '重新保存', secondary: true, available: !this.busy && !this.sending, action: () => { this.flush(); } })
-            } else if (!this.model?.online()) {
+            } else if (this.model && !this.model.online()) {
               Text(this.busy ? '保存中' : this.modified ? '尚未保存' : '本机草稿')
                 .fontSize(TypeScale.caption).fontColor($r('app.color.subtle')).padding({ left: PageMetrics.pair })
             }
+            if (this.pendingReview && !this.paused) {
+              ActionButton({ label: '查看', quiet: true, secondary: true, action: this.reviewReturned })
+                .accessibilityText('查看待回答的问题或审批')
+            }
             Blank().flexGrow(1)
-            if (this.canStop && !this.text.trim() && !this.quotes.length && !this.files.length) {
+            if (!this.paused && this.canStop && !this.text.trim() && !this.quotes.length && !this.files.length) {
               ActionButton({ label: '停止', danger: true, quiet: true, action: this.stop })
             }
             if (!this.inline && !this.editing && this.ready && !commandName(this.text) && this.text !== '/' && !this.modes.length && (!!this.text.trim() || !!this.quotes.length)) {
               ActionButton({ label: this.sending ? '正在存入' : '存入待发', available: !this.sending,
                 action: () => { this.enqueue(); } })
             }
-            if (!this.editing && !this.showSend()) { this.onlineActions() }
-          }.layoutWeight(1)
-          if (this.showSend()) {
+            if (!this.paused && !this.editing && !this.showSend()) { this.onlineActions() }
+          }.layoutWeight(1).enabled(!this.paused)
+          if (this.paused) {
+            Button(this.resumeAction).fontSize(TypeScale.note).fontColor($r('app.color.accent'))
+              .backgroundColor(Color.Transparent).width(PageMetrics.touch).height(PageMetrics.touch)
+              .padding(0).onClick(this.resumeTap)
+          } else if (this.showSend()) {
             ComposerSend({ available: this.text !== '/' && !this.sending && !this.review && (!!this.text.trim() || !!this.quotes.length || !!this.files.length),
               action: () => this.sendOrChoose('send') })
               .onVisibleAreaChange([0, 0.9], (visible: boolean, ratio: number) => {
@@ -888,13 +934,13 @@ export struct DraftPanel {
             Text(file.detail).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
           }.alignItems(HorizontalAlign.Start).flexGrow(1).flexBasis(160).constraintSize({ maxWidth: '100%' })
           if (file.preview && this.model?.canUpload) {
-              ActionButton({ label: '预览与标注', quiet: true, action: () => this.beginBoard(file.preview) })
+              ActionButton({ label: '预览与标注', quiet: true, available: !this.paused, action: () => this.beginBoard(file.preview) })
             }
             if (file.checking && this.model?.canUpload) {
-            ActionButton({ label: '核对结果', secondary: true, available: !this.sending && !this.review && !this.editing,
+            ActionButton({ label: '核对结果', secondary: true, available: !this.paused && !this.sending && !this.review && !this.editing,
               action: () => this.upload(file.id) }).accessibilityText('核对上传结果 ' + file.name)
           }
-          ActionButton({ label: '移除', secondary: true, available: !this.sending && !this.review && !this.editing,
+          ActionButton({ label: '移除', secondary: true, available: !this.paused && !this.sending && !this.review && !this.editing,
             action: () => this.removeFile(file.id) }).accessibilityText('移除附件 ' + file.name)
         }.width('100%')
       }, (file: DraftFile) => file.id + file.detail)
@@ -919,26 +965,26 @@ export struct DraftPanel {
           TextArea({ text: this.replacement }).width('100%').constraintSize({ minHeight: 48, maxHeight: 144 })
             .padding(PageMetrics.control).fontSize(TypeScale.body).fontColor($r('app.color.ink'))
             .backgroundColor($r('app.color.panel')).borderRadius(PageMetrics.corner)
-            .enabled(!this.sending && !this.review).enterKeyType(EnterKeyType.NEW_LINE).accessibilityText('编辑待发正文')
+            .enabled(!this.paused && !this.sending && !this.review).enterKeyType(EnterKeyType.NEW_LINE).accessibilityText('编辑待发正文')
             .onChange((text: string) => { if (!this.sending && !this.review) { this.replacement = text; } })
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8) } }) {
-            ActionButton({ label: '取消编辑', secondary: true, available: !this.sending, action: () => { this.cancelEdit(); } })
+            ActionButton({ label: '取消编辑', secondary: true, available: !this.paused && !this.sending, action: () => { this.cancelEdit(); } })
             ActionButton({ label: this.outbox[this.outboxIndex]['state'] === 'failed' ? '重新存入待发' : '保存修改',
-              available: !this.sending && !this.review, action: () => { this.amend(false); } })
+              available: !this.paused && !this.sending && !this.review, action: () => { this.amend(false); } })
           }.width('100%')
         } else {
           Text((this.outbox[this.outboxIndex]['body'] as ArchiveObject)['text'] as string || '附件消息')
             .fontSize(TypeScale.body).wordBreak(WordBreak.BREAK_ALL).width('100%').copyOption(CopyOptions.LocalDevice)
             .fontColor($r('app.color.ink'))
           if (this.pendingAction() === 'pending') {
-            ActionButton({ label: '发送这条待发', action: () => this.dispatchPending('pending') })
+            ActionButton({ label: '发送这条待发', available: !this.paused, action: () => this.dispatchPending('pending') })
           } else if (this.pendingAction() === 'check') {
-            ActionButton({ label: '核对回执', secondary: true, action: () => this.dispatchPending('check') })
+            ActionButton({ label: '核对回执', secondary: true, available: !this.paused, action: () => this.dispatchPending('check') })
           }
           if (!this.review && this.model!.editable(this.outbox[this.outboxIndex])) {
             Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8) } }) {
-              ActionButton({ label: '编辑待发', secondary: true, available: !this.sending, action: () => this.beginEdit() })
-              ActionButton({ label: '移除待发', danger: true, available: !this.sending, action: () => { this.amend(true); } })
+              ActionButton({ label: '编辑待发', secondary: true, available: !this.paused && !this.sending, action: () => this.beginEdit() })
+              ActionButton({ label: '移除待发', danger: true, available: !this.paused && !this.sending, action: () => { this.amend(true); } })
             }.width('100%')
           }
         }

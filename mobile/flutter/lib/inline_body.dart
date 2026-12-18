@@ -2,7 +2,7 @@ import 'message_paths.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'answer_controls.dart';
+
 import 'body_reader.dart';
 import 'reading.dart';
 import 'live_text.dart';
@@ -175,6 +175,10 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final source = widget.source;
+    final retained = shown?.complete == true
+        ? null
+        : source.bodies.display(source.snapshot, source.root);
+    final text = retained?.text ?? shown?.text ?? source.root['text'];
     final files = shown?.files;
     final problem = issue;
     return NotificationListener<ReadingSelection>(
@@ -203,40 +207,19 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
         children: [
           MessagePaths.online(
             source,
-            shown?.text ?? source.root['text'],
-            widget.render(shown?.text ?? source.root['text']),
+            text,
+            widget.render(text),
             pages: files,
+            preview: retained?.layout,
           ),
-          if (files != null)
-            for (final entry in files.entries)
-              if (!source.replyFiles
-                  .files(source.root)
-                  .any((file) => file.same(entry.key)))
-                OutlinedButton.icon(
-                  onPressed: () => openReplyFile(
-                    context,
-                    source,
-                    entry.key,
-                    body: entry.value,
-                  ),
-                  icon: Icon(
-                    entry.key.image
-                        ? Icons.image_outlined
-                        : Icons.description_outlined,
-                    size: 18,
-                  ),
-                  label: Text(
-                    entry.key.name,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-          if (busy)
+          if (busy && retained == null)
             const Padding(
               padding: EdgeInsets.only(top: 8),
               child: Text('正在补全正文…'),
             )
-          else if (problem != null)
+          // A transient failure can leave a complete, inert presentation.
+          // Keep its original action row (including the detail entry).
+          else if (problem != null && retained == null)
             Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [

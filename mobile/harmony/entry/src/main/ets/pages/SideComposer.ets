@@ -21,6 +21,11 @@ export struct SideComposer {
   acceptPng: (use: (data: ArrayBuffer) => Promise<boolean>) => void = () => {};
   visible: () => boolean = () => false;
   done: (message: string) => void = () => {};
+  @Prop paused: boolean = false;
+  @Prop resumeAction: string = '';
+  @Prop pendingReview: boolean = false;
+  reviewReturned: () => void = () => {};
+  resumeTap: () => void = () => {};
   @Prop canManage: boolean = false;
   @Prop canStop: boolean = false;
   manage: () => void = () => {};
@@ -81,6 +86,7 @@ export struct SideComposer {
     if (notify) { this.activity(); }
   }
   private openTool(tool: string): void {
+    if (this.paused) { return; }
     if (!this.active || !this.visible() || this.busy || !this.model) { return; }
     this.closeSheet(false);
     if (tool === 'tools' && (this.model.canUpload || this.canManage)) { this.toolsOpen = true; }
@@ -136,6 +142,7 @@ export struct SideComposer {
     this.expanded = -1; this.changed();
   }
   private async discard(): Promise<void> {
+    if (this.paused) { return; }
     if (this.busy || !this.unsaved || !this.active || !this.visible()) { return; }
     const ticket = this.generation;
     try {
@@ -147,6 +154,7 @@ export struct SideComposer {
     } catch { /* A dismissed dialog keeps the draft open. */ }
   }
   private async attachment(action: string, id: string = '', png: ArrayBuffer | null = null): Promise<boolean> {
+    if (this.paused) { return false; }
     const model = this.model;
     if (!model || this.busy || this.modelOpen || !this.active || !this.visible()) { return false; }
     const ticket = ++this.generation;
@@ -183,6 +191,7 @@ export struct SideComposer {
     finally { if (this.active) { this.syncFiles(); this.progress = ''; this.busy = false; } }
   }
   private async applyModel(catalog: ModelCatalog, id: string, effort: string): Promise<void> {
+    if (this.paused) { return; }
     const visible = (): boolean => this.active && this.visible() && this.modelOpen;
     if (this.busy || !this.model || !visible()) { return; }
     this.busy = true; this.generation++; this.notice = '';
@@ -203,6 +212,7 @@ export struct SideComposer {
     return commandMatches(this.text, ['model', 'reasoning']);
   }
   private chooseCommand(name: string, source: string): void {
+    if (this.paused) { return; }
     if (!this.active || !this.visible() || !this.model || this.busy || source !== this.text) { return; }
     if (!['model', 'reasoning'].includes(name) || !this.model.readModels || this.checking || commandArgument(source)) {
       this.notice = '当前侧聊无法使用这条命令，输入已保留'; return;
@@ -211,6 +221,7 @@ export struct SideComposer {
     this.openTool(name === 'reasoning' ? 'effort' : name);
   }
   private async finish(mode: string): Promise<void> {
+    if (this.paused) { return; }
     const model = this.model;
     if (!mode || this.busy || !model || !this.active || !this.visible() || this.modelOpen) { return; }
     const name = this.text.startsWith('/') ? commandName(this.text) : '';
@@ -257,7 +268,7 @@ export struct SideComposer {
   @Builder
   private composerSheet() {
     Column() {
-      ComposerSheetTitle({ title: this.modelOpen ? (this.effortStep ? '思考强度' : '选择模型') : '添加附件', available: !this.busy,
+      ComposerSheetTitle({ title: this.modelOpen ? (this.effortStep ? '思考强度' : '选择模型') : '添加附件', available: !this.paused && !this.busy,
         close: () => this.closeSheet() })
       Scroll() {
         Column() {
@@ -271,7 +282,7 @@ export struct SideComposer {
             ActionButton({ label: '草图绘制', secondary: true, quiet: true,
                 available: this.files.length < 10 && this.model.remainingBytes() > 0, action: () => this.beginBoard(null) })
             ActionButton({ label: '上传本机文件', secondary: true, quiet: true,
-              available: !this.busy && this.files.length < 10 && this.model.remainingBytes() > 0,
+              available: !this.paused && !this.busy && this.files.length < 10 && this.model.remainingBytes() > 0,
               action: () => this.openTool('upload') })
           }
           if (this.toolsOpen && this.canManage) {
@@ -285,7 +296,7 @@ export struct SideComposer {
   @Builder
   private onlineActions() {
     if (this.text.startsWith('/') && commandName(this.text)) {
-      ActionButton({ label: '打开', secondary: true, available: !this.busy && !this.checking,
+      ActionButton({ label: '打开', secondary: true, available: !this.paused && !this.busy && !this.checking,
         action: () => this.chooseCommand(commandName(this.text), this.text) })
     } else if (this.model && !this.checking && this.modes.includes('send')) {
       ComposerSend({ available: this.text !== '/' && !this.busy && (!!this.text.trim() || !!this.quotes.length || !!this.files.length),
@@ -295,7 +306,7 @@ export struct SideComposer {
       Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(PageMetrics.pair) } }) {
         ForEach(this.modes, (mode: string) => {
           ActionButton({ label: mode === 'queue' ? '排队发送' : '补充当前任务',
-            secondary: mode === 'steer', available: !this.busy, action: () => { this.finish(mode); } })
+            secondary: mode === 'steer', available: !this.paused && !this.busy, action: () => { this.finish(mode); } })
         }, (mode: string) => mode)
       }.width('100%')
     }
@@ -310,11 +321,11 @@ export struct SideComposer {
         if (this.notice) {
           Text(this.notice).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.danger')).wordBreak(WordBreak.BREAK_ALL)
         }
-        if (this.commandRows().length) {
+        if (!this.paused && this.commandRows().length) {
           CommandMenu({ names: this.commandRows(), query: this.text, choose: (name, query) => this.chooseCommand(name, query) })
         }
         Column() {
-          TextArea({ text: this.text, controller: this.controller, placeholder: '回复侧聊' })
+          TextArea({ text: this.text, controller: this.controller, placeholder: this.paused ? '正在恢复连接，可继续撰写' : '回复侧聊' })
             .id('side-draft').maxLength(100000).width('100%').constraintSize({ minHeight: PageMetrics.touch, maxHeight: PageMetrics.editorLimit })
             .animation(Motion.timing(Motion.press))
             .padding({ left: PageMetrics.group, right: PageMetrics.group, top: PageMetrics.control, bottom: PageMetrics.control })
@@ -335,20 +346,28 @@ export struct SideComposer {
             })
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(2) } }) {
             if (this.uploadAvailable || this.canManage) {
-              ReadingAction({ label: '添加附件与工具', icon: $r('sys.symbol.plus'), available: !this.busy,
+              ReadingAction({ label: '添加附件与工具', icon: $r('sys.symbol.plus'), available: !this.paused && !this.busy,
                 action: () => this.openTool('tools') })
             }
             if (this.modelLabel && !this.checking) {
-              ComposerChoice({ label: '选择侧聊模型', text: this.modelLabel, available: !this.busy,
+              ComposerChoice({ label: '选择侧聊模型', text: this.modelLabel, available: !this.paused && !this.busy,
                 action: () => this.openTool('model') })
               ComposerChoice({ label: '思考强度', text: this.effortLabel,
-                available: !this.busy, action: () => this.openTool('effort') })
+                available: !this.paused && !this.busy, action: () => this.openTool('effort') })
+            }
+            if (this.pendingReview && !this.paused) {
+              ActionButton({ label: '查看', quiet: true, secondary: true, action: this.reviewReturned })
+                .accessibilityText('查看待回答的问题或审批')
             }
             Blank().flexGrow(1)
-            if (this.canStop && !this.text.trim() && !this.quotes.length && !this.files.length) {
+            if (!this.paused && this.canStop && !this.text.trim() && !this.quotes.length && !this.files.length) {
               ActionButton({ label: '停止', danger: true, quiet: true, action: this.stop })
             }
-            this.onlineActions()
+            if (this.paused) {
+              Button(this.resumeAction).fontSize(TypeScale.note).fontColor($r('app.color.accent'))
+                .backgroundColor(Color.Transparent).width(PageMetrics.touch).height(PageMetrics.touch)
+                .padding(0).onClick(this.resumeTap)
+            } else { this.onlineActions() }
           }.width('100%').padding({ left: PageMetrics.small, right: PageMetrics.pair, bottom: PageMetrics.pair })
         }.width('100%').backgroundColor($r('app.color.composer')).borderRadius(PageMetrics.inset)
         .borderWidth(1).borderColor($r('app.color.separator'))
@@ -369,7 +388,7 @@ export struct SideComposer {
                 ActionButton({ label: this.expanded === index ? '收起引用' : '展开引用', secondary: true,
                   action: () => { this.expanded = this.expanded === index ? -1 : index; } })
               }
-              ActionButton({ label: '移除引用', secondary: true, quiet: true, available: !this.busy, action: () => { this.remove(index); } })
+              ActionButton({ label: '移除引用', secondary: true, quiet: true, available: !this.paused && !this.busy, action: () => { this.remove(index); } })
             }.width('100%')
           }.width('100%').alignItems(HorizontalAlign.Start)
         }, (quote: string, index: number) => String(index) + '-' + this.quoteVersion)
@@ -388,16 +407,16 @@ export struct SideComposer {
               ActionButton({ label: '预览与标注', quiet: true, action: () => this.beginBoard(file.preview) })
             }
             if (file.checking && this.model?.canUpload) {
-                ActionButton({ label: '核对上传', secondary: true, available: !this.busy && !this.modelOpen,
+                ActionButton({ label: '核对上传', secondary: true, available: !this.paused && !this.busy && !this.modelOpen,
                   action: () => { this.attachment('check', file.id); } }).accessibilityText('核对上传 ' + file.name)
               }
-              ActionButton({ label: '移除附件', secondary: true, quiet: true, available: !this.busy && !this.modelOpen,
+              ActionButton({ label: '移除附件', secondary: true, quiet: true, available: !this.paused && !this.busy && !this.modelOpen,
                 action: () => { this.attachment('remove', file.id); } }).accessibilityText('移除附件 ' + file.name)
             }.width('100%')
           }.width('100%').alignItems(HorizontalAlign.Start)
         }, (file: DraftFile) => file.id + ':' + String(file.checking))
         if (this.unsaved) {
-          ActionButton({ label: '放弃未保存的修改', danger: true, available: !this.busy, action: () => { this.discard(); } })
+          ActionButton({ label: '放弃未保存的修改', danger: true, available: !this.paused && !this.busy, action: () => { this.discard(); } })
         }
       }.width('100%').alignItems(HorizontalAlign.Start)
     }.width('100%').constraintSize({ maxHeight: '48%' }).align(Alignment.Bottom)

@@ -18,6 +18,10 @@ import 'answers.dart';
 import 'recent_delta.dart';
 import 'task_alerts.dart';
 import 'reply_files.dart';
+import 'reply_layout.dart';
+import 'reading.dart' show Reading, isProcess;
+import 'turn_review.dart' show TurnChanges, TurnReview;
+import 'history_image.dart' show attachmentLabels;
 import 'offline.dart';
 import 'preferences.dart';
 import 'reading_position.dart';
@@ -410,6 +414,18 @@ class Workbench extends ChangeNotifier {
       location?.resolve(messages, earlier: before.isNotEmpty);
   String? _lastBookmark;
   int navigation = 0;
+  // Only the first authoritative read of the original resume target can
+  // rebind an already mounted route. Old readers keep their invalid tickets.
+  int _resumedGeneration = -1;
+  bool resumedTarget(String originalKey) =>
+      connected &&
+      view != null &&
+      generation == _resumedGeneration &&
+      draftKey == originalKey;
+  bool get recovering =>
+      view == null && (suspended || resumingScreen || launchReading != null);
+  bool readingSame(String binding) =>
+      recovering && launchReading?.binding == binding;
   Object? _seeking;
   bool get seeking => _seeking != null;
   void cancelSeek() {
@@ -557,9 +573,10 @@ class Workbench extends ChangeNotifier {
   Future<void> init() => initialized;
   Future<void> _initialize() async {
     final ticket = connection;
-    await _readRecovery();
-    if (ticket != connection) return;
-    await Future.wait([_readStartup(ticket), _readScreenOption()]);
+    await Future.wait([
+      _readStartup(ticket),
+      _readRecovery().then((_) => _readScreenOption()),
+    ]);
     if (ticket != connection) return;
     try {
       final saved = (jsonDecode(await io.read('computers') ?? '[]') as List)
@@ -574,16 +591,18 @@ class Workbench extends ChangeNotifier {
           .toSet()
           .toList();
       final labels = <String, String>{};
-      for (final name in saved) {
-        try {
-          final label = await io.read('computer-name:$name');
-          if (label != null && label.isNotEmpty && validAlias(label)) {
-            labels[name] = label;
+      await Future.wait(
+        saved.map((name) async {
+          try {
+            final label = await io.read('computer-name:$name');
+            if (label != null && label.isNotEmpty && validAlias(label)) {
+              labels[name] = label;
+            }
+          } catch (_) {
+            /* A damaged alias must not hide a saved address. */
           }
-        } catch (_) {
-          /* A damaged alias must not hide a saved address. */
-        }
-      }
+        }),
+      );
       if (ticket != connection) return;
       computers = saved;
       _aliases.addAll(labels);
@@ -619,6 +638,11 @@ class Workbench extends ChangeNotifier {
     }
     library.closeRetained();
     final restore = resuming ? _resume : null;
+    // A cold launch interrupted while dialing still has to verify its
+    // original gateway. A later foreground event cannot weaken that check.
+    if (resuming && restore == null && launchReading != null) {
+      startupOwner = DraftUsage.owner(launchReading!.scope);
+    }
     if (!resuming) _resume = null;
     final ticket = ++connection;
     error = '';
@@ -627,6 +651,7 @@ class Workbench extends ChangeNotifier {
     );
     if (!resuming && startupOwner == null) launchReading = null;
     resumingScreen = resuming;
+    if (launchReading != null) unawaited(prepareLocalInput(launchReading!));
     restoringComputer = startupOwner != null;
     phase = '准备连接';
     notifyListeners();
@@ -863,12 +888,22 @@ class Workbench extends ChangeNotifier {
     if (!pause) {
       if (!keepReading) launchReading = null;
       _resume = null;
-    } else if (connected) {
-      launchReading = saveScreen();
+    } else if (connected && (view != null || launchReading == null)) {
+      if (view != null) {
+        launchReading = saveScreen();
+        final local = launchReading;
+        if (local != null) {
+          local.retainVisible(this);
+          local.input = draft;
+          local.selection = cursor;
+          local.editable =
+              recovery.compose && !busy && !projectBusy && pending.isEmpty;
+        }
+      }
       _resume = (scope: scope, chat: selected?.key, binding: view?.binding);
     }
     connection++;
-    if (!pause) {
+    if (!pause && !keepReading) {
       projectPositions.clear();
       sideReturns.clear();
       taskReturns.clear();
@@ -1371,6 +1406,7 @@ class Workbench extends ChangeNotifier {
           _visit = null;
         }
         previewRows = const [];
+        final resumedLocal = first ? launchReading : null;
         if (first &&
             launchReading != null &&
             (launchReading!.binding == fresh.binding ||
@@ -1379,7 +1415,43 @@ class Workbench extends ChangeNotifier {
           launchReading = null;
         }
         view = fresh;
+        if (first &&
+            expected == fresh.binding &&
+            (resumingScreen || resumedLocal?.mountedRows != null)) {
+          _resumedGeneration = generation;
+        }
+        if (resumedLocal?.editorKey == draftKey &&
+            resumedLocal?.completed != null) {
+          bodies.resumeText(resumedLocal!.completed!, fresh);
+          for (final row in merged) {
+            final key = _groupKey(row),
+                text = resumedLocal.comments[_groupKey(row)];
+            if (text != null &&
+                row['processCursor'] == row['key'] &&
+                key.$2.isNotEmpty &&
+                key.$3.isNotEmpty) {
+              _screenComments[key] = text;
+            }
+          }
+        }
+        if (resumedLocal?.editorKey == draftKey &&
+            resumedLocal?.mountedRows == null) {
+          resumedLocal!.restoreBodies(this, fresh);
+        }
         questionForms.sync(fresh, fresh.cards);
+        if (first &&
+            (resumingScreen || restoringComputer || resumedLocal != null)) {
+          questionForms.hold(fresh.cards);
+        }
+        if (resumedLocal != null &&
+            resumedLocal.edited &&
+            resumedLocal.editorKey == draftKey &&
+            pending.isEmpty &&
+            recovery.compose) {
+          unawaited(
+            edit(resumedLocal.input!, selection: resumedLocal.selection),
+          );
+        }
         _expectedBinding = null;
         if (cut <= 0) before = cursor;
         messages = merged;
@@ -1609,7 +1681,10 @@ class Workbench extends ChangeNotifier {
   }
 
   Future<bool> act(Snapshot s, String action, [Json args = const {}]) async {
-    if (projectBusy ||
+    if (!connected ||
+        suspended ||
+        pickerPaused ||
+        projectBusy ||
         busy ||
         pending.isNotEmpty ||
         view?.proof != s.proof ||

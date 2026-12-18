@@ -1,3 +1,5 @@
+import { Digest } from './Digest';
+import { util } from '@kit.ArkTS';
 import { DeviceBinding } from './DeviceBinding';
 import { ArchiveAccount, ArchiveObject, OfflineArchive } from './OfflineArchive';
 import { ReadingPage, ReadingRoute, ReadingStyle, ReadingRow } from './ArchiveReader';
@@ -17,6 +19,15 @@ export class LocalChat {
   matches(account: ArchiveAccount): boolean {
     return account.status === 'valid' && account.id === this.owner.id && account.epoch === this.owner.epoch &&
       account.revision === this.owner.revision && account.identity === this.owner.identity && account.gateway === this.owner.gateway;
+  }
+  // Session already includes the provider, host and owner. Persist only a
+  // one-way comparison value. No directory, write grant or text input.
+  static async editorScope(proof: ReaderSnapshot): Promise<string> {
+    if (!proof.canCompose || proof.denied || proof.sideParent || proof.temporary || !proof.directory ||
+        !proof.verifiedSession || proof.verifiedSession !== proof.page?.session ||
+        !/^[a-f0-9]{64}$/.test(proof.draftGateway) || !/^[a-f0-9]{64}$/.test(proof.draftAccount)) { return ''; }
+    const scope = JSON.stringify([proof.verifiedSession, proof.directory, proof.draftGateway, proof.draftAccount]);
+    return await Digest.sha256(new util.TextEncoder().encodeInto(scope));
   }
   private static async allowed(archive: OfflineArchive, account: ArchiveAccount, base: string): Promise<boolean> {
     const owner = await archive.forAddress(base);
@@ -50,6 +61,8 @@ export class LocalChat {
     }
     // Escapes in an older message must not evict a usable newer answer.
     const snapshot: ArchiveObject = { 'id': page.session, 'rows': rows, 'title': page.title.slice(0, 100) };
+    const owner = await LocalChat.editorScope(proof).catch(() => '');
+    if (owner) { snapshot['editorScope'] = owner; }
     let content = JSON.stringify(snapshot);
     while (rows.length && content.length > LocalChat.jsonLimit) {
       rows.shift();
@@ -87,6 +100,7 @@ export class LocalChat {
         const display = OfflineArchive.decodeAppearance(launch[9]);
         let data: ArchiveObject | null = null;
         let layout: ArchiveObject[] = [];
+        let editorScope = '';
         if (launch[7] !== null) {
           const stamp = Number(launch[7]);
           if (!Number.isSafeInteger(stamp) || stamp <= 0 || stamp > Date.now()) { return null; }
@@ -101,6 +115,8 @@ export class LocalChat {
               rows.reduce((sum: number, row: ArchiveObject) => sum + (row['text'] as string).length, 0) > LocalChat.textLimit) { return null; }
           if (new Set(rows.map((row: ArchiveObject) => row['key'] as string)).size !== rows.length) { return null; }
           layout = rows;
+          const owner = raw['editorScope'];
+          if (typeof owner === 'string' && /^[a-f0-9]{64}$/.test(owner)) { editorScope = owner; }
           data = { 'id': raw['id'], 'title': raw['title'], 'syncedAt': stamp, 'turns': [], 'anchor': rows[rows.length - 1]['key'],
             'rows': rows.map((row: ArchiveObject, index: number) =>
               ({ 'key': row['key'], 'text': row['text'], 'role': row['role'], 'order': index } as ArchiveObject)) } as ArchiveObject;
@@ -125,6 +141,7 @@ export class LocalChat {
           }
         }
         if (!active()) { return null; }
+        page.previewOwner = editorScope;
         page.display = ReadingStyle.archived(display); page.anchor = data['anchor'] as string;
         return new LocalChat(account, page);
       }) as LocalChat | null;

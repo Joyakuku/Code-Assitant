@@ -59,6 +59,9 @@ struct TaskOutput {
 
 @Component
 export struct ProjectPanel {
+  @Prop resumeAction: string = '';
+  resumeTap: () => void = () => {};
+  @Prop readingOnly: boolean = false;
   @Prop liveSideVersion: string = '';
   watchQueue: (proof: ReaderSnapshot, hint: (valid: boolean) => void) => () => void = () => () => {};
   journal: (proof: ReaderSnapshot, operation: string, attempt: string, previous: ArchiveObject | null,
@@ -877,7 +880,7 @@ export struct ProjectPanel {
   @Builder
   private browser() {
     Column({ space: PageMetrics.pair }) {
-      Scroll() { this.header() }.width('100%').constraintSize({ maxHeight: this.filters ? '72%' : '48%' })
+      Scroll() { this.header() }.enabled(!this.readingOnly).width('100%').constraintSize({ maxHeight: this.filters ? '72%' : '48%' })
       Divider().color($r('app.color.separator'))
       if (this.terminalMounted && this.reader && this.proof) {
         TerminalPanel({ reader: this.reader, proof: this.proof, bookmark: this.bookmark, slot: this.terminalSlot,
@@ -885,10 +888,10 @@ export struct ProjectPanel {
           visible: () => this.active === 'terminal' && this.visible() })
           .layoutWeight(1).width('100%').visibility(this.active === 'terminal' ? Visibility.Visible : Visibility.None)
           .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { event.stopPropagation(); } })
-          .enabled(this.active === 'terminal').accessibilityLevel(this.active === 'terminal' ? 'auto' : 'no-hide-descendants')
+          .enabled(!this.readingOnly && this.active === 'terminal').accessibilityLevel(this.active === 'terminal' ? 'auto' : 'no-hide-descendants')
       }
       if (this.sideMounted && this.sideReader && this.proof) {
-        SidePanel({ streamFocused: this.streamFocused, liveSideVersion: this.liveSideVersion, watchQueue: this.watchQueue, journal: this.journal, presented: this.active === 'side' && this.presented, reader: this.sideReader, root: this.proof, lifecycle: this.sideLifecycle, follow: this.followSide, sideTransfer: this.sideTransfer, editableRoot: this.editableRoot, bookmark: this.bookmark,
+        SidePanel({ readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap, streamFocused: this.streamFocused, liveSideVersion: this.liveSideVersion, watchQueue: this.watchQueue, journal: this.journal, presented: this.active === 'side' && this.presented, reader: this.sideReader, root: this.proof, lifecycle: this.sideLifecycle, follow: this.followSide, sideTransfer: this.sideTransfer, editableRoot: this.editableRoot, bookmark: this.bookmark,
           display: this.display,
           visible: () => this.active === 'side' && this.visible(), close: this.close, reject: this.reject,
           directoryAction: (mode, command) => this.setDirectoryAction(mode, command),
@@ -898,7 +901,7 @@ export struct ProjectPanel {
       }
       if (this.active !== 'side' && this.active !== 'terminal') { this.contents() }
     }.width('100%').height('100%').visibility(this.uploadOpen || this.gitAction ? Visibility.None : Visibility.Visible)
-      .enabled(!this.uploadOpen && !this.gitAction).accessibilityLevel(this.uploadOpen || this.gitAction ? 'no-hide-descendants' : 'auto')
+      .enabled((!this.readingOnly || this.active === 'side') && !this.uploadOpen && !this.gitAction).accessibilityLevel(this.uploadOpen || this.gitAction ? 'no-hide-descendants' : 'auto')
   }
   @Builder
   private contents() {

@@ -1195,6 +1195,7 @@ export class ReadingStyle {
 }
 
 export class ReadingPage {
+  previewOwner: string = '';
   // Only a manual scroll during this launch crosses the preview / live boundary.
   display: Record<string, string> = {};
   anchor: string = '';

@@ -65,10 +65,28 @@ class TurnLayout {
   final hiddenBy = <String, Json>{};
   final expanded = Set<Json>.identity();
 
+  TurnLayout();
+  TurnLayout.local(List<Json> rows) {
+    items.addAll(rows);
+    for (final row in rows) {
+      final summary = str(row['summary']);
+      if (summary.isEmpty) continue;
+      final disclosure = summary == '思考与执行' || summary.startsWith('思考与执行 · ');
+      headers[row] = TurnHeader(
+        ('', '', str(row['key'])),
+        disclosure
+            ? summary.replaceFirst(RegExp(r'^思考与执行( · )?'), '')
+            : summary,
+        row['expanded'] == true,
+        disclosure ? 1 : 0,
+      );
+    }
+  }
+
   Widget decorate(
     Json row,
     Widget child,
-    ValueChanged<TurnHeader> toggle, {
+    ValueChanged<TurnHeader>? toggle, {
     Key? key,
   }) {
     final header = headers[row];
@@ -76,36 +94,52 @@ class TurnLayout {
     return Column(
       key: key,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        child,
-        if (header.count == 0)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Text(header.label, style: const TextStyle(fontSize: 13)),
-          )
-        else
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Padding(
-              padding: const EdgeInsets.only(left: 8, right: 8),
-              child: Semantics(
-                expanded: header.open,
-                child: TextButton.icon(
-                  onPressed: () => toggle(header),
-                  icon: Icon(
-                    header.open ? Icons.expand_less : Icons.expand_more,
-                  ),
-                  label: Text(
-                    '${header.open ? "收起" : "展开"}思考与执行${header.label.isEmpty ? "" : " · ${header.label}"}',
-                  ),
+      children: [child, TurnDisclosure(header, toggle)],
+    );
+  }
+}
+
+class TurnDisclosure extends StatelessWidget {
+  const TurnDisclosure(this.header, this.toggle, {super.key});
+  final TurnHeader header;
+  final ValueChanged<TurnHeader>? toggle;
+  @override
+  Widget build(BuildContext context) => header.count == 0
+      ? Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: Text(header.label, style: const TextStyle(fontSize: 13)),
+        )
+      : Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.only(left: 8, right: 8),
+            child: Semantics(
+              expanded: header.open,
+              child: TextButton.icon(
+                onPressed: toggle == null ? null : () => toggle!(header),
+                style: TextButton.styleFrom(
+                  disabledForegroundColor: Theme.of(
+                    context,
+                  ).colorScheme.primary,
+                ),
+                icon: Icon(header.open ? Icons.expand_less : Icons.expand_more),
+                label: Text(
+                  '${header.open ? "收起" : "展开"}思考与执行${header.label.isEmpty ? "" : " · ${header.label}"}',
                 ),
               ),
             ),
           ),
-      ],
-    );
-  }
+        );
 }
+
+// A versioned detail cursor proves which row owns the remaining text.
+// Folding needs only that structure. Copy and quote still need the full body.
+bool _displayable(Json row, bool Function(Json)? complete) =>
+    row['truncated'] != true ||
+    complete?.call(row) == true ||
+    row['detailCursor'] == row['key'] &&
+        str(row['text']).isNotEmpty &&
+        RegExp(r'^[a-f0-9]{24}$').hasMatch(str(row['version']));
 
 class TurnChoices {
   final _open = <TurnIdentity>{};
@@ -167,7 +201,7 @@ class TurnChoices {
       layout.items.add(question);
       if (question['role'] != 'user' ||
           question['originalQuestion'] != true ||
-          question['truncated'] == true && complete?.call(question) != true ||
+          !_displayable(question, complete) ||
           question['interaction'] == 'response' ||
           turn.isEmpty ||
           turn == 'history' ||
@@ -186,10 +220,7 @@ class TurnChoices {
           .whereType<Answer>()
           .singleOrNull;
       if (answer == null ||
-          answer.paged &&
-              answer.parts.any(
-                (r) => r['truncated'] == true && complete?.call(r) != true,
-              ) ||
+          answer.paged && answer.parts.any((r) => !_displayable(r, complete)) ||
           work.any((r) => _blocks(r) || r['originalQuestion'] == true)) {
         layout.items.addAll(work);
         continue;

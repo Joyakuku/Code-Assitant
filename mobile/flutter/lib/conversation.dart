@@ -1,8 +1,12 @@
+import 'dart:async';
+import 'timing.dart';
 import 'chat_timeline.dart';
 import 'question_button.dart';
 import 'search_controls.dart';
 import 'search_mark.dart';
 import 'message_paths.dart';
+import 'reply_layout.dart';
+import 'reply_badge.dart';
 import 'message_header.dart';
 import 'app_theme.dart';
 export 'app_theme.dart' show CodeLayout;
@@ -50,12 +54,95 @@ class Conversation extends StatefulWidget {
 
 class _ConversationState extends State<Conversation> {
   late final TextEditingController editor;
-  late final ScrollController scroll;
+  late final ReadingScrollController scroll;
   final turns = TurnChoices();
   final tail = TailTracker();
   final reveal = SearchReveal();
   ReadingPosition? searchHit;
-  late final int searchTicket = widget.w.generation;
+  late int searchTicket = widget.w.generation;
+  final inputKey = GlobalKey();
+  bool localFrame = false;
+  bool glide = false;
+  Timer? glideWindow;
+  final measured = <String, double>{};
+  (double, double)? measuredFor;
+  double? extraHeight;
+  void captureLayout() {
+    measured.clear();
+    measuredFor = (
+      MediaQuery.sizeOf(context).width,
+      MediaQuery.textScalerOf(context).scale(16),
+    );
+    for (final e in rowKeys.entries) {
+      final box = e.value.currentContext?.findRenderObject();
+      if (box is RenderBox && box.attached && box.hasSize) {
+        measured[e.key] = box.size.height;
+      }
+    }
+    final box = footer.currentContext?.findRenderObject();
+    final input = inputKey.currentContext?.findRenderObject();
+    if (box is RenderBox &&
+        input is RenderBox &&
+        box.hasSize &&
+        input.hasSize) {
+      extraHeight =
+          (input.localToGlobal(Offset.zero).dy -
+                  box.localToGlobal(Offset.zero).dy -
+                  11)
+              .clamp(0, box.size.height);
+    }
+  }
+
+  int motion = 0;
+  bool touching = false;
+  final footer = GlobalKey();
+  double? previousFooter;
+  void Function(Stage)? resumeMark;
+  final references = ReferenceTracker();
+  bool trackReference(ReferencePainted event) =>
+      references.observe(event, viewport, rowKeys, localFrame, resumeMark);
+
+  void trackFooter() {
+    final box = footer.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return;
+    final y = box.localToGlobal(Offset.zero).dy;
+    if (previousFooter != null && previousFooter != y) {
+      resumeMark?.call(Stage.layoutShift);
+    }
+    previousFooter = y;
+  }
+
+  void followTail() {
+    final ticket = ++motion;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted ||
+          ticket != motion ||
+          !following ||
+          touching ||
+          !scroll.hasClients) {
+        return;
+      }
+      final position = scroll.position;
+      if (position.extentAfter <= .5) return;
+      if (!glide || MediaQuery.disableAnimationsOf(context)) {
+        position.jumpTo(position.maxScrollExtent);
+        return;
+      }
+      for (int i = 0; i < 3; i++) {
+        if (!mounted ||
+            ticket != motion ||
+            !following ||
+            touching ||
+            !scroll.hasClients ||
+            position != scroll.position ||
+            position.extentAfter <= .5) {
+          return;
+        }
+        await glideToEnd(position);
+      }
+    });
+  }
+
   bool selectionHold = false;
   final viewport = GlobalKey();
   final rowKeys = <String, GlobalKey>{};
@@ -65,15 +152,30 @@ class _ConversationState extends State<Conversation> {
   @override
   void initState() {
     super.initState();
-    final w = widget.w, mark = w.location;
-    turns.restore(w.view!.binding, w.restoredTurns);
-    final ticket = w.generation, key = w.draftKey;
+    final w = widget.w, local = w.launchReading;
+    final mark = local?.mark ?? w.location;
+    turns.restore(
+      local?.binding ?? w.view!.binding,
+      local?.open ?? w.restoredTurns,
+    );
     editor =
-        TextEditingController.fromValue(DraftCursor.value(w.draft, w.cursor))
-          ..addListener(
-            () => w.rememberCursor(ticket, key, editor.text, editor.selection),
-          );
-    if (mark != null && w.messages.where(mark.matches).length == 1) {
+        TextEditingController.fromValue(
+          DraftCursor.value(
+            local?.input ?? w.draft,
+            local?.selection ?? w.cursor,
+          ),
+        )..addListener(() {
+          if (w.view != null && searchTicket == w.generation) {
+            w.rememberCursor(
+              searchTicket,
+              w.draftKey,
+              editor.text,
+              editor.selection,
+            );
+          }
+        });
+    if (mark != null &&
+        (local?.rows ?? w.messages).where(mark.matches).length == 1) {
       turns.reveal = mark;
       searchHit = mark;
       if (mark.term.isNotEmpty) {
@@ -83,7 +185,7 @@ class _ConversationState extends State<Conversation> {
               searchHit == mark &&
               !following &&
               !selectionHold &&
-              ticket == w.generation &&
+              searchTicket == w.generation &&
               !w.suspended &&
               !w.pickerPaused &&
               w.connected,
@@ -92,8 +194,7 @@ class _ConversationState extends State<Conversation> {
       anchor = mark.key;
       following = false;
     }
-    scroll = ScrollController(
-      keepScrollOffset: false,
+    scroll = ReadingScrollController(
       initialScrollOffset: following ? 0 : mark!.offset,
     );
   }
@@ -134,6 +235,7 @@ class _ConversationState extends State<Conversation> {
   String? anchor;
   @override
   void dispose() {
+    glideWindow?.cancel();
     widget.w.releaseScreen(searchTicket);
     editor.dispose();
     scroll.dispose();
@@ -153,18 +255,74 @@ class _ConversationState extends State<Conversation> {
 
   @override
   Widget build(BuildContext context) {
-    final w = widget.w, s = w.view!;
-    final status = timelineStatus(
-      s,
-      online:
-          w.connected &&
-          !w.suspended &&
-          !w.pickerPaused &&
-          !w.error.startsWith('更新失败'),
-    );
-    final key = (s, w.messages, w.answers);
+    final w = widget.w, s = w.view;
+    if (measuredFor != null &&
+        measuredFor !=
+            (
+              MediaQuery.sizeOf(context).width,
+              MediaQuery.textScalerOf(context).scale(16),
+            )) {
+      measured.clear();
+      references.reset();
+      measuredFor = null;
+      extraHeight = null;
+    }
+    final local = s == null ? w.launchReading : null;
+    if (local == null && s == null) return const SizedBox.shrink();
+    final handingOff =
+        s != null && (localFrame || searchTicket != w.generation);
+    if (local != null && !localFrame) {
+      captureLayout();
+      motion++;
+      glideWindow?.cancel();
+      glide = false;
+      resumeMark = w.timing.start(Stage.localFrame);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          resumeMark?.call(Stage.displayed);
+          trackFooter();
+        }
+      });
+    }
+    if (handingOff) {
+      // Only a bookmark crosses a connection boundary. Search terms belong
+      // to the previous online reader and never to its replacement.
+      if (!w.resumedTarget(w.draftKey)) {
+        searchHit = null;
+        turns.reveal = null;
+      }
+      searchTicket = w.generation;
+      glide = following && !selectionHold && !touching;
+      glideWindow?.cancel();
+      glideWindow = Timer(const Duration(milliseconds: 1200), () {
+        glide = false;
+        resumeMark = null;
+      });
+      _composerKey = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          trackFooter();
+          resumeMark?.call(Stage.onlineFrame);
+        }
+      });
+    }
+    localFrame = local != null;
+    final status = s == null
+        ? ''
+        : timelineStatus(
+            s,
+            online:
+                w.connected &&
+                !w.suspended &&
+                !w.pickerPaused &&
+                !w.error.startsWith('更新失败'),
+          );
+    final key = (s, local, w.messages, w.answers);
     final changed = _projectionKey != key;
-    if (changed) {
+    if (changed && local != null) {
+      _layout = TurnLayout.local(local.mountedRows ?? local.rows);
+      _projectionKey = key;
+    } else if (changed && s != null) {
       _layout = turns.project(
         s,
         w.messages,
@@ -187,54 +345,91 @@ class _ConversationState extends State<Conversation> {
       );
     }
     final layout = _layout;
-    final arrival = tail.update(s, w.messages, w.generation);
+    if (handingOff && !following && !touching) {
+      final point = w.location?.resolve(
+        layout.items,
+        earlier: w.before.isNotEmpty,
+      );
+      if (point != null) {
+        anchor = point.key;
+        tailOrigin = false;
+        scroll.restoreOffset = point.offset;
+      }
+    }
+    final arrival = s != null && tail.update(s, w.messages, w.generation);
     final items = projected = layout.items;
     anchor = layout.hiddenBy[anchor]?['key'] ?? anchor;
     final c = Theme.of(context).colorScheme;
-    if (following && changed) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (following &&
-            mounted &&
-            scroll.hasClients &&
-            scroll.position.extentAfter > 0) {
-          jump();
-        }
-      });
-    }
-    if (anchor == null && following && items.length > 24) {
+    if (following && changed && local?.mountedRows == null) followTail();
+    if (anchor == null &&
+        following &&
+        (items.length > 24 || local != null && items.length == 10)) {
       tailOrigin = true;
       anchor = items.last['key'];
     }
+
     final pivot = items.indexWhere((m) => m['key'] == anchor);
     final start = pivot < 0 ? 0 : pivot;
     if (items.isNotEmpty) anchor = items[start]['key'];
     const center = ValueKey('recent');
     rowKeys.removeWhere((_, k) => k.currentContext == null);
-    Widget row(int i) => layout.decorate(
-      items[i],
-      SearchMark.apply(
-        following ? null : searchHit,
+    Widget row(int i) {
+      final rowKey = str(items[i]['key']);
+      final height = local?.mountedRows == null ? null : measured[rowKey];
+      final cell = layout.decorate(
         items[i],
-        Message(
-          w,
-          items[i],
-          turnOpen: layout.expanded.contains(items[i]),
-          follow:
-              tail.canAnimate &&
-              following &&
-              !w.seeking &&
-              w.messages.lastOrNull == items[i],
-          arrival: arrival && i == items.length - 1,
+        local != null
+            ? LocalMessage(items[i], local.prefs.fontSize.toDouble())
+            : SearchMark.apply(
+                following ? null : searchHit,
+                items[i],
+                Message(
+                  w,
+                  items[i],
+                  turnOpen: layout.expanded.contains(items[i]),
+                  follow:
+                      tail.canAnimate &&
+                      following &&
+                      !w.seeking &&
+                      w.messages.lastOrNull == items[i],
+                  arrival: arrival && i == items.length - 1,
+                ),
+                reveal: reveal,
+              ),
+        local != null
+            ? null
+            : (header) => setState(() {
+                turns.toggle(header);
+                _projectionKey = null;
+                following = false;
+              }),
+        key: height == null
+            ? rowKeys.putIfAbsent(rowKey, () => GlobalKey())
+            : null,
+      );
+      if (height == null) {
+        return NotificationListener<ReferencePainted>(
+          onNotification: trackReference,
+          child: cell,
+        );
+      }
+      return NotificationListener<ReferencePainted>(
+        onNotification: trackReference,
+        child: SizedBox(
+          key: rowKeys[rowKey],
+          height: height,
+          child: ClipRect(
+            child: OverflowBox(
+              alignment: Alignment.topCenter,
+              minHeight: 0,
+              maxHeight: double.infinity,
+              child: cell,
+            ),
+          ),
         ),
-        reveal: reveal,
-      ),
-      (header) => setState(() {
-        turns.toggle(header);
-        _projectionKey = null;
-        following = false;
-      }),
-      key: rowKeys.putIfAbsent(items[i]['key'], () => GlobalKey()),
-    );
+      );
+    }
+
     return SafeArea(
       top: false,
       child: LayoutBuilder(
@@ -281,87 +476,125 @@ class _ConversationState extends State<Conversation> {
                         style: TextStyle(color: c.onSurfaceVariant),
                       ),
                     ),
-                  NotificationListener<BodyComplete>(
-                    onNotification: (_) {
-                      setState(() {
-                        _projectionKey = null;
-                      });
-                      return true;
+                  Listener(
+                    onPointerDown: (_) {
+                      touching = true;
+                      if (!localFrame) resumeMark = null;
+                      if (glide &&
+                          following &&
+                          scroll.hasClients &&
+                          scroll.position.extentAfter > .5) {
+                        setState(() => following = false);
+                      }
+                      glide = false;
+                      motion++;
                     },
-                    child: NotificationListener<ReadingSelection>(
+                    onPointerUp: (_) {
+                      touching = false;
+                    },
+                    onPointerCancel: (_) {
+                      touching = false;
+                    },
+                    child: NotificationListener<ScrollMetricsNotification>(
                       onNotification: (event) {
-                        if (!event.active) return true;
-                        selectionHold = true;
-                        if (following) {
-                          setState(() => following = false);
-                          WidgetsBinding.instance.addPostFrameCallback(
-                            (_) => savePosition(),
-                          );
+                        if (event.depth == 0 &&
+                            following &&
+                            glide &&
+                            !touching &&
+                            scroll.hasClients &&
+                            !scroll.position.isScrollingNotifier.value &&
+                            event.metrics.extentAfter > .5) {
+                          followTail();
                         }
-                        return true;
+                        return false;
                       },
-                      child: NotificationListener<ScrollNotification>(
-                        onNotification: (n) {
-                          if (n.depth == 0 &&
-                              n is ScrollStartNotification &&
-                              n.dragDetails != null) {
-                            reveal.cancel();
-                            selectionHold = false;
-                            w.cancelSeek();
-                          }
-                          if (n.depth == 0 &&
-                              n is ScrollUpdateNotification &&
-                              n.dragDetails != null &&
-                              following) {
-                            setState(() => following = false);
-                          }
-                          if (n.depth == 0 &&
-                              n is ScrollEndNotification &&
-                              !following) {
-                            if (!reveal.moving &&
-                                !selectionHold &&
-                                n.metrics.extentAfter <= 8) {
-                              w.remember(null);
-                              searchHit = null;
-                              setState(() => following = true);
-                            } else {
+                      child: NotificationListener<BodyComplete>(
+                        onNotification: (_) {
+                          setState(() {
+                            _projectionKey = null;
+                          });
+                          return true;
+                        },
+                        child: NotificationListener<ReadingSelection>(
+                          onNotification: (event) {
+                            if (!event.active) return true;
+                            selectionHold = true;
+                            if (following) {
+                              setState(() => following = false);
                               WidgetsBinding.instance.addPostFrameCallback(
                                 (_) => savePosition(),
                               );
                             }
-                          }
-                          return false;
-                        },
-                        child: CustomScrollView(
-                          controller: scroll,
-                          center: center,
-                          anchor: tailOrigin ? 1 : 0,
-                          cacheExtent: 100,
-                          physics: FollowPhysics(
-                            () => following,
-                            glides: () => false,
-                          ),
-                          slivers: [
-                            if (w.before.isNotEmpty)
-                              SliverToBoxAdapter(
-                                child: TextButton(
-                                  onPressed: w.reading ? null : w.older,
-                                  child: Text(w.reading ? '读取中…' : '加载更早的消息'),
+                            return true;
+                          },
+                          child: NotificationListener<ScrollNotification>(
+                            onNotification: (n) {
+                              if (n.depth == 0 &&
+                                  n is ScrollStartNotification &&
+                                  n.dragDetails != null) {
+                                reveal.cancel();
+                                selectionHold = false;
+                                w.cancelSeek();
+                              }
+                              if (n.depth == 0 &&
+                                  n is ScrollUpdateNotification &&
+                                  n.dragDetails != null &&
+                                  following) {
+                                setState(() => following = false);
+                              }
+                              if (n.depth == 0 &&
+                                  n is ScrollEndNotification &&
+                                  !following) {
+                                if (!reveal.moving &&
+                                    !selectionHold &&
+                                    n.metrics.extentAfter <= 8) {
+                                  w.remember(null);
+                                  searchHit = null;
+                                  setState(() => following = true);
+                                } else {
+                                  WidgetsBinding.instance.addPostFrameCallback(
+                                    (_) => savePosition(),
+                                  );
+                                }
+                              }
+                              return false;
+                            },
+                            child: CustomScrollView(
+                              controller: scroll,
+                              center: center,
+                              anchor: tailOrigin ? 1 : 0,
+                              cacheExtent: 100,
+                              physics: FollowPhysics(
+                                () => following,
+                                glides: () => glide,
+                              ),
+                              slivers: [
+                                if (w.before.isNotEmpty)
+                                  SliverToBoxAdapter(
+                                    child: TextButton(
+                                      onPressed: w.reading ? null : w.older,
+                                      child: Text(
+                                        w.reading ? '读取中…' : '加载更早的消息',
+                                      ),
+                                    ),
+                                  ),
+                                if (start > 0)
+                                  SliverList.builder(
+                                    itemCount: start,
+                                    itemBuilder: (_, i) => row(start - 1 - i),
+                                  ),
+                                SliverList.builder(
+                                  key: center,
+                                  itemCount: items.length - start,
+                                  itemBuilder: (_, i) => row(start + i),
                                 ),
-                              ),
-                            if (start > 0)
-                              SliverList.builder(
-                                itemCount: start,
-                                itemBuilder: (_, i) => row(start - 1 - i),
-                              ),
-                            SliverList.builder(
-                              key: center,
-                              itemCount: items.length - start,
-                              itemBuilder: (_, i) => row(start + i),
+                                if (status.isNotEmpty)
+                                  SliverToBoxAdapter(
+                                    child: TimelineStatus(status),
+                                  ),
+                              ],
                             ),
-                            if (status.isNotEmpty)
-                              SliverToBoxAdapter(child: TimelineStatus(status)),
-                          ],
+                          ),
                         ),
                       ),
                     ),
@@ -402,7 +635,23 @@ class _ConversationState extends State<Conversation> {
                 subtitle: Text('可在连接页的故障排查中重新开启'),
               )
             else
-              composer(room, c),
+              KeyedSubtree(
+                key: footer,
+                child: local == null
+                    ? composer(room, c)
+                    : ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: room.maxHeight * .82,
+                        ),
+                        child: RestoringComposer(
+                          w,
+                          local,
+                          editor,
+                          inputKey,
+                          extraHeight,
+                        ),
+                      ),
+              ),
           ],
         ),
       ),
@@ -510,7 +759,7 @@ class _ConversationState extends State<Conversation> {
                     icon: const Icon(Icons.link_rounded),
                     label: Text(s.chat.entry.wsl ? '恢复 WSL 会话' : '连接原桌面会话'),
                   ),
-                if (s.cards.isNotEmpty)
+                if (s.cards.isNotEmpty && !s.cards.any(w.questionForms.manual))
                   QuestionButton(
                     w.questionForms,
                     s.cards,
@@ -628,6 +877,7 @@ class _ConversationState extends State<Conversation> {
                         ),
                       if (w.projectBusy) const LinearProgressIndicator(),
                       TextField(
+                        key: inputKey,
                         controller: editor,
                         readOnly: locked,
                         onTap: w.cancelSeek,
@@ -649,7 +899,27 @@ class _ConversationState extends State<Conversation> {
                       ),
                       Row(
                         children: [
-                          if (canUpload(s) || canReferenceProject(s))
+                          if (s.cards.any(w.questionForms.manual))
+                            QuestionButton(
+                              w.questionForms,
+                              s.cards,
+                              disabled:
+                                  locked || w.pickerPaused || !w.connected,
+                              following: false,
+                              open: (card) async {
+                                if (w.generation != searchTicket ||
+                                    w.view?.proof != s.proof) {
+                                  return;
+                                }
+                                if (card['method'] == planMethod) {
+                                  await reviewPlan(context, w, s, card);
+                                } else {
+                                  await respond(context, w, s, card);
+                                }
+                              },
+                              compact: true,
+                            )
+                          else if (canUpload(s) || canReferenceProject(s))
                             IconButton(
                               tooltip: '添加附件',
                               icon: const Icon(Icons.add_circle_outline),
@@ -772,8 +1042,6 @@ class Message extends StatelessWidget {
     final user = item['role'] == 'user', text = str(item['text']);
     final process = isProcess(item);
     final answer = window == null ? w.answers[str(item['key'])] : null;
-    final index = window?.replyFiles ?? w.replyFiles;
-    final files = index.files(item);
     Reading sourceReading() =>
         window == null ? Reading(w, item) : Reading.window(window!, item);
     final ticket = w.generation;
@@ -837,34 +1105,12 @@ class Message extends StatelessWidget {
         children: [
           if (user) MessageHeader(item),
           if (item['kind'] == 'plan') PlanList(item),
-          for (final (i, attachment) in rows(item['attachments']).indexed)
-            Builder(
-              builder: (context) {
-                final source = HistoryImage(sourceReading(), i);
-                if (source.path.isEmpty) {
-                  return Chip(
-                    avatar: const Icon(Icons.attach_file, size: 17),
-                    label: Text(
-                      str(attachment['name']).isEmpty
-                          ? '附件'
-                          : str(attachment['name']),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  );
-                }
-                return ActionChip(
-                  avatar: const Icon(Icons.photo_outlined, size: 17),
-                  label: Text(source.name, overflow: TextOverflow.ellipsis),
-                  tooltip: '查看图片 · ${source.name}',
-                  onPressed: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => HistoryImagePage(source),
-                    ),
-                  ),
-                );
-              },
-            ),
+          ...historyBadges(
+            context,
+            item,
+            attachmentLabels(source),
+            reading: source,
+          ),
           if (!user && item['role'] != 'assistant')
             Text(
               str(item['title'] ?? item['kind'] ?? item['role']),
@@ -874,19 +1120,6 @@ class Message extends StatelessWidget {
             InlineBody(source, renderBody, key: ValueKey(item['key']))
           else if (!user || text.isNotEmpty)
             MessagePaths.online(source, text, renderBody(text)),
-          for (final file in files)
-            OutlinedButton.icon(
-              onPressed: () => openReplyFile(context, sourceReading(), file),
-              icon: Icon(
-                file.image ? Icons.image_outlined : Icons.description_outlined,
-                size: 18,
-              ),
-              label: Text(
-                file.name,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
           if (answer != null ||
               item['truncated'] == true ||
               item['role'] != 'assistant' && !user ||
@@ -1277,6 +1510,250 @@ class _CodeBlockState extends State<CodeBlock> {
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class LocalMessage extends StatelessWidget {
+  const LocalMessage(this.row, this.size, {this.side = false, super.key});
+  final bool side;
+  final Json row;
+  final double size;
+  @override
+  Widget build(BuildContext context) {
+    final user = row['role'] == 'user';
+    if (row['role'] == 'fileChanges') {
+      if (row['changes'] case [
+        int count,
+        int added,
+        int removed,
+        bool net,
+        bool current,
+      ]) {
+        return ChangeSummary(
+          count,
+          added,
+          removed,
+          net ? '净变更' : '累计修改',
+          current,
+        );
+      }
+      return const ListTile(
+        leading: Icon(Icons.info_outline),
+        title: Text('变更摘要不可用'),
+      );
+    }
+    if (row['comments'] is List<Json>) {
+      return ProcessComments(row['comments'], size);
+    }
+    if (row['slot'] == true && str(row['text']).isEmpty) {
+      return const SizedBox(height: 48);
+    }
+    final c = Theme.of(context).colorScheme;
+    final text = str(row['text']);
+    final layout = row['parsePaths'] == true
+        ? ReplyLayout([], rowPaths(row, text).length, {})
+        : row['layout'] as ReplyLayout? ??
+              ReplyLayout.decode(row) ??
+              ReplyLayout.none;
+    final badges =
+        row['badges'] as List<FileLabel>? ??
+        ReplyLayout.readLabels(row['labels'] ?? [], text) ??
+        const <FileLabel>[];
+    return Padding(
+      padding: side
+          ? const EdgeInsets.fromLTRB(16, 10, 16, 2)
+          : const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Column(
+        crossAxisAlignment: user
+            ? CrossAxisAlignment.end
+            : CrossAxisAlignment.start,
+        children: [
+          if (user) MessageHeader(row),
+          ...historyBadges(context, row, badges),
+          if (!user || text.isNotEmpty)
+            MessagePaths.local(
+              row,
+              text,
+              user
+                  ? LayoutBuilder(
+                      builder: (_, limits) => Container(
+                        constraints: BoxConstraints(
+                          maxWidth: limits.maxWidth * .84,
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.primaryContainer.withValues(alpha: .58),
+                          borderRadius: BorderRadius.circular(18),
+                        ),
+                        child: SelectableText(
+                          text,
+                          style: TextStyle(fontSize: size, height: 1.55),
+                        ),
+                      ),
+                    )
+                  : ChatBody(
+                      row: row,
+                      text: text,
+                      follow: false,
+                      arrival: false,
+                      fontSize: size,
+                    ),
+              layout,
+            ),
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (row['actions'] == true)
+                const IconButton(
+                  onPressed: null,
+                  icon: Icon(Icons.copy_rounded, size: 17),
+                ),
+              if (row['actions'] == true &&
+                  (row['answer'] == true || row['paged'] != true))
+                const IconButton(
+                  onPressed: null,
+                  icon: Icon(Icons.format_quote_rounded, size: 20),
+                ),
+              if (row['answer'] == true)
+                const IconButton(onPressed: null, icon: Icon(Icons.more_vert)),
+              if (row['paged'] == true)
+                const TextButton(onPressed: null, child: Text('展开正文')),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class RestoringComposer extends StatefulWidget {
+  const RestoringComposer(
+    this.w,
+    this.local,
+    this.editor,
+    this.fieldKey,
+    this.extraHeight, {
+    this.cancel,
+    super.key,
+  });
+  final Workbench w;
+  final LaunchReading? local;
+  final VoidCallback? cancel;
+  final TextEditingController editor;
+  final GlobalKey fieldKey;
+  final double? extraHeight;
+  @override
+  State<RestoringComposer> createState() => _RestoringComposerState();
+}
+
+class _RestoringComposerState extends State<RestoringComposer> {
+  late final Timer timer;
+  bool slow = false;
+  @override
+  void initState() {
+    super.initState();
+    timer = Timer(const Duration(milliseconds: 800), () {
+      if (mounted) setState(() => slow = true);
+    });
+  }
+
+  @override
+  void dispose() {
+    timer.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget.w, local = widget.local, editor = widget.editor;
+    final c = Theme.of(context).colorScheme;
+    if (local != null && local.input != null && editor.text != local.input) {
+      editor.value = DraftCursor.value(local.input!, local.selection);
+    }
+    final failed = w.error.isNotEmpty && !w.connected && w.phase.isEmpty;
+    return SingleChildScrollView(
+      primary: false,
+      reverse: true,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+        padding: const EdgeInsets.fromLTRB(12, 4, 8, 7),
+        decoration: BoxDecoration(
+          color: c.surfaceContainerLow,
+          border: Border.all(color: c.outlineVariant),
+          borderRadius: BorderRadius.circular(26),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if ((widget.extraHeight ?? 0) > 0)
+              SizedBox(
+                height: widget.extraHeight,
+                child: ClipRect(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      [
+                        if (local?.quotes?.items.isNotEmpty == true)
+                          '引用 ${local!.quotes!.items.length} 条',
+                        ...?local?.fileNames,
+                      ].join(' · '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+              ),
+            TextField(
+              key: widget.fieldKey,
+              controller: editor,
+              readOnly: local?.editable != true,
+              canRequestFocus: local != null,
+              onChanged: local == null
+                  ? null
+                  : (text) => w.typeLocally(local, text, editor.selection),
+              minLines: 1,
+              maxLines: MediaQuery.sizeOf(context).height < 520 ? 2 : 5,
+              decoration: const InputDecoration(
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: 6,
+                  vertical: 12,
+                ),
+                hintText: '暂时无法发送',
+              ),
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    local == null
+                        ? (slow ? '正在恢复上次连接' : '')
+                        : local.editable
+                        ? '可继续撰写'
+                        : '正在核对',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (failed)
+                  TextButton(onPressed: w.retryReading, child: const Text('重试'))
+                else if (slow)
+                  TextButton(
+                    onPressed: widget.cancel ?? () => w.disconnect(),
+                    child: const Text('取消连接'),
+                  ),
+                const IconButton.filled(
+                  onPressed: null,
+                  icon: Icon(Icons.arrow_upward_rounded),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

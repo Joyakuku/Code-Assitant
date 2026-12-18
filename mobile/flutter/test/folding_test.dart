@@ -272,6 +272,22 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
     expect(project(data, view: pending).items, data);
     expect(data.first['requestId'], 'mobile-receipt');
   });
+  test(
+    'versioned final body keeps its disclosure while details are pending',
+    () {
+      final data = [
+        ...w.messages.take(2),
+        {
+          ...w.messages.last,
+          'truncated': true,
+          'detailCursor': w.messages.last['key'],
+        },
+      ];
+      final projected = project(data);
+      expect(projected.headers.values.single.count, 1);
+      expect(projected.items, [data.first, data.last]);
+    },
+  );
   test('a failed tool does not invalidate a completed turn', () {
     final data = [
       w.messages.first,

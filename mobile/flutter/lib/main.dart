@@ -204,7 +204,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
     }
     if (state == AppLifecycleState.paused &&
         (w.connected || w.phase.isNotEmpty && !w.phase.contains('浏览器'))) {
-      w.disconnect(pause: !w.restoringComputer);
+      w.disconnect(pause: !w.restoringComputer || w.launchReading != null);
     }
     if (state == AppLifecycleState.resumed) resume();
   }
@@ -220,7 +220,8 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       }
     });
     final w = ref.watch(workbenchProvider);
-    if (w.view == null) {
+    final local = w.view == null ? w.launchReading : null;
+    if (w.view == null && local == null) {
       _conversation = null;
       _readingKey = null;
       _bar = null;
@@ -231,8 +232,8 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       }
     }
     if (w.view == null &&
-        (w.launchReading != null ||
-            w.restoringComputer ||
+        local == null &&
+        (w.restoringComputer ||
             w.resumingScreen ||
             w.suspended ||
             (preparing && w.connection == 0 && w.error.isEmpty))) {
@@ -246,7 +247,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
         },
       );
     }
-    if (!w.connected) {
+    if (!w.connected && local == null) {
       return ConnectPage(
         w,
         onInteract: () {
@@ -275,15 +276,24 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       w.namingComputer,
       w.savingPreferences,
     );
-    if (_sideKey != sideKey) {
+    if (local == null && _sideKey != sideKey) {
       _sideKey = sideKey;
       _side = Sidebar(w, wide, key: ValueKey(w.entry));
     }
-    final side = _side!;
-    final target = WorkspaceTarget(w);
+    final side = AbsorbPointer(
+      absorbing: local != null,
+      child: ExcludeSemantics(
+        excluding: local != null,
+        child: _side ?? const SizedBox.expand(),
+      ),
+    );
+    final target = local == null ? WorkspaceTarget(w) : null;
     return Scaffold(
+      drawerEnableOpenDragGesture: local == null,
       drawerEdgeDragWidth: 56,
-      endDrawer: target.current ? WorkspaceDrawer(target) : null,
+      endDrawer: target != null && target.current
+          ? WorkspaceDrawer(target)
+          : null,
       drawer: wide
           ? null
           : Drawer(
@@ -299,8 +309,46 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
           Expanded(
             child: Column(
               children: [
-                topBar(w, target, wide, largeType),
-                if (w.error.isNotEmpty)
+                if (local != null)
+                  AppBar(
+                    automaticallyImplyLeading: false,
+                    centerTitle: false,
+                    titleSpacing: wide ? 18 : 0,
+                    toolbarHeight: largeType ? 90 : 58,
+                    leading: wide
+                        ? null
+                        : IconButton(
+                            tooltip: '返回连接页',
+                            icon: const Icon(Icons.menu_rounded),
+                            onPressed: () => w.disconnect(),
+                          ),
+                    title: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          local.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text(
+                          w.error.isNotEmpty ? '暂时离线' : '正在恢复连接',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: Theme.of(
+                              context,
+                            ).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  topBar(w, target!, wide, largeType),
+                if (w.error.isNotEmpty && local == null)
                   ListTile(
                     leading: const Icon(Icons.info_outline),
                     title: Text(w.error),
@@ -310,7 +358,9 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
                     ),
                   ),
                 Expanded(
-                  child: w.previewRows.isNotEmpty && w.view == null
+                  child: local != null
+                      ? conversation(w)
+                      : w.previewRows.isNotEmpty && w.view == null
                       ? StartupPreview(w)
                       : w.view == null
                       ? Center(
@@ -339,6 +389,9 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
   Widget? _conversation;
   Widget conversation(Workbench w) {
     final key = (
+      w.launchReading,
+      w.launchReading?.input,
+      w.launchReading?.editable,
       w.generation,
       w.navigation,
       w.view,
@@ -369,7 +422,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       _readingKey = key;
       _conversation = Conversation(
         w,
-        key: ValueKey((w.generation, w.draftKey, w.navigation)),
+        key: ValueKey((w.launchReading?.editorKey ?? w.draftKey, w.navigation)),
       );
     }
     return _conversation!;
@@ -943,6 +996,8 @@ class RecoverySurface extends StatefulWidget {
 }
 
 class _RecoverySurfaceState extends State<RecoverySurface> {
+  final editor = TextEditingController();
+  final fieldKey = GlobalKey();
   Timer? timer;
   bool slow = false;
   @override
@@ -956,198 +1011,98 @@ class _RecoverySurfaceState extends State<RecoverySurface> {
   @override
   void dispose() {
     timer?.cancel();
+    editor.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final w = widget.w,
-        local = w.launchReading,
-        c = Theme.of(context).colorScheme;
-    final failed = w.error.isNotEmpty && w.phase.isEmpty && !w.connected;
+    final w = widget.w, c = Theme.of(context).colorScheme;
+    final size = MediaQuery.sizeOf(context);
+    final wide = size.width >= 760 && size.shortestSide >= 600;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (popped, _) {
         if (!popped) widget.onCancel();
       },
       child: Scaffold(
-        appBar: AppBar(
-          toolbarHeight: MediaQuery.textScalerOf(context).scale(16) > 23
-              ? 90
-              : 58,
-          leading: IconButton(
-            tooltip: '返回连接页',
-            onPressed: widget.onCancel,
-            icon: const Icon(Icons.arrow_back_rounded),
-          ),
-          titleSpacing: 0,
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                local?.title ?? 'Code Assitant',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (local == null && slow && w.host.isNotEmpty)
-                Text(
-                  w.host,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13, color: c.onSurfaceVariant),
-                ),
-              if (local != null)
-                Text(
-                  failed ? '离线 · 只读' : '本机预览 · 只读',
-                  style: TextStyle(fontSize: 13, color: c.onSurfaceVariant),
-                ),
+        body: Row(
+          children: [
+            if (wide) ...[
+              const SizedBox(width: 306),
+              const VerticalDivider(width: 1),
             ],
-          ),
-        ),
-        body: SafeArea(
-          top: false,
-          child: Column(
-            children: [
-              Expanded(
-                child: local == null
-                    ? const SizedBox.expand()
-                    : _LocalMessages(local, key: ObjectKey(local)),
-              ),
-              Container(
-                margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                constraints: const BoxConstraints(minHeight: 110),
-                decoration: BoxDecoration(
-                  color: c.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(24),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        failed
-                            ? '暂时离线'
-                            : slow
-                            ? '正在恢复上次连接'
-                            : '',
-                        style: TextStyle(color: c.onSurfaceVariant),
+            Expanded(
+              child: Column(
+                children: [
+                  AppBar(
+                    automaticallyImplyLeading: false,
+                    centerTitle: false,
+                    toolbarHeight:
+                        MediaQuery.textScalerOf(context).scale(16) > 23
+                        ? 90
+                        : 58,
+                    leading: IconButton(
+                      tooltip: '返回连接页',
+                      onPressed: widget.onCancel,
+                      icon: const Icon(Icons.arrow_back_rounded),
+                    ),
+                    titleSpacing: 0,
+                    title: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Code Assitant',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text(
+                          slow && w.host.isNotEmpty ? w.host : ' ',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: c.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: SafeArea(
+                      top: false,
+                      child: LayoutBuilder(
+                        builder: (context, room) => Column(
+                          children: [
+                            const Expanded(child: SizedBox.expand()),
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxHeight: room.maxHeight * .82,
+                              ),
+                              child: RestoringComposer(
+                                w,
+                                null,
+                                editor,
+                                fieldKey,
+                                null,
+                                cancel: widget.onCancel,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                    if (failed)
-                      TextButton(
-                        onPressed: w.retryReading,
-                        child: const Text('重试'),
-                      )
-                    else if (slow)
-                      TextButton(
-                        onPressed: widget.onCancel,
-                        child: const Text('取消连接'),
-                      ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
-    );
-  }
-}
-
-class _LocalMessages extends StatefulWidget {
-  const _LocalMessages(this.local, {super.key});
-  final LaunchReading local;
-  @override
-  State<_LocalMessages> createState() => _LocalMessagesState();
-}
-
-class _LocalMessagesState extends State<_LocalMessages> {
-  late final scroll = ScrollController(
-    initialScrollOffset: widget.local.mark?.offset ?? 0,
-    keepScrollOffset: false,
-  );
-  @override
-  void dispose() {
-    scroll.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final local = widget.local, c = Theme.of(context).colorScheme;
-    final size = local.prefs.fontSize.toDouble();
-    final bottom = local.mark == null && local.rows.length == 10;
-    return ListView.builder(
-      controller: scroll,
-      padding: EdgeInsets.zero,
-      reverse: bottom,
-      itemCount: local.rows.length,
-      itemBuilder: (context, i) {
-        final index = bottom ? local.rows.length - 1 - i : i;
-        final row = local.rows[index], user = row['role'] == 'user';
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-          child: Column(
-            crossAxisAlignment: user
-                ? CrossAxisAlignment.end
-                : CrossAxisAlignment.start,
-            children: [
-              if (user)
-                LayoutBuilder(
-                  builder: (_, limits) => Container(
-                    constraints: BoxConstraints(
-                      maxWidth: limits.maxWidth * .84,
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    decoration: BoxDecoration(
-                      color: c.primaryContainer.withValues(alpha: .58),
-                      borderRadius: BorderRadius.circular(18),
-                    ),
-                    child: SelectableText(
-                      str(row['text']),
-                      style: TextStyle(fontSize: size, height: 1.55),
-                    ),
-                  ),
-                )
-              else
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: markdown(
-                    context,
-                    str(row['text']),
-                    fontSize: size,
-                    localOnly: true,
-                  ).toList(),
-                ),
-              if (str(row['summary']).isNotEmpty)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Padding(
-                    padding: const EdgeInsets.only(
-                      top: 16,
-                      bottom: 16,
-                      left: 8,
-                    ),
-                    child: Text(
-                      str(row['summary']),
-                      style: TextStyle(color: c.onSurfaceVariant, fontSize: 14),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        );
-      },
     );
   }
 }

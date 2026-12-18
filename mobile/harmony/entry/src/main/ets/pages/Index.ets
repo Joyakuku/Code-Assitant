@@ -73,6 +73,8 @@ struct Index {
   @State launchChat: LocalChat | null = null;
   @State startingChat: boolean = true;
   @State localResume: boolean = false;
+  @State checkingLocal: boolean = false;
+  private localCheck: number = 0;
   @State launchOffline: boolean = false;
   private launchGeneration: number = 0;
   private clearLaunch(): void {
@@ -205,11 +207,15 @@ struct Index {
       this.clearLaunch(); this.localResume = false;
       this.firstConnection = false; this.coldWorkspace = false;
       if (!this.workspaceOpen) { this.recordRevision++; this.coverLocalReader(); }
-      this.resumeRevision++; this.cover = this.connected;
+      this.resumeRevision++; this.localCheck++; this.checkingLocal = this.workspaceOpen;
+      this.cover = this.connected;
       this.pauseWrites(); this.identity.cancelResume(); this.privateNet.suspend();
       this.notifications.visibility(false); this.downloads.pause(); clearTimeout(this.networkTimer); this.network.stop();
     } else {
       this.privateNet.resume(); this.updateForeground(); this.resumeLocalReader();
+      if (this.cover && this.connected && this.workspaceOpen) {
+        this.checkLocalReading(this.activeOrigin, this.guard.generation);
+      }
       this.network.start().then(() => {
         if (!this.appForeground) { return; }
         this.startWorkspace(); this.resumePrivate(); this.notificationTap();
@@ -259,19 +265,25 @@ struct Index {
   }
   // The local check grants reading only. Online proof is still required by
   // workspaceCurrent, all stream owners and every write.
-  private checkLocalReading(base: string, generation: number, revision: number): void {
-    this.identity.readable(base, generation).then(allowed => {
-      if (this.resumeRevision !== revision || this.guard.generation !== generation ||
-          this.activeOrigin !== base || !this.appForeground || !this.connected || !this.cover ||
-          this.privateMessage === 'login') { return; }
-      this.localResume = allowed && this.workspaceOpen && !!this.reading && !this.creationEntry &&
-        !this.choosingComputer && !NotificationRoute.pending;
-    }).catch(() => {});
+  private checkLocalReading(base: string, generation: number): void {
+    const ticket = ++this.localCheck, account = this.reading;
+    this.checkingLocal = true;
+    // The local check belongs to this foreground document, independently of
+    // dial retries. A callback from a previous background cycle is inert.
+    this.identity.readable(base, generation).catch(() => false).then(allowed => {
+      if (ticket !== this.localCheck) { return; }
+      this.checkingLocal = false;
+      if (this.guard.generation !== generation || this.activeOrigin !== base || !this.appForeground ||
+          !this.connected || !this.cover || this.privateMessage === 'login') { return; }
+      this.localResume = allowed && this.workspaceOpen && !!account && account === this.reading &&
+        this.identity.owns(account, base) && !this.creationEntry && !this.choosingComputer && !NotificationRoute.pending;
+      if (this.localResume) { this.metrics?.mark('本机恢复可读'); }
+    });
   }
   private holdWorkspace(message: string): void {
     if (!this.workspaceOpen || !this.connected) { this.showFailure(message); return; }
     this.cover = true; this.reconnectText = message; this.privateMessage = '';
-    if (!this.localResume) { this.checkLocalReading(this.activeOrigin, this.guard.generation, this.resumeRevision); }
+    if (!this.localResume && !this.checkingLocal) { this.checkLocalReading(this.activeOrigin, this.guard.generation); }
     if (!this.resumeBlocked) { this.pauseWrites(); }
   }
   private retryWorkspace(): void {
@@ -307,7 +319,7 @@ struct Index {
     try {
       // The optional local check never holds up dialing. A late answer cannot
       // uncover a new document or an interactive authorization screen.
-      this.checkLocalReading(base, generation, revision);
+      if (!this.localResume && !this.checkingLocal) { this.checkLocalReading(base, generation); }
       const connected = await this.startPrivate(base);
       if (!current()) { return; }
       if (connected && !this.cancelled) {
@@ -315,7 +327,7 @@ struct Index {
         const verified = await this.identity.verifyResume(base, generation);
         if (!current()) { return; }
         if (verified && !this.cancelled && this.privateNet.connected(base)) {
-          this.cover = false; this.resumeBlocked = false; this.reconnectText = '';
+          this.localCheck++; this.checkingLocal = false; this.cover = false; this.resumeBlocked = false; this.reconnectText = '';
           this.errorText = ''; this.updateForeground();
           this.metrics?.mark('恢复核验通过');
           this.resumeWorkspace();
@@ -1039,6 +1051,8 @@ struct Index {
         Column() {
           Column() {
             WorkspacePage({ liveSideVersion: this.liveSideVersion, initialSession: this.initialSession, readingOnly: this.cover,
+              resumeAction: this.cover ? (this.reconnecting || this.opening ? '取消' : '重连') : '',
+              resumeTap: () => { if (this.reconnecting || this.opening) { this.cancelConnection(); } else { this.retryWorkspace(); } },
               awaitingConnection: !this.workspaceOpen, launchOffline: this.launchOffline,
               connectionTap: () => {
                 if (this.workspaceOpen || !this.launchChat) { return; }
@@ -1077,6 +1091,7 @@ struct Index {
               .layoutWeight(1).width('100%')
             this.downloadPanel()
           }.width('100%').layoutWeight(1).backgroundColor($r('app.color.paper'))
+            .visibility(this.cover && !this.localResume ? Visibility.Hidden : Visibility.Visible)
             .enabled((!this.cover || this.localResume) && !this.choosingComputer && !this.creationEntry)
             .accessibilityLevel((this.cover && !this.localResume) || this.choosingComputer || this.creationEntry ? 'no-hide-descendants' : 'auto')
         }.width('100%').height('100%').backgroundColor($r('app.color.paper'))
@@ -1101,7 +1116,7 @@ struct Index {
 
       if ((this.creationEntry && this.onlineReader) || this.choosingComputer || this.diagnostics ||
         this.licenseText || (this.recordsOpen && !this.reading) || this.privatePage || this.privateMessage ||
-        this.renaming || (this.cover && this.connected && !this.localResume)) {
+        this.renaming || (this.cover && this.connected && !this.localResume && !this.checkingLocal)) {
         WindowBackdrop()
       }
       if (this.creationEntry && this.onlineReader) {
@@ -1241,17 +1256,10 @@ struct Index {
           }.width('100%').constraintSize({ maxWidth: PageMetrics.form }).padding(PageMetrics.inset)
         }.width('100%').height('100%').backgroundColor($r('app.color.paper'))
       }
-      if (this.cover && this.connected && !this.privateMessage && this.localResume) {
-        Row({ space: PageMetrics.small }) {
-          Text(this.reconnecting ? '正在重新连接' : this.cancelled ? '连接已暂停' : '离线 · 显示已加载内容')
-            .fontSize(TypeScale.caption).fontColor($r('app.color.subtle'))
-          ActionButton({ label: this.reconnecting ? '取消连接' : '重新连接', secondary: true, quiet: true,
-            action: () => { if (this.reconnecting) { this.cancelConnection(); } else { this.retryWorkspace(); } } })
-        }.padding({ left: PageMetrics.control, right: PageMetrics.small }).borderRadius(PageMetrics.inset)
-          .backgroundColor($r('app.color.panel')).align(Alignment.BottomEnd)
-          .position({ x: '100%', y: '100%' }).markAnchor({ x: '100%', y: '100%' })
-          .translate({ x: -PageMetrics.inset, y: -PageMetrics.pair })
-      } else if (this.cover && this.connected && !this.privateMessage) {
+      if (this.cover && this.connected && !this.localResume && this.checkingLocal && this.appForeground) {
+        ChatOpening({ status: '' })
+      }
+      if (this.cover && this.connected && !this.privateMessage && !this.localResume && !this.checkingLocal) {
         Scroll() {
           Column({ space: PageMetrics.group }) {
             SurfaceMessage({ loading: this.reconnecting || this.opening,

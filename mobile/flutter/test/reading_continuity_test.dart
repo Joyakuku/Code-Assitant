@@ -256,6 +256,18 @@ for case in ['long','two','files']:
         DraftUsage.owner(w.scope),
       );
       expect(restored!.rows, screen.rows);
+      await w.disconnect(pause: true);
+      await t.pump();
+      expect(displayed(), containsAll(['stable-comment', 'writing0']));
+      io.barrier = Completer<void>();
+      w.suspended = false;
+      await w.connect(machine, resuming: true);
+      await t.pump();
+      expect(displayed(), containsAll(['stable-comment', 'writing0']));
+      await t.pump(const Duration(milliseconds: 220));
+      expect(displayed(), containsAll(['stable-comment', 'writing0']));
+      io.barrier!.complete();
+      await t.pumpAndSettle();
       final initial = io.processesRead;
       io.barrier = Completer<void>();
       io.update = 1;

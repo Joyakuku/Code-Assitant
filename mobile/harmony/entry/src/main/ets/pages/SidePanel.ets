@@ -70,6 +70,9 @@ class SideSource implements IDataSource {
 
 @Component
 export struct SidePanel {
+  @Prop resumeAction: string = '';
+  resumeTap: () => void = () => {};
+  @Prop readingOnly: boolean = false;
   watchQueue: (proof: ReaderSnapshot, hint: (valid: boolean) => void) => () => void = () => () => {};
   journal: (proof: ReaderSnapshot, operation: string, attempt: string, previous: ArchiveObject | null,
     next: ArchiveObject | null) => Promise<string> = async () => '';
@@ -400,7 +403,7 @@ export struct SidePanel {
   build() {
     Column({ space: PageMetrics.pair }) {
       if (this.proof && this.child) {
-        NativeReadingPage({ streamFocused: this.streamFocused, watchQueue: this.watchQueue, journal: this.journal, presented: this.presented, editable: this.editableRoot, stopTask: (proof: ReaderSnapshot) => this.control(proof),
+        NativeReadingPage({ readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap, streamFocused: this.streamFocused, watchQueue: this.watchQueue, journal: this.journal, presented: this.presented, editable: this.editableRoot, stopTask: (proof: ReaderSnapshot) => this.control(proof),
           respond: (proof, card, reply) => this.control(proof, card, reply), openSide: (proof) => this.openSide(proof),
           initialProof: this.proof, online: this.child, side: true,
           follow: (session, changed, proof) => this.listen(session, changed, proof), sidePosition: this.bookmark.side,
@@ -479,7 +482,7 @@ export struct SidePanel {
                     .borderRadius(PageMetrics.corner).backgroundColor(Color.Transparent)
                     .accessibilityText(thread.title + (thread.temporary ? '，临时侧聊，结束或网关重启后清除记录' : '') +
                       (thread.archived ? '，已归档' : this.opening === thread.session ? '，正在核对侧聊' : ''))
-                    .enabled(!thread.archived && !this.loading && !this.opening && !this.changing)
+                    .enabled(!this.readingOnly && !thread.archived && !this.loading && !this.opening && !this.changing)
                     .onClick(() => { this.open(thread); })
                   if (this.canManage() && thread.temporary && !thread.archived && thread.closeVersion) {
                     ReadingAction({ label: this.options === thread.session ? '收起临时侧聊操作' : '临时侧聊操作',

@@ -36,11 +36,18 @@ bool _allowed(String path) {
       ).hasMatch(path.replaceFirst(_line, ''));
 }
 
+// Markdown destinations may be percent-encoded while the manifest carries
+// literal Unicode. Escape only non-ASCII runs and decode exactly once, keeping
+// reserved delimiters, malformed percent escapes and scheme checks intact.
+final _unicode = RegExp(r'[^\x00-\x7f]+', unicode: true);
+String _encoded(String raw) =>
+    raw.replaceAllMapped(_unicode, (m) => Uri.encodeComponent(m[0]!));
+
 String _normal(String raw) {
   final path = raw.replaceAll(RegExp(r'^[ \t]+|[ \t]+$'), '');
   if (!_allowed(path)) return '';
   try {
-    final decoded = Uri.decodeFull(path);
+    final decoded = Uri.decodeFull(_encoded(path));
     if (!_allowed(decoded)) return '';
     return decoded;
   } catch (_) {
@@ -56,7 +63,7 @@ String displayReference(String raw) {
   );
   if (path.isEmpty) return '';
   try {
-    final decoded = Uri.decodeComponent(raw);
+    final decoded = Uri.decodeComponent(_encoded(raw));
     if (!_allowed(decoded) ||
         RegExp(
           r'[\u0080-\u009f\u061c\u200e\u200f\u2028\u2029]',
@@ -153,10 +160,22 @@ class FileIndex {
         text.length > limit) {
       return const {};
     }
-    final result = <String, ReplyFile>{};
+    return {for (final ref in _references(row, text)) ref: ?_byReference[ref]};
+  }
+
+  // A parse never includes file descriptors. Even on an exact hit bind()
+  // intersects the syntax with this response's independently checked index.
+  static final _syntax = Expando<(String, String, Set<String>)>();
+  static Set<String> _references(Json row, String text) {
+    final version = str(row['version']);
+    final known = _syntax[row];
+    if (known != null && known.$1 == version && known.$2 == text) {
+      return known.$3;
+    }
+    final result = <String>{};
     void collect(String raw) {
-      final ref = _normal(raw), file = _byReference[ref];
-      if (file != null) result[ref] = file;
+      final ref = _normal(raw);
+      if (ref.isNotEmpty) result.add(ref);
     }
 
     void visit(md.Node node) {
@@ -192,6 +211,7 @@ class FileIndex {
     } catch (_) {
       return const {};
     }
+    _syntax[row] = (version, text, result);
     return result;
   }
 }
@@ -202,6 +222,9 @@ class ReplyFiles {
   final _bound = Map<Json, Map<String, ReplyFile>>.identity();
   void reset() => _bound.clear();
   void update(Snapshot s, Json wire, List<Json> page, List<Json> merged) {
+    // An identical refresh can replace the Map object. Transfer syntax
+    // across that single revision, never a grant or a previous reader.
+    final previous = {for (final row in _bound.keys) row['key']: row};
     final live = Set<Json>.identity()..addAll(merged);
     _bound.removeWhere((k, v) => !live.contains(k));
     if (s.deep || !_version.hasMatch(str(s.wire['sourceVersion']))) {
@@ -211,6 +234,10 @@ class ReplyFiles {
     }
     final index = FileIndex(wire, str(s.meta['cwd']));
     for (final row in page) {
+      final old = previous[row['key']];
+      if (old != null && !identical(old, row)) {
+        FileIndex._syntax[row] = FileIndex._syntax[old];
+      }
       final files = index.bind(row);
       if ((restrictToSession || s.meta['attachedParent'] != null) &&
           files.isNotEmpty) {

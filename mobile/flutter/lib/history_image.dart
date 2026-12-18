@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'documents.dart';
 import 'reading.dart';
+import 'reply_layout.dart';
 import 'transport.dart';
 
 /// Resolve only gateway-issued identifiers from a specific conversation row.
@@ -301,3 +302,14 @@ class _HistoryImagePageState extends State<HistoryImagePage> {
     },
   );
 }
+
+List<FileLabel> attachmentLabels(Reading source) => [
+  for (final (i, file) in rows(source.root['attachments']).indexed)
+    fileLabel(
+      source.root,
+      i,
+      validFileName(str(file['name'])) ? file['name'] : '附件',
+      HistoryImage(source, i).path.isNotEmpty,
+      attachment: true,
+    ),
+];

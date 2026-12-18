@@ -39,3 +39,56 @@ class FollowPhysics extends ScrollPhysics {
     return newPosition.maxScrollExtent;
   }
 }
+
+Future<void> glideToEnd(ScrollPosition p) {
+  final distance =
+      p.extentAfter / p.viewportDimension.clamp(1, double.infinity);
+  final ms = (180 + distance * 65).clamp(180, 360).round();
+  return p.animateTo(
+    p.maxScrollExtent,
+    duration: Duration(milliseconds: ms),
+    curve: Curves.easeOutCubic,
+  );
+}
+
+// When a different prefix is delivered, center the slivers on the retained
+// message. Consume the within-row offset during layout, before any paint.
+class ReadingScrollController extends ScrollController {
+  ReadingScrollController({super.initialScrollOffset})
+    : super(keepScrollOffset: false);
+  double? restoreOffset;
+
+  @override
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) => _ReadingPosition(this, physics, context, oldPosition);
+}
+
+class _ReadingPosition extends ScrollPositionWithSingleContext {
+  _ReadingPosition(
+    this.owner,
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? old,
+  ) : super(
+        physics: physics,
+        context: context,
+        oldPosition: old,
+        keepScrollOffset: false,
+        initialPixels: owner.initialScrollOffset,
+      );
+  final ReadingScrollController owner;
+
+  @override
+  bool applyContentDimensions(double minScrollExtent, double maxScrollExtent) {
+    final offset = owner.restoreOffset;
+    owner.restoreOffset = null;
+    if (offset != null && pixels != offset) {
+      correctPixels(offset);
+      return false;
+    }
+    return super.applyContentDimensions(minScrollExtent, maxScrollExtent);
+  }
+}

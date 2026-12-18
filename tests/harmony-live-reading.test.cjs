@@ -267,3 +267,62 @@ test('stream metrics retain row keys across numeric changes and distinguish subm
   assert.equal(view.metricValues[names.indexOf('解码 P95')],'—');
   assert.equal(view.metricValues[names.indexOf('目标档位')],'1080p60');
 });
+
+test('foreground resume accepts only the current local check without waiting for a network read', async () => {
+  const src = read('pages/Index');
+  const body = src.slice(src.indexOf('  private checkLocalReading('),src.indexOf('  private holdWorkspace('));
+  const NotificationRoute = {pending:false}, pending = [], marks = [];
+  const host = runInNewContext(stripTypeScriptTypes('new (class Host {\n'+body+'})()'),{NotificationRoute});
+  Object.assign(host,{guard:{generation:7},reading:{},workspaceOpen:true,connected:true,activeOrigin:'local',
+    appForeground:true,cover:true,localCheck:0,localResume:false,metrics:{mark:value=>marks.push(value)},
+    identity:{owns:()=>true,readable:()=>{const r=Promise.withResolvers();pending.push(r);return r.promise;}}});
+  const finish = async r => {r.resolve(true);await new Promise(resolve=>setImmediate(resolve));};
+  host.checkLocalReading('local',7);host.checkLocalReading('local',7);
+  await finish(pending.shift());assert(!host.localResume);assert(host.checkingLocal);
+  await finish(pending.shift());assert(host.localResume);assert(host.cover);assert(!host.checkingLocal);
+  assert.deepEqual(marks,['本机恢复可读']);
+  for (const change of [()=>{host.reading={};},()=>{host.guard.generation++;},
+    ()=>{NotificationRoute.pending=true;},()=>{host.appForeground=false;},()=>{host.identity.owns=()=>false;}]) {
+    host.localResume=false;host.appForeground=true;NotificationRoute.pending=false;
+    host.checkLocalReading('local',host.guard.generation);change();await finish(pending.shift());
+    assert(!host.localResume);assert.equal(marks.length,1);
+  }
+});
+
+test('resume glide coalesces frames, respects touch, unchanged position and reduced motion',()=>{
+  const src=read('pages/ReadingPage');
+  const body=src.slice(src.indexOf('  private followBottom('),src.indexOf('  private async refreshRecent('));
+  const events=[],timers=new Map();let seq=0,atEnd=true,reduced=false;
+  const host=runInNewContext(stripTypeScriptTypes('new (class Page {\n'+body+'})()'),{
+    reducedMotion:()=>reduced,Curve:{EaseOut:1},Edge:{Bottom:1},ScrollAlign:{END:1},
+    clearTimeout:id=>timers.delete(id),setTimeout:fn=>{timers.set(++seq,fn);return seq;}
+  });
+  const flush=()=>{const queue=[...timers.values()];timers.clear();queue.forEach(fn=>fn());};
+  Object.assign(host,{attached:true,presented:true,route:{},revision:1,movement:0,following:()=>true,
+    glideUntil:Date.now()+10000,listHeight:500,source:{totalCount:()=>3},
+    scroll:{isAtEnd:()=>atEnd,currentOffset:()=>({yOffset:400}),getItemRect:()=>({y:710,height:90}),
+      scrollTo:opts=>events.push(opts),scrollEdge:()=>events.push('end'),scrollToIndex:()=>events.push('index')}});
+  host.followBottom();flush();assert.deepEqual(events,[]);
+  atEnd=false;host.followBottom();host.movement++;flush();assert.deepEqual(events,[]);
+  host.followBottom();host.followBottom();assert.equal(timers.size,1);flush();
+  assert.equal(events.length,1);assert.equal(events[0].yOffset,700);
+  assert.equal(events[0].animation.curve,1);assert.equal(events[0].animation.duration,219);
+  reduced=true;host.followBottom();flush();assert.equal(events[1],'end');
+  host.interrupted=true;host.followBottom();flush();assert.equal(events.length,2);
+});
+
+test('launch text is adopted at editor readiness only for the same owner without uncertain writes',()=>{
+  const src=read('pages/DraftPanel');
+  const body=src.slice(src.indexOf('  private attachPreview('),src.indexOf('\n  }',src.indexOf('  private attachPreview('))+4);
+  for(const mode of ['same','other','pending','review','late']) {
+    const panel=runInNewContext(stripTypeScriptTypes('new (class Editor {\n'+body+'})()'));
+    const model={fields:{text:'旧稿',select(start,end){this.range=[start,end];}},
+      needsReview:()=>mode==='review',pending:()=>mode==='pending'?[{}]:[]};
+    Object.assign(panel,{active:mode!=='late',localEdit:true,text:'恢复中输入',localStart:2,localEnd:4,
+      sync(){this.text=this.model.fields.text;},changed(){this.dirty=true;}});
+    panel.attachPreview(model,mode!=='other');
+    assert.equal(model.fields.text,mode==='same'?'恢复中输入':'旧稿');
+    assert.equal(!!panel.dirty,mode==='same');
+    if(mode==='same')assert.deepEqual(model.fields.range,[2,4]);
+  }
+});

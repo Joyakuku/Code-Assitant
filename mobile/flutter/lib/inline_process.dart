@@ -506,12 +506,21 @@ class _InlineProcessState extends State<InlineProcess> {
         : title.isEmpty
         ? '查看执行过程'
         : title;
+    final cached = segments.isEmpty && wanted && reading.mainChat && !failed
+        ? reading.w.resumedComments(
+            reading.ticket,
+            reading.snapshot.binding,
+            root,
+          )
+        : const <Json>[];
     return _PaintObserver(
       onPaint: schedule,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (segments.isEmpty)
+          if (segments.isEmpty && cached.isNotEmpty)
+            ProcessComments(cached, reading.w.preferences.fontSize.toDouble())
+          else if (segments.isEmpty)
             summary(label, open, toggle, warning: warning)
           else ...[
             if (widget.turnOpen && title.isNotEmpty && title != '执行过程')
@@ -535,6 +544,32 @@ class _InlineProcessState extends State<InlineProcess> {
       ),
     );
   }
+}
+
+// These verified paragraphs contain no commands or private process results.
+// Keep them visible until the complete process digest has been checked.
+class ProcessComments extends StatelessWidget {
+  const ProcessComments(this.comments, this.fontSize, {super.key});
+  final List<Json> comments;
+  final double fontSize;
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      for (final row in comments)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+          child: ChatBody(
+            row: row,
+            text: str(row['text']),
+            fontSize: fontSize,
+            follow: false,
+            arrival: false,
+            key: ValueKey(row['key']),
+          ),
+        ),
+    ],
+  );
 }
 
 class _Step extends StatelessWidget {

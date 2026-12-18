@@ -309,12 +309,18 @@ test('A08 one inline editor stays in the reader, including across focus, side ch
   assert.doesNotMatch(host+side,/DraftPanel\(\{|SideComposer\(\{|editingDraft|finishEditor|正在核对草稿/);
   assert.doesNotMatch(page,/launchComposer|撰写消息|回复侧聊/);
   assert.doesNotMatch(page,/inputMounted/);
-  assert.match(page,/\.visibility\(this\.canPrepend && !this\.finding \? Visibility\.Visible : Visibility\.None\)/);
-  assert.match(input,/enabled\(this\.ready && !this\.openingDraft\)/);
+  assert.match(page,/\.visibility\(\(!!this\.initialPage \|\| this\.canPrepend\) && !this\.finding \? Visibility\.Visible : Visibility\.None\)/);
+  assert.match(input,/if \(!this\.editingDraft && !this\.sideEditor &&/);
+  assert.doesNotMatch(input,/暂时无法发送/);
+  assert.match(page,/paused: this\.readingOnly \|\| this\.interrupted/);
+  for (const editor of [draft, child]) {
+    assert.match(editor,/placeholder: this\.paused \?/);
+    assert.match(editor,/if \(this\.paused\) \{\s+Button\(this\.resumeAction\)/);
+  }
   assert.match(page,/ConversationInput\(\{ side: this.side/);
   assert.match(page,/this\.composing \|\| !this\.presented/);
-  assert.match(input,/DraftPanel\(\{ model: this.editingDraft, inline: true/);
-  assert.match(input,/SideComposer\(\{ model: this.sideEditor/);
+  assert.match(input,/DraftPanel\(\{ paused: this\.paused \|\| !this.ready \|\| !this.editingDraft,[\s\S]*?model: this.editingDraft, inline: true/);
+  assert.match(input,/SideComposer\(\{ paused: this\.paused \|\| !this.ready,[\s\S]*?model: this.sideEditor/);
   for(const view of [draft,child]){
     assert.doesNotMatch(view,/保存并返回|sys.symbol.checkmark'|focusOnOpen/);
     assert.match(view,/this\.canManage/);assert.match(view,/this\.canStop/);

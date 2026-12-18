@@ -1,3 +1,4 @@
+import { LocalChat } from '../services/StartupReading';
 import { Motion } from './Motion';
 import { GatewayHttp } from '../services/GatewayHttp';
 import { sameWriter } from '../services/NativeCommands';
@@ -19,7 +20,10 @@ import { PageMetrics, TypeScale } from './TypeScale';
 @Component
 export struct ConversationInput {
   side: boolean = false;
-  onlineReader: OnlineReader | null = null;
+  reader: () => OnlineReader | null = () => null;
+  @State previewOwner: string = '';
+  @Prop previewNote: string = '';
+  private adoptPreview: (model: NativeDraft, same: boolean) => void = () => {};
   metrics: ReadingMetrics | null = null;
   current: () => ReaderSnapshot | null = () => null;
   workspaceCurrent: () => boolean = () => false;
@@ -31,6 +35,12 @@ export struct ConversationInput {
   stop: () => void = () => {};
   refresh: () => void = () => {};
   reject: () => void = () => {};
+  @Prop @Watch('resumeChanged') paused: boolean = false;
+  private resumeChanged(): void { if (!this.paused && this.active) { this.update(); } }
+  @Prop resumeAction: string = '';
+  @Prop pendingReview: boolean = false;
+  reviewReturned: () => void = () => {};
+  resumeTap: () => void = () => {};
   @Prop ready: boolean = false;
   @Prop connecting: boolean = false;
   @Prop connectAvailable: boolean = false;
@@ -123,6 +133,7 @@ export struct ConversationInput {
   private reset(preserveFollowing: boolean = false): void {
     this.checkingPreview = ''; this.checkingOwner = null; this.pendingPreview = ''; this.prefilled = false;
     if (!preserveFollowing || !this.following) { this.following = ''; this.followingOwner = null; }
+    this.previewOwner = ''; this.adoptPreview = () => {};
     this.generation++; this.hideReferences(); this.fileProgress = ''; this.submitStatus = '';
     this.transferDraft?.release(); this.sideEditor?.release();
     this.transferDraft = null; this.editingDraft = null; this.sideEditor = null; this.openingDraft = false;
@@ -142,7 +153,7 @@ export struct ConversationInput {
       this.following = ''; this.followingOwner = null; this.pendingPreview = '';
     }
     if (!this.active || this.openingDraft) { return; }
-    if (!proof) { this.hideReferences(); return; }
+    if (!proof || this.paused) { this.hideReferences(); return; }
     if (this.error === '无法打开输入框') { this.error = ''; }
     if (!this.transferDraft && !this.sideEditor) {
       if (!this.error) { this.prepare(proof); }
@@ -169,8 +180,20 @@ export struct ConversationInput {
         const session = await this.openComposer(proof);
         if (ticket !== this.generation) { session?.release(); return; }
         if (!session) { throw new Error('会话已变化'); }
-        this.transferDraft = session;
         const model = session.input();
+        if (this.previewOwner) {
+          const owner = await LocalChat.editorScope(proof).catch(() => '');
+          const live = this.current();
+          if (!model || ticket !== this.generation || !live || this.paused || !this.workspaceCurrent() || !sameWriter(proof, live)) {
+            await session.release();
+            if (ticket !== this.generation || !live || this.paused) { return; }
+            if (!sameWriter(proof, live)) { this.previewOwner = ''; }
+            throw new Error('会话已变化');
+          }
+          this.adoptPreview(model, owner === this.previewOwner);
+          this.previewOwner = ''; this.adoptPreview = () => {};
+        }
+        this.transferDraft = session;
         this.prefilled = !!model && this.takeFollowing(proof, model);
         this.editingDraft = model;
         this.metrics?.mark('编辑权已核对', this.editorAttempt);
@@ -196,7 +219,7 @@ export struct ConversationInput {
   }
   private async draftUpload(id: string, png: ArrayBuffer | null = null): Promise<boolean> {
     const session = this.transferDraft, editor = this.editingDraft;
-    if (!session || !editor?.canUpload || this.openingDraft || this.choosingReference || !this.workspaceCurrent()) { return false; }
+    if (this.paused || !session || !editor?.canUpload || this.openingDraft || this.choosingReference || !this.workspaceCurrent()) { return false; }
     const current = (): boolean => session === this.transferDraft && this.workspaceCurrent() && !!session.projectProof();
     this.openingDraft = true;
     try {
@@ -231,11 +254,13 @@ export struct ConversationInput {
   }
   private async chooseReference(): Promise<void> {
     const session = this.transferDraft;
-    if (!session || !this.workspaceCurrent() || this.openingDraft || this.choosingReference || !this.editingDraft || !this.onlineReader) { return; }
+    if (!session || !this.workspaceCurrent() || this.openingDraft || this.choosingReference || !this.editingDraft || !this.reader()) { return; }
     this.openingDraft = true;
     try {
-      if (!await this.flushEditor() || session !== this.transferDraft || !session.projectProof() || !this.onlineReader) { return; }
-      this.referenceReader = this.onlineReader.projectReader();
+      if (!await this.flushEditor() || session !== this.transferDraft || !session.projectProof() || !this.reader()) { return; }
+      const online = this.reader();
+      if (!online) { return; }
+      this.referenceReader = online.projectReader();
       this.choosingReference = true;
     } finally { if (session === this.transferDraft) { this.openingDraft = false; this.update(); } }
   }
@@ -354,12 +379,14 @@ export struct ConversationInput {
   }
   build() {
     Column({ space: PageMetrics.pair }) {
-      if (!this.ready || (this.openingDraft && !this.editingDraft && !this.sideEditor)) {
+      if (!this.editingDraft && !this.sideEditor && !this.previewOwner && (!this.ready || this.openingDraft || this.paused)) {
         Row({ space: PageMetrics.pair }) {
-          Text(this.connecting ? '正在连接电脑端会话…' : this.ready ? '正在准备输入框…' :
-            this.connectAvailable ? '此对话尚未在电脑端打开' : '暂时无法发送')
+          Text(this.previewNote || (this.connecting ? '正在连接电脑端会话…' : this.ready ? '正在准备输入框…' :
+            this.connectAvailable ? '此对话尚未在电脑端打开' : '正在核对发送权限'))
             .fontSize(TypeScale.note).fontColor($r('app.color.subtle')).layoutWeight(1)
-          if (!this.connecting && !this.ready) {
+          if (this.paused && this.resumeAction) {
+            ActionButton({ label: this.resumeAction, quiet: true, secondary: true, action: this.resumeTap })
+          } else if (!this.paused && !this.connecting && !this.ready) {
             ActionButton({ label: this.connectAvailable ? '在电脑端打开' : '重新核对', quiet: true, secondary: true,
               action: this.recover })
           }
@@ -406,9 +433,12 @@ export struct ConversationInput {
             .transition(Motion.enter(Motion.selection))
         Text(this.fileProgress).width('100%').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
       }
-      if (this.editingDraft) {
+      if (this.editingDraft || this.previewOwner) {
         Scroll() {
-          DraftPanel({ model: this.editingDraft, inline: true, prefilled: this.prefilled, writing: this.writing, newChat: this.newChat,
+          DraftPanel({ paused: this.paused || !this.ready || !this.editingDraft,
+            registerPreview: adopt => { this.adoptPreview = adopt; }, resumeAction: this.resumeAction || (this.paused ? '核对' : '重试'),
+            resumeTap: () => { if (this.resumeAction) { this.resumeTap(); } else if (!this.paused) { this.recover(); } },
+            pendingReview: this.pendingReview, reviewReturned: this.reviewReturned, model: this.editingDraft, inline: true, prefilled: this.prefilled, writing: this.writing, newChat: this.newChat,
             canManage: this.canManage, canStop: this.canStop, manage: this.manage, stop: this.stop,
             measureSend: (model, visible) => { this.measureEditor(model, visible); },
             uploadSketch: data => this.draftUpload('', data),
@@ -420,10 +450,12 @@ export struct ConversationInput {
             composerAction: (version, action, objective) => this.composerAction(version, action, objective),
             submit: (mode: string) => { this.submitEditor(mode); },
             register: (_save, quote, flush) => { this.quote = quote; this.flushEditor = flush; } })
-        }.width('100%').constraintSize({ maxHeight: '48%' }).enabled(this.ready && !this.openingDraft)
+        }.width('100%').constraintSize({ maxHeight: '48%' }).enabled(!!this.previewOwner || !this.openingDraft)
           .visibility(this.pendingPreview || this.checkingPreview ? Visibility.None : Visibility.Visible)
       } else if (this.sideEditor) {
-        SideComposer({ model: this.sideEditor, acceptPng: this.acceptPng, visible: this.workspaceCurrent, writing: this.writing,
+        SideComposer({ paused: this.paused || !this.ready, resumeAction: this.resumeAction || (this.paused ? '核对' : '重试'),
+            resumeTap: () => { if (this.resumeAction) { this.resumeTap(); } else if (!this.paused) { this.recover(); } },
+            pendingReview: this.pendingReview, reviewReturned: this.reviewReturned, model: this.sideEditor, acceptPng: this.acceptPng, visible: this.workspaceCurrent, writing: this.writing,
           canManage: this.canManage, canStop: this.canStop, manage: this.manage, stop: this.stop,
           done: (message: string) => this.completed(message), refresh: this.refresh,
           preparing: (model, mode) => {
@@ -433,7 +465,7 @@ export struct ConversationInput {
             const proof = this.current();
             if (this.sideEditor === model && proof && model.refresh(proof)) { this.showPending(proof, preview, count); }
           },
-          registerInput: (update, quote, back) => { this.filesChanged = update; this.quote = quote; this.back = back; } }).enabled(this.ready && !this.openingDraft)
+          registerInput: (update, quote, back) => { this.filesChanged = update; this.quote = quote; this.back = back; } }).enabled(!this.openingDraft)
           .visibility(this.pendingPreview || this.checkingPreview ? Visibility.None : Visibility.Visible)
       }
     }.width('100%').constraintSize({ maxHeight: '48%' })

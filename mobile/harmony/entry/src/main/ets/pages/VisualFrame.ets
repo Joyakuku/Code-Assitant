@@ -81,12 +81,17 @@ export struct ChatOpening {
       Row({ space: PageMetrics.control }) {
         Text(this.title || 'Code Assitant').fontSize(TypeScale.conversationTitle).fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.ink')).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.status).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
       }.width('100%').constraintSize({ minHeight: PageMetrics.bar })
       Blank()
-      if (this.cancel) {
-        ActionButton({ label: '取消连接', secondary: true, quiet: true, action: () => this.cancel?.() })
-      }
+      Row({ space: PageMetrics.pair }) {
+        Text(this.status).fontColor($r('app.color.subtle')).fontSize(TypeScale.note).layoutWeight(1)
+        if (this.cancel) {
+          ActionButton({ label: '取消连接', secondary: true, quiet: true, action: () => this.cancel?.() })
+        }
+      }.width('100%').constraintSize({ minHeight: PageMetrics.composerRest })
+        .padding({ left: PageMetrics.group, right: PageMetrics.pair })
+        .backgroundColor($r('app.color.composer')).borderRadius(PageMetrics.inset)
+        .borderWidth(1).borderColor($r('app.color.separator'))
     }.padding({ left: PageMetrics.inset, right: PageMetrics.inset, top: PageMetrics.small, bottom: PageMetrics.control })
       .width('100%').height('100%').backgroundColor($r('app.color.paper'))
   }

@@ -17,23 +17,50 @@ class ChangeTile extends StatelessWidget {
     }
     final review = TurnReview(reading);
     final current = review.current;
-    return ListTile(
-      leading: const Icon(Icons.difference_outlined),
-      title: Text('${current ? '本轮变更' : '历史变更'} · ${changes.files.length} 个文件'),
-      subtitle: Text(
-        '${changes.basis}    +${changes.added}    −${changes.removed}',
-      ),
-      trailing: current ? const Icon(Icons.chevron_right) : null,
-      onTap: current
-          ? () => Navigator.push(
-              context,
-              MaterialPageRoute<void>(
-                builder: (_) => TurnPage(review, changes),
-              ),
-            )
-          : null,
+    return ChangeSummary(
+      changes.files.length,
+      changes.added,
+      changes.removed,
+      changes.basis,
+      current,
+      onTap: !current
+          ? null
+          : () {
+              if (review.current) {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => TurnPage(review, changes),
+                  ),
+                );
+              }
+            },
     );
   }
+}
+
+class ChangeSummary extends StatelessWidget {
+  const ChangeSummary(
+    this.count,
+    this.added,
+    this.removed,
+    this.basis,
+    this.current, {
+    this.onTap,
+    super.key,
+  });
+  final int count, added, removed;
+  final String basis;
+  final bool current;
+  final VoidCallback? onTap;
+  @override
+  Widget build(BuildContext context) => ListTile(
+    leading: const Icon(Icons.difference_outlined),
+    title: Text('${current ? '本轮变更' : '历史变更'} · $count 个文件'),
+    subtitle: Text('$basis    +$added    −$removed'),
+    trailing: current ? const Icon(Icons.chevron_right) : null,
+    onTap: onTap,
+  );
 }
 
 class TurnPage extends StatefulWidget {

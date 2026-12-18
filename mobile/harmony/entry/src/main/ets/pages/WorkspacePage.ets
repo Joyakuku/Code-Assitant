@@ -86,6 +86,8 @@ export struct WorkspacePage {
     reader: OnlineReader, unavailable: () => void) => () => void = () => () => {};
   follow: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot, attempt: string) => () => void = () => () => {};
   @Prop computer: string = '';
+  @Prop resumeAction: string = '';
+  resumeTap: () => void = () => {};
   @Prop readingOnly: boolean = false;
   initialSession: string = '';
   localPage: ReadingPage | null = null;
@@ -1312,7 +1314,7 @@ export struct WorkspacePage {
               ForEach([this.readerKey()], (key: string) => {
                 NativeReadingPage({ acceptFrame: use => {
                   if (this.selection === key) { this.frameTarget = async png => this.selection === key && await use(png); }
-                }, initialPage: this.bodyPreview || this.startupPage, readingOnly: this.readingOnly,
+                }, initialPage: this.bodyPreview || this.startupPage, readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap,
                   verified: !!this.proof?.page, verifiedProof: () => this.verifiedReader(key),
                   verifiedOnline: () => this.verifiedReader(key) ? this.online : null,
                   verifiedAttempt: () => this.attempt, canCreate: () => this.mayCreate(),
@@ -1425,7 +1427,7 @@ export struct WorkspacePage {
           }
           Column() {
             ForEach([this.selection], (key: string) => {
-              ProjectPanel({ webAction: this.webAction, liveSideVersion: this.liveSideVersion, landscape: this.widthVp > this.heightVp, display: this.values, watchQueue: this.watchQueue, journal: this.journal, reader: this.projectReader, terminalSlot: this.terminalSlot,
+              ProjectPanel({ readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap, webAction: this.webAction, liveSideVersion: this.liveSideVersion, landscape: this.widthVp > this.heightVp, display: this.values, watchQueue: this.watchQueue, journal: this.journal, reader: this.projectReader, terminalSlot: this.terminalSlot,
                 streamFocused: this.streamFocused, presented: !this.viewing && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring, proof: this.proof, bookmark: this.bookmark, download: this.download,
                 sideLifecycle: this.sideLifecycle, followSide: this.followSide, sideTransfer: this.sideTransfer, editableRoot: this.editable,
                 visible: () => !this.viewing && this.selection === key && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring,
@@ -1441,7 +1443,7 @@ export struct WorkspacePage {
           .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
           .translate({ x: (1 - this.exposure(-1)) * (this.panelSize() + (this.docked() ? 12 : 0)) })
           .visibility(this.panelOpen || this.moving < 0 ? Visibility.Visible : Visibility.Hidden)
-          .enabled(!this.readingOnly && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring)
+          .enabled(this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring)
           .hitTestBehavior(this.moving ? HitTestMode.Block : HitTestMode.Default)
           .accessibilityLevel(!this.panelOpen || this.settings || this.menuItem || this.details ? 'no-hide-descendants' : 'auto')
       }

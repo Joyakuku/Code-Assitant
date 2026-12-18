@@ -5,6 +5,12 @@ import 'dart:collection';
 enum Stage {
   connect('开始连接'),
   resume('恢复连接'),
+  localFrame('恢复布局'),
+  displayed('本机首帧'),
+  onlineFrame('在线接续'),
+  layoutShift('输入区位置变化'),
+  referenceFrame('本机文件引用首帧'),
+  referenceShift('文件引用行内位置变化'),
   probe('复核私网节点'),
   reused('已复用私网节点'),
   rebuild('重新建立私网'),

@@ -1666,7 +1666,7 @@ test('A06 A07 repeated hints coalesce, disconnection cancels late activity and h
    for(let n=0;n<100;n++)page.signal(true);
    await new Promise(resolve=>setTimeout(resolve,165));assert.equal(waits.length,1);
    page.signal(true);page.signal(false);waits.shift()({...root,liveLabel:'思考中'});await new Promise(setImmediate);
-   assert.equal(page.activity,'');assert.match(page.notice,/中断/);assert.equal(page.dirty,false);
+   assert.equal(page.activity,'');assert.equal(page.notice,'');assert.equal(page.currentInput(),null);assert.equal(page.dirty,false);
    page.historyOpen=true;await page.refreshRecent(false);assert.equal(waits.length,0);
    page.historyOpen=false;
    const pending=page.refreshRecent(false);page.movement++;waits.shift()({...root,liveLabel:'思考中'});await pending;
@@ -7324,4 +7324,38 @@ test('stream catalog is independent of a chat, owns back and keeps captures on t
   } finally {page.railActive(false);}
   assert.equal(page.frame,null);page.openStream();assert.equal(created,1);
  }finally{f.close();}
+});
+
+test('launch editor comparison binds the exact session, directory, account and gateway without saving credentials',async()=>{
+ const f=await fixture();try{
+  const {proof,save,load}=await startupCacheFixture(f),Local=vm.runInContext('LocalChat',f.context);
+  Object.assign(proof,{directory:'/original/path',canCompose:true,draftAccount:'a'.repeat(64),draftGateway:'b'.repeat(64)});
+  await save();const cache=await load(),owner=cache.page.previewOwner;
+  assert.match(owner,/^[a-f0-9]{64}$/);assert.equal(owner,await Local.editorScope(proof));
+  const content=f.sql.prepare('SELECT content FROM launch_pages').get().content;
+  for(const secret of [proof.directory,proof.draftAccount,proof.draftGateway,'canCompose'])assert(!content.includes(secret));
+  for(const change of [{draftAccount:'c'.repeat(64)},{draftGateway:'c'.repeat(64)},{verifiedSession:'different'},
+    {directory:'/other'},{canCompose:false},{sideParent:'main'},{temporary:true},{denied:true}]){
+   assert.notEqual(owner,await Local.editorScope({...proof,...change}));
+  }
+  const old=JSON.parse(content);delete old.editorScope;
+  f.sql.prepare('UPDATE launch_pages SET content=?').run(JSON.stringify(old));
+  assert.equal((await load()).page.previewOwner,'');
+ }finally{f.close();}
+});
+
+test('interrupted reader preserves the same rows, defers new questions and revokes live controls synchronously',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,target}=snapshotFixture(f),proof=await reader.recent(target());
+  page=nativeLivePage(f,reader,proof);page.editable=()=>true;proof.canCompose=true;page.setComposer(proof);
+  const old=page.source.getData(0),epoch=page.segmentEpoch;
+  page.stopVersion='old';page.signal(false);
+  assert.equal(page.currentInput(),null);assert.equal(page.stopVersion,'');assert.equal(page.source.getData(0),old);
+  assert.equal(page.segmentEpoch,epoch);assert(page.interrupted);
+  proof.approvals=[{version:'approval',id:'question',questions:[{}]}];proof.questionCount=1;
+  page.interrupted=false;page.setComposer(proof,true);assert(page.pendingReview);
+  assert.equal(page.questionVersion,'');assert(page.postponed.has('approval'));
+  assert.equal(page.source.getData(0),old);assert.equal(page.currentInput(),proof);
+ }finally{page?.aboutToDisappear();f.close();}
 });

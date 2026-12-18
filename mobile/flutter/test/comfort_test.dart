@@ -8,6 +8,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'fixture.dart';
+import 'folding_fixture.dart';
+import 'package:code_assistant/turn_folding.dart';
 import 'startup_fixture.dart';
 
 class _Drop extends StartupFixture {
@@ -218,7 +220,7 @@ void main() {
     },
   );
   testWidgets(
-    'slow launch displays local text without an editor and reconnects in place',
+    'slow launch preserves locally verified typing and editor geometry',
     (t) async {
       io.gate = Completer();
       final scope = ProviderContainer(
@@ -232,20 +234,308 @@ void main() {
       );
       await t.pump();
       await t.pump(const Duration(milliseconds: 100));
-      expect(find.text('本机预览 · 只读'), findsOneWidget);
-      expect(find.byType(TextField), findsNothing);
-      expect(find.text('连接电脑'), findsNothing);
-      expect(find.text('取消连接'), findsNothing);
+      final field = find.byType(TextField).last;
+      expect(field, findsOneWidget);
+      expect(t.widget<TextField>(field).readOnly, isFalse);
+      final controller = t.widget<TextField>(field).controller!;
+      expect(controller.text, '草稿必须隔离');
+      final frame = t.getRect(field);
+      await t.enterText(field, '恢复中继续写');
       await t.pump(const Duration(milliseconds: 820));
-      expect(find.text('取消连接'), findsOneWidget);
+      expect(t.getRect(field), frame);
+      expect(io.writes, isEmpty);
       io.gate!.complete();
       await t.pumpAndSettle();
-      expect(find.text('草稿必须隔离'), findsOneWidget);
+      expect(t.widget<TextField>(field).controller, same(controller));
+      expect(controller.text, '恢复中继续写');
+      expect(w.draft, controller.text);
+      expect(t.getRect(field), frame);
       expect(io.writes, isEmpty);
       await t.pumpWidget(const SizedBox.shrink());
       await w.disconnect();
     },
   );
+
+  testWidgets(
+    'a second pause while dialing retains newer local edits and discards late callbacks',
+    (t) async {
+      w.dispose();
+      w = Workbench(io);
+      final first = io.gate = Completer<void>();
+      final scope = ProviderContainer(
+        overrides: [workbenchProvider.overrideWith((_) => w)],
+      );
+      await t.pumpWidget(
+        UncontrolledProviderScope(
+          container: scope,
+          child: const AssistantApp(),
+        ),
+      );
+      await t.pump();
+      await t.pump();
+      final field = find.byType(TextField).last;
+      final controller = t.widget<TextField>(field).controller!;
+      await t.enterText(field, '第一轮未联网');
+      await t.pump();
+      await w.disconnect(pause: true);
+      await t.pump();
+      final second = io.gate = Completer<void>();
+      w.suspended = false;
+      final dial = w.connect(machine, resuming: true);
+      await t.pump();
+      await t.enterText(field, '第二轮继续撰写');
+      first.complete();
+      await t.pump();
+      expect(w.view, isNull);
+      expect(controller.text, '第二轮继续撰写');
+      second.complete();
+      await dial;
+      await t.pumpAndSettle();
+      expect(w.draft, controller.text);
+      expect(t.widget<TextField>(field).controller, same(controller));
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox.shrink());
+      await w.disconnect();
+    },
+  );
+  for (final size in [
+    const Size(375, 812),
+    const Size(900, 690),
+    const Size(628, 390),
+  ]) {
+    testWidgets(
+      'resume layout holds editor through keyboard, scaled text and viewport $size',
+      (t) async {
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = size;
+        t.view.viewInsets = FakeViewPadding(
+          bottom: size.height > 500 ? 200 : 92,
+        );
+        t.platformDispatcher.textScaleFactorTestValue = 1.5;
+        t.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+        addTearDown(t.view.reset);
+        addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+        addTearDown(t.platformDispatcher.clearPlatformBrightnessTestValue);
+        w.dispose();
+        w = Workbench(io);
+        await w.connect(machine);
+        final scope = ProviderContainer(
+          overrides: [workbenchProvider.overrideWith((_) => w)],
+        );
+        await t.pumpWidget(
+          UncontrolledProviderScope(
+            container: scope,
+            child: const AssistantApp(),
+          ),
+        );
+        await t.pumpAndSettle();
+        final field = find.byType(TextField).last;
+        final editor = t.widget<TextField>(field).controller!;
+        final rect = t.getRect(field);
+        expect(
+          rect.bottom,
+          lessThanOrEqualTo(size.height - t.view.viewInsets.bottom),
+        );
+        await w.disconnect(pause: true);
+        await t.pump();
+        expect(t.getRect(field), rect);
+        w.suspended = false;
+        await w.connect(machine, resuming: true);
+        await t.pump();
+        expect(t.widget<TextField>(field).controller, same(editor));
+        expect(t.getRect(field), rect);
+        expect(t.takeException(), isNull);
+        await t.pumpWidget(const SizedBox.shrink());
+        await w.disconnect();
+      },
+    );
+  }
+  for (final mode in ['follow', 'touch', 'reduce', 'history']) {
+    testWidgets('resume across appended messages, frame by frame: $mode', (
+      t,
+    ) async {
+      t.view.physicalSize = const Size(412, 792);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      if (mode == 'reduce') {
+        t.platformDispatcher.accessibilityFeaturesTestValue =
+            const FakeAccessibilityFeatures(disableAnimations: true);
+        addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      }
+      w.dispose();
+      w = Workbench(io);
+      io.messages.clear();
+      void append(int n) {
+        for (int i = 0; i < n; i++) {
+          final id = io.messages.length;
+          io.messages.add({
+            'role': 'user',
+            'key': 'message$id',
+            'version': '1',
+            'text': '恢复测试第$id条消息',
+          });
+        }
+      }
+
+      append(16);
+      await w.connect(machine);
+      final container = ProviderContainer(
+        overrides: [workbenchProvider.overrideWith((_) => w)],
+      );
+      await t.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const AssistantApp(),
+        ),
+      );
+      await t.pumpAndSettle();
+      final list = find.byType(CustomScrollView).first;
+      final position = t.widget<CustomScrollView>(list).controller!.position;
+      expect(position.extentAfter, lessThan(1));
+      if (mode == 'history') {
+        await t.drag(list, const Offset(0, 320));
+        await t.pumpAndSettle();
+        expect(w.location, isNotNull);
+      }
+      final point = w.location;
+      final first = point == null
+          ? null
+          : find.text('恢复测试第${point.key.substring(7)}条消息');
+      final y = first == null ? null : t.getTopLeft(first).dy;
+      final field = find.byType(TextField).last;
+      final size = t.getRect(field);
+      final start = position.pixels;
+      await w.disconnect(pause: true);
+      await t.pump();
+      expect(t.getRect(field), size);
+      expect(position.pixels, closeTo(start, .01));
+      append(4);
+      w.suspended = false;
+      await w.connect(machine, resuming: true);
+      await t.pump();
+      expect(
+        t.widget<CustomScrollView>(list).controller!.position,
+        same(position),
+      );
+      expect(t.getRect(field), size);
+      if (mode == 'history') {
+        expect(t.getTopLeft(first!).dy, closeTo(y!, .01));
+        await t.pumpAndSettle();
+        expect(t.getTopLeft(first).dy, closeTo(y, .01));
+      } else if (mode == 'reduce') {
+        expect(position.extentAfter, lessThan(1));
+      } else {
+        expect(position.pixels, closeTo(start, .01));
+        await t.pump();
+        await t.pump(const Duration(milliseconds: 64));
+        expect(position.pixels, greaterThan(start));
+        expect(position.extentAfter, greaterThan(1));
+        if (mode == 'touch') {
+          final finger = await t.startGesture(t.getCenter(list));
+          final stopped = position.pixels;
+          await t.pump(const Duration(milliseconds: 400));
+          expect(position.pixels, closeTo(stopped, .01));
+          await finger.up();
+          await t.pumpAndSettle();
+          expect(position.extentAfter, greaterThan(1));
+        } else {
+          await t.pump(const Duration(milliseconds: 320));
+          expect(position.extentAfter, lessThan(1));
+        }
+      }
+      expect(t.getRect(field), size);
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox.shrink());
+      await w.disconnect();
+    });
+  }
+  for (final expanded in [false, true]) {
+    testWidgets(
+      'real disclosure and input stay fixed across warm and cold frames open=$expanded',
+      (t) async {
+        t.view.physicalSize = const Size(412, 892);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        w.dispose();
+        w = Workbench(io);
+        io.messages
+          ..clear()
+          ..addAll(FoldingFixture().messages);
+        await w.connect(machine);
+        final container = ProviderContainer(
+          overrides: [workbenchProvider.overrideWith((_) => w)],
+        );
+        await t.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const AssistantApp(),
+          ),
+        );
+        await t.pumpAndSettle();
+        final header = find.byType(TurnDisclosure);
+        expect(header, findsOneWidget);
+        if (expanded) {
+          await t.tap(header);
+          await t.pump();
+        }
+        final field = find.byType(TextField).last;
+        final editor = t.widget<TextField>(field).controller;
+        final arrow = find.descendant(
+          of: header,
+          matching: find.byIcon(
+            expanded ? Icons.expand_less : Icons.expand_more,
+          ),
+        );
+        final title = find.textContaining(expanded ? '收起思考与执行' : '展开思考与执行');
+        final frame = [t.getRect(arrow), t.getRect(title), t.getRect(field)];
+        void check() {
+          expect([t.getRect(arrow), t.getRect(title), t.getRect(field)], frame);
+          expect(t.widget<Text>(title).data, contains('用时 1 分 18 秒'));
+        }
+
+        await w.disconnect(pause: true);
+        await t.pump();
+        check();
+        expect(t.widget<TextField>(field).controller, same(editor));
+        await t.enterText(field, '回来接着写');
+        io.gate = Completer();
+        w.suspended = false;
+        final reconnect = w.connect(machine, resuming: true);
+        await t.pump();
+        check();
+        io.gate!.complete();
+        await reconnect;
+        await t.pump();
+        check();
+        expect(w.draft, '回来接着写');
+        expect(t.widget<TextField>(field).controller, same(editor));
+        await w.disconnect(pause: true);
+        await t.pump();
+        await t.pumpWidget(const SizedBox.shrink());
+        w.dispose();
+        w = Workbench(io);
+        io.gate = Completer();
+        final fresh = ProviderContainer(
+          overrides: [workbenchProvider.overrideWith((_) => w)],
+        );
+        await t.pumpWidget(
+          UncontrolledProviderScope(
+            container: fresh,
+            child: const AssistantApp(),
+          ),
+        );
+        await t.pump();
+        check();
+        io.gate!.complete();
+        await t.pump();
+        await t.pump();
+        check();
+        expect(io.writes, isEmpty);
+        await t.pumpWidget(const SizedBox.shrink());
+        await w.disconnect();
+      },
+    );
+  }
   testWidgets('56dp edge and fixed filter footer on small phone', (t) async {
     t.view.physicalSize = const Size(360, 740);
     t.view.devicePixelRatio = 1;

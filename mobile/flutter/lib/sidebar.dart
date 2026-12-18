@@ -181,8 +181,9 @@ class _SidebarState extends State<Sidebar> {
   }
 
   Object? _catalogKey;
-  late List<CatalogGroup> _groups;
-  late List<String> _sources;
+  // A drawer can first mount as a wide sidebar while the reader is local.
+  List<CatalogGroup> _groups = const [];
+  List<String> _sources = const [];
   List<Chat> remote = [];
   List<String> observed = [];
   ActivityFeed? feed;
@@ -304,7 +305,7 @@ class _SidebarState extends State<Sidebar> {
       w.generation,
       w.entry,
     );
-    if (_catalogKey != cacheKey()) {
+    if (!w.recovering && _catalogKey != cacheKey()) {
       final needle = query.toLowerCase();
       final found = <String, Chat>{
         for (final chat in remote) chat.key: chat,
