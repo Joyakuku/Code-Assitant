@@ -19,6 +19,13 @@ bool _completed(Json row) =>
     str(row['turnError']).isEmpty &&
     row['role'] != 'error';
 
+// A file summary can follow the last reply. Match the same non-prose
+// records both while collecting fragments and while finding their end.
+bool _annotation(Json row) =>
+    row['role'] == 'event' ||
+    isContextCompaction(row) ||
+    row['role'] == 'fileChanges' && row['kind'] == 'fileChanges';
+
 // The original question establishes the start. Only an unbroken final prose
 // suffix can own the whole-answer actions. Commentary and plans are excluded.
 Map<String, Answer> collectAnswers(
@@ -51,11 +58,7 @@ Map<String, Answer> collectAnswers(
       if (!_question(row) && row['truncated'] == true) turn = '';
       continue;
     }
-    if (role == 'event' ||
-        isContextCompaction(row) ||
-        role == 'fileChanges' && kind == 'fileChanges') {
-      continue;
-    }
+    if (_annotation(row)) continue;
     if (isProcess(row) ||
         row['truncated'] != true &&
             (role == 'assistant' && kind == 'plan' ||
@@ -93,8 +96,7 @@ Map<String, Answer> collectAnswers(
     parts.add(row);
     var next = i + 1;
     while (next < messages.length &&
-        (messages[next]['role'] == 'event' ||
-            isContextCompaction(messages[next])) &&
+        _annotation(messages[next]) &&
         messages[next]['turnId'] == turn &&
         _completed(messages[next])) {
       next++;

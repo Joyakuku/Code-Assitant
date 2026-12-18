@@ -7,6 +7,14 @@ import 'transport.dart';
 
 typedef TurnIdentity = (String, String, String);
 
+// Desktop user messages carry the submission id for delivery reconciliation.
+// Only the original input can use this exception. Approval rows stay visible.
+bool _originalInput(Json row) =>
+    row['role'] == 'user' &&
+    row['originalQuestion'] == true &&
+    row['interaction'] != 'response' &&
+    (row['kind'] == 'userMessage' || row['kind'] == 'steeringUserMessage');
+
 bool _blocks(Json row) =>
     str(row['key']).isEmpty ||
     row['turnStatus'] != 'completed' ||
@@ -17,9 +25,10 @@ bool _blocks(Json row) =>
     row['processAlert'] != null &&
         !(isProcess(row) && row['processAlert'] == 'failed') ||
     row['alert'] != null ||
-    row['requestId'] != null ||
+    row['requestId'] != null && !_originalInput(row) ||
     rows(row['requests']).isNotEmpty ||
-    ![null, '', 'completed', 'success', 'succeeded'].contains(row['status']);
+    ![null, '', 'completed', 'success', 'succeeded'].contains(row['status']) &&
+        !(row['status'] == 'accepted' && _originalInput(row));
 
 String elapsedLabel(Iterable<Json> group) {
   final starts = <int>{}, ends = <int>{};

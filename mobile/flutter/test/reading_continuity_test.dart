@@ -56,7 +56,7 @@ class Probe extends StartupFixture {
 }
 
 void main() {
-  late List long, two;
+  late List long, two, changedFiles;
   setUpAll(() async {
     final result = await Process.run('python3', [
       '-B',
@@ -73,7 +73,7 @@ def turn(n,answer=None,comments=()):
     if answer:
         messages.append(dict(id='a'+n,role='assistant',kind='agentMessage',phase='final_answer',text=answer))
     return dict(id=n,status='completed' if answer else 'inProgress',messages=messages)
-for case in ['long','two']:
+for case in ['long','two','files']:
     timeline = Timeline()
     previous = {}
     out=[]
@@ -81,8 +81,14 @@ for case in ['long','two']:
         turns=[turn('t',comments=['stable-comment','writing'+str(i)])]
         if case=='long':
             turns.insert(0,turn('old','中'*2000+'EXTRA_BODY'))
-        else:
+        elif case=='two':
             turns.insert(0,dict(turn('old',comments=['earlier-comment']),status='interrupted'))
+        else:
+            current = turns[0]
+            current['messages'].append(dict(id='cmd', role='activity', kind='commandExecution', text='flutter test'))
+            if i:
+                current.update(status='completed',fileChanges=[dict(path='lib/main.dart',added=2,removed=1)])
+                current['messages'].append(dict(id='a',role='assistant',kind='agentMessage',phase='final_answer',text='改好了'))
         timeline.update(dict(id='11111111-1111-4111-8111-111111111111',sequence=i+1,connected=True,status='active',turns=turns),conversation=True)
         full=sync.read(timeline,'recent',limit=50)
         delta=sync.read(timeline,'recent',limit=50,known=previous)
@@ -103,7 +109,8 @@ for case in ['long','two']:
         .map(jsonDecode)
         .toList();
     long = frames.first;
-    two = frames.last;
+    two = frames[1];
+    changedFiles = frames.last;
   });
   for (final cold in [false, true]) {
     test(
@@ -270,6 +277,51 @@ for case in ['long','two']:
       await io.events.close();
     });
   }
+  testWidgets('completion folds live progress before a trailing file summary', (
+    t,
+  ) async {
+    final io = Probe(changedFiles);
+    final w = Workbench(io);
+    await w.connect(machine);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: w,
+            builder: (_, _) => Conversation(w),
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    final progress = find.text('stable-comment', findRichText: true);
+    expect(progress, findsOneWidget);
+    expect(find.textContaining('展开思考与执行'), findsNothing);
+    io.update = 1;
+    io.overrides.addAll({'status': 'idle', 'liveActivity': null});
+    await w.refresh(directory: false);
+    await t.pumpAndSettle();
+    expect(io.deltas, 1);
+    expect(w.messages.last['role'], 'fileChanges');
+    expect(find.text('改好了', findRichText: true), findsOneWidget);
+    expect(find.textContaining('本轮变更'), findsOneWidget);
+    expect(progress, findsNothing);
+    expect(find.byTooltip('复制完整答复'), findsOneWidget);
+    expect(await w.answers.values.single.resolve(w, w.generation), '改好了');
+    expect(io.processesRead, 1);
+    await t.tap(find.textContaining('展开思考与执行'));
+    await t.pumpAndSettle();
+    expect(progress, findsOneWidget);
+    expect(find.text('flutter test'), findsOneWidget);
+    await t.tap(find.textContaining('收起思考与执行'));
+    await t.pumpAndSettle();
+    expect(progress, findsNothing);
+    expect(find.textContaining('本轮变更'), findsOneWidget);
+    expect(io.writes, isEmpty);
+    await t.pumpWidget(const SizedBox());
+    w.dispose();
+    await io.events.close();
+  });
   testWidgets('compaction is a status and preserves the complete answer', (
     t,
   ) async {

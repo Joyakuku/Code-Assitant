@@ -221,6 +221,57 @@ print(json.dumps([p,sync.read(t,mode,**options)]))
       }
     },
   );
+  test('a mobile submission receipt is not a pending approval', () async {
+    final result = await Process.run('python3', [
+      '-B',
+      '-c',
+      r'''
+import json
+from bridge.features.sessions import sync
+from bridge.features.sessions.model import normalize_item
+from bridge.features.sessions.timeline import Timeline
+t = Timeline()
+messages = [
+    normalize_item(dict(type='userMessage', id='q', clientUserMessageId='mobile-receipt',
+                        content=[dict(type='text',text='安装')])),
+    normalize_item(dict(type='agentMessage', id='c', phase='commentary', text='正在安装')),
+    normalize_item(dict(type='agentMessage', id='a', phase='final_answer', text='已安装')),
+]
+t.update(dict(id='11111111-1111-4111-8111-111111111111',sequence=1,requests=[],status='idle',
+              turns=[dict(id='t',status='completed',messages=messages)]), conversation=True)
+print(json.dumps(sync.read(t,'recent',limit=50)))
+''',
+    ], workingDirectory: '../..');
+    expect(result.exitCode, 0, reason: result.stderr.toString());
+    final s = Snapshot(w.view!.chat, obj(jsonDecode(result.stdout)));
+    final data = rows(s.wire['rows']);
+    expect(data.first['requestId'], 'mobile-receipt');
+    expect(project(data, view: s).items, [data.first, data.last]);
+    for (final status in [
+      'accepted',
+      'waitingForApproval',
+      'pending',
+      'cancelled',
+    ]) {
+      final q = {...data.first, 'status': status};
+      final items = [q, ...data.skip(1)];
+      expect(
+        project(items, view: s).items,
+        status == 'accepted' ? [q, data.last] : items,
+      );
+    }
+    final pending = Snapshot(s.chat, {
+      ...s.wire,
+      'meta': {
+        ...s.meta,
+        'requests': [
+          {'id': 'approval'},
+        ],
+      },
+    });
+    expect(project(data, view: pending).items, data);
+    expect(data.first['requestId'], 'mobile-receipt');
+  });
   test('a failed tool does not invalidate a completed turn', () {
     final data = [
       w.messages.first,
