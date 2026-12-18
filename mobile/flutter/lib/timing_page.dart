@@ -1,0 +1,129 @@
+import 'network_timing_view.dart';
+import 'package:flutter/material.dart';
+import 'timing.dart';
+
+class TimingTile extends StatelessWidget {
+  const TimingTile(this.log, {super.key});
+  final TimingLog log;
+  @override
+  Widget build(BuildContext context) => ListTile(
+    title: const Text('本次运行耗时'),
+    subtitle: const Text('操作记录与网络诊断'),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: () => Navigator.push(
+      context,
+      MaterialPageRoute<void>(builder: (_) => TimingPage(log)),
+    ),
+  );
+}
+
+class TimingPage extends StatefulWidget {
+  const TimingPage(this.log, {super.key});
+  final TimingLog log;
+  @override
+  State<TimingPage> createState() => _TimingPageState();
+}
+
+class _TimingPageState extends State<TimingPage> {
+  @override
+  Widget build(BuildContext context) {
+    final events = widget.log.events.reversed.toList();
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text(
+          '本次运行耗时',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        actions: [
+          IconButton(
+            tooltip: '刷新耗时',
+            onPressed: () => setState(() {}),
+            icon: const Icon(Icons.refresh),
+          ),
+          IconButton(
+            tooltip: '清除耗时',
+            onPressed:
+                events.isEmpty &&
+                    !widget.log.network.hasData &&
+                    widget.log.ui.visits.isEmpty
+                ? null
+                : () => setState(widget.log.clear),
+            icon: const Icon(Icons.delete_outline),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: ListView.builder(
+          padding: const EdgeInsets.fromLTRB(18, 8, 18, 20),
+          itemCount: events.length + 2,
+          itemBuilder: (context, index) {
+            if (index == 0) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('界面性能'),
+                    subtitle: const Text(
+                      String.fromEnvironment(
+                        'PERF_LABEL',
+                        defaultValue: '仅在本次运行中记录',
+                      ),
+                    ),
+                    value: widget.log.ui.enabled,
+                    onChanged: (v) => setState(() => widget.log.ui.enable(v)),
+                  ),
+                  if (widget.log.ui.enabled) ...[
+                    const Text(
+                      '点刷新查看 P95（毫秒）。首帧计至绘制结束，内容计至布局完成。超预算按构建或绘制超过一帧计算。关闭会清空界面统计。',
+                    ),
+                    for (final line in widget.log.ui.summary())
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(line),
+                      ),
+                  ],
+                  NetworkTimingView(widget.log.network, () => setState(() {})),
+                ],
+              );
+            }
+            if (index == 1) {
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 16),
+                child: Text(
+                  events.isEmpty
+                      ? '暂无运行耗时记录'
+                      : '按记录时间倒序。相同编号属于同一次操作，耗时从该操作开始计算。仅保存在内存中，不含地址或聊天内容。',
+                ),
+              );
+            }
+            final e = events[index - 2];
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 9),
+              child: Wrap(
+                spacing: 12,
+                runSpacing: 4,
+                children: [
+                  Text(
+                    '#${e.id}',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.primary,
+                    ),
+                  ),
+                  Text(e.stage.label),
+                  Text(
+                    '+${e.ms} ms',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}

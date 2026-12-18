@@ -1,0 +1,69 @@
+import { common } from '@kit.AbilityKit';
+import { systemDateTime } from '@kit.BasicServicesKit';
+import { ComputerStore } from '../services/ComputerStore';
+import { GatewayUrl } from '../services/GatewayUrl';
+import { PrivateNetwork } from '../services/PrivateNetwork';
+import native from 'libbridge_cloud.so';
+
+@Entry
+@Component
+struct Index {
+  @State private report: string = 'PREPARING';
+  private active: boolean = true;
+  private transport: PrivateNetwork = new PrivateNetwork();
+  private current = (visible: boolean): void => {
+    if (!visible) { this.active = false; this.transport.stop(); }
+  };
+  private now(): number { return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP); }
+  private async wait(ms: number): Promise<void> {
+    await new Promise<void>(resolve => setTimeout(resolve, ms));
+  }
+  aboutToAppear(): void {
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    ctx.eventHub.on('bridge-foreground', this.current);
+    this.run(ctx).catch(() => { this.report += ' FAILED'; }).finally(() => this.transport.stop());
+  }
+  aboutToDisappear(): void {
+    this.current(false);
+    (this.getUIContext().getHostContext() as common.UIAbilityContext).eventHub.off('bridge-foreground', this.current);
+  }
+  private async run(ctx: common.UIAbilityContext): Promise<void> {
+    const store = new ComputerStore();
+    await store.init(ctx);
+    await this.transport.init(ctx);
+    const base = store.last();
+    if (!base || !store.list().includes(base) || !GatewayUrl.privateRoutes.has(base) ||
+        PrivateNetwork.address(base) !== base) { this.report = 'NO-TARGET'; return; }
+    const lines: string[] = [];
+    for (let i = 0; this.active && i < 20; i++) {
+      if (store.last() !== base || !store.list().includes(base)) { this.report += ' ABORT'; return; }
+      const delay = i % 4 === 0 || i % 4 === 3 ? 350 : 50;
+      this.transport.labDelay = delay;
+      let start = 0;
+      this.transport.stage = (name: string) => { if (name === '节点启动') { start = this.now(); } };
+      let success = false;
+      try {
+        success = await this.transport.open(ctx, base, () => this.active && store.last() === base,
+          (state: string) => { if (state === 'login') { this.current(false); } }, Date.now() + 35000);
+      } catch { success = false; }
+      const elapsed = start ? this.now() - start : -1;
+      const numbers = native.privateNet('node-times');
+      this.transport.stop();
+      if (!/^-?[0-9]+(,-?[0-9]+){7}$/.test(numbers)) { this.report += ' ABORT'; return; }
+      lines.push('NODE1,' + [i,delay,success?1:0,elapsed].join(',') + ',' + numbers + ',END');
+      this.report = lines.join('\n');
+      if (!success || !this.active) { this.report += '\nABORT'; return; }
+      await this.wait(1250);
+      if (native.privateNet('status') !== 'closed') { this.report += '\nABORT'; return; }
+    }
+    this.report += this.active ? '\nCLEAN' : '\nABORT';
+  }
+  build() {
+    Column({space:12}) {
+      Text('NODE-LAB').fontSize(20)
+      Text('仅测试已选择电脑的私网连接，退到后台会结束测量。').fontSize(14)
+      Text(this.report).width('100%').fontSize(10)
+      Button('结束测量').onClick(() => this.current(false))
+    }.width('100%').height('100%').padding({top:72,left:20,right:20}).backgroundColor($r('app.color.paper'))
+  }
+}

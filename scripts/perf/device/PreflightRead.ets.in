@@ -1,0 +1,39 @@
+    lab.read = async (port: string, reuse: boolean): Promise<number[]> => {
+      if (!scope() || !this.fixedAnswers(original) || !original.canCompose) { throw new Error('closed'); }
+      const child = this.projectReader(), delivery = new GatewayHttp(), http = child.http;
+      child.labProjection = true;
+      http.testSession = target.id;
+      http.testList = target.list(target.host, original.listOffset);
+      http.testPort = port;
+      delivery.testSession = target.id;
+      delivery.testPort = port;
+      delivery.testLookup = '/api/sessions/' + target.id + '/delivery?host=local&id=' +
+        util.generateRandomUUID().toLowerCase() + '&account=' + original.draftAccount +
+        '&gatewayId=' + encodeURIComponent(this.account.gateway);
+      lab.cancelRead = () => { child.cancel(); delivery.cancel(); };
+      const checks: GatewayReadBatch | undefined = reuse ? {} : undefined;
+      const cookie = DeviceBinding.cookies(this.base);
+      const active = (): boolean => scope() && !!cookie && DeviceBinding.cookies(this.base) === cookie;
+      const start = lab.clock();
+      let status = 0, verified = -1, receipt = -1;
+      try {
+        const fresh = await child.recent(original.verifiedSession, original.listOffset, undefined, true,
+          undefined, undefined, checks);
+        if (!active() || !fresh || !fresh.canCompose || !this.fixedAnswers(fresh) ||
+            fresh.sourceVersion !== original.sourceVersion || fresh.binding !== original.binding ||
+            fresh.verifiedSession !== original.verifiedSession || fresh.directory !== original.directory ||
+            fresh.draftAccount !== original.draftAccount || fresh.draftGateway !== original.draftGateway ||
+            !fresh.modes.includes('send')) { throw new Error('closed'); }
+        verified = lab.clock() - start;
+        const result = await delivery.json(this.base, delivery.testLookup, cookie, undefined, {}, undefined, checks) as ArchiveObject;
+        if (!active() || result['deliveryVersion'] !== 1 || result['account'] !== fresh.draftAccount ||
+            result['status'] !== 'notFound' || result['ready'] !== true) { throw new Error('closed'); }
+        receipt = lab.clock() - start;
+        if (await child.commandAccess(fresh, cookie, undefined, checks) && active()) { status = 1; }
+      } catch { status = -1; }
+      finally { checks?.finish?.(); child.cancel(); delivery.cancel(); lab.cancelRead = null; }
+      const tls = http.testHandshake < 0 || delivery.testHandshake < 0 ? -1 : http.testHandshake + delivery.testHandshake;
+      return [status, lab.clock() - start, verified, receipt, http.testCalls, delivery.testCalls, tls,
+        http.testAuth, http.testCatalog, http.testRecent, delivery.testRecent, http.testProjected];
+    };
+  }

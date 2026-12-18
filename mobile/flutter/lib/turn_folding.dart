@@ -1,0 +1,230 @@
+import 'package:flutter/material.dart';
+import 'answers.dart';
+import 'gateway.dart';
+import 'reading.dart';
+import 'reading_position.dart';
+import 'transport.dart';
+
+typedef TurnIdentity = (String, String, String);
+
+bool _blocks(Json row) =>
+    str(row['key']).isEmpty ||
+    row['turnStatus'] != 'completed' ||
+    row['turnCompletionKnown'] == false ||
+    row['role'] == 'error' ||
+    row['turnError'] == true ||
+    str(row['turnError']).isNotEmpty ||
+    row['processAlert'] != null &&
+        !(isProcess(row) && row['processAlert'] == 'failed') ||
+    row['alert'] != null ||
+    row['requestId'] != null ||
+    rows(row['requests']).isNotEmpty ||
+    ![null, '', 'completed', 'success', 'succeeded'].contains(row['status']);
+
+String elapsedLabel(Iterable<Json> group) {
+  final starts = <int>{}, ends = <int>{};
+  for (final item in group) {
+    final a = item['turnStartedAt'], b = item['turnCompletedAt'];
+    if (a != null && a is! int || b != null && b is! int) return '';
+    if (a is int) starts.add(a);
+    if (b is int) ends.add(b);
+  }
+  if (starts.length != 1 ||
+      ends.length != 1 ||
+      starts.single <= 0 ||
+      ends.single < starts.single) {
+    return '';
+  }
+  final seconds = (ends.single - starts.single) ~/ 1000;
+  if (seconds == 0) return '用时不到 1 秒';
+  return '用时 ${[if (seconds >= 3600) '${seconds ~/ 3600} 小时', if (seconds ~/ 60 % 60 > 0) '${seconds ~/ 60 % 60} 分', if (seconds % 60 > 0) '${seconds % 60} 秒'].join(' ')}';
+}
+
+class TurnHeader {
+  TurnHeader(this.id, this.label, this.open, this.count);
+  final TurnIdentity id;
+  final String label;
+  final bool open;
+  final int count;
+}
+
+// Never synthesize rows in the source timeline. Editing, file lookup,
+// search, approvals and paging all keep the original message identities.
+class TurnLayout {
+  final items = <Json>[];
+  final headers = Map<Json, TurnHeader>.identity();
+  final hiddenBy = <String, Json>{};
+  final expanded = Set<Json>.identity();
+
+  Widget decorate(
+    Json row,
+    Widget child,
+    ValueChanged<TurnHeader> toggle, {
+    Key? key,
+  }) {
+    final header = headers[row];
+    if (header == null) return KeyedSubtree(key: key, child: child);
+    return Column(
+      key: key,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        child,
+        if (header.count == 0)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Text(header.label, style: const TextStyle(fontSize: 13)),
+          )
+        else
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.only(left: 8, right: 8),
+              child: Semantics(
+                expanded: header.open,
+                child: TextButton.icon(
+                  onPressed: () => toggle(header),
+                  icon: Icon(
+                    header.open ? Icons.expand_less : Icons.expand_more,
+                  ),
+                  label: Text(
+                    '${header.open ? "收起" : "展开"}思考与执行${header.label.isEmpty ? "" : " · ${header.label}"}',
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class TurnChoices {
+  final _open = <TurnIdentity>{};
+  ReadingPosition? reveal;
+  void restore(String binding, List<(String, String)> saved) {
+    for (final t in saved) {
+      _remember((binding, t.$1, t.$2));
+    }
+  }
+
+  void toggle(TurnHeader h) {
+    if (h.open) {
+      _open.remove(h.id);
+    } else {
+      _remember(h.id);
+    }
+  }
+
+  void _remember(TurnIdentity id) {
+    _open.remove(id);
+    _open.add(id);
+    if (_open.length > 128) _open.remove(_open.first);
+  }
+
+  void reset() {
+    _open.clear();
+    reveal = null;
+  }
+
+  TurnLayout project(
+    Snapshot source,
+    List<Json> messages,
+    Map<String, Answer> answers, {
+    bool Function(Json)? complete,
+  }) {
+    final layout = TurnLayout();
+    final selected = reveal;
+    reveal = null;
+    if (answers.isEmpty || source.wire['gaps'] == true) {
+      layout.items.addAll(messages);
+      return layout;
+    }
+    final last = messages.lastOrNull?['turnId'];
+    final pending =
+        source.meta['requests'] is! List ||
+        (source.meta['requests'] as List).isNotEmpty ||
+        source.meta['connectionState'] == 'awaiting' ||
+        source.active;
+    final binding = source.binding;
+    final turns = <String, int>{};
+    String? prior;
+    for (final row in messages) {
+      final turn = str(row['turnId']);
+      if (prior != turn) turns[turn] = (turns[turn] ?? 0) + 1;
+      prior = turn;
+    }
+    for (var i = 0; i < messages.length;) {
+      final question = messages[i++], turn = str(question['turnId']);
+      layout.items.add(question);
+      if (question['role'] != 'user' ||
+          question['originalQuestion'] != true ||
+          question['truncated'] == true && complete?.call(question) != true ||
+          question['interaction'] == 'response' ||
+          turn.isEmpty ||
+          turn == 'history' ||
+          turns[turn] != 1 ||
+          _blocks(question) ||
+          (pending && last == turn)) {
+        continue;
+      }
+      final start = i;
+      while (i < messages.length && messages[i]['turnId'] == turn) {
+        i++;
+      }
+      final work = messages.sublist(start, i);
+      final answer = work
+          .map((r) => answers[str(r['key'])])
+          .whereType<Answer>()
+          .singleOrNull;
+      if (answer == null ||
+          answer.paged &&
+              answer.parts.any(
+                (r) => r['truncated'] == true && complete?.call(r) != true,
+              ) ||
+          work.any((r) => _blocks(r) || r['originalQuestion'] == true)) {
+        layout.items.addAll(work);
+        continue;
+      }
+      final first = work.indexOf(answer.parts.first);
+      final id = (binding, turn, str(question['key']));
+      final time = elapsedLabel([question, ...work]);
+      if (first == 0 && time.isNotEmpty) {
+        layout.headers[question] = TurnHeader(id, time, false, 0);
+      }
+      if (first <= 0) {
+        layout.items.addAll(work);
+        continue;
+      }
+      final foldable = work
+          .take(first)
+          .where(
+            (r) =>
+                (isProcess(r) ||
+                    r['phase'] == 'commentary' ||
+                    r['kind'] == 'plan' ||
+                    r['role'] == 'user' && r['interaction'] == 'response') &&
+                r['role'] != 'fileChanges' &&
+                r['fileSummary'] == null &&
+                rows(r['attachments']).isEmpty &&
+                rows(r['changes']).isEmpty,
+          )
+          .toSet();
+      if (foldable.isEmpty) {
+        layout.items.addAll(work);
+        continue;
+      }
+      if (selected != null && foldable.any(selected.matches)) _remember(id);
+      final open = _open.contains(id);
+      layout.headers[question] = TurnHeader(id, time, open, foldable.length);
+      if (open) layout.expanded.addAll(foldable);
+      for (final row in work) {
+        if (!open && foldable.contains(row)) {
+          layout.hiddenBy[str(row['key'])] = question;
+        } else {
+          layout.items.add(row);
+        }
+      }
+    }
+    return layout;
+  }
+}

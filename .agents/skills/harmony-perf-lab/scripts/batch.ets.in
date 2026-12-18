@@ -1,0 +1,34 @@
+  private perfCancelled: boolean = false;
+  private async perfBatch(command: string): Promise<void> {
+    const id = command.slice(0, 16);
+    const emit = (line: string): void => {
+      hilog.info(0x0000, 'BridgePairs', '%{public}s', 'PAIR/' + id + '/' + line);
+    };
+    for (let i = 0; i < 120 && !this.perfCancelled; i++) {
+      await new Promise<void>(resolve => setTimeout(resolve, 500));
+      if (!this.foreground || this.settings || this.transferring || this.menuItem || this.details) { return; }
+      if (this.online && !this.awaitingConnection && !this.readingOnly && !this.loading &&
+        !this.directoryBusy && !this.firstLoad && this.canNavigate()) { break; }
+    }
+    if (this.perfCancelled || !this.foreground || !this.online || this.awaitingConnection || this.readingOnly ||
+      this.loading || this.directoryBusy || this.firstLoad || !this.canNavigate() || this.settings ||
+      !GatewayHttp.report().startsWith('网络诊断 · 已关闭')) { emit('blocked'); return; }
+    this.openPreferences();
+    if (!this.settings) { emit('blocked'); return; }
+    this.showInfo(false);
+    const phases = '0' + command.slice(17) + '0';
+    for (let n = 0; n < phases.length; n++) {
+      if (this.perfCancelled || !this.foreground || !this.settings || this.section !== '本次运行耗时' ||
+        !GatewayHttp.report().startsWith('网络诊断 · 已关闭')) { emit('blocked'); return; }
+      this.content = '';
+      await this.measureNetwork(Number(phases.charAt(n)));
+      if (this.perfCancelled || !this.foreground || !this.settings || this.section !== '本次运行耗时' ||
+        !this.content.startsWith('LAB1,') || !this.content.endsWith('\nENDLAB')) { emit('blocked'); return; }
+      const rows = this.content.split('\n');
+      for (let i = 0; i < rows.length; i++) {
+        if (!/^(ENDLAB|(LAB1|read|cold|warm|ip|dials)(,-?[0-9]+)+)$/.test(rows[i])) { emit('blocked'); return; }
+        emit(String(n) + '/' + String(i) + '/' + rows[i]);
+      }
+    }
+    emit('done');
+  }

@@ -1,0 +1,43 @@
+# 本机运行数据、登录凭据、聊天快照与下载的外部程序
+.local/
+.tmp/
+.env
+.env.*
+!.env.example
+
+# Python 和系统文件
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Tool dependencies and caches
+node_modules/
+dist/
+.venv/
+*.spec
+
+# Native SDKs, private signing material and build outputs
+**/local.properties
+**/key.properties
+**/.gradle/
+**/.hvigor/
+**/oh_modules/
+**/.cxx/
+**/.idea/
+**/.dart_tool/
+**/build/
+**/signing/
+*.apk
+*.aab
+*.hap
+*.p12
+*.pfx
+*.pem
+*.p7b
+*.jks
+*.keystore
+*.so
+*.iml
+*.log
+test-results/
+playwright-report/

@@ -1,0 +1,152 @@
+import { taskpool } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import native from 'libbridge_cloud.so';
+import { MediaLab } from './MediaLab';
+import { SessionWindow } from '../services/SessionWindow';
+import { ActionButton } from './ActionButton';
+
+@Concurrent
+function decodeClip(clip: ArrayBuffer, codec: number, size: number, fps: number,
+  seconds: number, surface: string): string {
+  return native.mediaDecode(clip, codec, size, fps, seconds, surface);
+}
+
+@Entry
+@Component
+struct MediaProbe {
+  private controller: XComponentController = new XComponentController();
+  private automatic: boolean = false;
+  private returning: boolean = false;
+  private stopped: boolean = false;
+  private loaded: boolean = false;
+  private timer: number = -1;
+  private jobs: number[][] = __JOBS__;
+  @State running: boolean = false;
+  @State status: string = '仅播放本地测试片，不连接电脑';
+  @State remaining: number = 0;
+
+  aboutToAppear(): void {
+    this.automatic = AppStorage.get<boolean>('mediaAuto') === true;
+    AppStorage.delete('mediaAuto');
+  }
+  private log(data: string): void {
+    if (this.automatic) { hilog.info(0x0000, 'BridgeMedia', '%{public}s', 'M/__TOKEN__/' + data); }
+  }
+  private stop(): void {
+    this.stopped = true;
+    native.mediaStop();
+    clearInterval(this.timer);
+    this.remaining = 0;
+    SessionWindow.stage?.getMainWindowSync().setWindowKeepScreenOn(false).catch(() => {});
+    if (this.running) { this.status = '已停止，本次任务已结束'; }
+  }
+  onPageHide(): void { this.stop(); }
+  aboutToDisappear(): void { this.stop(); }
+  private flush(j: number): void {
+    const data = native.mediaDrain();
+    if (!data.length) { return; }
+    let chunk = '';
+    for (const frame of data.split(';')) {
+      if (!frame.length) { continue; }
+      if (chunk.length + frame.length >= 780) {
+        this.log('live/' + j + '/' + chunk);
+        chunk = '';
+      }
+      chunk += frame + ';';
+    }
+    if (chunk.length) { this.log('live/' + j + '/' + chunk); }
+  }
+  private async run(): Promise<void> {
+    if (this.running || this.returning || !this.loaded) { return; }
+    const end = AppStorage.get<string>('mediaEnd') ?? '';
+    AppStorage.delete('mediaEnd');
+    if (!this.automatic || native.mediaReset(end)) { this.status = '测试已失效'; return; }
+    this.running = true;
+    this.stopped = false;
+    const auto = this.automatic;
+    try {
+      const main = SessionWindow.stage?.getMainWindowSync();
+      if (!main) { throw new Error('window'); }
+      await main.setWindowKeepScreenOn(true);
+      if (this.stopped) { return; }
+      const id = this.controller.getXComponentSurfaceId();
+      if (!id || id === '0') { throw new Error('surface'); }
+      const caps = native.mediaTable().trim().split('\n');
+      this.log('caps/' + caps.join(';'));
+      const jobs = this.jobs;
+      let passed = 0;
+      for (let j = 0; j < jobs.length; j++) {
+        if (this.stopped) { return; }
+        const job = jobs[j];
+        const level = job[0], codec = job[1], size = job[2], fps = job[3], show = job[4];
+        const duration = job[5] ?? __SECONDS__;
+        const mask = Number(caps[codec * 4 + size].split(',')[5]);
+        if ((mask & (1 << (fps / 30 - 1))) === 0) { this.log('skip/' + j); continue; }
+        this.status = [720, 1080, 1440, 2160][size] + 'p' + fps + (codec ? '  H.265' : '  H.264') +
+          (show ? '  显示提交' : '  缓冲区');
+        const buf = await getContext(this).resourceManager.getRawFileContent('generated/clip' + level + codec + '.bin');
+        if (this.stopped) { return; }
+
+        this.remaining = duration;
+        const start = Date.now();
+        const task = new taskpool.LongTask(decodeClip, buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+          codec, size, fps, duration, show ? id : '0');
+        this.timer = setInterval(() => {
+          this.remaining = Math.max(0, duration - Math.floor((Date.now() - start) / 1000));
+          if (duration > 30) { this.flush(j); }
+        }, 1000);
+        const result = await taskpool.execute(task) as string;
+        clearInterval(this.timer);
+        this.remaining = 0;
+        if (duration > 30) { this.flush(j); }
+        if (this.stopped) { this.log('cancel'); return; }
+        if (result.endsWith('R,0')) { passed++; }
+        const parts = Math.ceil(result.length / 800);
+        for (let k = 0; k < parts; k++) {
+          this.log('row/' + j + '/' + k + '/' + parts + '/' + result.slice(k * 800, (k + 1) * 800));
+        }
+        if (!result.endsWith('R,0')) { this.log('error'); return; }
+      }
+      this.status = '测试完成 · ' + passed + ' / ' + jobs.length + ' 组正常结束';
+      this.log('done');
+    } catch (_) {
+      this.status = '测试中断，本次任务已结束';
+      this.log('error');
+    } finally {
+      clearInterval(this.timer);
+      this.remaining = 0;
+      native.mediaReset('done');
+      this.running = false;
+      SessionWindow.stage?.getMainWindowSync().setWindowKeepScreenOn(false).catch(() => {});
+      if (auto && this.stopped) { this.log('cancel'); }
+      if (auto && !this.stopped) {
+        this.returning = true;
+        setTimeout(() => {
+          this.returning = false;
+          if (!this.stopped && !this.running) { this.getUIContext().getRouter().replaceUrl({ url: 'pages/Index' }).catch(() => {}); }
+        }, 1200);
+      }
+      this.automatic = false;
+    }
+  }
+  build() {
+    Scroll() {
+      Column({ space: 10 }) {
+        Text('串流与草图实验').fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Text(this.status + (this.remaining > 0 ? ' · 剩余 ' + this.remaining + ' 秒' : ''))
+          .fontSize(16).fontColor($r('app.color.ink'))
+        XComponent({ id: 'mediaProbe', type: XComponentType.SURFACE, controller: this.controller })
+          .width('80%').aspectRatio(16 / 9).onLoad(() => {
+            if (this.loaded) { return; }
+            this.loaded = true;
+            if (this.automatic && !this.stopped) { this.run(); }
+          }).onDestroy(() => { this.loaded = false; this.stop(); })
+        if (this.running) {
+          ActionButton({ label: '停止测试', secondary: true, action: () => this.stop() })
+        }
+        Divider().color($r('app.color.separator'))
+        MediaLab({ check: (mask: number) => this.log('canvas/' + mask) })
+      }.width('100%').padding(16)
+    }.height('100%').backgroundColor($r('app.color.paper'))
+  }
+}

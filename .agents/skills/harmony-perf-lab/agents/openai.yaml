@@ -1,0 +1,4 @@
+interface:
+  display_name: "鸿蒙性能回归"
+  short_description: "自动构建验签与保数据覆盖安装，汇总真机八档网络配对测量结果"
+  default_prompt: "使用 $harmony-perf-lab 执行鸿蒙增量构建和已授权的性能回归，返回简要结果和报告路径。"

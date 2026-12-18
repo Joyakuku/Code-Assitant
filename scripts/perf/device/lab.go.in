@@ -1,0 +1,197 @@
+// Compiled only into a separately staged test project.
+package main
+
+import "C"
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"bridge.local/harmony/tsnet/internal/probe"
+)
+
+var lab struct {
+	sync.Mutex
+	ctx    context.Context
+	route  *privateRoute
+	active *experiment
+}
+
+type experiment struct {
+	link                 *probe.Link
+	cancel               context.CancelFunc
+	done                 chan struct{}
+	pair                 chan struct{}
+	mu                   sync.Mutex
+	stopped              bool
+	offline              bool
+	dials, refused, cuts int
+	sockets              map[net.Conn]bool
+}
+
+func bindLab(ctx context.Context, r *privateRoute) func() {
+	lab.Lock()
+	lab.ctx, lab.route = ctx, r
+	lab.Unlock()
+	return func() {
+		lab.Lock()
+		lab.ctx, lab.route = nil, nil
+		x := lab.active
+		lab.active = nil
+		lab.Unlock()
+		if x != nil {
+			x.cancel()
+			<-x.done
+		}
+	}
+}
+
+func (x *experiment) open(ctx context.Context, r *privateRoute) (net.Conn, error) {
+	x.mu.Lock()
+	x.dials++
+	blocked := x.stopped || x.offline
+	if blocked {
+		x.refused++
+	}
+	x.mu.Unlock()
+	if blocked {
+		return nil, net.ErrClosed
+	}
+	select {
+	case x.pair <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	a, b, err := x.link.Pair(ctx)
+	<-x.pair
+	if err != nil {
+		return nil, err
+	}
+	upstream, err := r.connect(ctx)
+	if err != nil {
+		a.Close()
+		b.Close()
+		return nil, err
+	}
+	x.mu.Lock()
+	if x.stopped || x.offline {
+		x.mu.Unlock()
+		a.Close()
+		b.Close()
+		upstream.Close()
+		return nil, net.ErrClosed
+	}
+	x.sockets[b] = true
+	x.sockets[upstream] = true
+	x.mu.Unlock()
+	go func() {
+		done := make(chan struct{})
+		go func() { io.Copy(upstream, b); upstream.Close(); close(done) }()
+		io.Copy(b, upstream)
+		b.Close()
+		upstream.Close()
+		<-done
+		x.mu.Lock()
+		delete(x.sockets, b)
+		delete(x.sockets, upstream)
+		x.mu.Unlock()
+	}()
+	return a, nil
+}
+
+func (x *experiment) cut(stop bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.stopped = stop
+	x.offline = true
+	if !stop {
+		x.cuts += len(x.sockets) / 2
+	}
+	for c := range x.sockets {
+		c.Close()
+	}
+}
+func labCall(command string) string {
+	lab.Lock()
+	defer lab.Unlock()
+	x := lab.active
+	if x != nil {
+		switch command {
+		case "lab-stop":
+			x.cancel()
+			lab.active = nil
+			return "stopped"
+		case "lab-cut":
+			x.cut(false)
+			return "cut"
+		case "lab-restore":
+			x.mu.Lock()
+			x.offline = false
+			x.mu.Unlock()
+			return "online"
+		case "lab-dials":
+			x.mu.Lock()
+			defer x.mu.Unlock()
+			return fmt.Sprintf("%d,%d,%d", x.dials, x.refused, x.cuts)
+		case "lab-count":
+			select {
+			case <-x.done:
+				return "expired"
+			default:
+			}
+			c := x.link.Stats()
+			return fmt.Sprintf("%d,%d,%d,%d,%d,%d", c[0], c[1], c[2], c[3], c[4], c[5])
+		case "lab-wave8", "lab-wave9":
+			if x.link.Wave(int(command[len(command)-1] - '0')) {
+				return "wave"
+			}
+		}
+	}
+	if lab.ctx == nil || lab.ctx.Err() != nil || lab.route == nil || x != nil {
+		return "closed"
+	}
+	fields := strings.Split(command, "|")
+	if len(fields) != 3 || fields[0] != "lab-start" {
+		return "invalid"
+	}
+	index, e1 := strconv.Atoi(fields[1])
+	base, e2 := strconv.Atoi(fields[2])
+	if e1 != nil || e2 != nil || index < 1 || index > 7 || base < 0 || base > 3000 {
+		return "invalid"
+	}
+	ctx, cancel := context.WithTimeout(lab.ctx, 100*time.Second)
+	link, err := probe.New(ctx, index, base)
+	if err != nil {
+		cancel()
+		return "failed"
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		cancel()
+		link.Close()
+		return "failed"
+	}
+	x = &experiment{link: link, cancel: cancel, done: make(chan struct{}), pair: make(chan struct{}, 1), sockets: make(map[net.Conn]bool)}
+	lab.active = x
+	route := lab.route
+	srv := &http.Server{Handler: tunnel{ctx, route.host, func(d context.Context) (net.Conn, error) { return x.open(d, route) }}, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 8192}
+	go func() {
+		defer close(x.done)
+		stop := context.AfterFunc(ctx, func() { srv.Close() })
+		srv.Serve(ln)
+		stop()
+		cancel()
+		x.cut(true)
+		link.Close()
+	}()
+	return "ready:" + strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+}
+
+//export BridgeLab
+func BridgeLab(command *C.char) *C.char { return C.CString(labCall(C.GoString(command))) }

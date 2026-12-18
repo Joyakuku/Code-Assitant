@@ -1,0 +1,43 @@
+  private labProjection: boolean = false;
+
+  private fixedAnswers(proof: ReaderSnapshot): boolean {
+    if (!proof.page || proof.denied || proof.sideParent || proof.temporary || proof.activeTurn ||
+        !proof.directory || !proof.draftAccount || !proof.draftGateway ||
+        proof.page.session !== proof.verifiedSession || !digestPattern.test(proof.sourceVersion)) { return false; }
+    const answers = proof.page.rows.filter((row: ReadingRow) =>
+      row.role === 'assistant' && row.phase === 'final_answer' && !row.truncated);
+    return answers.length === 2 && answers[0].text.trim() === 'BRIDGEOK73' &&
+      answers[1].text.trim() === 'BRIDGEOK74' && answers[0].turn !== answers[1].turn;
+  }
+  private async measureSession(lab: NetworkLab, original: ReaderSnapshot, scope: () => boolean): Promise<void> {
+    const target = new SessionTarget(original.verifiedSession);
+    if (!scope() || this.side || target.provider !== 'codex' || target.host !== 'local' ||
+        original.binding !== this.binding || !this.fixedAnswers(original) ||
+        await Digest.sha256(new util.TextEncoder().encodeInto(target.id + '|' + original.directory)) !== '__PIN__' ||
+        !scope()) { throw new Error('closed'); }
+    lab.read = async (port: string, projected: boolean, fresh: boolean): Promise<number[]> => {
+      if (!scope() || !this.fixedAnswers(original)) { throw new Error('closed'); }
+      const child = this.projectReader();
+      child.labProjection = projected;
+      const http = child.http;
+      http.testSession = target.id;
+      http.testList = target.list(target.host, original.listOffset);
+      http.testPort = port;
+      lab.cancelRead = () => child.cancel();
+      const start = lab.clock();
+      let status = 0;
+      try {
+        const result = fresh ? await child.recent(original.verifiedSession, original.listOffset, undefined, false, () => {}) : await child.refresh(original);
+        if (scope() && result && !result.denied && this.fixedAnswers(result) &&
+            result.sourceVersion === original.sourceVersion && result.binding === original.binding &&
+            result.verifiedSession === original.verifiedSession && result.directory === original.directory &&
+            result.draftAccount === original.draftAccount && result.draftGateway === original.draftGateway) {
+          status = 1;
+        } else if (result?.denied) { status = -1; }
+        else if (result?.page) { status = -2; }
+      } catch { status = -3; }
+      finally { child.cancel(); lab.cancelRead = null; }
+      return [status, lab.clock() - start, http.testCalls, http.testAuth, http.testCatalog, http.testRecent,
+        http.testHandshake, http.testKnown, http.testProjected, http.testLast];
+    };
+  }

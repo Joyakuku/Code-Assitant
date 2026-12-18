@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Code Assitant · HarmonyOS"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Code Assitant"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Code Assitant"
+    }
+  ]
+}

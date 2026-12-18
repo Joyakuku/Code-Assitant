@@ -1,0 +1,90 @@
+/* Geometry follows available space independently of native APIs. */
+.code-assistant #app:not([hidden]),.code-assistant #app .desktop-sessions:not([hidden]){
+  position:relative;display:grid!important;grid-template-columns:minmax(0,1fr)!important;
+  min-width:0;min-height:0;height:100%;overflow:hidden;
+}
+.code-assistant #app .desktop-sessions:not([hidden]){grid-column:1/-1;grid-row:1}
+.code-assistant #app:not(.desktop-mode)>#main,.code-assistant #app .ds-main{
+  display:block!important;grid-column:-2/-1;grid-row:1;min-width:0;height:100%;position:relative
+}
+.code-assistant #app.desktop-mode>:is(#sidebar,#main){display:none!important}
+.code-assistant #app :is(#sidebar,.ds-list){
+  display:flex!important;flex-direction:column;position:absolute;inset:0 auto 0 0;
+  grid-column:1;grid-row:1;z-index:42;min-width:0;width:min(336px,92vw);height:100%;max-width:100%;
+  transform:translateX(-101%);visibility:hidden;transition:transform .22s ease,visibility 0s .22s;
+  overflow:auto;overscroll-behavior:contain;padding:12px 16px max(12px,env(safe-area-inset-bottom));
+}
+.code-assistant #app.ca-visible :is(#sidebar,.ds-list){transform:none;visibility:visible;transition-delay:0s}
+.code-assistant .ca-shade{position:absolute;inset:0;background:#090d214d;z-index:41;opacity:0;pointer-events:none;transition:opacity .22s}
+.code-assistant .ca-overlay>.ca-shade{opacity:1;pointer-events:auto}
+.code-assistant #app :is(.list-heading,.chat-list-toolbar,.client-navigation){flex:none;position:static}
+.code-assistant #app .session-list-region{min-height:112px;flex:1;overflow:hidden}
+.code-assistant #app .chat-list-toolbar{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px}
+.code-assistant #app .list-filters{grid-column:1/-1;flex-wrap:wrap}
+.code-assistant #app .list-filters:not(.ca-expanded){display:none}
+.code-assistant .ca-settings[open]{display:flex;flex-direction:column;inset:0;margin:0;width:100%;height:100%;max-width:none;max-height:none;padding:0;border:0;border-radius:0}
+.code-assistant .ca-body{display:grid;grid-template-columns:clamp(168px,28%,208px) minmax(0,1fr);min-height:0;flex:1}
+.code-assistant .ca-categories,.code-assistant .ca-page{min-width:0;overflow:auto;overscroll-behavior:contain}
+.code-assistant .ca-details{min-height:0;min-width:0}
+.code-assistant .ca-page{height:100%;max-width:744px;margin:auto;padding:clamp(16px,4vw,40px)}
+.code-assistant .ca-small .ca-body{grid-template-columns:minmax(0,1fr)}
+.code-assistant .ca-small.ca-drilled .ca-categories,.code-assistant .ca-small:not(.ca-drilled) .ca-details{display:none}
+@media (min-width:840px) and (orientation:landscape){
+  .code-assistant #app.ca-visible:not(.desktop-mode):not([hidden]),.code-assistant #app.ca-visible .desktop-sessions:not([hidden]){
+    grid-template-columns:clamp(280px,min(29vw,100vw - 560px),336px) minmax(0,1fr)!important
+  }
+  .code-assistant #app.ca-visible :is(#sidebar,.ds-list){position:relative;width:100%;z-index:1}
+  .code-assistant #app:not(.ca-visible) :is(#sidebar,.ds-list){display:none!important}
+}
+@media (prefers-reduced-motion:reduce){
+  .code-assistant #app :is(#sidebar,.ds-list,.ca-shade){transition:none}
+}
+@media(max-height:480px){
+  .code-assistant #app .chat-head{min-height:48px;padding-block:0}
+  .code-assistant #app .composer{padding-block:4px}
+  .code-assistant #app .composer-frame textarea{max-height:24dvh}
+  .code-assistant #app .session-list-region{min-height:176px}
+}
+
+/* A drawer and a dock use the same tool nodes and the same splitter. */
+.code-assistant #app .ca-workbench{--wb-divider-width:12px}
+.code-assistant #app .ca-workbench .wb-layout{margin:0;isolation:isolate}
+.code-assistant #app .ca-workbench :is(.wb-main-pane,.workbench-panel){border:0;border-radius:0;min-width:0;min-height:0}
+.code-assistant .ca-rail-measure{position:absolute;width:1rem;height:0;visibility:hidden}
+.code-assistant .ca-rail{display:flex;flex-direction:column;position:absolute;inset:0 0 0 auto;width:min(90%,640px);min-width:0;min-height:0;z-index:12;visibility:hidden;transform:translateX(101%);transition:transform .2s ease,visibility 0s .2s;overflow:auto;overscroll-behavior:contain}
+.code-assistant .ca-rail-shade{position:absolute;inset:0;z-index:11;background:#10162955;opacity:0;transition:opacity .2s;pointer-events:none}
+.code-assistant .ca-rail-open .ca-rail{visibility:visible;transform:none;transition-delay:0s}
+.code-assistant .ca-rail-open:not(.wb-split) .ca-rail-shade{pointer-events:auto;opacity:1}
+.code-assistant .wb-split .ca-rail{position:relative;width:100%;grid-column:3;grid-row:1;transition:none}
+.code-assistant .ca-rail>.workbench-panel{flex:1 0 220px;container-type:inline-size}
+.code-assistant .ca-rail .workbench-panel>[hidden],.code-assistant .ca-rail [hidden]{display:none!important}
+.code-assistant .ca-rail :is(.wb-browser,.wb-side-content,.wb-terminal,.wb-git,.wb-agents){overflow:auto;overscroll-behavior:contain}
+.code-assistant .ca-rail :is(.wb-file-list,.wb-agents-list,.wb-git-list,.wb-terminal-screen){min-height:112px}
+@media(max-width:480px){
+  .code-assistant .ca-rail{width:calc(100% - 12px)}
+  .code-assistant #app .chat-head{gap:2px;padding-inline:4px;flex-wrap:wrap}
+  .code-assistant #app .chat-head .ca-clock{order:5;flex-basis:100%;min-height:28px;justify-content:center;padding:0}
+}
+@media(max-width:640px){.code-assistant .session-menu{inset:auto 0 0;width:100%;max-height:94dvh;border-radius:20px 20px 0 0;padding-bottom:max(14px,env(safe-area-inset-bottom))}}
+@media(prefers-reduced-motion:reduce){.code-assistant :is(.ca-rail,.ca-rail-shade){transition:none}}
+
+@media (orientation:landscape),(max-height:540px){
+  .code-assistant #app .ca-rail-tools button{flex-direction:row}
+  .code-assistant #app .ca-rail :is(.wb-toolbar,.wb-git-head,.wb-terminal-head,.wb-filters,.ca-crumbs,.wb-tabs){padding-block:2px;gap:4px}
+  .code-assistant #app .ca-rail :is(.wb-toolbar,.wb-terminal-head,.wb-git-head,.ca-crumbs,.wb-tabs) button{padding-block:4px;font-size:.875rem}
+  .code-assistant #app .sc-composer{margin:4px 8px max(6px,env(safe-area-inset-bottom));padding:4px 6px}
+  .code-assistant #app .sc-composer textarea{padding:4px 8px}
+  .code-assistant #app .wb-conversation>.wb-status{margin:0;padding:4px 12px;font-size:.8125rem}
+  .code-assistant #app .sc-timeline{padding:8px 12px}
+  .code-assistant #app .sc-tools :is(button,select){font-size:.875rem;padding-inline:8px}
+  .code-assistant #app .ca-rail-head{background:var(--ca-bg)}
+}
+/* A short visual viewport still needs room below the last control for the IME. */
+.code-assistant #app .wb-conversation{scroll-padding-block:12px}
+.code-assistant #app .sc-tools :is(button,select){scroll-margin-block:8px}
+@media(max-height:540px){
+  .code-assistant #app .ca-rail>.workbench-panel{flex-basis:180px}
+  .code-assistant #app .ca-rail .sc-composer textarea{height:calc(1.6em + 12px);overflow:auto}
+  .code-assistant #app .ca-rail .sc-composer{margin-bottom:max(12px,env(safe-area-inset-bottom))}
+  .code-assistant #app .ca-rail .sc-requests{max-height:140px}
+}

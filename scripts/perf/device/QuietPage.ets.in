@@ -1,0 +1,95 @@
+import { common } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
+import { RdbArchiveDatabase } from '../services/ArchiveDatabase';
+import { OfflineArchive } from '../services/OfflineArchive';
+import { readingPoints, ReadingRow } from '../services/ArchiveReader';
+import { SendProbe } from '../services/SendProbe';
+import { Digest } from '../services/Digest';
+import { StartupProbe } from '../services/StartupProbe';
+import { OnlineReader, ReaderSnapshot } from '../services/OnlineReader';
+import { LocalChat } from '../services/StartupReading';
+import { NativeReadingPage } from './ReadingPage';
+
+@Entry
+@Component
+struct Index {
+  @State private report: string = 'PREPARING';
+  @State private shown: boolean = false;
+  private active: boolean = true;
+  private proof: ReaderSnapshot | null = null;
+  private reader: OnlineReader | null = null;
+  private saved: Promise<void> = Promise.resolve();
+  private persist: (proof: ReaderSnapshot, rows: ReadingRow[]) => void = () => {};
+  private writes: number = 0;
+  private answer: string = '';
+  aboutToAppear(): void { this.run().catch(() => { this.report += ' FAILED'; }); }
+  aboutToDisappear(): void { this.active = false; this.reader?.cancel(); }
+  private async wait(ms: number): Promise<void> {
+    await new Promise<void>(resolve => setTimeout(resolve, ms));
+  }
+  private async run(): Promise<void> {
+    const session = JSON.stringify(['codex','local',SendProbe.id]);
+    const db = new RdbArchiveDatabase();
+    const archive = new OfflineArchive(db);
+    await db.init(this.getUIContext().getHostContext() as common.Context);
+    await archive.init();
+    const owner = await archive.bind(SendProbe.base, 'fixture', SendProbe.gateway, SendProbe.identity);
+    await archive.startupMode(owner, SendProbe.base, 'recent', true);
+    const lines: string[] = [];
+    for (let n = 0; n < 12 && this.active; n++) {
+      const serial = ++StartupProbe.serial;
+      const current = (): boolean => this.active && serial === StartupProbe.serial;
+      this.reader = new OnlineReader(archive, owner, SendProbe.base, current);
+      SendProbe.first = 0; SendProbe.tails = 0; SendProbe.invalid = 0;
+      SendProbe.failures = n === 10 ? 10 : 2;
+      StartupProbe.tail = 0; StartupProbe.idle = 0;
+      this.answer = ''; this.writes = 0;
+      this.persist = (proof: ReaderSnapshot, rows: ReadingRow[]): void => {
+        if (!current()) { return; }
+        this.writes++;
+        this.answer = rows[rows.length-1]?.answer || '';
+        this.saved = LocalChat.save(archive, owner, SendProbe.base, proof, current, rows);
+      };
+      this.proof = await this.reader.recent(session);
+      if (!this.proof?.page) { this.report += ' NO-PAGE'; return; }
+      const rows = this.proof.page.rows;
+      const row = rows[rows.length - 1];
+      const prefix = row.truncated && row.text === SendProbe.data.frames['0']['text'] &&
+        row.resumeOffset === 65536 && !row.answer && SendProbe.first === 1 && SendProbe.tails === 2;
+      StartupProbe.partial = 0; StartupProbe.scheduled = 0; StartupProbe.fired = 0;
+      StartupProbe.returned = 0; StartupProbe.updated = 0;
+      const begin = StartupProbe.now();
+      this.shown = true;
+      if (n === 11) { await this.wait(180); this.shown = false; }
+      while (current() && !StartupProbe.idle && StartupProbe.now() - begin < 1800) { await this.wait(25); }
+      if (!current()) { return; }
+      await this.saved;
+      const reopened = await LocalChat.load(archive,Promise.resolve(true),SendProbe.base,current);
+      const last = reopened?.page.rows;
+      const same = !!last && last.length > 0 && !!this.answer && last[last.length-1].text === this.answer;
+      const hash = this.answer ? await Digest.sha256(new util.TextEncoder().encodeInto(this.answer)) : '';
+      const exact = hash === SendProbe.data.digest ? readingPoints(this.answer) : 0;
+      lines.push('QUIET1,'+[n,prefix?1:0,SendProbe.first,SendProbe.tails,SendProbe.invalid,this.writes,
+        exact,same?1:0,StartupProbe.tail?StartupProbe.tail-begin:-1,StartupProbe.idle?StartupProbe.idle-begin:-1].join(',')+',END');
+      const times = [StartupProbe.partial,StartupProbe.scheduled,StartupProbe.fired,StartupProbe.returned,StartupProbe.updated];
+      lines.push('PHASE1,'+n+','+times.map((t: number) => t ? t-begin : -1).join(',')+',END');
+      this.shown = false;
+      this.report = lines.join('\n');
+      await this.wait(180);
+      this.reader.cancel();
+    }
+    this.report += '\nCLEAN';
+  }
+  build() {
+    Column() {
+      Text('QUIET-LAB').fontSize(16)
+      Text(this.report).fontSize(10).height(44).width('100%')
+      if (this.shown) {
+        Column() {
+          NativeReadingPage({ initialProof: this.proof, online: this.reader,
+            cachePage: (p: ReaderSnapshot, rows: ReadingRow[]) => this.persist(p,rows) })
+        }.width('100%').layoutWeight(1)
+      }
+    }.width('100%').height('100%').padding({top:60}).backgroundColor($r('app.color.paper'))
+  }
+}

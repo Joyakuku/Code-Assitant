@@ -1,0 +1,115 @@
+# 个人私网接入
+
+## 私有访问
+
+建议使用 Linux 发行版提供的 Python 3.12 或更新版本（ZCode 需支持 posix_spawn setsid）、Git 和已登录的 Tailscale。先设置 MagicDNS 与 HTTPS。网关基础入口使用 Python 标准库。使用 SSH 和系统钥匙串时，在所选 Python 环境安装 [可选依赖](../requirements-optional.txt)。部分客户端连接器还需要 Node.js。Linux 下 Claude Desktop 自动连接不可用，可按接入能力选择 CLI。
+
+从旧仓库迁移时不要直接覆盖工作目录。先核对当前任务、监听进程和 Serve 规则，备份本机数据并安排维护窗口。在相同端口或套接字上不得同时启动两个实例。新仓库不含旧配置、签名和账号。
+
+Linux 复用已登录的系统 Tailscale 和 Serve。无需桌面应用或额外电脑节点。仅使用支持 Unix 套接字目标的 Serve。关闭 Funnel。能被 Tailscale 策略放行到这台电脑 HTTPS 443 的设备都可以控制工作台，包括文件与终端。共享私网须先收紧授权范围。撤销访问请移除节点或调整策略。
+
+在仓库根目录运行以下命令。第一条适合前台测试，已有后台服务时跳过。
+
+    python3 -B run.py --port 8787
+    sudo tailscale serve --bg --https=443 "unix:$PWD/.local/serve.sock"
+    tailscale serve status
+
+手机填写 Serve 显示的 HTTPS 根地址。首次在浏览器批准内嵌 tsnet 节点。之后选择电脑直接进入工作台。连接失败时检查手机节点、私网策略、电脑休眠状态和转发目标。不要把 Serve 转回 8787，该端口只允许本机健康检查。
+
+## Linux 开机自启
+
+在用户服务目录创建 bridge-private.service，替换项目绝对路径。Tailscale 由系统服务维护。Serve 的后台转发独立持久化。
+
+    [Unit]
+    Description=Bridge private gateway
+    StartLimitIntervalSec=0
+    [Service]
+    WorkingDirectory=/absolute/path/to/Code-Assitant
+    ExecStart=/usr/bin/python3 -B run.py --port 8787
+    Restart=on-failure
+    RestartSec=10
+    UMask=0077
+    [Install]
+    WantedBy=default.target
+
+启用服务并验证状态。
+
+    systemctl --user daemon-reload
+    systemctl --user enable --now bridge-private.service
+    sudo loginctl enable-linger "$USER"
+    systemctl --user is-active bridge-private.service
+    curl --fail http://127.0.0.1:8787/api/health
+
+网关核验 Unix 对端是本机 root 身份的 tailscaled，拒绝 Funnel、非私网地址和错误来源。每次访问都要经过 Serve。会话 Cookie 绑定私网来源地址，写操作继续校验 Origin 和 CSRF。旧网关的账号登录和扫码接口已停用，旧配置文件不再用于登录。各业务客户端仍按原账号和会话归属核验。保留本机历史数据，不要上传 `.local/` 目录。
+
+### 可选的重启排队
+
+需要缩短重启时新连接的中断窗口时，可让用户级 systemd 持有 Unix 监听套接字。在同一用户服务目录创建 `bridge-private.socket`。路径必须与网关实际配置目录和 Serve 目标一致。
+
+    [Unit]
+    Description=Bridge private listener
+    [Socket]
+    ListenStream=/absolute/path/to/Code-Assitant/.local/serve.sock
+    SocketMode=0600
+    DirectoryMode=0700
+    Accept=no
+    RemoveOnStop=yes
+    [Install]
+    WantedBy=sockets.target
+
+在同名 `bridge-private.service` 的 `[Unit]` 内加入以下依赖。
+
+    Requires=bridge-private.socket
+    After=bridge-private.socket
+
+仅在维护窗口迁移。先核对健康检查端口与套接字的占用进程、运行中的任务、配置目录权限和 Serve 转发目标。确认可中断后停止原服务，确保原监听已退出，再重新加载配置并启用 socket。不要让两个进程分别绑定同一路径。
+
+    systemctl --user daemon-reload
+    systemctl --user enable --now bridge-private.socket
+    systemctl --user start bridge-private.service
+    systemctl --user is-active bridge-private.socket bridge-private.service
+    curl --fail http://127.0.0.1:8787/api/health
+
+再从获准设备验证实际工作台。日常只重启 service，保留 socket。新连接可在队列和客户端超时范围内等待，已有连接仍需重建。仅停止 service 时新访问可再次启动它。完整停用要同时停止 socket 和 service，并按需禁用两者。回退到手动监听前还需移除上述依赖并重新加载配置。
+
+## 更新工作台与重启网关
+
+只更新鸿蒙 ArkUI 界面时，按[覆盖安装说明](../mobile/harmony/INSTALL.md)安装 HAP 即可。浏览器由电脑提供页面。Android 与鸿蒙原生工作台随各自的安装包更新。[资源加载器](../bridge/api/assets.py)在进程启动时读取 `web/assets.json`。更改网关运行代码或 Web 资源清单时，在授权范围内核对影响后重启对应实例。
+
+**重启会清除临时侧聊，结束网关托管的终端和当前应用串流。** 收起右栏只隐藏视图。重启前保存需要保留的内容，检查运行任务和未完成的写入。重启影响中的「应用串流」包括平板已确认、仍在打开窗口的操作。结束后需在平板重新选择应用。
+
+1. 用 `systemctl --user show bridge-private.service -p MainPID -p WorkingDirectory` 核对进程与工作目录。检查本机健康检查端口、Unix 套接字和 `tailscale serve status` 的转发目标是否属于同一工程。
+2. 在仓库根目录查询[重启影响](../bridge/app/service.py)。下列只读命令适用于默认数据目录，仅输出任务类别。查询失败时先排查原因。
+
+   ```sh
+   python3 -B - <<'PYTHON'
+   from pathlib import Path
+   from bridge.app.lifecycle import request_pairing
+   impact = request_pairing(Path('.local').resolve(), {'action': 'restart-impact'})
+   print(list(impact))
+   PYTHON
+   ```
+
+3. 有受影响的任务时，先等待完成或确认哪些内容可以中断。执行前再次核对实例和影响范围。以下命令适用于用户级 systemd 服务，已启用的 socket 保持运行。
+
+   ```sh
+   systemctl --user restart bridge-private.service
+   systemctl --user is-active bridge-private.service
+   curl --fail http://127.0.0.1:8787/api/health
+   tailscale serve status
+   ```
+
+4. 确认进程号与健康检查返回的实例标识已更新，Serve 仍转发到预期套接字，Funnel 仍关闭。随后在已授权设备重新加载工作台，核验新界面和最新消息。
+
+## 连接恢复与排查
+
+手机内嵌 tsnet 只连接所选电脑的 HTTPS 443。鸿蒙退后台时关闭代理和业务流，已就绪节点可随进程保留。回前台检查同一目标和路由，探测失败或进程被回收时重新建连。已核验的本机内容可继续阅读，写入要等在线身份和会话核验。发送、授权或停止时断线，请先查原会话与任务状态，避免重复提交。
+
+| 现象 | 先检查什么 |
+| --- | --- |
+| 首次授权后仍连接不上 | 回到应用，确认手机节点已获批准，保存的地址与 Serve 显示的 HTTPS 根地址一致，设备策略允许访问该主机的 443 端口。 |
+| 电脑健康检查正常，手机打不开 | 本机健康检查只覆盖网关进程。用 `tailscale serve status` 核对 Unix 套接字目标，再检查电脑是否休眠、手机节点是否在线。 |
+| 切网后列表可见，聊天不更新 | 缓存内容不能证明在线。保持应用在前台，检查是否能刷新列表并读到最新消息。若仅某个会话异常，再检查原桌面客户端或业务 SSH 目标。 |
+| 同一设备有时快、有时慢 | 在手机实际访问时用电脑上的 `tailscale status` 查看对应节点，分别记录直连和 DERP 中继。节点离线或只有探测结果时，不能据此判断业务流量路径。 |
+
+排查无需开启 Funnel、公开端口或关闭证书校验。分享诊断信息前请移除私网域名、设备地址、授权链接和聊天内容。具体超时与测试范围见[私网链路与验证记录](architecture/private-link.md)。

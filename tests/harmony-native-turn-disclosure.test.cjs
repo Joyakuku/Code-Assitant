@@ -1,0 +1,329 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const { stripTypeScriptTypes } = require('node:module');
+const read = file => fs.readFileSync('mobile/harmony/entry/src/main/ets/' + file + '.ets', 'utf8');
+const src = read('services/ArchiveReader').replace(/^import .*;$/gm, '').replaceAll('export ', '');
+const view = read('pages/ReadingProcess');
+const segment = view.slice(view.indexOf('export struct ReadingProcess'), view.indexOf('  build() {'))
+  .replace('export struct', 'class').replace(/@Watch\('[a-zA-Z]+'\) /g, '').replace(/@(State|Prop) /g, '') + '}';
+const api = vm.runInNewContext(stripTypeScriptTypes(src + '\n' + segment) +
+  '\n({ReadingRow,ReadingWindow,ReadingPage,ReadingRoute,ProcessChoices,groupProcessSteps,foldReadingTurns,ReadingProcess})',
+  { clearTimeout, setTimeout });
+const { ReadingRow, ReadingWindow, ReadingPage, ReadingRoute, ProcessChoices, groupProcessSteps, foldReadingTurns } = api;
+const q = { role: 'user', text: 'Question', turnStartedAt: 1700000000000 };
+const task = { role: 'process', processCount: 9 };
+const note = { role: 'assistant', phase: 'commentary', text: 'Processing' };
+const final = text => ({ role: 'assistant', text, phase: 'final_answer', turnCompletedAt: 1700000061000 });
+const changes = { role: 'fileChanges', kind: 'fileChanges', fileSummary: {
+  count: 1, added: 8, removed: 3, files: [{ path: 'src/中文 name.ts', added: 8, removed: 3 }]
+} };
+function timeline(rows, gaps = false) {
+  const route = new ReadingRoute('recent', 'session');
+  const page = new ReadingPage(route, { id: 'session', turns: [], gaps, rows: rows.map((entry, i) =>
+    ({ key: 'row-' + i, order: i, turnId: 't', turnStatus: 'completed', ...entry })) });
+  return new ReadingWindow(page, route).rows();
+}
+for (const session of ['main', 'side']) {
+  test('A07 A15 ' + session + ' folds only preceding work, preserves final code, file totals and manual state', () => {
+    const make = () => timeline([q, task, note, final('说明'), final('~~~js\n1 + 2\n~~~'), final('结论'), changes]);
+    const rows = make(), choices = new ProcessChoices();
+    const render = (source, key = session, online = true) => foldReadingTurns(source, choices, key, online);
+    const closed = render(rows);
+    assert.deepEqual(Array.from(closed, row => row.role), ['user', 'turnSummary', 'assistant', 'assistant', 'assistant', 'event']);
+    const summary = closed[1];
+    assert.equal(summary.text, '用时 1m 1s');
+    assert.equal(closed[2], rows[3]); assert.equal(closed.at(-2).answer, '说明\n\n~~~js\n1 + 2\n~~~\n\n结论');
+    assert.equal(closed.filter(row => row.answer).length, 1);
+    assert.equal(closed.at(-1).changes[0].path, 'src/中文 name.ts');
+    choices.chooseTurn(session, true, summary, true);
+    const open = render(make());
+    assert.equal(open.length, rows.length + 1);
+    assert(open[1].turnOpen && open[2].turnOpen && open[3].turnOpen);
+    assert.equal(render(make(), 'another')[1].turnOpen, false);
+    assert.equal(render(make(), session, false)[1].turnOpen, false);
+    choices.chooseTurn(session, true, open[1], false);
+    assert.equal(render(make()).length, closed.length);
+  });
+  test('A07 A15 ' + session + ' folds a completed retry but keeps the failed command and commentary on expansion', () => {
+    const choices = new ProcessChoices();
+    const make = () => {
+      const rows = timeline([q, { ...task, processAlert: 'failed', processCount: 3 }, final('结论')]);
+      const step = (key, status) => new ReadingRow({ key, role: 'activity', kind: 'commandExecution', turnId: 't', status });
+      assert(rows[1].splitProcess([step('failed', 'failed'), new ReadingRow({ ...note, key:'progress', turnId:'t' }), step('retry', 'completed')]));
+      return rows;
+    };
+    const render = () => foldReadingTurns(make(), choices, session, true);
+    const closed = render();
+    assert.deepEqual(Array.from(closed, row => row.role), ['user','turnSummary','assistant']);
+    assert.equal(closed[2].answer, '结论');
+    choices.chooseTurn(session, true, closed[1], true);
+    const open = render();
+    assert.equal(open[2].sections[0].inlineSteps[0].status, 'failed');
+    assert.equal(open[2].sections[1].text, 'Processing');
+    assert.equal(open[2].sections[2].inlineSteps[0].key, 'retry');
+    assert.equal(open.filter(row => row.answer).length, 1);
+    choices.chooseTurn(session, true, open[1], false);
+    assert.equal(render().length, 3);
+  });
+  test('A07 A15 ' + session + ' retains same-turn user text and collapses answered records with the process', () => {
+    const choices = new ProcessChoices();
+    const rows = timeline([q, task, { ...q, originalQuestion:false, text:'补充说明' },
+      { ...q, interaction:'response', text:'选择题\n已选' }, note, { ...final('结果'), phase:null, forkable:true }]);
+    const closed = foldReadingTurns(rows, choices, session, true);
+    assert.deepEqual(Array.from(closed, row => row.text), ['Question','补充说明','用时 1m 1s','结果']);
+    assert.equal(closed.at(-1).answer,'结果');
+    choices.chooseTurn(session, true, closed[2], true);
+    const open = foldReadingTurns(rows, choices, session, true);
+    assert.deepEqual(Array.from(open.slice(2), row => row.key), Array.from(rows.slice(1), row => row.key));
+    assert.equal(open[4].responseAnswer,'已选');
+  });
+  test('A10 A15 ' + session + ' does not fold interrupted, pending, incomplete or ambiguous turns', () => {
+    for (const [rows, pending] of [
+      [timeline([q, task, final('a')]), true], [timeline([q, task])], [timeline([q, task, final('a')], true)],
+      [timeline([q, { ...task, processAlert: 'failed', turnError: true }, final('a')])],
+      [timeline([q, { ...task, processAlert: 'unknown' }, final('a')])],
+      [timeline([q, { ...task, processAlert: 'failed' }, final('a')]), true],
+      [timeline([q, task, {...q, originalQuestion: false, turnId: 'other'}, final('a')])],
+      [timeline([q, task, {...q, interaction: 'response', turnId: 'other'}, final('a')])],
+      [timeline([q, { ...task, processAlert: 'approval' }, final('a')])],
+      [timeline([q, { ...task, turnStatus: 'failed' }, final('a')])],
+      [timeline([q, task, { ...final('a'), truncated: true }])],
+      [timeline([q, task, { ...final('a'), turnCompletionKnown: false }])],
+      [timeline([q, task, final('a'), note, final('b')])],
+      [timeline([q, final('a'), final('b')])]
+    ]) {
+      assert.equal(foldReadingTurns(rows, new ProcessChoices(), session, true, pending)
+        .some(row => row.role === 'turnSummary'), false);
+    }
+  });
+}
+
+test('A07 A10 adjacent lookups, commands, file edits and failures retain their original step identities', () => {
+  const command = (id, type, extra = {}) => new ReadingRow({ key: id, role: 'activity', turnId: 't', kind: 'commandExecution',
+    text: 'in\n\nout', activityInputLength: 2, activityOutputOffset: 4, commandActions: [{ type }], ...extra });
+  const step = command('1', 'read'), another = command('2', 'search');
+  const edit = command('5', 'unknown', { activityFiles: [{ path: 'app.ets', added: 1, removed: 0 }] });
+  const groups = groupProcessSteps([step, another, command('3', 'unknown'), command('4', 'other'),
+    edit, command('6', 'read', { status: 'failed' }), command('7', 'read')]);
+  assert.deepEqual(Array.from(groups, group => group.category), ['lookup', 'command', '', '', 'lookup']);
+  assert.equal(groups[0].rows[1], another); assert.equal(groups[0].rows[0].input, 'in');
+  assert.equal(groups[0].rows[0].output, 'out'); assert.equal(edit.changes[0].added, 1);
+  assert.equal(command('8', 'read', { activityFiles: [{ path: 'x', added: -1, removed: 0 }] }).changes.length, 0);
+  const choices = new ProcessChoices();
+  choices.choosePart('main', true, step, 'input', true);
+  choices.choosePart('main', true, step, 'output', false);
+  assert.equal(choices.part('main', true, groups[0].rows[0], 'input'), true);
+  assert.equal(choices.part('main', true, groups[0].rows[0], 'output'), false);
+  assert.equal(choices.part('side', true, groups[0].rows[0], 'input'), undefined);
+});
+
+test('A07 A10 recent steps keep older alerts and split explicit user responses away from commands', async () => {
+  const item = new ReadingRow({ role: 'process', key: 'g', turnId: 't', processCount: 9 });
+  const steps = Array.from({ length: 9 }, (_, i) => new ReadingRow({ key: String(i), role: 'activity',
+    turnId: 't', text: String(i), status: i ? 'completed' : 'failed' }));
+  const segment = Object.assign(new api.ReadingProcess(), { item, session: 'main', online: true, visible: true, read: async () => steps });
+  segment.aboutToAppear(); await segment.load();
+  assert.deepEqual(Array.from(segment.groups, group => group.key), ['0', '3', '4', '5', '6', '7', '8']);
+  const response = new ReadingRow({ key: 'response', role: 'user', interaction: 'response', turnId: 't', text: '选项 A' });
+  const mixed = new ReadingRow({ role: 'process', key: 'g2', turnId: 't', processCount: 3 });
+  assert(mixed.splitProcess([steps[1], response, steps[2]]));
+  assert.equal(mixed.sections[1], response); assert.equal(response.originalQuestion, false); assert.equal(response.turn, '');
+  assert.deepEqual(Array.from(mixed.sections, row => row.role), ['process', 'user', 'process']);
+  assert.match(view, /app\.color\.diff_add/); assert.match(view, /app\.color\.danger/);
+});
+
+test('A07 A15 a delegated opening folds an answered process and preserves the exact final text and duration', () => {
+  const open = { ...q, kind: 'functionCallOutput', originalQuestion: true, turnStartedAt: 1700000000 };
+  const rows = timeline([open, task, { ...final('项目文档'), turnCompletedAt: 1700000351 }]);
+  const receipt = new ReadingRow({role:'user', key:'responded', interaction:'response', text:'问\n答', turnId:'t'});
+  assert(rows[1].splitProcess([new ReadingRow({...note, key:'comment', turnId:'t'}), receipt]));
+  const choices = new ProcessChoices();
+  const closed = foldReadingTurns(rows, choices, 'main', true);
+  assert.deepEqual(Array.from(closed, x => x.text),['Question','用时 5m 51s','项目文档']);
+  assert.equal(closed.at(-1).answer,'项目文档');
+  choices.chooseTurn('main', true, closed[1], true);
+  const expanded = foldReadingTurns(rows, choices, 'main', true);
+  assert.equal(expanded[2].sections[1], receipt);
+  assert.equal(expanded[2].sections[1].originalQuestion, false);
+  assert.equal(expanded.at(-1).answer, '项目文档');
+  const endpoints = timeline([q, {...final('结论'),turnCompletedAt:1700000014000}]);
+  assert.equal(foldReadingTurns(endpoints, choices, 'side', true)[1].timingOnly, true);
+  assert.equal(foldReadingTurns(endpoints, choices, 'side', true)[1].text, '用时 14秒');
+  assert.equal(foldReadingTurns(endpoints, choices, 'side', true, true).length, 2);
+  assert.equal(foldReadingTurns(timeline([q,{...final('结论'),turnCompletedAt:0}]),choices,'main',true).length,2);
+});
+
+test('A07 LazyForEach rebinds only a changed same-object answer or disclosure without replaying arrival',()=>{
+  const page=read('pages/ReadingPage');
+  const source=vm.runInNewContext(stripTypeScriptTypes(page.slice(page.indexOf('class ReadingSource'),page.indexOf('@Component')))+'\nnew ReadingSource()');
+  const rows=timeline([q,task,final('结论')]);
+  const changes=[];
+  source.registerDataChangeListener({onDataChange:i=>changes.push(i),onDataReloaded(){}});
+  source.load(rows);
+  const first=rows[1].renderId;
+  rows[1].turnOpen=true;
+  source.update(rows,true,true);
+  assert.deepEqual(changes,[1]);
+  assert.notEqual(rows[1].renderId,first);
+  assert(!source.takeArrival(rows[1]));
+  rows[2].answer='';
+  source.update(rows,true,true);
+  source.update(rows,true,true);
+  assert.deepEqual(changes,[1,2]);
+});
+
+test('A08 exact async question identities suppress only a mirror, also when only requests or the session change',async()=>{
+  const online=read('services/OnlineReader');
+  const source=online.slice(online.indexOf('function value('),online.indexOf('export class SessionTarget'))+
+    online.slice(online.indexOf('async function markQuestionMirrors'),online.indexOf('export function activityLabel'));
+  const hash=data=>require('node:crypto').createHash('sha256').update(data).digest('hex');
+  const { markQuestionMirrors, pendingQuestions }=vm.runInNewContext(stripTypeScriptTypes(source.replaceAll('export ',''))+
+    '\n({markQuestionMirrors,pendingQuestions})',{util:{TextEncoder:class{encodeInto(text){return Buffer.from(text)}}},Digest:{sha256:async data=>hash(data)}});
+  const key=id=>hash(JSON.stringify(['turn',id,'agentMessage'])).slice(0,24)+'-0';
+  const entry={key:key('ask'),role:'assistant',kind:'agentMessage',phase:'final_answer',turnId:'turn',version:'v1',text:'请选择\n- A\n- B'};
+  const request={id:'async:turn:ask',method:'bridge/requestUserInputAsync',supported:true,
+    params:{questions:[{question:'请选择',id:JSON.stringify(['request_user_input_async','ask',0])}]}};
+  const meta={requests:[request]};
+  for(const session of ['main','side']){
+    const make=(text=entry.text)=>({session,rows:[new ReadingRow({...entry,text}),new ReadingRow({...entry,key:key('real')})]});
+    const page=make();
+    await markQuestionMirrors(page,{},null);
+    assert(!page.rows[0].questionMirror);
+    await markQuestionMirrors(page,meta,null);
+    assert(page.rows[0].questionMirror&&!page.rows[1].questionMirror);
+    assert.equal(pendingQuestions(meta),1);
+    const after=make();
+    await markQuestionMirrors(after,{requests:[]},{page});
+    assert(after.rows[0].questionMirror);
+    for(const other of [make('修正后的正文'),{...make(),session:session+'2'}]){
+      await markQuestionMirrors(other,{requests:[]},{page});
+      assert(!other.rows[0].questionMirror);
+    }
+    const empty=make('');
+    assert.equal(pendingQuestions(meta),1);
+    assert(!empty.rows[0].text.trim());
+    const invalid=make();
+    await markQuestionMirrors(invalid,{requests:[{...request,params:{questions:[{question:'请选择',id:'other'}]}}]},null);
+    assert(!invalid.rows[0].questionMirror);
+  }
+});
+
+test('A07 A08 desktop responses use a single question and answer bubble only for an unambiguous receipt',()=>{
+  const raw={turnId:'t',role:'user',kind:'userMessage',text:'周末是否继续？\n下周再说',interaction:'response'};
+  const receipt=new ReadingRow(raw);
+  assert.equal(receipt.responseQuestion,'周末是否继续？');
+  assert.equal(receipt.responseAnswer,'下周再说');
+  assert.equal(receipt.text,raw.text);
+  assert(!receipt.originalQuestion);
+  for(const patch of [{interaction:undefined},{truncated:true},{offset:20},{next:'more'},
+    {text:'旧记录'},{text:'一\n二\n\n三\n四'},{text:'多行\n问题\n答复'},{text:'空答\n'}]){
+    const row=new ReadingRow({...raw,...patch});
+    assert.equal(row.responseQuestion,'');
+    assert.equal(row.responseAnswer,'');
+    assert.equal(row.text,patch.text??raw.text);
+  }
+  const message=read('pages/ReadingMessage');
+  assert.doesNotMatch(message,/Text\('已回答'\)/);
+  assert.match(message,/this\.item\.responseAnswer \|\| this\.item\.text/);
+});
+
+test('A07 command summaries omit scripts after completion, retain live previews and keep every pause step',()=>{
+ const step=(kind,key,status='completed')=>new ReadingRow({role:'activity',turnId:'t',kind,key,status,text:'head -n 2 README.md\noutput'});
+ const run=step('commandExecution','cmd','inProgress');
+ assert.equal(groupProcessSteps([run])[0].title(true),'正在运行 head -n 2 README.md');
+ const done=step('commandExecution','done');
+ assert.equal(groupProcessSteps([done])[0].title(true),'运行了命令');
+ const rows=[done,step('commandExecution','cmd2'),step('sleep','s1'),step('reasoning','r'),step('sleep','s2'),step('commandExecution','failure','failed')];
+ const groups=groupProcessSteps(rows);
+ assert.deepEqual(Array.from(groups,g=>g.category),['command','pause','']);
+ assert.equal(groups[0].title(),'运行了 2 条命令');
+ assert.deepEqual(Array.from(groups).flatMap(g=>Array.from(g.rows,r=>r.key)),rows.map(r=>r.key));
+ assert.match(view,/activity_command/);
+});
+
+for (const session of ['main', 'side']) {
+  test('A07 ' + session + ' keeps public prose while replacing a process, without reusing a file or action', () => {
+    const make = (version, count = 3, turnId = 't') => new ReadingRow({ role:'process', key:'g', turnId, version,
+      turnStatus:'inProgress', processCount:count, reasoningCount:1 });
+    const first = make('v1');
+    const progress = new ReadingRow({...note, key:'p', turnId:'t', version:'first', attachments:[{name:'private'}]});
+    progress.answer='must not copy'; progress.files=[{version:'old'}];
+    const command = new ReadingRow({role:'activity',turnId:'t',key:'cmd',kind:'commandExecution',text:'secret output'});
+    assert(first.splitProcess([command, progress, new ReadingRow({...note,key:'p2',turnId:'t',text:'第二段'})]));
+    const same = make('v1'); same.retainProcess(first); assert.equal(same.sections, first.sections);
+    const next = make('v2',4); next.retainProcess(first);
+    assert.deepEqual(Array.from(next.pendingSections,r=>r.activityLabel || r.text), ['运行了命令','Processing','第二段']);
+    assert(!JSON.stringify(next.pendingSections).includes('secret output'));
+    assert(next.pendingSections.every(r=>!r.files.length && !r.attachments.length && !r.answer && !r.completed));
+    const newer = make('v3',5); newer.retainProcess(next);
+    assert.deepEqual(Array.from(newer.pendingSections,r=>r.activityLabel || r.text), ['运行了命令','Processing','第二段']);
+    for (const other of [make('v3',2),make('v3',5,'other'),Object.assign(make('v3',5),{key:'other'})]) {
+      other.retainProcess(first);assert(!other.pendingSections.length);
+    }
+    assert(newer.splitProcess([new ReadingRow({...note,key:'p',turnId:'t',text:'修订后'})]));
+    assert(!newer.pendingSections.length);assert.deepEqual(Array.from(newer.sections.filter(r=>r.role==='assistant'),r=>r.text),['修订后']);
+  });
+  test('A07 ' + session + ' shows one closed activity line until tapped, including inside a reopened turn',async()=>{
+    const choices = new ProcessChoices();
+    const item=new ReadingRow({key:'g',turnId:'t',role:'process',processCount:4,reasoningCount:2});
+    item.inlineSteps=['commandExecution','reasoning','commandExecution','reasoning'].map((kind,i)=>
+      new ReadingRow({kind,role:'activity',key:String(i),text:'private body '+i,turnId:'t',status:'completed'}));
+    const bind=async scope=>{
+      const segment=Object.assign(new api.ReadingProcess(),{item,online:true,visible:true,turnOpen:true,session:scope,choices});
+      segment.aboutToAppear();await segment.load();return segment;
+    };
+    const seg=await bind(session);
+    assert.equal(seg.summary(),'运行了 2 条命令 · 思考摘要');
+    assert(!seg.revealed);seg.reveal();assert(seg.revealed);
+    assert((await bind(session)).revealed);assert(!(await bind(session+'-other')).revealed);
+    seg.reveal();assert(!(await bind(session)).revealed);
+    const pure=new ReadingRow({key:'pure',turnId:'t',role:'process',processCount:1,reasoningCount:1});
+    let reads=0;
+    const panel=Object.assign(new api.ReadingProcess(),{item:pure,session,online:true,visible:true,read:async()=>{reads++;return [item.inlineSteps[1]];}});
+    panel.aboutToAppear();await panel.load();assert.equal(reads,0);assert.equal(panel.summary(),'思考摘要');
+    panel.reveal();await new Promise(setImmediate);assert.equal(reads,1);assert(panel.revealed);
+    panel.reveal();assert(!panel.revealed);panel.aboutToDisappear();
+    assert.doesNotMatch(view,/正在读取执行记录|暂时无法预览执行步骤|this\.group\.preview\(/);
+  });
+}
+
+for (const session of ['main','side']) {
+  test('A07 ' + session + ' keeps interleaved activity, commentary and receipts in place through repeated invalidations', async () => {
+    const make=(n)=>new ReadingRow({role:'process',key:'g',turnId:'t',version:'v'+n,processCount:n,turnStatus:'inProgress'});
+    const command=(key)=>new ReadingRow({role:'activity',key,turnId:'t',kind:'commandExecution',text:'private raw output',status:'completed'});
+    const comment=(key)=>new ReadingRow({...note,turnId:'t',key,text:key});
+    const thought=new ReadingRow({role:'reasoning',kind:'reasoning',key:'thinking',text:'private reasoning',turnId:'t'});
+    const receipt=new ReadingRow({role:'user',turnId:'t',key:'reply',interaction:'response',text:'Pick one\nSecond'});
+    const first=make(7),original=[command('a'),comment('one'),thought,receipt,command('b'),comment('two'),command('c')];
+    assert(first.splitProcess(original));
+    const expected=['运行了命令','one','思考摘要','Pick one\nSecond','运行了命令','two','运行了命令'];
+    let old=first;
+    for(let n=8;n<=11;n++){
+      const item=make(n);item.retainProcess(old);
+      assert.deepEqual(Array.from(item.pendingSections,p=>p.activityLabel||p.text),expected);
+      assert.equal(item.pendingSections[3].response,true);
+      assert.equal(item.pendingSections[3].originalQuestion,false);
+      assert(!JSON.stringify(item.pendingSections).includes('private'));
+      assert(item.pendingSections.every(p=>!p.inlineSteps.length&&!p.files.length&&!p.answer));
+      const segment=Object.assign(new api.ReadingProcess(),{item,session,online:true,visible:true,read:async()=>[]});
+      segment.aboutToAppear();await segment.load();assert(segment.unavailable);segment.aboutToDisappear();
+      assert.equal(item.pendingSections.length,7);old=item;
+    }
+    assert(old.splitProcess([...original,...['d','e','f','h'].map(command)]));assert(!old.pendingSections.length);
+    assert.equal(old.sections.length,7);assert.equal(old.sections.at(-1).inlineSteps.length,5);
+    assert.match(view,/if \(this\.item\.pendingSections\.length\)[\s\S]*?ForEach\(this\.item\.pendingSections/);
+  });
+  test('A07 ' + session + ' a command-only activity keeps its count until a fresh summary arrives',async()=>{
+    const first=new ReadingRow({role:'process',key:'g',turnId:'t',version:'1',processCount:2});
+    const rows=['a','b'].map(key=>new ReadingRow({turnId:'t',key,role:'activity',kind:'commandExecution',text:'private output'}));
+    const segment=Object.assign(new api.ReadingProcess(),{item:first,session,visible:true,online:true,read:async()=>rows});
+    segment.aboutToAppear();await segment.load();assert.equal(segment.summary(),'运行了 2 条命令');segment.aboutToDisappear();
+    const next=new ReadingRow({role:'process',key:'g',turnId:'t',version:'2',processCount:3});next.retainProcess(first);
+    const panel=Object.assign(new api.ReadingProcess(),{item:next,session,visible:true,online:true,read:async()=>[...rows,rows[0]]});
+    panel.aboutToAppear();assert.equal(panel.summary(),'运行了 2 条命令');assert(!JSON.stringify(next).includes('private output'));
+    await panel.load();assert.equal(panel.summary(),'运行了 3 条命令');panel.aboutToDisappear();
+  });
+}

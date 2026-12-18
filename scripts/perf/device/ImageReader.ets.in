@@ -1,0 +1,30 @@
+  async samplePicture(slot: number, metrics: number[]): Promise<Uint8Array | null> {
+    const ticket = this.generation, cookie = DeviceBinding.cookies(this.base);
+    const current = (): boolean => this.selected() && !this.side && this.generation === ticket &&
+      !!cookie && this.account.status === 'valid' && DeviceBinding.cookies(this.base) === cookie;
+    if (!current() || (slot !== 1 && slot !== 2)) { return null; }
+    const proof = new ReaderSnapshot();
+    const reads: GatewayReadBatch = {};
+    const verify = async (): Promise<boolean> => {
+      const check = new ReaderSnapshot();
+      const enabled = await this.authenticate(cookie, async (path: string): Promise<ArchiveObject> => {
+        if (!current() || path !== '/api/auth') { throw new Error('closed'); }
+        return await this.http.json(this.base, path, cookie, undefined, {}, undefined, reads) as ArchiveObject;
+      }, check);
+      if (!enabled || !check.draftGateway || !current() ||
+          (proof.draftGateway && check.draftGateway !== proof.draftGateway)) { return false; }
+      proof.draftGateway = check.draftGateway;
+      return true;
+    };
+    try {
+      if (!await verify()) { return null; }
+      metrics[0] = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+      proof.verifiedSession = 'synthetic-image-' + slot;
+      proof.sourceVersion = 'a'.repeat(24);
+      this.http.testImage = metrics;
+      const result = await this.imageBytes(proof, '/icon.png', cookie, true, current, verify, {});
+      metrics[4] = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP);
+      if (!result || !current() || await Digest.sha256(result.data) !== '__DIGEST__' || !current()) { return null; }
+      return result.data;
+    } finally { reads.finish?.(); }
+  }

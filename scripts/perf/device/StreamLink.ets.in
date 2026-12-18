@@ -1,0 +1,29 @@
+  dial: ((port: string, variant: number, recovery: boolean) => Promise<number[]>) | null = null;
+  cancelRead: (() => void) | null = null;
+  clock(): number { return this.now(); }
+  interrupt(): boolean {
+    if (!this.alive || !this.port || !this.selected() || native.privateNet('lab-cut') !== 'cut') { return false; }
+    // Only the active laboratory tunnel was dropped. The next dial may proceed.
+    return native.privateNet('lab-restore') === 'online';
+  }
+  recover(): void {
+    if (this.alive && this.port) { native.privateNet('lab-restore'); }
+  }
+  private async sessionPairs(index: number): Promise<void> {
+    const count = index === 6 || index === 5 ? 5 : index === 7 ? 6 : 10;
+    for (let i = 0; i < count; i++) {
+      if (index === 7 && (i === 2 || i === 4)) {
+        if (native.privateNet(i === 2 ? 'lab-wave8' : 'lab-wave9') !== 'wave') { throw new Error('closed'); }
+      }
+      for (let j = 0; j < 3; j++) {
+        if (!this.alive || !this.selected() || !this.dial) { throw new Error('closed'); }
+        const variant = (i + (i % 2 === 0 ? j : 2 - j)) % 3;
+        const data = await this.dial(this.port, variant, false);
+        this.lines.push('stream,' + [i, variant].concat(data).join(','));
+        if (data[0] < 0 || this.now() - this.start > 82000) { return; }
+      }
+    }
+    if (index === 7 && this.alive && this.selected() && this.dial) {
+      this.lines.push('stream,' + [-1, 2].concat(await this.dial(this.port, 2, true)).join(','));
+    }
+  }

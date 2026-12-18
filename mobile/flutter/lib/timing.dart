@@ -1,0 +1,68 @@
+import 'ui_timing.dart';
+import 'network_timing.dart';
+import 'dart:collection';
+
+enum Stage {
+  connect('开始连接'),
+  resume('恢复连接'),
+  probe('复核私网节点'),
+  reused('已复用私网节点'),
+  rebuild('重新建立私网'),
+  authorize('等待授权'),
+  dial('连接电脑'),
+  ready('私网就绪'),
+  authenticated('身份与接入已核对'),
+  preferences('本机设置就绪'),
+  directory('打开目录'),
+  listed('目录已返回'),
+  chat('切换会话'),
+  recent('读取最近消息'),
+  preview('本机预览已核对'),
+  merged('在线消息已合并'),
+  subscribed('开始监听更新'),
+  firstEvent('收到首次更新'),
+  older('读取更早消息'),
+  history('历史页已返回'),
+  window('打开只读窗口'),
+  verified('只读会话已核对'),
+  failed('操作失败'),
+  cancelled('操作取消');
+
+  const Stage(this.label);
+  final String label;
+}
+
+// Only enumerated stages and relative, monotonic durations can enter the journal.
+class TimingLog {
+  TimingLog([NetworkTiming? network]) : network = network ?? NetworkTiming();
+  final ui = UiTiming();
+  final NetworkTiming network;
+  final _events = Queue<({int id, Stage stage, int ms})>();
+  int _id = 0, _epoch = 0;
+  List<({int id, Stage stage, int ms})> get events =>
+      List.unmodifiable(_events);
+  void clear() {
+    network.clear();
+    ui.clear();
+    _events.clear();
+    _epoch++;
+  }
+
+  void Function(Stage) start(Stage first) {
+    final watch = Stopwatch()..start();
+    final id = ++_id, epoch = _epoch;
+    final seen = <Stage>{};
+    void mark(Stage stage) {
+      if (epoch != _epoch || !seen.add(stage)) return;
+      _events.add((
+        id: id,
+        stage: stage,
+        ms: stage == first ? 0 : watch.elapsedMilliseconds,
+      ));
+      if (_events.length > 96) _events.removeFirst();
+    }
+
+    mark(first);
+    return mark;
+  }
+}

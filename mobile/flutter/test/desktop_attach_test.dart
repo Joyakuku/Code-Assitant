@@ -1,0 +1,217 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:code_assistant/main.dart';
+import 'package:code_assistant/workbench.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'desktop_fixture.dart';
+import 'fixture.dart';
+
+void main() {
+  late DesktopFixture io;
+  late ProviderContainer store;
+  late Workbench w;
+  setUp(() async {
+    io = DesktopFixture();
+    store = ProviderContainer(
+      overrides: [transportProvider.overrideWithValue(io)],
+    );
+    w = store.read(workbenchProvider);
+    await w.connect(machine);
+    await w.edit('离线时写下的问题');
+  });
+  tearDown(() async {
+    store.dispose();
+    await io.events.close();
+  });
+  Future<void> attach() => w.attachSession(w.view!, w.generation);
+  test(
+    'history stays passive and a confirmed explicit activation carries just the original draft',
+    () async {
+      expect(w.view!.canAttachSession, isTrue);
+      final key = w.draftKey;
+      await w.refresh();
+      await w.older();
+      expect(io.writes, isEmpty);
+      expect(w.canSubmit, isFalse);
+      await attach();
+      expect(io.writes, ['/api/sessions/$first/reconnect?host=local']);
+      expect(io.bodies.single, {'activate': true});
+      expect(w.draftKey, isNot(key));
+      expect(w.draft, '离线时写下的问题');
+      expect(w.canSubmit, isTrue);
+      expect(w.view!.canAttachSession, isFalse);
+      expect(
+        io.vault.keys.where((k) => k.startsWith('desktop-attach:')),
+        isEmpty,
+      );
+      expect(io.calls[io.calls.indexOf(io.writes.single) - 1], '/api/auth');
+    },
+  );
+  test('a saved desktop draft and its receipt are never overwritten', () async {
+    final binding = jsonDecode(w.view!.binding) as List;
+    binding.last = 'desktop';
+    final key = jsonEncode([w.scope, jsonEncode(binding)]);
+    await io.save('draft:$key', '桌面草稿');
+    await io.save('pending:$key', 'send:$first');
+    await attach();
+    expect(w.draft, '桌面草稿');
+    expect(w.pending, 'send:$first');
+    expect(w.canSubmit, isFalse);
+    expect(io.writes, hasLength(1));
+  });
+  for (final field in [
+    'owner',
+    'provider',
+    'auth',
+    'cwd',
+    'temporary',
+    'readOnly',
+    'activating',
+    'preview',
+    'loadingHistory',
+    'attachedParent',
+    'archived',
+    'requests',
+    'status',
+    'connected',
+    'readable',
+  ]) {
+    test('recheck $field after marker, never dispatch on mismatch', () async {
+      io.onMarker = () => io.changes[field] = switch (field) {
+        'owner' || 'provider' || 'auth' || 'cwd' => 'other',
+        'requests' => [
+          {'id': 'waiting'},
+        ],
+        'status' => 'active',
+        'readable' => false,
+        _ => true,
+      };
+      await expectLater(attach(), throwsStateError);
+      expect(io.writes, isEmpty);
+      expect(
+        io.vault.keys.where((k) => k.startsWith('desktop-attach:')),
+        isEmpty,
+      );
+      expect(w.pending, isEmpty);
+    });
+  }
+  for (final field in [
+    'source',
+    'runtime',
+    'canReconnect',
+    'canSend',
+    'readOnly',
+  ]) {
+    test('no reconnect after change to $field', () async {
+      io.grants[field] = switch (field) {
+        'source' || 'runtime' => 'cli',
+        'readOnly' => true,
+        _ => false,
+      };
+      await expectLater(attach(), throwsStateError);
+      expect(io.writes, isEmpty);
+    });
+  }
+  test(
+    'directory membership and account are checked before activation',
+    () async {
+      io.directoryChanges['owner'] = 'another';
+      await expectLater(attach(), throwsStateError);
+      io.directoryChanges.clear();
+      io.account = 'd' * 64;
+      await expectLater(attach(), throwsStateError);
+      expect(io.writes, isEmpty);
+    },
+  );
+  test('no CLI, DeepSeek, or read-only path to activation', () async {
+    for (final entry in w.api.entries.skip(1)) {
+      await w.choose(entry);
+      expect(w.view!.canAttachSession, isFalse);
+    }
+    io.readOnly = true;
+    await w.choose(w.api.entries.first);
+    expect(w.view!.canAttachSession, isFalse);
+    expect(io.writes, isEmpty);
+  });
+  for (final kind in ['lost', 'wrong', 'switched']) {
+    test('$kind response stays locked, never replay after reopen', () async {
+      if (kind == 'lost') io.lose = true;
+      if (kind == 'wrong') io.response = {'ok': true};
+      if (kind == 'switched') io.after['owner'] = 'unrelated';
+      await expectLater(attach(), throwsStateError);
+      expect(w.pending, startsWith('attach:'));
+      expect(w.view!.writable, isFalse);
+      io.after.clear();
+      io.lose = false;
+      await w.reconnect();
+      expect(w.pending, startsWith('attach:'));
+      expect(w.canSubmit, isFalse);
+      await w.acknowledge();
+      expect(w.pending, isEmpty);
+      expect(io.writes, hasLength(1));
+      await w.reconnect();
+      expect(w.pending, isEmpty);
+    });
+  }
+  test(
+    'second action blocked and late receipt cannot replace another chat',
+    () async {
+      io.receipt = Completer();
+      final pending = expectLater(attach(), throwsStateError);
+      await io.posted.future;
+      await expectLater(attach(), throwsStateError);
+      await w.open(w.chats[1]);
+      await w.edit('另一条草稿');
+      io.receipt!.complete();
+      await pending;
+      expect(w.selected!.id, second);
+      expect(w.draft, '另一条草稿');
+      expect(w.pending, isEmpty);
+      expect(io.writes, hasLength(1));
+    },
+  );
+  test('the final refresh never publishes a replacement owner', () async {
+    io.swapOnOpen = true;
+    final observed = <String?>[];
+    w.addListener(() => observed.add(w.view?.meta['owner']));
+    await attach();
+    expect(observed, isNot(contains('swapped')));
+    expect(w.view, isNull);
+    expect(io.writes, hasLength(1));
+  });
+  test(
+    'refresh while attaching is deferred and cannot duplicate activation',
+    () async {
+      io.receipt = Completer();
+      final pending = attach();
+      await io.posted.future;
+      final count = io.calls.length;
+      await w.refresh();
+      expect(io.calls, hasLength(count));
+      io.receipt!.complete();
+      await pending;
+      expect(w.view!.writable, isTrue);
+      expect(io.writes, hasLength(1));
+    },
+  );
+  testWidgets('cancel is passive, confirm attaches without sending', (t) async {
+    await t.pumpWidget(
+      UncontrolledProviderScope(container: store, child: const AssistantApp()),
+    );
+    await t.pumpAndSettle();
+    for (final action in ['取消', '连接']) {
+      await t.tap(find.text('连接原桌面会话'));
+      await t.pumpAndSettle();
+      expect(io.writes, isEmpty);
+      await t.tap(find.text(action));
+      await t.pumpAndSettle();
+    }
+    expect(find.text('连接原桌面会话'), findsNothing);
+    expect(w.canSubmit, isTrue);
+    expect(io.writes, hasLength(1));
+    await t.pumpWidget(const SizedBox.shrink());
+    await w.disconnect();
+  });
+}

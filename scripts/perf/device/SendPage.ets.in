@@ -1,0 +1,88 @@
+import { common } from '@kit.AbilityKit';
+import { RdbArchiveDatabase } from '../services/ArchiveDatabase';
+import { OfflineArchive, ArchiveAccount } from '../services/OfflineArchive';
+import { SendProbe } from '../services/SendProbe';
+import { OnlineReader, ReaderSnapshot } from '../services/OnlineReader';
+import { DraftTransfer } from '../services/DraftTransfer';
+import { ConversationInput } from './ConversationInput';
+
+@Entry
+@Component
+struct Index {
+  @State private line: string = 'START';
+  @State private shown: boolean = false;
+  @State private delay: number = 30;
+  @State private lost: boolean = false;
+  private proof: ReaderSnapshot | null = null;
+  private transfer: DraftTransfer | null = null;
+  private attached: boolean = false;
+  private db: RdbArchiveDatabase = new RdbArchiveDatabase();
+  private archive: OfflineArchive = new OfflineArchive(this.db);
+  private account: ArchiveAccount | null = null;
+  private reader: OnlineReader | null = null;
+  private session: string = JSON.stringify(['codex','local',SendProbe.id]);
+
+  aboutToAppear(): void {
+    this.attached = true;
+    SendProbe.result = (line: string): void => {
+      if (!this.attached) { return; }
+      this.line = line;
+      this.shown = false;
+      if (!this.lost && line.split(',')[4] === '1') {
+        setTimeout(() => { if (this.attached) { this.prepare(); } }, 250);
+      }
+    };
+    this.start();
+  }
+  aboutToDisappear(): void {
+    this.attached = false; this.reader?.cancel(); this.transfer?.release();
+    SendProbe.result = () => {}; SendProbe.active = false;
+  }
+  private async start(): Promise<void> {
+    try {
+      await this.db.init(this.getUIContext().getHostContext() as common.Context);
+      this.line = 'STORE';
+      await this.archive.init();
+      this.account = await this.archive.bind(SendProbe.base, 'fixture', SendProbe.gateway, SendProbe.identity);
+      this.reader = new OnlineReader(this.archive, this.account, SendProbe.base, () => this.attached);
+      this.line = 'READER';
+      await this.prepare();
+    } catch { this.line = 'ERR-' + this.line; }
+  }
+  private async prepare(): Promise<void> {
+    try {
+      if (!this.reader || !this.account || !this.attached) { return; }
+      const proof = await this.reader.recent(this.session);
+      if (!proof?.canCompose || !proof.page || !this.attached) { this.line = 'ERR-PROOF'; return; }
+      const transfer = new DraftTransfer(SendProbe.base, this.reader, () => this.attached);
+      const draft = await transfer.open(this.archive, this.account, proof);
+      draft.fields.text = SendProbe.words;
+      await draft.store();
+      if (!this.attached) { await transfer.release(); return; }
+      this.proof = proof; this.transfer = transfer;
+      if (this.line === 'READER') { this.line = 'READY'; }
+      this.shown = true;
+    } catch { this.line = 'ERR-DRAFT'; }
+  }
+  build() {
+    Column({ space: 12 }) {
+      Text('SEND-LAB · 仅内存测试').fontSize(20)
+      Text(this.line).fontSize(16).width('100%')
+      Text('CASE-' + this.delay + '-' + (this.lost ? '1' : '0')).fontSize(16)
+      Row({space:12}) {
+        ForEach([30,200,0], (n: number) => {
+          Button(n ? '等待' + n : '丢回执').onClick(() => {
+            if (!SendProbe.active && this.shown) {
+              this.delay = n || 30; this.lost = !n;
+              SendProbe.delay = this.delay; SendProbe.lose = this.lost;
+            }
+          })
+        })
+      }
+      if (this.shown) {
+        ConversationInput({ current: () => this.proof, ready: true, workspaceCurrent: () => this.attached && this.shown,
+          openComposer: async (_proof: ReaderSnapshot): Promise<DraftTransfer | null> => this.transfer })
+      }
+    }.width('100%').height('100%').padding({top:80,left:18,right:18}).backgroundColor($r('app.color.paper'))
+  }
+}

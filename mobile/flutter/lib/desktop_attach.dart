@@ -1,0 +1,221 @@
+part of 'workbench.dart';
+
+// A detached desktop follower has no runtime. Keep that field in the regular
+// binding and allow only the explicit null -> desktop transition here.
+extension AttachmentIdentity on Snapshot {
+  String? get attachmentIdentity {
+    final wsl = chat.entry.wsl;
+    if ((wsl
+            ? !chat.entry.matchesWsl(meta) ||
+                  !chat.entry.matchesWsl(chat.row) ||
+                  !str(meta['cwd']).startsWith('/')
+            : chat.entry.id != 'codex' ||
+                  chat.entry.host != 'local' ||
+                  access['source'] != 'desktop' ||
+                  ![null, 'desktop'].contains(access['runtime']) ||
+                  chat.row['host'] != 'local' ||
+                  chat.row['origin'] != null &&
+                      chat.row['origin'] != 'desktop') ||
+        !RegExp(
+          r'^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$',
+        ).hasMatch(chat.id) ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(account) ||
+        str(meta['cwd']).trim().isEmpty ||
+        meta['cwd'] != chat.row['cwd'] ||
+        [meta, chat.row].any(
+          (r) =>
+              r['temporary'] == true ||
+              r['archived'] == true ||
+              r['sideChat'] == true ||
+              r['attachedParent'] != null ||
+              r['attachedParentId'] != null ||
+              r['parentId'] != null,
+        )) {
+      return null;
+    }
+    return jsonEncode([
+      chat.key,
+      account,
+      for (final r in [meta, chat.row])
+        for (final k in [
+          'cwd',
+          'owner',
+          'provider',
+          'auth',
+          'modelProvider',
+          'origin',
+        ])
+          r[k],
+    ]);
+  }
+
+  bool get canAttachSession =>
+      attachmentIdentity != null &&
+      meta['connected'] == false &&
+      access['canReconnect'] == true &&
+      (chat.entry.wsl
+          ? chat.row['connected'] == false &&
+                [access, obj(chat.row['access'])].every(
+                  (r) =>
+                      r['canReconnect'] == true &&
+                      r['canSend'] == false &&
+                      r['readOnly'] == true,
+                ) &&
+                meta['notFullyIdle'] != true &&
+                !['active', 'awaiting'].contains(meta['connectionState']) &&
+                [
+                  meta['queue'],
+                  meta['queued'],
+                ].every((q) => q == null || q is List && q.isEmpty)
+          : access['canSend'] == true) &&
+      (meta['status'] == 'idle' ||
+          chat.entry.wsl && meta['status'] == 'notLoaded') &&
+      meta['requests'] is List &&
+      (meta['requests'] as List).isEmpty &&
+      chat.row['running'] != true &&
+      ![
+        'active',
+        'running',
+        'inProgress',
+        'awaiting',
+      ].contains(chat.row['status']) &&
+      ![meta, chat.row, wire].any(
+        (r) =>
+            r['readOnly'] == true ||
+            r['readable'] == false ||
+            r['available'] == false ||
+            r['loadingHistory'] == true ||
+            r['activating'] == true ||
+            r['connecting'] == true ||
+            r['preview'] == true,
+      ) &&
+      (chat.entry.wsl ||
+          ![
+            access,
+            obj(chat.row['access']),
+          ].any((r) => r['readOnly'] == true)) &&
+      obj(chat.row['access'])['canReconnect'] != false;
+}
+
+extension SessionAttach on Workbench {
+  String _attachKey(Snapshot s) =>
+      '${s.chat.entry.wsl ? 'wsl' : 'desktop'}-attach:${jsonEncode([scope, s.attachmentIdentity])}';
+
+  Future<void> attachSession(
+    Snapshot original,
+    int ticket,
+  ) => projectMutation(() async {
+    bool current() =>
+        connected &&
+        !suspended &&
+        !pickerPaused &&
+        recovery.compose &&
+        generation == ticket &&
+        entry == original.chat.entry &&
+        selected?.key == original.chat.key &&
+        pending.isEmpty &&
+        view?.binding == original.binding &&
+        view?.canAttachSession == true &&
+        view?.attachmentIdentity == original.attachmentIdentity;
+    void check(bool ok) {
+      if (!ok || !current()) throw StateError('原会话或权限已变化，请刷新后再试');
+    }
+
+    check(
+      original.canAttachSession && refreshing != ticket && !reading && !picking,
+    );
+    _attaching = ticket;
+    final key = _attachKey(original), marker = 'attach:${uuid.v4()}';
+    final originalDraft =
+        !original.chat.entry.wsl && files.isEmpty && composition.encoded == null
+        ? draft
+        : '';
+    final originalBinding = original.attachmentIdentity;
+    bool sent = false;
+    bool marked = false;
+    try {
+      check(await io.read(key) == null);
+      check(await io.read('pending:$draftKey') == null);
+      final fresh = await verifyTarget(original, ticket, writable: false);
+      check(
+        fresh.canAttachSession && fresh.attachmentIdentity == originalBinding,
+      );
+      await io.save(key, marker);
+      marked = true;
+      check(await io.read(key) == marker);
+      final finalView = await verifyTarget(original, ticket, writable: false);
+      check(
+        finalView.canAttachSession &&
+            finalView.attachmentIdentity == originalBinding,
+      );
+      check((await api.authenticate()).contains(original.chat.entry.id));
+      sent = true;
+      final receipt = await io.request(original.chat.route('reconnect'), {
+        'activate': true,
+      });
+      check(receipt['ok'] == true && receipt['connected'] == true);
+      check((await api.authenticate()).contains(original.chat.entry.id));
+      final member = await api.member(
+        original.chat.entry,
+        original.chat.id,
+        offset: directoryOffset,
+      );
+      check(
+        member != null &&
+            member.key == original.chat.key &&
+            member.row['readOnly'] != true,
+      );
+      final next = await api.recent(member!);
+      checkReading(next, null);
+      check(
+        next.attachmentIdentity == originalBinding &&
+            next.writable &&
+            next.access['runtime'] ==
+                (original.chat.entry.wsl ? 'wsl' : 'desktop') &&
+            (!original.chat.entry.wsl ||
+                next.binding == original.binding &&
+                    member.row['connected'] == true &&
+                    obj(member.row['access'])['canSend'] == true),
+      );
+      check(await io.read(key) == marker);
+      await io.save(key, null);
+      marked = false;
+      check(true);
+      // Invalidate all detached reader scopes before loading the live binding.
+      // Never merge pending actions, options or attachments across runtimes.
+      _attaching = null;
+      final newTicket = ticket + 1;
+      await _open(member, attached: next);
+      if (generation != newTicket ||
+          view?.binding != next.binding ||
+          view?.attachmentIdentity != originalBinding ||
+          !view!.writable) {
+        if (generation == newTicket) {
+          _cancel();
+          error = '原会话已变化，请重新选择';
+          watch();
+        }
+        return;
+      }
+      if (originalDraft.isNotEmpty &&
+          draft.isEmpty &&
+          pending.isEmpty &&
+          files.isEmpty &&
+          composition.skills.isEmpty &&
+          composition.mode == null) {
+        await edit(originalDraft);
+      }
+    } catch (_) {
+      if (marked && !sent) {
+        try {
+          if (await io.read(key) == marker) await io.save(key, null);
+          marked = false;
+        } catch (_) {}
+      }
+      if (marked && generation == ticket) pending = marker;
+      throw StateError(sent ? '连接结果待核对，请在电脑上检查原会话' : '未连接，请刷新并核对原会话');
+    } finally {
+      if (_attaching == ticket) _attaching = null;
+    }
+  });
+}

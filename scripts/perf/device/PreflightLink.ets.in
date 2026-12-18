@@ -1,0 +1,19 @@
+  read: ((port: string, reuse: boolean) => Promise<number[]>) | null = null;
+  cancelRead: (() => void) | null = null;
+  clock(): number { return this.now(); }
+  private async sessionPairs(index: number): Promise<void> {
+    const pairs = index === 6 ? 4 : index === 5 || index === 7 ? 5 : 10;
+    for (let i = 0; i < pairs; i++) {
+      if (this.now() - this.start > 80000) { return; }
+      if (index === 7 && (i === 2 || i === 4)) {
+        if (native.privateNet(i === 2 ? 'lab-wave8' : 'lab-wave9') !== 'wave') { throw new Error('closed'); }
+      }
+      for (let j = 0; j < 2; j++) {
+        if (!this.read || !this.alive || !this.selected()) { throw new Error('closed'); }
+        const arm = (i + j) % 2;
+        const row = await this.read(this.port, arm === 1);
+        this.lines.push('check,' + [i, arm].concat(row).join(','));
+        if (row[0] !== 1 || !this.alive || !this.selected()) { return; }
+      }
+    }
+  }

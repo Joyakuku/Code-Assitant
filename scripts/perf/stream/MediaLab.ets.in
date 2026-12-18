@@ -1,0 +1,140 @@
+import { image } from '@kit.ImageKit';
+import { util } from '@kit.ArkTS';
+import native from 'libbridge_cloud.so';
+
+class Mark {
+  x: number;
+  y: number;
+  width: number;
+  constructor(x: number, y: number, width: number) {
+    this.x = x; this.y = y; this.width = width;
+  }
+}
+
+@Component
+export struct MediaLab {
+  check?: (mask: number) => void;
+  private async settle(): Promise<void> {
+    await new Promise<void>((resolve) => { setTimeout(resolve, 160); });
+  }
+  private async pixels(): Promise<Uint8Array> {
+    const uri = this.ctx.toDataURL('image/png');
+    if (!uri.startsWith('data:image/png;base64,iVBOR')) { throw new Error('png'); }
+    const bytes = await new util.Base64Helper().decode(uri.slice(uri.indexOf(',') + 1));
+    const src = image.createImageSource(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    try {
+      const info = await src.getImageInfo();
+      if (info.mimeType !== 'image/png' || info.size.width * info.size.height > 8000000) { throw new Error('size'); }
+      const map = await src.createPixelMap({ desiredPixelFormat: image.PixelMapFormat.RGBA_8888 });
+      try {
+        const pixels = new ArrayBuffer(map.getPixelBytesNumber());
+        await map.readPixelsToBuffer(pixels);
+        return new Uint8Array(pixels);
+      } finally { await map.release(); }
+    } finally { await src.release(); }
+  }
+  private differences(a: Uint8Array, b: Uint8Array): number {
+    if (a.length !== b.length || a.length < 4) { throw new Error('shape'); }
+    let count = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      if (a[i] !== b[i] || a[i+1] !== b[i+1] || a[i+2] !== b[i+2] || a[i+3] !== b[i+3]) { count++; }
+    }
+    return count;
+  }
+  private checked: boolean = false;
+  private async ready(): Promise<void> {
+    this.repaint();
+    if (!this.check || this.checked) { return; }
+    this.checked = true;
+    let mask = 0;
+    try {
+      await this.settle();
+      const before = await this.pixels();
+      if (before.length > 0) { mask |= 1; }
+      this.strokes.push([new Mark(0.2, 0.2, 2), new Mark(0.7, 0.6, 6)]);
+      this.repaint();
+      await this.settle();
+      const ink = await this.pixels();
+      if (ink.length > 0) { mask |= 2; }
+      if (this.differences(before, ink) > 100) { mask |= 4; }
+      this.strokes.pop();
+      this.repaint();
+      await this.settle();
+      if (this.differences(before, await this.pixels()) === 0) { mask |= 8; }
+    } catch (_) {
+      mask |= 16;
+    }
+    this.check?.(mask);
+  }
+  private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private strokes: Mark[][] = [];
+  private active: Mark[] = [];
+  @State result: string = '只使用本地测试图。不会上传或连接电脑。';
+  @State zoom: number = 1;
+  @State grid: boolean = true;
+  private points: number = 0;
+
+  private repaint(): void {
+    const c = this.ctx, w = c.width, h = c.height;
+    c.clearRect(0, 0, w + 1, h + 1);
+    c.fillStyle = '#ffffff';
+    c.fillRect(0, 0, w + 1, h + 1);
+    if (this.grid) {
+      c.fillStyle = '#d4e9f5';
+      c.fillRect(w * 0.15 * this.zoom, h * 0.15 * this.zoom, w * 0.5 * this.zoom, h * 0.45 * this.zoom);
+    }
+    c.strokeStyle = '#074c96';
+    c.lineCap = 'round';
+    this.strokes.forEach((stroke: Mark[]) => {
+      stroke.forEach((p: Mark, i: number) => {
+        const a = stroke[Math.max(0, i - 1)];
+        c.lineWidth = p.width * this.zoom;
+        c.beginPath();
+        c.moveTo(a.x * w * this.zoom, a.y * h * this.zoom);
+        c.lineTo(p.x * w * this.zoom + 0.01, p.y * h * this.zoom);
+        c.stroke();
+      });
+    });
+  }
+  private draw(e: TouchEvent): void {
+    if (e.type === TouchType.Cancel || e.type === TouchType.Up) { this.active = []; return; }
+    if (e.touches.length !== 1 || this.points >= 8000 || !this.ctx.width || !this.ctx.height) { return; }
+    if (e.type === TouchType.Down) {
+      this.active = [];
+      this.strokes.push(this.active);
+    } else if (!this.active.length) { return; }
+    this.active.push(new Mark(e.touches[0].x / this.ctx.width / this.zoom,
+      e.touches[0].y / this.ctx.height / this.zoom, 2 + 4 * Math.min(1, Math.max(0, e.pressure || 0))));
+    this.points++;
+    this.repaint();
+  }
+  private verify(): void {
+    const old = this.zoom;
+    this.zoom = 1;
+    this.repaint();
+    const png = this.ctx.toDataURL('image/png');
+    this.zoom = old;
+    this.repaint();
+    this.result = png.startsWith('data:image/png;base64,iVBOR') ?
+      'PNG 导出成功 · ' + this.points + ' 个采样点 · ' + png.length + ' 个编码字符' : '导出失败';
+  }
+  build() {
+    Column({ space: 8 }) {
+      Text('草图画布').fontSize(18).fontColor($r('app.color.ink')).width('100%')
+      Canvas(this.ctx).height(220).width('100%').onReady(() => this.ready())
+        .onTouch((e: TouchEvent) => this.draw(e)).accessibilityText('草图测试画布')
+      Flex({ wrap: FlexWrap.Wrap }) {
+        Button('底图').height(48).onClick(() => { this.grid = !this.grid; this.repaint(); })
+        Button('撤销').height(48).onClick(() => {
+          this.points -= this.strokes.pop()?.length ?? 0; this.active = []; this.repaint();
+        })
+        Button(this.zoom === 1 ? '放大' : '还原').height(48).onClick(() => {
+          this.zoom = this.zoom === 1 ? 1.5 : 1; this.repaint();
+        })
+        Button('验证 PNG').height(48).onClick(() => this.verify())
+        Button('检测硬解').height(48).onClick(() => { this.result = native.mediaCaps(); })
+      }.width('100%')
+      Text(this.result).fontSize(14).fontColor($r('app.color.subtle')).width('100%')
+    }.width('100%').padding(12)
+  }
+}

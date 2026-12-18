@@ -1,0 +1,2088 @@
+import 'ui_timing.dart';
+import 'question_forms.dart';
+import 'terminal_editor.dart';
+import 'project_positions.dart';
+import 'return_positions.dart';
+import 'side_position.dart';
+import 'task_position.dart';
+import 'side_chat.dart' show SideAccess;
+import 'draft_quotes.dart';
+import 'draft_usage.dart';
+import 'draft_cursor.dart';
+import 'outbox.dart';
+import 'slash_input.dart';
+import 'body_reader.dart';
+import 'preview_cache.dart';
+import 'timing.dart';
+import 'answers.dart';
+import 'recent_delta.dart';
+import 'task_alerts.dart';
+import 'reply_files.dart';
+import 'offline.dart';
+import 'preferences.dart';
+import 'reading_position.dart';
+import 'message_queue.dart';
+import 'composer.dart';
+import 'deepseek.dart';
+import 'delivery.dart';
+import 'tasks.dart';
+import 'project.dart' show projectPath;
+import 'attachments.dart';
+import 'documents.dart';
+import 'dart:typed_data';
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show StringCharacters, TextSelection;
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'gateway.dart';
+import 'transport.dart';
+
+part 'root_feed.dart';
+part 'draft_files.dart';
+part 'desktop_attach.dart';
+part 'recovery.dart';
+part 'startup.dart';
+part 'launch_reading.dart';
+part 'workspace_alerts.dart';
+part 'offline_sync.dart';
+part 'queue_actions.dart';
+part 'outbox_actions.dart';
+part 'workspace_preferences.dart';
+
+final transportProvider = Provider<Transport>((_) => PrivateTransport());
+final workbenchProvider = ChangeNotifierProvider(
+  (ref) => Workbench(ref.watch(transportProvider))..init(),
+);
+
+class Workbench extends ChangeNotifier {
+  Workbench(this.io, {AlertPort? alertPort})
+    : alerts = alertPort ?? (io is PrivateTransport ? AndroidAlerts() : null);
+  final AlertPort? alerts;
+  AlertFeed? _feed;
+  int _tap = 0;
+  String alertStatus = '';
+  void _alertChanged() => notifyListeners();
+  late final timing = TimingLog(
+    io is PrivateTransport ? (io as PrivateTransport).networkTiming : null,
+  );
+  final previews = PreviewCache();
+  PreviewStore? previewStore;
+  void Function(Stage)? _connecting;
+  Visit? _visit;
+  void Function(Stage)? _opening;
+  final Transport io;
+  final projectPositions = ProjectPositions();
+  final sideReturns = ReturnPositions<SideReturn>();
+  final taskReturns = ReturnPositions<TaskReturn>();
+  final terminalEditors = <String, TerminalEditor>{};
+  late final cursors = DraftCursors(io);
+  TextSelection? cursor;
+  final temporaryDrafts = <String, String>{};
+  // Queue drafts compare and replace their prior record under the same lock.
+  Future<void>? _editorWrites;
+  Future<void> serializeEditor(Future<void> Function() change) {
+    final pending = (_editorWrites ?? Future<void>.value()).then(
+      (_) => change(),
+    );
+    final done = pending.catchError((Object _) {});
+    _editorWrites = done;
+    done.then((_) {
+      if (identical(done, _editorWrites)) _editorWrites = null;
+    });
+    return pending;
+  }
+
+  Future<void> sideDraftWrites = Future.value();
+  Future<void> saveSideDraft(String key, String text) {
+    final save = sideDraftWrites.then(
+      (_) => io.save('draft:$key', text.isEmpty ? null : text),
+    );
+    sideDraftWrites = save.catchError((Object _) {});
+    return save;
+  }
+
+  late final library = OfflineLibrary(io, cursors: cursors);
+  bool archiveAvailable = false;
+  RecoverySettings recovery = const RecoverySettings();
+  bool savingRecovery = false;
+  String recoveryError = '';
+  String? _recoveryRaw;
+  LaunchReading? launchReading;
+  bool _screenEnabled = false, savingScreen = false, resumingScreen = false;
+  int? _screenSuppressed;
+  List<Json>? _screenItems;
+  Map<String, String> _headers = const {};
+  List<(String, String)> _expanded = const [], restoredTurns = const [];
+  Timer? _screenTimer;
+  String? _lastScreen;
+  Future<void> _screenWrites = Future.value();
+  Future<void> get screenSaved => _screenWrites;
+  List<Json> previewRows = const [];
+  void _changedRecovery() => notifyListeners();
+  Timer? _syncTimer;
+  int? _syncing;
+  String syncIssue = '', _synced = '';
+  void _offlineChanged() => notifyListeners();
+  late Gateway api;
+  List<String> computers = [];
+  final _aliases = <String, String>{};
+  bool namingComputer = false;
+  String alias(String name) => _aliases[name] ?? '';
+  String computerLabel(String name) => _aliases[name] ?? name.split('.').first;
+  static bool validAlias(String label) =>
+      label.characters.length <= 80 &&
+      !RegExp(
+        r'[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]',
+      ).hasMatch(label);
+
+  Future<void> renameComputer(String name, String value, int ticket) async {
+    final label = value.trim();
+    if (ticket != connection ||
+        !computers.contains(name) ||
+        removingComputer ||
+        namingComputer ||
+        phase.isNotEmpty ||
+        !validAlias(label)) {
+      throw StateError('无法保存电脑名称');
+    }
+    namingComputer = true;
+    notifyListeners();
+    try {
+      final key = 'computer-name:$name';
+      await io.save(key, label.isEmpty ? null : label);
+      if ((await io.read(key) ?? '') != label) throw StateError('名称保存未确认');
+      if (label.isEmpty) {
+        _aliases.remove(name);
+      } else {
+        _aliases[name] = label;
+      }
+    } finally {
+      namingComputer = false;
+      notifyListeners();
+    }
+  }
+
+  DisplayPreferences preferences = const DisplayPreferences();
+  bool preferencesInvalid = false, savingPreferences = false;
+  String? _rawPreferences;
+  ({String scope, String? chat, String? binding})? _resume;
+  String? _expectedBinding;
+  void _changedPreferences() {
+    _scheduleSync();
+    if (connected &&
+        !savingPreferences &&
+        !preferencesInvalid &&
+        preferences.startup == 'empty') {
+      _forgetScreen(host);
+    }
+    _syncFeed();
+    notifyListeners();
+  }
+
+  List<DraftAttachment> files = const [];
+  Composition composition = Composition();
+  Future<void> configure(Snapshot s, int ticket, Composition next) =>
+      projectMutation(() async {
+        final key = draftKey;
+        void guard() {
+          if (generation != ticket ||
+              view?.binding != s.binding ||
+              !connected ||
+              !view!.supportsSkills &&
+                  next.skills.any((v) => !composition.skills.contains(v)) ||
+              next.mode == 'plan' &&
+                  composition.mode != 'plan' &&
+                  !view!.supportsPlan) {
+            throw StateError('草稿选项已变化');
+          }
+        }
+
+        guard();
+        await io.save('composition:$key', next.encoded);
+        guard();
+        composition = next;
+      });
+
+  Future<SkillPage> skills(
+    Snapshot s,
+    int ticket,
+    List<String> ids, {
+    String query = '',
+    int offset = 0,
+    bool reload = false,
+  }) async {
+    if (!s.supportsSkills) throw StateError('无法使用技能');
+    final fresh = await verifyTarget(s, ticket);
+    final page = await readSkills(
+      io,
+      fresh,
+      ids,
+      query: query,
+      offset: offset,
+      refresh: reload,
+    );
+    if (ticket != generation ||
+        view?.binding != s.binding ||
+        !view!.supportsSkills) {
+      throw StateError('技能目录已变化');
+    }
+    return page;
+  }
+
+  Future<PermissionCatalog> permissions(Snapshot s, int ticket) async {
+    if (!s.canPermissions || ticket != generation || view?.proof != s.proof) {
+      throw StateError('权限已变化');
+    }
+    final wire = await io.request(
+      s.chat.route(s.deep ? 'access' : 'permissions'),
+    );
+    final fresh = await verifyTarget(s, ticket);
+    if (fresh.proof != s.proof || view?.proof != s.proof) {
+      throw StateError('会话已变化');
+    }
+    return PermissionCatalog(fresh, wire);
+  }
+
+  void _replaceFiles(List<DraftAttachment> value) {
+    files = List.unmodifiable(value);
+    notifyListeners();
+  }
+
+  // Android's document picker can stop our Activity. Preserve only the route
+  // and draft while the network is closed. Resume against the same identity.
+  bool picking = false;
+  Completer<bool>? _resumePicker, _resuming;
+  Future<void>? _closing;
+  Future<void> _parkTransport() {
+    final transport = io;
+    return transport is SuspendableTransport
+        ? (transport as SuspendableTransport).park()
+        : transport.close();
+  }
+
+  bool get pickerPaused => _resumePicker != null;
+  void pausePicker() {
+    if (!picking || pickerPaused) return;
+    _stopFeed();
+    bodies.clear();
+    previews.clear();
+    _resumePicker = Completer<bool>();
+    _stopRoot();
+    _closing = _parkTransport();
+  }
+
+  Future<void> resumePicker() async {
+    final done = _resumePicker, ticket = generation;
+    if (done == null || done.isCompleted || done == _resuming) return;
+    _resuming = done;
+    bool current() =>
+        generation == ticket && done == _resumePicker && !done.isCompleted;
+    try {
+      await _closing;
+      if (!current()) return;
+      await io.connect(host, (_) {});
+      if (!current()) return;
+      Set<String> topics = const {};
+      await verifyTarget(
+        view!,
+        ticket,
+        writable: false,
+        updateSupport: (value) => topics = value,
+      );
+      if (!current()) return;
+      _resumePicker = null;
+      _syncFeed();
+      watch(topics: topics);
+      done.complete(true);
+    } catch (_) {
+      if (current()) {
+        done.complete(false);
+        _resumePicker = null;
+        await disconnect();
+        if (!connected && phase.isEmpty) {
+          error = '文件选择返回后未能核验原电脑，请重新连接';
+          notifyListeners();
+        }
+      }
+    } finally {
+      if (_resuming == done) _resuming = null;
+    }
+  }
+
+  Future<T> withPicker<T>(Future<T> Function() select) async {
+    if (picking || !connected || view == null) throw StateError('选择器不可用');
+    picking = true;
+    final ticket = generation, binding = view!.binding;
+    T? result;
+    try {
+      try {
+        result = await select();
+      } finally {
+        final resume = _resumePicker;
+        if (resume != null && !await resume.future) throw StateError('已离开原会话');
+      }
+      if (ticket != generation || !connected || binding != view?.binding) {
+        throw StateError('已离开原会话');
+      }
+      return result as T;
+    } catch (_) {
+      if (result is Document) await result.close();
+      rethrow;
+    } finally {
+      picking = false;
+    }
+  }
+
+  Outbox outbox = const Outbox.empty();
+  DraftQuotes quotes = const DraftQuotes.empty();
+  String get messageText => quotes.message(draft);
+  Future<void> changeQuotes(DraftQuotes next, int ticket) =>
+      projectMutation(() async {
+        final key = draftKey;
+        void guard() {
+          if (ticket != generation ||
+              !connected ||
+              view?.writable != true ||
+              key != draftKey ||
+              !recovery.compose) {
+            throw StateError('会话或引用权限已变化');
+          }
+        }
+
+        guard();
+        await io.save('quotes:$key', next.encoded);
+        guard();
+        quotes = next;
+      });
+
+  String host = '',
+      phase = '',
+      error = '',
+      draft = '',
+      pending = '',
+      before = '';
+  bool connected = false, busy = false, reading = false, suspended = false;
+  // Serializes project mutations across all routes, including a dialog being
+  // dismissed while its request is still in flight.
+  bool projectBusy = false;
+  Future<T> projectMutation<T>(Future<T> Function() operation) async {
+    if (busy || projectBusy || pending.isNotEmpty) {
+      throw StateError('请先核对正在进行的操作');
+    }
+    projectBusy = true;
+    notifyListeners();
+    try {
+      return await operation();
+    } finally {
+      projectBusy = false;
+      if (connected) notifyListeners();
+    }
+  }
+
+  Entry? entry;
+  List<Chat> chats = [];
+  int directoryOffset = 0;
+  bool moreChats = false, loadingChats = false;
+  String directoryError = '';
+  int _listing = 0;
+  Chat? selected;
+  Snapshot? view;
+  var questionForms = QuestionForms();
+  List<Json> messages = [];
+  Map<String, Answer> answers = {};
+  final bodies = BodyShelf();
+  final replyFiles = ReplyFiles();
+  void _updateReading(Snapshot s, Json wire, List<Json> page) {
+    bodies.retain(s);
+    replyFiles.update(s, wire, page, messages);
+    answers = collectAnswers(
+      messages,
+      gaps: wire['gaps'] == true || s.wire['gaps'] == true,
+      newer: s.wire['hasNewer'] == true,
+    );
+  }
+
+  late final bookmarks = ReadingBookmarks(io);
+  ReadingPosition? location;
+  ReadingPosition? get readableLocation =>
+      location?.resolve(messages, earlier: before.isNotEmpty);
+  String? _lastBookmark;
+  int navigation = 0;
+  Object? _seeking;
+  bool get seeking => _seeking != null;
+  void cancelSeek() {
+    if (!seeking) return;
+    _seeking = null;
+    notifyListeners();
+  }
+
+  // Never load the entire transcript on a foreground reconnect. Each batch
+  // follows the server cursor and stops if the user's reading intent changes.
+  Future<bool> seekBookmark({
+    bool automatic = false,
+    bool Function()? stillHere,
+  }) async {
+    final mark = location, ticket = generation, binding = view?.binding;
+    if (mark == null ||
+        binding == null ||
+        !connected ||
+        reading ||
+        seeking ||
+        pickerPaused ||
+        suspended ||
+        before.isEmpty ||
+        messages.any((r) => r['key'] == mark.key)) {
+      return false;
+    }
+    final token = Object();
+    _seeking = token;
+    final cursors = <String>{};
+    bool valid() =>
+        _seeking == token &&
+        (stillHere?.call() ?? true) &&
+        ticket == generation &&
+        connected &&
+        !pickerPaused &&
+        !suspended &&
+        view?.binding == binding &&
+        location == mark;
+    try {
+      while (valid() &&
+          before.isNotEmpty &&
+          cursors.length < (automatic ? 3 : 10) &&
+          cursors.add(before)) {
+        final previous = before;
+        await older();
+        if (!valid() || previous == before) return false;
+        final point = readableLocation;
+        if (point != null) return locate(ticket, point);
+        if (messages.any((r) => r['key'] == mark.key)) return false;
+      }
+      return false;
+    } finally {
+      if (_seeking == token) cancelSeek();
+    }
+  }
+
+  Future<void> remember(ReadingPosition? mark) async {
+    if (view == null ||
+        !connected ||
+        (mark != null && !mark.unique(messages))) {
+      return;
+    }
+    // Searches keep their live cursor separately from the on-disk proof.
+    final position = mark != null && mark.version.isEmpty && mark.digest.isEmpty
+        ? ReadingPosition.at(messages.singleWhere(mark.matches), mark.offset)
+        : mark;
+    location = mark != null && mark.term.isNotEmpty ? mark : position;
+    final data = position?.encoded;
+    if (data == _lastBookmark) return;
+    _lastBookmark = data;
+    if (_screenItems != null) scheduleScreen();
+    await bookmarks.save(draftKey, data);
+  }
+
+  void endSearch() {
+    final mark = location;
+    if (mark != null && mark.term.isNotEmpty) {
+      location = ReadingPosition.parse(_lastBookmark) ?? mark.coordinates;
+    }
+  }
+
+  bool locate(int ticket, ReadingPosition mark) {
+    if (ticket != generation || view == null || !mark.unique(messages)) {
+      return false;
+    }
+    unawaited(remember(mark));
+    navigation++;
+    notifyListeners();
+    return true;
+  }
+
+  int generation = 0, connection = 0;
+  _RootFeed? _rootFeed;
+  int accessRevision = 0;
+  int _displayEpoch = 0;
+
+  void _stopRoot() {
+    _rootFeed?.close();
+    _rootFeed = null;
+    _displayEpoch++;
+    refreshing = null;
+    dirty = false;
+  }
+
+  void _readInterrupted() {
+    error = '更新失败，请检查连接后刷新';
+    notifyListeners();
+  }
+
+  void _accessDenied() {
+    // A single stream can cover both directory and selected history.
+    // Invalidate both immediately, without forgetting saved credentials.
+    _forgetScreen(host);
+    accessRevision++;
+    final revoked = library.reject(host);
+    unawaited(disconnect().catchError((Object _) {}));
+    final ticket = connection;
+    unawaited(
+      revoked.catchError((Object _) {
+        if (ticket != connection) return;
+        error = '访问已失效，本机离线锁定未确认，请重新连接电脑';
+        notifyListeners();
+      }),
+    );
+    error = '访问已失效，请重新连接电脑';
+    notifyListeners();
+  }
+
+  int? refreshing, _attaching;
+  bool dirty = false, _directoryDirty = false;
+  String get scope => jsonEncode([host, api.identity]);
+  String get draftKey => jsonEncode([scope, view?.binding]);
+  bool _ready = false;
+  bool _launchConsumed = false, connectOnLaunch = true, savingStartup = false;
+  bool restoringComputer = false;
+  String startupIssue = '';
+  void _changedStartup() {
+    if (!_disposed) notifyListeners();
+  }
+
+  bool _disposed = false;
+  late final Future<void> initialized = _initialize().whenComplete(
+    () => _ready = true,
+  );
+  Future<void> init() => initialized;
+  Future<void> _initialize() async {
+    final ticket = connection;
+    await _readRecovery();
+    if (ticket != connection) return;
+    await Future.wait([_readStartup(ticket), _readScreenOption()]);
+    if (ticket != connection) return;
+    try {
+      final saved = (jsonDecode(await io.read('computers') ?? '[]') as List)
+          .whereType<String>()
+          .where((host) {
+            try {
+              return serveHost('https://$host') == host;
+            } catch (_) {
+              return false;
+            }
+          })
+          .toSet()
+          .toList();
+      final labels = <String, String>{};
+      for (final name in saved) {
+        try {
+          final label = await io.read('computer-name:$name');
+          if (label != null && label.isNotEmpty && validAlias(label)) {
+            labels[name] = label;
+          }
+        } catch (_) {
+          /* A damaged alias must not hide a saved address. */
+        }
+      }
+      if (ticket != connection) return;
+      computers = saved;
+      _aliases.addAll(labels);
+    } catch (_) {
+      if (ticket != connection) return;
+      error = '无法读取已保存的电脑';
+    }
+    notifyListeners();
+  }
+
+  Future<void> connect(
+    String input, {
+    bool resuming = false,
+    String? startupOwner,
+  }) async {
+    if (!_ready) {
+      final pending = connection;
+      await initialized;
+      if (pending != connection) return;
+    }
+    if (phase.isNotEmpty ||
+        removingComputer ||
+        namingComputer ||
+        savingRecovery) {
+      return;
+    }
+    try {
+      host = serveHost(input);
+    } catch (_) {
+      error = '请填写完整的 Tailscale HTTPS 根地址';
+      notifyListeners();
+      return;
+    }
+    library.closeRetained();
+    final restore = resuming ? _resume : null;
+    if (!resuming) _resume = null;
+    final ticket = ++connection;
+    error = '';
+    final mark = _connecting = timing.start(
+      resuming ? Stage.resume : Stage.connect,
+    );
+    if (!resuming && startupOwner == null) launchReading = null;
+    resumingScreen = resuming;
+    restoringComputer = startupOwner != null;
+    phase = '准备连接';
+    notifyListeners();
+    try {
+      if (resuming && io is SuspendableTransport) {
+        await _closing;
+      } else {
+        await io.close();
+      }
+      if (ticket != connection) return;
+      void report(String value) {
+        if (ticket == connection && value != phase) {
+          if (value == '请在浏览器中授权后返回') mark(Stage.authorize);
+          if (value == '正在复核私网节点') mark(Stage.probe);
+          if (value == '已复用私网节点') mark(Stage.reused);
+          if (value == '正在重新建立私网') mark(Stage.rebuild);
+          if (value == '正在连接电脑') mark(Stage.dial);
+          phase = value;
+          notifyListeners();
+        }
+      }
+
+      if ((startupOwner != null || resuming && launchReading != null) &&
+          io is PrivateTransport) {
+        await (io as PrivateTransport).connect(host, report, restoreOnly: true);
+      } else {
+        await io.connect(host, report);
+      }
+      if (ticket != connection) return;
+      mark(Stage.ready);
+      final gateway = Gateway(io);
+      await gateway.discover();
+      if (ticket != connection) return;
+      if (startupOwner != null &&
+          DraftUsage.owner(jsonEncode([host, gateway.identity])) !=
+              startupOwner) {
+        throw GatewayIdentityRejected();
+      }
+      mark(Stage.authenticated);
+      api = gateway;
+      if (launchReading != null && launchReading!.scope != scope) {
+        _forgetScreen(host);
+      }
+      if (restore?.scope != scope) terminalEditors.clear();
+      computers = [host, ...computers.where((x) => x != host)];
+      await io.save('computers', jsonEncode(computers));
+      if (ticket != connection) return;
+      try {
+        await library.bind(host, scope);
+        if (ticket != connection) return;
+        archiveAvailable = library.supported;
+      } catch (_) {
+        if (ticket != connection) return;
+        archiveAvailable = false;
+      }
+      if (!archiveAvailable && launchReading != null) _forgetScreen(host);
+      await _loadPreferences(ticket);
+      if (ticket != connection) return;
+      mark(Stage.preferences);
+      _connecting = null;
+      String? last;
+      var blank = preferences.startup == 'empty';
+      if (restore != null) {
+        blank = restore.scope != scope || restore.chat == null;
+        if (!blank) last = restore.chat;
+      } else if (!blank) {
+        try {
+          last = await io.read('last:$scope');
+          if (last != null && savedEntry(last) == null ||
+              last == null && startupOwner != null) {
+            blank = true;
+          }
+        } catch (_) {
+          blank = true;
+        }
+      }
+      if (ticket != connection) return;
+      if (launchReading != null &&
+          (blank ||
+              last != launchReading!.chat ||
+              preferencesInvalid ||
+              preferences.hidden.contains(savedEntry(last)))) {
+        _forgetScreen(host);
+      }
+      _resume = null;
+      restoringComputer = false;
+      connected = true;
+      _syncFeed();
+      phase = '';
+      if (api.entries.isEmpty) {
+        _forgetScreen(host);
+        resumingScreen = false;
+        error = '电脑没有启用 Codex 或 DeepSeek';
+        notifyListeners();
+        return;
+      }
+      final entries = visibleEntries;
+      if (entries.isEmpty) {
+        _forgetScreen(host);
+        resumingScreen = false;
+        notifyListeners();
+        return;
+      }
+      final current = entries
+          .where((e) => e.id == savedEntry(last))
+          .firstOrNull;
+      if (last != null && current == null) {
+        blank = true;
+        _forgetScreen(host);
+      }
+      await _choose(
+        current ?? entries.first,
+        blank ? null : last,
+        timingMark: mark,
+        blank: blank,
+        strict: restore != null || startupOwner != null && last != null,
+        expectedBinding: restore?.binding ?? launchReading?.binding,
+        preview:
+            restore == null &&
+            last != null &&
+            !blank &&
+            launchReading == null &&
+            recovery.preview &&
+            archiveAvailable,
+      );
+      if (ticket == connection) {
+        final needsReveal = resumingScreen && view == null;
+        resumingScreen = false;
+        if (needsReveal && launchReading == null) notifyListeners();
+        if (launchReading != null) {
+          if (view == null &&
+              (error.startsWith('更新失败') || error.startsWith('读取对话失败'))) {
+            await disconnect(keepReading: true);
+            if (connection != ticket + 1) return;
+            error = '暂时离线';
+          } else if (view == null) {
+            _forgetScreen(host);
+          } else {
+            launchReading = null;
+          }
+          notifyListeners();
+        }
+      }
+    } catch (failure) {
+      if (ticket != connection) return;
+      mark(Stage.failed);
+      _connecting = null;
+      if (failure is GatewayIdentityRejected ||
+          failure is GatewayHttpFailure && failure.denied) {
+        _accessDenied();
+        return;
+      }
+      final invalid =
+          failure is PrivateFailure &&
+          (failure.reason.contains('重新授权') ||
+              failure.reason.contains('本机私网身份'));
+      if (invalid) _forgetScreen(host);
+      await disconnect(keepReading: !invalid && launchReading != null);
+      if (connection != ticket + 1) return;
+      error = failure is PrivateFailure ? failure.reason : '连接失败，请核对私网授权和电脑地址';
+      notifyListeners();
+    }
+  }
+
+  void flushEdits() {
+    if (io is PrivateTransport) (io as PrivateTransport).flushEdits();
+  }
+
+  void _cancel() {
+    _screenTimer?.cancel();
+    _screenItems = null;
+    _headers = const {};
+    _expanded = const [];
+    restoredTurns = const [];
+    flushEdits();
+    bodies.clear();
+    previewStore = null;
+    _opening = null;
+    _expectedBinding = null;
+    previewRows = const [];
+    _syncTimer?.cancel();
+    syncIssue = _synced = '';
+    previews.clear();
+    ++generation;
+    _seeking = null;
+    location = null;
+    _lastBookmark = null;
+    composition = Composition();
+    files = const [];
+    if (_resumePicker?.isCompleted == false) _resumePicker!.complete(false);
+    _resumePicker = null;
+    ++_listing;
+    loadingChats = false;
+    directoryError = '';
+    _stopRoot();
+    selected = null;
+    view = null;
+    questionForms = QuestionForms();
+    messages = [];
+    answers = {};
+    replyFiles.reset();
+    quotes = const DraftQuotes.empty();
+    outbox = const Outbox.empty();
+    cursor = null;
+    draft = pending = before = '';
+    reading = false;
+    dirty = false;
+  }
+
+  Future<void> reconnect() async {
+    final address = 'https://$host';
+    // Explicit reconnect rereads the selected chat under its current binding.
+    // This also exposes an unresolved desktop attachment after runtime changes.
+    final restore = connected
+        ? (scope: scope, chat: selected?.key, binding: null)
+        : null;
+    await disconnect();
+    if (!suspended && !connected && phase.isEmpty) {
+      _resume = restore;
+      await connect(address, resuming: true);
+    }
+  }
+
+  Future<void> disconnect({
+    bool pause = false,
+    bool keepReading = false,
+  }) async {
+    _connecting?.call(Stage.cancelled);
+    _connecting = null;
+    _stopFeed();
+    if (pause && suspended && !connected && phase.isEmpty) return;
+    resumingScreen = false;
+    if (!pause) {
+      if (!keepReading) launchReading = null;
+      _resume = null;
+    } else if (connected) {
+      launchReading = saveScreen();
+      _resume = (scope: scope, chat: selected?.key, binding: view?.binding);
+    }
+    connection++;
+    if (!pause) {
+      projectPositions.clear();
+      sideReturns.clear();
+      taskReturns.clear();
+      temporaryDrafts.clear();
+      terminalEditors.clear();
+    }
+    archiveAvailable = false;
+    preferences = launchReading?.prefs ?? const DisplayPreferences();
+    preferencesInvalid = savingPreferences = false;
+    _rawPreferences = null;
+    _cancel();
+    restoringComputer = false;
+    suspended = pause;
+    connected = false;
+    phase = error = '';
+    entry = null;
+    chats = [];
+    final closing = _closing = pause ? _parkTransport() : io.close();
+    notifyListeners();
+    await closing;
+  }
+
+  bool removingComputer = false;
+  Future<void> resetAuthorization(String name, int ticket) async {
+    if (ticket != connection ||
+        connected ||
+        phase.isNotEmpty ||
+        removingComputer ||
+        namingComputer ||
+        !computers.contains(name)) {
+      throw StateError('请先断开电脑');
+    }
+    removingComputer = true;
+    projectPositions.clear();
+    sideReturns.clear();
+    taskReturns.clear();
+    terminalEditors.clear();
+    final reset = ++connection;
+    _resume = null;
+    suspended = false;
+    notifyListeners();
+    try {
+      await io.close();
+      if (connection != reset) throw StateError('连接已变化');
+      _forgetScreen(name);
+      await alerts?.clear(name);
+      if (connection != reset) throw StateError('连接已变化');
+      previews.clear();
+      try {
+        await library.forgetPreviews(name);
+      } finally {
+        // A broken local cache must never prevent revoking the network identity.
+        if (connection == reset) await io.forget(name);
+      }
+      if (connection != reset) throw StateError('连接已变化');
+      error = '';
+    } finally {
+      removingComputer = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> remove(String name, {bool retain = false}) async {
+    if (connected ||
+        phase.isNotEmpty ||
+        removingComputer ||
+        namingComputer ||
+        !computers.contains(name)) {
+      return;
+    }
+    removingComputer = true;
+    ++connection;
+    suspended = false;
+    _resume = null;
+    notifyListeners();
+    try {
+      await io.close();
+      _forgetScreen(name);
+      await alerts?.clear(name);
+      if (retain) {
+        await library.detach(name);
+        await library.forgetPreviews(name);
+      } else {
+        await library.forget(name);
+      }
+      await io.forget(name);
+      await io.save('computer-name:$name', null);
+      _aliases.remove(name);
+      final next = computers.where((item) => item != name).toList();
+      await io.save('computers', jsonEncode(next));
+      if (await io.read('computers') != jsonEncode(next)) {
+        throw StateError('电脑列表保存未确认');
+      }
+      computers = next;
+    } finally {
+      removingComputer = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> showDirectory(Entry e) => _choose(e, null, blank: true);
+
+  Future<void> chooseExact(Entry e, String key) =>
+      _choose(e, key, strict: true);
+  Future<void> choose(Entry e, [String? last]) => _choose(e, last);
+  Future<void> _choose(
+    Entry e,
+    String? last, {
+    bool blank = false,
+    bool strict = false,
+    String? expectedBinding,
+    void Function(Stage)? timingMark,
+    bool preview = false,
+  }) async {
+    if (!connected || !visibleEntries.contains(e)) return;
+    _cancel();
+    final mark = timingMark ?? timing.start(Stage.directory);
+    mark(Stage.directory);
+    directoryOffset = 0;
+    moreChats = false;
+    entry = e;
+    chats = [];
+    error = '';
+    reading = true;
+    notifyListeners();
+    final ticket = generation;
+    try {
+      final result = await api.directory(e);
+      if (ticket != generation) return;
+      mark(Stage.listed);
+      chats = result.chats;
+      moreChats = result.more;
+      Chat? chat = chats.where((c) => c.key == last).firstOrNull;
+      if (chat == null && last != null && moreChats) {
+        final saved = jsonDecode(last);
+        if (saved is List &&
+            saved.length == 3 &&
+            saved[0] == e.id &&
+            saved[1] == e.host) {
+          chat = await api.member(e, str(saved[2]), offset: 9900);
+          if (ticket != generation) return;
+          if (chat != null) chats = [chat, ...chats];
+        }
+      }
+      reading = false;
+      if (!blank && !strict) chat ??= chats.firstOrNull;
+      if (chat != null) {
+        await _open(
+          chat,
+          preview: preview && chat.key == last,
+          mark: mark,
+          expectedBinding: expectedBinding,
+        );
+      } else {
+        watch();
+        notifyListeners();
+      }
+    } catch (failure) {
+      if (ticket == generation &&
+          failure is GatewayHttpFailure &&
+          failure.denied) {
+        _accessDenied();
+      } else if (ticket == generation) {
+        reading = false;
+        mark(Stage.failed);
+        error = '读取对话失败，请刷新';
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> loadMoreChats() async {
+    final e = entry;
+    if (e == null || !moreChats || loadingChats) return;
+    final ticket = ++_listing, next = directoryOffset + 100;
+    loadingChats = true;
+    directoryError = '';
+    notifyListeners();
+    try {
+      final result = await api.directory(e, offset: next);
+      if (ticket != _listing) return;
+      directoryOffset = next;
+      moreChats = result.more;
+      chats = result.chats;
+    } catch (failure) {
+      if (ticket == _listing &&
+          failure is GatewayHttpFailure &&
+          failure.denied) {
+        _accessDenied();
+      } else if (ticket == _listing) {
+        directoryError = '无法加载更多对话，请重试';
+      }
+    } finally {
+      if (ticket == _listing) {
+        loadingChats = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> open(Chat chat, {bool preview = false}) =>
+      _open(chat, preview: preview);
+  Future<void> _open(
+    Chat chat, {
+    bool preview = false,
+    void Function(Stage)? mark,
+    Snapshot? attached,
+    String? expectedBinding,
+  }) async {
+    if (!connected || chat.entry != entry) return;
+    _cancel();
+    _expectedBinding = expectedBinding;
+    _visit = timing.ui.start(Surface.chat, waiting: true);
+    final sample = _opening = mark ?? timing.start(Stage.chat);
+    sample(Stage.recent);
+    selected = chat;
+    reading = true;
+    error = '';
+    notifyListeners();
+    final ticket = generation;
+    if (preview) unawaited(_preview(chat, ticket));
+    await refresh(directory: false, attached: attached);
+    if (ticket == generation) {
+      previewRows = const [];
+      sample(view == null ? Stage.failed : Stage.merged);
+    }
+    if (ticket == generation &&
+        view != null &&
+        preferences.unread.contains(chat.key) &&
+        !savingPreferences &&
+        !preferencesInvalid) {
+      try {
+        await markUnread(chat, false);
+      } catch (_) {}
+    }
+    if (ticket == generation) {
+      reading = false;
+      watch();
+      notifyListeners();
+      if (ticket == generation && view != null && location != null) {
+        unawaited(seekBookmark(automatic: true));
+      }
+    }
+  }
+
+  void watch({Set<String>? topics}) {
+    if (pickerPaused || !connected || entry == null) return;
+    _rootFeed?.close();
+    final feed = _rootFeed = _RootFeed(
+      this,
+      generation,
+      entry!,
+      selected,
+      _opening,
+    );
+    feed.start(topics ?? api.discoveredTopics);
+  }
+
+  Future<void> refreshOnline() async {
+    final feed = _rootFeed;
+    if (feed != null) {
+      await feed.recheck(manual: true);
+      return;
+    }
+    final ticket = generation;
+    await refresh();
+    if (ticket == generation &&
+        _rootFeed == null &&
+        !reading &&
+        !error.startsWith('更新失败') &&
+        entry != null) {
+      watch();
+    }
+  }
+
+  bool listEqualsByChat(List<Chat> old, List<Chat> next) {
+    if (old.length != next.length) return false;
+    for (int i = 0; i < old.length; i++) {
+      if (old[i].entry != next[i].entry ||
+          !samePayload(old[i].row, next[i].row)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  Future<void> _checkDirectory(
+    Entry e,
+    Chat? c,
+    bool Function() current, {
+    bool publish = false,
+  }) async {
+    final revision = _listing, offset = directoryOffset;
+    final result = await api.directory(e, offset: offset);
+    if (!current()) return;
+    Chat? match = result.chats.where((x) => x.id == c?.id).firstOrNull;
+    if (match == null && c != null && result.more) {
+      match = await api.member(e, c.id, offset: 9900);
+      if (!current()) return;
+    }
+    final previous = chats, prior = selected, previousMore = moreChats;
+    if (revision == _listing && directoryOffset == offset && !loadingChats) {
+      final next = <Chat>[
+        if (match != null && !result.chats.any((x) => x.id == match!.id)) match,
+        ...result.chats,
+      ];
+      if (!listEqualsByChat(chats, next)) chats = next;
+      moreChats = result.more;
+    }
+    if (c != null &&
+        (match == null ||
+            match.row['readOnly'] != c.row['readOnly'] ||
+            match.row['cwd'] != c.row['cwd'])) {
+      _cancel();
+      _forgetScreen(host);
+      error = '此会话已不可用';
+      watch();
+      notifyListeners();
+      return;
+    }
+    if (match != null && !samePayload(selected?.row, match.row)) {
+      selected = match;
+    }
+    if (publish &&
+        (previous != chats || previousMore != moreChats || prior != selected)) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> refresh({bool directory = true, Snapshot? attached}) async {
+    if (_attaching == generation) return;
+    final ticket = generation, c = selected, e = entry;
+    if (!connected || e == null || pickerPaused) return;
+    if (refreshing == ticket) {
+      _directoryDirty |= directory;
+      dirty = true;
+      return;
+    }
+    final epoch = _displayEpoch;
+    bool current() =>
+        ticket == generation &&
+        epoch == _displayEpoch &&
+        connected &&
+        !pickerPaused;
+    final beforePublish = (view, messages, chats, moreChats, selected, error);
+    refreshing = ticket;
+    _directoryDirty = false;
+    try {
+      if (directory) {
+        await _checkDirectory(e, c, current);
+        if (!current()) return;
+      }
+      if (c != null) {
+        final fresh = await api.refreshPage(
+          c,
+          useDelta ? view : null,
+          current,
+          bodies: bodies,
+        );
+        if (!current()) return;
+        projectPositions.reconcile(scope, fresh);
+        sideReturns.reconcile(scope, fresh, fresh.canListSides);
+        taskReturns.reconcile(scope, fresh, fresh.canReadTasks);
+        if (terminalEditors.isNotEmpty) {
+          final permitted = 'pty:${jsonEncode([scope, fresh.binding])}';
+          terminalEditors.removeWhere(
+            (key, editor) =>
+                editor.chatKey == c.key &&
+                (key != permitted ||
+                    !fresh.writable ||
+                    fresh.caps['terminal'] == false),
+          );
+        }
+        if (attached != null &&
+            (fresh.binding != attached.binding ||
+                fresh.attachmentIdentity != attached.attachmentIdentity ||
+                !fresh.writable)) {
+          throw ReadingRevoked();
+        }
+        if ((_expectedBinding != null && _expectedBinding != fresh.binding) ||
+            (view != null && view!.binding != fresh.binding)) {
+          if (view?.account != fresh.account &&
+              archiveAvailable &&
+              io is PreviewTransport) {
+            // Revoke the reader immediately even if the cache is unavailable.
+            unawaited(library.forgetPreviews(host).catchError((Object _) {}));
+          }
+          _cancel();
+          _forgetScreen(host);
+          error = '会话身份已变化，请重新选择';
+          watch();
+          notifyListeners();
+          return;
+        }
+        final old = view;
+        if (old != null &&
+            attached == null &&
+            rows(fresh.wire["files"]).isEmpty &&
+            samePayload(old.chat.row, fresh.chat.row) &&
+            samePayload(old.wire, fresh.wire) &&
+            samePayload(old.meta, fresh.meta)) {
+          if (error.startsWith('更新失败') || error.startsWith('读取对话失败')) {
+            error = '';
+          }
+          return;
+        }
+        final page = rows(fresh.wire['rows']);
+        final cursor = str(fresh.wire['before']);
+        // The gateway may prepend a question from a partially visible turn.
+        // Retaining that prefix would duplicate it on the next older page.
+        final boundary = page.indexWhere((m) => m['key'] == cursor);
+        if (boundary > 0) page.removeRange(0, boundary);
+        final cut = page.isEmpty
+            ? -1
+            : messages.indexWhere((m) => m['key'] == page.first['key']);
+        final merged = [if (cut > 0) ...messages.take(cut), ...page];
+        final keys = merged.map((row) => str(row['key'])).toSet();
+        if (keys.contains('') || keys.length != merged.length) {
+          throw StateError('消息游标重复或缺失');
+        }
+        final first = view == null;
+        if (first) {
+          _visit?.synced();
+          final key = jsonEncode([scope, fresh.binding]);
+          if (archiveAvailable &&
+              io is DraftDirectoryPort &&
+              RegExp(r'^[a-f0-9]{64}$').hasMatch(fresh.account) &&
+              fresh.meta['temporary'] != true &&
+              fresh.meta['sideChat'] != true &&
+              fresh.meta['attachedParent'] == null &&
+              fresh.chat.row['temporary'] != true &&
+              fresh.chat.row['sideChat'] != true) {
+            (io as DraftDirectoryPort).describeDraft(
+              key,
+              fresh.chat.title,
+              fresh.chat.project,
+              fresh.chat.entry.name,
+            );
+          }
+          final port = io;
+          final attachKey = fresh.attachmentIdentity == null
+              ? null
+              : _attachKey(fresh);
+          Map<String, String?>? batch;
+          if (port is PrivateTransport) {
+            port.flushEdits();
+            await Future.wait([cursors.drain(key), bookmarks.drain(key)]);
+            if (!current()) return;
+            batch = await port.readEditor([
+              for (final prefix in [
+                'draft',
+                'cursor',
+                'quotes',
+                'outbox',
+                'pending',
+                'composition',
+                'files',
+                'reading',
+              ])
+                '$prefix:$key',
+              ?attachKey,
+            ]);
+            if (!current()) return;
+          }
+          Future<String?> read(String name) async =>
+              batch == null ? port.read(name) : batch[name];
+          final saved = await read('draft:$key') ?? '';
+          final savedCursor = batch == null
+              ? await cursors.read(key, saved)
+              : DraftCursor.parse(saved, batch['cursor:$key']);
+          final savedQuotes = DraftQuotes.restore(await read('quotes:$key'));
+          final savedMail = Outbox.restore(await read('outbox:$key'));
+          final attempt = await read('pending:$key') ?? '';
+          final attach = attachKey == null ? '' : await read(attachKey) ?? '';
+          final options = Composition.restore(await read('composition:$key'));
+          final attachments = DraftAttachment.restore(await read('files:$key'));
+          if (!current()) return;
+          final mark = batch == null
+              ? await bookmarks.read(key)
+              : ReadingPosition.parse(batch['reading:$key']);
+          if (!current()) return;
+          _lastBookmark = mark?.encoded;
+          location = mark?.resolve(merged, earlier: cursor.isNotEmpty) ?? mark;
+          composition = options;
+          files = List.unmodifiable(attachments);
+          outbox = savedMail;
+          draft = saved;
+          this.cursor = savedCursor;
+          quotes = savedQuotes;
+          pending = attempt.isNotEmpty ? attempt : attach;
+        }
+        if (first) {
+          _visit?.restored();
+          _visit?.content();
+          _visit = null;
+        }
+        previewRows = const [];
+        if (first && launchReading?.binding == fresh.binding) {
+          restoredTurns = launchReading!.open;
+          launchReading = null;
+        }
+        view = fresh;
+        questionForms.sync(fresh, fresh.cards);
+        _expectedBinding = null;
+        if (cut <= 0) before = cursor;
+        messages = merged;
+        _screenItems = null;
+        _updateReading(fresh, fresh.wire, page);
+        if (first) {
+          // Publish verified content before optional cache setup. Keep open()
+          // awaitable through lease validation for readers using disk previews.
+          final owner = scope, computer = host;
+          final grant = archiveAvailable && io is PreviewTransport
+              ? library.grantPreviews(computer, owner, fresh)
+              : null;
+          final remember = io.save('last:$owner', c.key);
+          notifyListeners();
+          try {
+            await remember;
+          } catch (_) {
+            if (current() && scope == owner && error.isEmpty) {
+              error = '最近会话未保存';
+            }
+          }
+          final store = await grant;
+          if (!current() ||
+              owner != scope ||
+              computer != host ||
+              view?.binding != fresh.binding ||
+              view?.account != fresh.account ||
+              selected?.key != c.key) {
+            return;
+          }
+          if (archiveAvailable && !suspended) previewStore = store;
+        }
+        _scheduleSync();
+      }
+      if (error.startsWith('更新失败') || error.startsWith('读取对话失败')) error = '';
+    } on ReadingRevoked {
+      if (current()) {
+        terminalEditors.clear();
+        _cancel();
+        _forgetScreen(host);
+        error = '会话身份或读取权限已变化，请重新选择';
+        watch();
+        notifyListeners();
+      }
+    } catch (failure) {
+      if (current() && failure is GatewayHttpFailure && failure.denied) {
+        _accessDenied();
+      } else if (current()) {
+        error = '更新失败，请检查连接后刷新';
+      }
+    } finally {
+      if (current()) refreshing = null;
+      if (current()) {
+        _rootFeed?.syncInterval();
+        if (beforePublish !=
+            (view, messages, chats, moreChats, selected, error)) {
+          notifyListeners();
+        }
+        if (dirty && current()) {
+          dirty = false;
+          unawaited(refresh(directory: _directoryDirty));
+        }
+      }
+    }
+  }
+
+  Future<void> older() async {
+    if (reading || before.isEmpty) return;
+    final mark = timing.start(Stage.older);
+    final t = generation, cursor = before, epoch = _displayEpoch;
+    reading = true;
+    notifyListeners();
+    try {
+      final wire = await api.page(
+        selected!,
+        'mode=older&limit=50&before=${encode(cursor)}',
+      );
+      if (t != generation || cursor != before || epoch != _displayEpoch) return;
+      if (wire['reset'] == true ||
+          wire['pending'] == true ||
+          wire['rows'] is! List) {
+        throw StateError('分页已变化');
+      }
+      final meta = obj(wire['session'] ?? wire['meta']);
+      final account =
+          wire['draftAccountIdentity'] ?? meta['draftAccountIdentity'];
+      if (account != null && account != view?.account ||
+          meta['id'] != null && meta['id'] != selected?.id ||
+          wire['readable'] == false ||
+          wire['attachedParent'] != null ||
+          wire['temporary'] == true ||
+          wire['before'] == cursor ||
+          rows(wire['rows']).length != (wire['rows'] as List).length ||
+          rows(wire['rows']).map((r) => r['key']).toSet().length !=
+              (wire['rows'] as List).length ||
+          ['cwd', 'owner', 'provider', 'auth', 'modelProvider'].any(
+            (field) =>
+                meta.containsKey(field) && meta[field] != view?.meta[field],
+          ) ||
+          rows(wire['rows']).any((row) => str(row['key']).isEmpty)) {
+        throw StateError('消息来源或分页已变化');
+      }
+      final known = messages.map((x) => x['key']).toSet();
+      final page = rows(
+        wire['rows'],
+      ).where((r) => known.add(r['key'])).toList();
+      messages = [...page, ...messages];
+      _updateReading(view!, wire, page);
+      mark(Stage.history);
+      before = str(wire['before']);
+      if (error == '无法加载更早的消息') error = '';
+    } catch (failure) {
+      final current = t == generation && epoch == _displayEpoch;
+      mark(current ? Stage.failed : Stage.cancelled);
+      if (current && failure is GatewayHttpFailure && failure.denied) {
+        _accessDenied();
+      } else if (current) {
+        error = '无法加载更早的消息';
+      }
+    } finally {
+      if (t == generation) {
+        reading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  void rememberCursor(
+    int ticket,
+    String key,
+    String text,
+    TextSelection selection,
+  ) {
+    if (ticket != generation ||
+        !connected ||
+        view == null ||
+        key != draftKey ||
+        text != draft ||
+        !DraftCursor.valid(text, selection)) {
+      return;
+    }
+    final next = DraftCursor.position(text, selection);
+    if (cursor == next) return;
+    cursor = next;
+    unawaited(cursors.write(key, text, next));
+  }
+
+  final editorRevision = ValueNotifier<int>(0);
+
+  Future<void> edit(String text, {TextSelection? selection}) async {
+    final key = draftKey, ticket = generation;
+    final old = cursor;
+    draft = text;
+    cursor = DraftCursor.position(text, selection);
+    if (old != null || cursor != null) {
+      unawaited(cursors.write(key, text, cursor));
+    }
+    editorRevision.value++;
+    try {
+      final port = io;
+      if (port is PrivateTransport) {
+        await port.queueEdit('draft:$key', text);
+      } else {
+        await port.save('draft:$key', text);
+      }
+    } catch (_) {
+      if (ticket != generation || key != draftKey || draft != text) return;
+      error = '草稿未保存';
+      notifyListeners();
+    }
+  }
+
+  void _notifyQueue() => notifyListeners();
+  Future<void> _clearSent(String key, int ticket) async {
+    await io.save('draft:$key', null);
+    await cursors.write(key, '', null);
+    await io.save('files:$key', null);
+    await io.save('composition:$key', null);
+    await io.save('quotes:$key', null);
+    if (ticket == generation) {
+      composition = Composition();
+      quotes = const DraftQuotes.empty();
+      cursor = null;
+      draft = '';
+      files = const [];
+    }
+  }
+
+  Future<void> acknowledge() async {
+    if (busy || projectBusy) return;
+    await _removePending(view, generation, pending);
+  }
+
+  Future<void> _removePending(Snapshot? target, int t, String marker) async {
+    final attach = target?.attachmentIdentity == null
+        ? null
+        : _attachKey(target!);
+    final key = marker.startsWith('attach:') && attach != null
+        ? attach
+        : 'pending:$draftKey';
+    await io.save(key, null);
+    final remaining = attach != null && key != attach
+        ? await io.read(attach) ?? ''
+        : '';
+    if (t == generation && pending == marker) {
+      pending = remaining;
+      error = '';
+      notifyListeners();
+    }
+  }
+
+  Future<bool> act(Snapshot s, String action, [Json args = const {}]) async {
+    if (projectBusy ||
+        busy ||
+        pending.isNotEmpty ||
+        view?.proof != s.proof ||
+        !recovery.compose ||
+        !s.writable) {
+      return false;
+    }
+    final ticket = generation,
+        key = draftKey,
+        id = uuid.v4(),
+        original = draft,
+        quoted = quotes;
+    final options = composition;
+    final sending = ['send', 'queue', 'steer'].contains(action);
+    if (sending &&
+        (outbox.occupied ||
+            SlashInput(original).reserved ||
+            !quoted.fits(original))) {
+      return false;
+    }
+    final text = sending ? quoted.message(original) : original;
+    if (sending) flushEdits();
+    final marker = sending ? '$action:$id' : id;
+    bool dispatched = false;
+    busy = true;
+    error = '';
+    notifyListeners();
+    void check(bool valid) {
+      if (!valid || ticket != generation || view?.proof != s.proof) {
+        throw StateError('状态已变化');
+      }
+    }
+
+    try {
+      final enabled = await api.authenticate();
+      check(enabled.contains(s.chat.entry.id));
+      final current = await api.member(
+        s.chat.entry,
+        s.chat.id,
+        offset: directoryOffset,
+      );
+      check(
+        current != null &&
+            current.row['readOnly'] != true &&
+            current.row['cwd'] == s.chat.row['cwd'],
+      );
+      final fresh = await api.recent(current!);
+      check(fresh.writable && s.proof == fresh.proof);
+      String path = s.chat.route(action);
+      Json body = {...args};
+      if (sending) {
+        check(
+          (action == 'send'
+                  ? fresh.canSend
+                  : fresh.liveModes(options).contains(action) &&
+                        s.liveModes(options).contains(action)) &&
+              options.available(fresh) &&
+              (text.trim().isNotEmpty || files.isNotEmpty) &&
+              text.length <= 100000 &&
+              attachmentsReady(fresh, files),
+        );
+        if (options.skills.isNotEmpty) {
+          final catalog = await readSkills(io, fresh, options.ids);
+          check(
+            !catalog.cached &&
+                catalog.selected.length == options.skills.length &&
+                options.skills.every(
+                  (skill) => catalog.selected.any(
+                    (v) => v.id == skill.id && v.name == skill.name,
+                  ),
+                ),
+          );
+        }
+        DraftAttachment.validate(files);
+        for (final file in files.where((f) => f.reference != null)) {
+          final info = await io.request(
+            "${s.chat.route('workspace/info')}&path=${encode(file.path)}",
+          );
+          check(
+            info['absolutePath'] == file.reference!['absolutePath'] &&
+                info['kind'] == file.row['kind'] &&
+                info['path'] == file.path &&
+                info['scope'] != 'host',
+          );
+        }
+        if (action == 'send') {
+          path = deliveryPath(s, id, api.gatewayId);
+          final pre = await io.request(path);
+          check(
+            pre['deliveryVersion'] == 1 &&
+                pre['account'] == s.account &&
+                pre['status'] == 'notFound' &&
+                pre['ready'] == true,
+          );
+        } else {
+          final latest = await api.recent(current);
+          check(
+            latest.proof == fresh.proof &&
+                latest.liveModes(options).contains(action),
+          );
+          path = fresh.deep ? s.chat.entry.base('send') : s.chat.route('send');
+        }
+        check(original == draft && quoted == quotes && options == composition);
+        body = {
+          'id': id,
+          if (action == 'send' || fresh.deep) 'sessionId': s.chat.id,
+          'text': text,
+          'mode': action,
+          if ((fresh.deep ? action == 'send' : action != 'steer') &&
+              fresh.supportsPlan)
+            'workMode': options.plan(fresh) ? 'plan' : 'default',
+          if (options.skills.isNotEmpty)
+            if (fresh.deep)
+              'plugins': [for (final skill in options.skills) skill.name]
+            else
+              'skills': options.ids,
+          if (!fresh.deep) 'uiLocale': 'zh-CN',
+          if (files.isNotEmpty) ...{
+            'attachments': [
+              for (final f in files)
+                if (f.reference == null) f.id,
+            ],
+            if (!fresh.deep)
+              'references': [
+                for (final f in files)
+                  if (f.reference != null) f.reference,
+              ],
+          },
+        };
+      } else if (action == 'permissions') {
+        final preset = str(args['preset']);
+        final catalog = await permissions(s, ticket);
+        check(
+          catalog.allows(preset) &&
+              (preset != 'full-access' || args['confirmed'] == true),
+        );
+        if (s.deep) {
+          check(
+            args['confirmed'] == true && args['label'] == catalog.label(preset),
+          );
+          path = s.chat.entry.base('access');
+          body = {'mode': preset};
+        } else {
+          body = {
+            'preset': preset,
+            'confirmed': preset == 'full-access',
+            'expectedRuntime': fresh.access['runtime'],
+          };
+        }
+      } else if (action == 'composer-action') {
+        final op = str(args['action']),
+            objective = str(args['objective']).trim();
+        check(
+          fresh.commands.contains(op) &&
+              (['create', 'edit'].contains(op)
+                  ? objective.isNotEmpty &&
+                        objective.length <= 4000 &&
+                        quotes.items.isEmpty &&
+                        files.isEmpty &&
+                        composition.skills.isEmpty
+                  : objective.isEmpty),
+        );
+        if (s.deep) {
+          final command = fresh.deepCommand(op, objective, id);
+          path = command.path;
+          body = command.body;
+        } else {
+          body = {
+            'action': op,
+            'objective': objective,
+            'id': id,
+            'version': fresh.meta['composerVersion'],
+            'account': fresh.account,
+          };
+        }
+      } else if (action == 'stop-task') {
+        final row = args['task'];
+        check(
+          fresh.deepControl &&
+              fresh.canReadTasks &&
+              row is TaskRow &&
+              row.stoppable,
+        );
+        final data = await io.request(fresh.chat.route('tasks'));
+        final tasks = TaskList(fresh, data);
+        check(tasks.items.any((row as TaskRow).sameTask));
+        body = {'taskId': row.id};
+      } else if (action == 'stop') {
+        check(fresh.canStop);
+        if (!s.deep) {
+          path = s.chat.route('interrupt-turn');
+          body = {
+            'version': s.meta['stopVersion'],
+            'account': s.account,
+            'turnId': s.turn,
+          };
+        }
+      } else if (action == 'respond') {
+        check(
+          fresh.cards.any(
+            (c) =>
+                c['id'] == args['requestId'] &&
+                c['version'] == args['version'] &&
+                (c['method'] == planMethod
+                    ? validPlanResponse(obj(args['response']))
+                    : validReply(c, obj(args['response']), fresh.deep)),
+          ),
+        );
+        if (!s.deep) {
+          path = s.chat.route('reply-request');
+          body['account'] = s.account;
+        } else {
+          body = {'requestId': args['requestId'], ...obj(args['response'])};
+        }
+      } else if (action == 'settings') {
+        check(fresh.canModel);
+        final directory = await api.modelDirectory(fresh);
+        check(directory.matches(args) && view?.canModel == true);
+        if (s.deep) {
+          body['modelCatalogIdentity'] = fresh.meta['modelCatalogIdentity'];
+        } else {
+          path =
+              "${s.chat.route('model-choice')}&version=${s.meta['modelVersion']}";
+          body['account'] = s.account;
+        }
+      } else {
+        return false;
+      }
+      if (s.deep && !sending) {
+        if (!['permissions', 'composer-action'].contains(action)) {
+          path = s.chat.entry.base(action);
+        }
+        body.addAll({'id': id, 'sessionId': s.chat.id});
+      }
+      check(true);
+      await io.save('pending:$key', marker);
+      if (ticket != generation ||
+          view?.proof != s.proof ||
+          sending &&
+              (original != draft ||
+                  quoted != quotes ||
+                  options != composition)) {
+        // The mutation lock is still ours. No request reached the gateway.
+        if (await io.read('pending:$key') == marker) {
+          await io.save('pending:$key', null);
+        }
+        throw StateError('提交前会话已变化');
+      }
+      dispatched = true;
+      final result = await io.request(path, body);
+      if (ticket != generation) return false;
+      if (s.deep &&
+          ['permissions', 'composer-action', 'stop-task'].contains(action)) {
+        if (result['status'] != 'accepted' ||
+            action == 'permissions' && result['mode'] != body['mode']) {
+          throw StateError('原生操作待核对');
+        }
+      } else if (action == 'permissions') {
+        if (result['applied'] != true ||
+            result['confirmed'] != true ||
+            result['permissionMode'] != body['preset']) {
+          throw StateError('权限结果待核对');
+        }
+      } else if (action == 'composer-action') {
+        if (!commandReceipt(result, body['action'], id, s.chat.id)) {
+          throw StateError('目标结果待核对');
+        }
+      } else if (![
+        'accepted',
+        'queued',
+        'sent',
+        'delivered',
+        'ready',
+        'submitted',
+        'requested',
+        'applied',
+        'confirmed',
+      ].contains(result['status'])) {
+        throw StateError('未确认写入');
+      }
+      if (action == 'settings') {
+        check(
+          s.deep
+              ? result['status'] == 'accepted' &&
+                    result['model'] == args['model'] &&
+                    (args['effort'] == '' || result['effort'] == args['effort'])
+              : result['status'] == 'applied' &&
+                    result['version'] == s.meta['modelVersion'],
+        );
+      } else if (sending) {
+        if ((s.deep && action != 'send'
+            ? result.containsKey('id') && result['id'] != id ||
+                  !['queued', 'accepted'].contains(result['status'])
+            : result['id'] != id ||
+                  !acceptedMessage.contains(result['status']))) {
+          throw StateError('消息回执待核对');
+        }
+        await _clearSent(key, ticket);
+      } else if (!s.deep &&
+          !['permissions', 'composer-action'].contains(action)) {
+        if (action == 'respond' && result['status'] != 'submitted') {
+          throw StateError('审批回执不匹配');
+        }
+        if (!(action == 'stop'
+            ? result['turnId'] == s.turn
+            : result['version'] ==
+                  (action == 'respond'
+                      ? args['version']
+                      : s.meta['modelVersion']))) {
+          throw StateError('回执不匹配');
+        }
+      }
+      await io.save('pending:$key', null);
+      return true;
+    } catch (_) {
+      if (ticket == generation) {
+        if (dispatched) {
+          pending = marker;
+        } else {
+          error = '状态已变化，操作未提交，请刷新后重试';
+        }
+      }
+      return false;
+    } finally {
+      busy = false;
+      notifyListeners();
+      if (ticket == generation) await refresh();
+    }
+  }
+
+  String _creationKey(Entry e) =>
+      'creation:${jsonEncode([scope, e.id, e.host])}';
+  static final _creationId = RegExp(
+    r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+  );
+
+  bool _canCreate(Entry e, int ticket) =>
+      connected &&
+      !suspended &&
+      !pickerPaused &&
+      recovery.compose &&
+      generation == ticket &&
+      entry == e &&
+      e.create;
+
+  Future<String> creationReceipt(Entry e) async {
+    final ticket = generation, key = _creationKey(e);
+    if (!_canCreate(e, ticket) ||
+        !(await api.authenticate()).contains(e.id) ||
+        !_canCreate(e, ticket)) {
+      throw StateError('接入已变化');
+    }
+    final marker = await io.read(key);
+    if (!_canCreate(e, ticket) ||
+        key != _creationKey(e) ||
+        marker != null && !_creationId.hasMatch(marker)) {
+      throw StateError('创建记录已变化');
+    }
+    return marker ?? '';
+  }
+
+  Future<void> acknowledgeCreation(
+    Entry e,
+    String id,
+    bool Function() current,
+  ) async {
+    if (busy || projectBusy || id.isEmpty || !current()) {
+      throw StateError('操作已变化');
+    }
+    busy = true;
+    notifyListeners();
+    try {
+      final key = _creationKey(e);
+      if (await creationReceipt(e) != id ||
+          !current() ||
+          key != _creationKey(e)) {
+        throw StateError('创建记录已变化');
+      }
+      await io.save(key, null);
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> create(
+    Entry e,
+    String project,
+    String title, {
+    Json? expected,
+    bool Function()? sourceValid,
+    Future<void> Function()? onCreated,
+  }) async {
+    final t = generation, key = _creationKey(e), id = uuid.v4();
+    bool current() =>
+        _canCreate(e, t) &&
+        key == _creationKey(e) &&
+        sourceValid?.call() != false;
+    if (!current() ||
+        projectBusy ||
+        busy ||
+        project.isEmpty ||
+        title.runes.length > 120) {
+      return;
+    }
+    busy = true;
+    notifyListeners();
+    var sent = false;
+    try {
+      if ((await creationReceipt(e)).isNotEmpty) {
+        if (current()) error = '创建结果待核对，请先刷新列表';
+        return;
+      }
+      if (!current()) return;
+      final fresh = (await api.projects(
+        e,
+      )).where((p) => p['key'] == project).singleOrNull;
+      if (fresh == null ||
+          expected != null &&
+              [
+                'key',
+                'name',
+                'host',
+                'type',
+                'cwd',
+                'projectId',
+                'workspaceId',
+                'environment',
+                'hostIdentity',
+                'surface',
+                'provider',
+                'auth',
+                'owner',
+              ].any((k) => expected[k] != fresh[k])) {
+        throw StateError('项目已变化');
+      }
+      if (!current()) return;
+      if (e.id == 'codex' && project != 'local|independent') {
+        final trust = await io.request('/api/projects/trust', {
+          'key': project,
+          'confirmed': false,
+        });
+        if (trust['required'] != false) throw StateError('目录未受信任');
+      }
+      if (!current() || (await creationReceipt(e)).isNotEmpty || !current()) {
+        return;
+      }
+      // Reserve before dispatch. A failed or stale reply leaves the marker intact.
+      await io.save(key, id);
+      if (!current()) {
+        if (await io.read(key) == id) await io.save(key, null);
+        return;
+      }
+      sent = true;
+      final result = await io
+          .request(e.deep ? e.base('create') : '/api/sessions${e.suffix}', {
+            'id': id,
+            'title': title,
+            if (e.deep) 'projectKey': project else 'project': project,
+            if (e.id == 'codex') 'kind': 'desktop',
+          });
+      if (!current()) return;
+      final sid = str(e.deep ? obj(result['result'])['id'] : result['id']);
+      if (e.deep
+          ? result['status'] != 'ready' ||
+                sid.trim().isEmpty ||
+                sid.runes.length > 512 ||
+                RegExp(r'[\x00-\x1f\x7f]').hasMatch(sid)
+          : !_creationId.hasMatch(sid) || result['host'] != e.host) {
+        throw StateError('结果待核对');
+      }
+      if (await creationReceipt(e) != id || !current()) return;
+      await io.save(key, null);
+      if (!current()) return;
+      await onCreated?.call();
+      if (t == generation) {
+        await chooseExact(e, jsonEncode([e.id, e.host, sid]));
+      }
+    } catch (_) {
+      if (t == generation) error = sent ? '创建结果待核对，请先刷新列表' : '请检查项目与接入状态';
+    } finally {
+      busy = false;
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    timing.ui.enable(false);
+    editorRevision.dispose();
+    library.closeRetained();
+    projectPositions.clear();
+    sideReturns.clear();
+    taskReturns.clear();
+    terminalEditors.clear();
+    _stopFeed();
+    connection++;
+    _cancel();
+    unawaited(io.close());
+    super.dispose();
+  }
+}
