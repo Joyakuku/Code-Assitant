@@ -18,3 +18,14 @@ def credentials(sock):
     if pid <= 0:
         raise PermissionError('无法读取 Unix 对端进程')
     return pid, uid.value, gid.value
+
+
+def check_service():
+    try:
+        with socket.socket(socket.AF_UNIX) as daemon:
+            daemon.settimeout(2)
+            daemon.connect(CONTROL_SOCKET)
+            if credentials(daemon)[1] != 0:
+                raise PermissionError('需要系统守护进程')
+    except OSError as exc:
+        raise ValueError('macOS 需要系统级开源版 tailscaled，请检查 /var/run/tailscaled.socket') from exc

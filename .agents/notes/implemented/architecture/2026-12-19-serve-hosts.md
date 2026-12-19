@@ -8,7 +8,7 @@ Status: implemented
 
 ## Decision
 
-每条业务连接在有界工作线程中先核验进程，再解析 HTTP。普通 TCP 监听仅供本机健康检查。Linux 保留原凭据和套接字接管。macOS 使用开源系统守护进程，比较业务连接和固定控制套接字的 LOCAL_PEERPID 与 getpeereid，要求同一 root 进程。
+启动时先确认节点在线，Windows 和 macOS 预检相应系统控制端点，便于发现不兼容的安装。预检不授予访问资格。每条业务连接在有界工作线程中先核验进程，再解析 HTTP。普通 TCP 监听仅供本机健康检查。Linux 保留原凭据和套接字接管。macOS 使用开源系统守护进程，比较业务连接和固定控制套接字的 LOCAL_PEERPID 与 getpeereid，要求同一 root 进程。
 
 Windows 单独独占绑定 IPv4 回环端口。在受保护的 Tailscale 控制管道上以身份识别级别连接，要求服务端位于系统会话零。持有管道期间反向匹配 TCP 表的完整四元组，要求唯一已建立连接、客户端 PID 等于管道服务端 PID，结束前确认管道仍连通。权限、进程或连接状态不明时关闭连接。三端共用私网来源、Funnel、Origin、设备和 CSRF 检查。
 
@@ -24,4 +24,4 @@ Windows 逐连接查询系统 TCP 表，连接密集时会增加开销。网关�
 
 ## Verification
 
-三平台原生作业在临时目录运行 tests/test_gateway_platforms.py 和 tests/test_platform.py 的网关进程用例，覆盖操作系统凭据、真实本机连接、拒绝错误对端、来源和写入检查以及启停。成功代理使用合成身份，未覆盖真实账号、证书与设备连通。历史检索中只有[个人私网接入](2026-12-13-private-only.md)直接约束宿主选择，保留其余接入决定。
+三平台原生作业在临时目录运行 tests/test_gateway_platforms.py 和 tests/test_platform.py 的网关进程用例，覆盖操作系统凭据、真实本机连接、拒绝错误对端、来源和写入检查以及启停。成功代理使用合成身份，未覆盖真实账号、证书与设备连通。[个人私网接入](2026-12-13-private-only.md)的宿主选择由本文扩展，[独立源码](2026-12-18-independent-source.md)同步现行范围。Android 的 Linux 记录描述原开发环境，移动端协议不变。

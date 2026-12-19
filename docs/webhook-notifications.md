@@ -76,7 +76,7 @@
 
 ## English
 
-Configure **Push alerts → Webhook** in the browser, Android or iOS, or **Notifications → Webhook** in the desktop controller. The Linux gateway sends outbound notifications to configured destinations.
+Configure **Push alerts → Webhook** in the browser, Android or iOS, or **Notifications → Webhook** in the desktop controller. The gateway sends outbound notifications to configured destinations.
 
 Create and name each destination, then set its HTTPS endpoint, optional JSON string-to-string headers and JSON body template. You can add multiple bots of the same service; an existing single Webhook remains available as the default destination. Save before testing: a test uses saved settings only, and saving does not send anything. Enable each destination after confirming receipt; you can edit, test, disable or delete it independently. Existing global/per-chat, gateway-entry, security and account notification preferences remain in control.
 

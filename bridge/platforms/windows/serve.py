@@ -79,6 +79,14 @@ def _service_pid(pipe):
     return peer_pid(pipe, server=False)
 
 
+def check_service():
+    try:
+        with _control() as pipe:
+            _service_pid(pipe)
+    except OSError as exc:
+        raise ValueError('无法核验系统 Tailscale 服务，请检查 Get-Service Tailscale 和客户端版本') from exc
+
+
 def verify_proxy(connection):
     if connection.family != socket.AF_INET:
         raise PermissionError('需要 Windows 本机 Serve 连接')

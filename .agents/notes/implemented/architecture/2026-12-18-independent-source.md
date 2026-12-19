@@ -8,7 +8,7 @@ Linux 网关和鸿蒙工作台已有未提交的变更，Flutter 客户端还在
 
 ## Decision
 
-独立快照合入两个工作树，旧 Fork 保留完整历史。Linux 网关继续提供浏览器工作台，Flutter 与 ArkUI 共享 tsnet 和本地预览资源。保留业务 SSH、原生连接器、协议标识、应用标识与签名边界。旧安装包接口返回 410，通知不再查询旧发行目录。原项目和改编来源见 [NOTICE](../../../../NOTICE)。
+独立快照合入两个工作树，旧 Fork 保留完整历史。[三平台网关](2026-12-19-serve-hosts.md)继续提供浏览器工作台，Flutter 与 ArkUI 共享 tsnet 和本地预览资源。保留业务 SSH、原生连接器、协议标识、应用标识与签名边界。旧安装包接口返回 410，通知不再查询旧发行目录。原项目和改编来源见 [NOTICE](../../../../NOTICE)。
 
 ## Alternatives considered
 

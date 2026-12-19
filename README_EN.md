@@ -4,32 +4,34 @@
 
 Follow a coding task from your phone or tablet while the original client keeps running on your computer. Read replies, answer questions, approve actions, inspect changes and open a project terminal. Available actions depend on the connected client and its permissions.
 
-The Linux gateway serves a browser workspace and two native clients. [Android](mobile/flutter/README.md) uses Flutter and supports Android 8 or later on ARM64 and x86_64. [HarmonyOS](mobile/harmony/README.md) uses ArkUI on ARM64, with a focus on the 8.8-inch MatePad Mini. Sketch replies and single-window streaming are experimental HarmonyOS features.
+The gateway runs on Windows, macOS and Linux and serves a browser workspace and two native clients. [Android](mobile/flutter/README.md) uses Flutter and supports Android 8 or later on ARM64 and x86_64. [HarmonyOS](mobile/harmony/README.md) uses ArkUI on ARM64, with a focus on the 8.8-inch MatePad Mini. Sketch replies and single-window streaming are experimental HarmonyOS features.
 
 Download the [signed Android APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk) or the [unsigned HarmonyOS HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap). The HAP requires [signing for your device](mobile/harmony/INSTALL.md) before installation. Both apps include their own Tailscale node.
 
-## Start on Linux
+## Set up the gateway
 
 **Restrict access first.** Devices allowed by your Tailscale policy to reach this computer on HTTPS port 443 can access files and terminals. Keep Funnel off. There is no separate gateway password.
 
-Sign in to system Tailscale, enable MagicDNS and HTTPS, and use a version of Serve that supports Unix socket targets. Check for existing gateways and Serve rules before configuring a new instance.
+Use the same desktop account as your coding tools. Install Git, Python 3.13 and system Tailscale. On macOS use the [Homebrew formula](https://formulae.brew.sh/formula/tailscale) with the root daemon. The sandboxed GUI builds do not support the Unix socket target. See the [Mac setup steps](docs/getting-started.md#macos-安装) before switching an existing installation. Sign in, enable MagicDNS and HTTPS, then check `tailscale status`.
 
 ```sh
 git clone https://github.com/Joyakuku/Code-Assitant.git
 cd Code-Assitant
-python3 -B run.py --port 8787
 ```
 
-From a second terminal in the same directory, check the local health endpoint and configure Serve if the target is free.
+**Windows PowerShell** — Start the gateway with `py -3 -B run.py --port 8787 --serve-port 8788`. In a second window, check `Invoke-RestMethod http://127.0.0.1:8787/api/health` and `tailscale serve status`. If HTTPS 443 is free, run the following command and keep both windows open. Stop forwarding with Ctrl+C before stopping the gateway.
+
+```powershell
+tailscale serve --https=443 http://127.0.0.1:8788
+```
+
+**macOS and Linux** — Start the gateway with `python3 -B run.py --port 8787`. In a second terminal in the same directory, check `curl --fail http://127.0.0.1:8787/api/health` and `tailscale serve status`. If HTTPS 443 is free and Serve supports Unix sockets, run the following command.
 
 ```sh
-tailscale serve status
-curl --fail http://127.0.0.1:8787/api/health
-sudo tailscale serve --bg --https=443 "unix:$PWD/.local/serve.sock"
-tailscale serve status
+sudo "$(command -v tailscale)" serve --bg --https=443 "unix:$(pwd -P)/.local/serve.sock"
 ```
 
-Open the HTTPS root URL in an authorized browser, or enter the same URL in the mobile app. Approve the embedded tsnet node in your browser. Port 8787 is only for local health checks. See the [deployment guide](docs/tailscale.md) for service management.
+**Connect** — Run `tailscale serve status` in another terminal. Copy only the HTTPS root URL ending in `.ts.net`. Open the HTTPS root URL in an authorized browser, or enter the same URL in the mobile app. Approve the embedded tsnet node in your browser. Port 8787 is only for local health checks. See the [deployment guide](docs/tailscale.md) for service management.
 
 Reading history does not activate a session. If a write loses its acknowledgement, check the original conversation before acting again. The gateway preserves the original provider, credentials and working directory. Your coding tools may still contact their configured model providers.
 

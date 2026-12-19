@@ -53,7 +53,10 @@ def main():
 
 
 def start_gateway(args, parser, listener):
-    origin = local_origin()
+    try:
+        origin = local_origin()
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.origin and args.origin != origin:
         parser.error('仅允许本机 Tailscale Serve 地址')
     if not 1 <= args.port <= 65535:

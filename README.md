@@ -19,7 +19,7 @@
 
 | | 适合做什么 | 使用条件 |
 | --- | --- | --- |
-| [Linux 网关](docs/tailscale.md) | 连接本机开发工具，统一处理会话、审批、项目文件和终端 | Linux、Python、系统 Tailscale Serve |
+| [电脑网关](docs/tailscale.md) | 连接本机开发工具，统一处理会话、审批、项目文件和终端 | Windows、macOS 或 Linux，Python 和系统 Tailscale Serve |
 | [Android](mobile/flutter/README.md) | 手机上追踪进度、搜索消息、引用代码，离线整理草稿与待发内容 | Flutter，Android 8.0+，ARM64 或 x86_64 |
 | [HarmonyOS](mobile/harmony/README.md) | 平板上连续阅读、管理主侧聊、审阅代码，按需用草图回答 | ArkTS / ArkUI，ARM64，主要适配 8.8 英寸 MatePad Mini |
 | [浏览器](web/README.md) | 在获准设备上直接打开工作台，浏览项目、对照文件和会话 | 浏览器所在设备已能访问同一私网 |
@@ -46,8 +46,8 @@ Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。And
 
 第一次使用请按[完整操作说明](docs/getting-started.md)逐步操作。已部署网关的用户可以从第 3 项开始。
 
-1. [准备 Linux 网关](docs/getting-started.md#1-在-linux-电脑上准备网关)，[注册 Tailscale 并添加电脑](docs/getting-started.md#2-注册-tailscale-并添加电脑)，开启 MagicDNS 和 HTTPS，限制私网访问权限。
-2. [启动网关并配置 Serve](docs/getting-started.md#3-启动网关并配置-serve)，让 HTTPS 443 转发到仓库内的 `.local/serve.sock`。端口 `8787` 仅用于本机健康检查。
+1. [准备电脑网关](docs/getting-started.md#1-在电脑上准备网关)，[注册 Tailscale 并添加电脑](docs/getting-started.md#2-注册-tailscale-并添加电脑)，开启 MagicDNS 和 HTTPS，限制私网访问权限。
+2. [启动网关并配置 Serve](docs/getting-started.md#3-启动网关并配置-serve)，按系统选择转发目标。[Windows](docs/getting-started.md#windows-启动) 使用 `127.0.0.1:8788`，[macOS](docs/getting-started.md#macos-安装) 使用 Homebrew 开源版 tailscaled，与 [Linux](docs/getting-started.md#linux-安装) 一样转发到 `.local/serve.sock`。`8787` 仅用于本机健康检查。
 3. 在电脑运行 `tailscale serve status`，[复制电脑设备网址](docs/getting-started.md#4-获取电脑设备网址)，格式如 `https://workpc.example.ts.net`。
 4. [下载应用](docs/getting-started.md#5-下载和安装应用)，填入网址并[完成设备授权](docs/getting-started.md#6-连接设备并核对会话)。也可以直接在已获准的私网浏览器中打开该网址。
 
@@ -59,9 +59,9 @@ Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。And
 flowchart LR
   A[Android · Flutter] --> T[内嵌 tsnet]
   H[HarmonyOS · ArkUI] --> T
-  T -->|HTTPS 443| S[Linux · Tailscale Serve]
+  T -->|HTTPS 443| S[系统 Tailscale Serve]
   W[私网浏览器] -->|HTTPS 443| S
-  S -->|Unix socket| G[Code Assitant 网关]
+  S -->|核验本机进程| G[Windows · macOS · Linux 网关]
   G --> C[原桌面客户端与 CLI]
   G --> F[项目文件 · Git · 终端]
   G -->|可选业务会话| R[SSH 开发主机]
@@ -71,7 +71,7 @@ flowchart LR
 
 ## 项目来源与许可
 
-Code Assitant 从 [try2love/codex-mobile-bridge](https://github.com/try2love/codex-mobile-bridge) 的[个人 Fork](https://github.com/Joyakuku/codex-mobile-bridge) 演进而来。独立维护的重点是 Linux 私网网关、Flutter Android 客户端与鸿蒙原生工作台。感谢原作者和贡献者打下的基础。
+Code Assitant 从 [try2love/codex-mobile-bridge](https://github.com/try2love/codex-mobile-bridge) 的[个人 Fork](https://github.com/Joyakuku/codex-mobile-bridge) 演进而来。独立维护的重点是跨平台私网网关、Flutter Android 客户端与鸿蒙原生工作台。感谢原作者和贡献者打下的基础。
 
 鸿蒙的部分界面组织参考了 [dsh-Go](https://github.com/ccch1mneyyy/dsh-Go)。Android 的状态点和滚动跟随逻辑改编自该项目，具体来源见[第三方声明](mobile/flutter/THIRD_PARTY_NOTICES.md)。
 

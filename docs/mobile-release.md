@@ -2,7 +2,9 @@
 
 [安装与连接](getting-started.md) · [GitHub Releases](https://github.com/Joyakuku/Code-Assitant/releases)
 
-在 Linux 上用干净的发布提交构建。运行 [Android](../mobile/flutter/README.md#构建) 和 [鸿蒙](../mobile/harmony/README.md#构建与验证) 的对应检查。GitHub 标签描述整套发行物，各端应用版本独立。发布前递增 Android 的构建号和鸿蒙的 `versionCode`。鸿蒙 `versionName` 与根目录 `package.json` 保持一致。v0.9.1 对应 Android 0.1.0（2）和 HarmonyOS 2.2.3（144）。
+在 Linux 上用干净的发布提交构建。运行 [Android](../mobile/flutter/README.md#构建) 和 [鸿蒙](../mobile/harmony/README.md#构建与验证) 的对应检查。GitHub 标签描述整套发行物，各端应用版本独立。重新构建移动端发布包前递增 Android 的构建号和鸿蒙的 `versionCode`。鸿蒙 `versionName` 与根目录 `package.json` 保持一致。v0.9.1 对应 Android 0.1.0（2）和 HarmonyOS 2.2.3（144）。
+
+仅更新网关的版本可以沿用上一版已核验的移动端附件。此时保持应用版本号、签名和文件散列不变，标签保留对应的移动端源码，发行说明标注原版本。跳过重建，校验原文件后按[发布与复核](#发布与复核)上传三个同名附件，保持 README 的下载入口有效。
 
 ## 准备文件
 

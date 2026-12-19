@@ -1,16 +1,36 @@
-# Linux 网关部署与维护
+# Windows、macOS 和 Linux 网关部署与维护
 
 首次部署请按[操作说明](getting-started.md)注册 Tailscale、启动网关、获取电脑网址并连接设备。已有部署可直接查看[开机自启](#linux-开机自启)、[更新与重启](#更新工作台与重启网关)或[连接排查](#连接恢复与排查)。
 
 ## 私有访问
 
-建议使用 Linux 发行版提供的 Python 3.12 或更新版本（ZCode 需支持 posix_spawn setsid）、Git 和已登录的 Tailscale。先设置 MagicDNS 与 HTTPS。网关基础入口使用 Python 标准库。使用 SSH 和系统钥匙串时，在所选 Python 环境安装 [可选依赖](../requirements-optional.txt)。部分客户端连接器还需要 Node.js。Linux 下 Claude Desktop 自动连接不可用，可按接入能力选择 CLI。
+建议使用 Python 3.13、Git 和已登录的系统 Tailscale。Linux 的 ZCode 还需 Python 支持 posix_spawn setsid。先设置 MagicDNS 与 HTTPS。网关基础入口使用 Python 标准库。使用 SSH 和系统钥匙串时，在所选 Python 环境安装 [可选依赖](../requirements-optional.txt)。部分客户端连接器还需要 Node.js。Linux 下 Claude Desktop 自动连接不可用，可按接入能力选择 CLI。
 
 从旧仓库迁移时不要直接覆盖工作目录。先核对当前任务、监听进程和 Serve 规则，备份本机数据并安排维护窗口。在相同端口或套接字上不得同时启动两个实例。新仓库不含旧配置、签名和账号。
 
-Linux 复用已登录的系统 Tailscale 和 Serve。无需桌面应用或额外电脑节点。仅使用支持 Unix 套接字目标的 Serve。关闭 Funnel。能被 Tailscale 策略放行到这台电脑 HTTPS 443 的设备都可以控制工作台，包括文件与终端。共享私网须先收紧授权范围。撤销访问请移除节点或调整策略。
+网关复用已登录的系统 Tailscale 和 Serve，无需额外电脑节点。关闭 Funnel。能被 Tailscale 策略放行到这台电脑 HTTPS 443 的设备都可以控制工作台，包括文件与终端。共享私网须先收紧授权范围。撤销访问请移除节点或调整策略。
 
-[前台启动与 Serve 配置](getting-started.md#3-启动网关并配置-serve)使用两个终端。切换为后台服务前，请核对任务并确认可以中断前台实例。保留相同的仓库目录、Linux 用户和 Serve 目标。
+按[前台启动与 Serve 配置](getting-started.md#3-启动网关并配置-serve)选择本机对应的方式。网关始终使用开发工具所在的普通用户。端口 8787 仅供本机健康检查，手机只填写 Serve 的 HTTPS 根网址。
+
+| 系统 | Serve 转发目标 | 网关如何识别来源 |
+| --- | --- | --- |
+| Windows | `http://127.0.0.1:8788`，可用 `--serve-port` 同步调整 | 核对 TCP 连接的客户端进程与系统服务受保护管道的服务端进程 |
+| macOS | `unix:仓库绝对路径/.local/serve.sock` | 需要开源版 tailscaled，核对 root 身份和 `/var/run/tailscaled.socket` 的进程 |
+| Linux | `unix:仓库绝对路径/.local/serve.sock` | 核对 root 身份和 `/run/tailscale/tailscaled.sock` 的进程 |
+
+三者都在读取 HTTP 前核验代理，拒绝 Funnel、非私网地址和错误来源。会话 Cookie 绑定私网来源，写操作继续校验 Origin 和 CSRF。旧网关的账号登录和扫码接口已停用，各业务客户端仍按原账号和会话归属核验。保留本机历史数据，不要上传 `.local/`。
+
+## 前台维护
+
+Windows 使用前台 Serve，先启动网关再开转发。网关关闭后其端口可能由别的进程占用，因此不要保留后台转发。macOS 和 Linux 的 `--bg` 只保持 Serve 规则。切换版本前检查 `tailscale serve status`、健康检查中的实例标识和仓库内的 `.local/gateway.pid`，确认当前账号与工作目录。
+
+在仓库根目录读取重启影响。Windows PowerShell 用 `py -3` 替换 `python3`。查询失败时先排查原因。
+
+```sh
+python3 -B -c "from pathlib import Path; from bridge.app.lifecycle import request_pairing; print(list(request_pairing(Path('.local').resolve(), {'action':'restart-impact'})))"
+```
+
+确认可以中断任务并再次核对实例后，Windows 先在 Serve 窗口按 Ctrl+C，再运行 `py -3 -B stop.py`。macOS 和 Linux 前台实例使用 `python3 -B stop.py`。自定义 `--config` 时，启停要使用同一路径，Unix 转发目标也要指向该配置目录。保留数据目录，确认进程已停，再更新源码并按[启动步骤](getting-started.md#3-启动网关并配置-serve)重新核验。
 
 ## Linux 开机自启
 
@@ -35,8 +55,6 @@ Linux 复用已登录的系统 Tailscale 和 Serve。无需桌面应用或额外
     sudo loginctl enable-linger "$USER"
     systemctl --user is-active bridge-private.service
     curl --fail http://127.0.0.1:8787/api/health
-
-网关核验 Unix 对端是本机 root 身份的 tailscaled，拒绝 Funnel、非私网地址和错误来源。每次访问都要经过 Serve。会话 Cookie 绑定私网来源地址，写操作继续校验 Origin 和 CSRF。旧网关的账号登录和扫码接口已停用，旧配置文件不再用于登录。各业务客户端仍按原账号和会话归属核验。保留本机历史数据，不要上传 `.local/` 目录。
 
 ### 可选的重启排队
 
@@ -74,6 +92,8 @@ Linux 复用已登录的系统 Tailscale 和 Serve。无需桌面应用或额外
 
 **重启会清除临时侧聊，结束网关托管的终端和当前应用串流。** 收起右栏只隐藏视图。重启前保存需要保留的内容，检查运行任务和未完成的写入。重启影响中的「应用串流」包括平板已确认、仍在打开窗口的操作。结束后需在平板重新选择应用。
 
+前台运行的实例见[前台维护](#前台维护)。以下步骤适用于 Linux 用户级 systemd 服务。
+
 1. 用 `systemctl --user show bridge-private.service -p MainPID -p WorkingDirectory` 核对进程与工作目录。检查本机健康检查端口、Unix 套接字和 `tailscale serve status` 的转发目标是否属于同一工程。
 2. 在仓库根目录查询[重启影响](../bridge/app/service.py)。下列只读命令适用于默认数据目录，仅输出任务类别。查询失败时先排查原因。
 
@@ -104,7 +124,7 @@ Linux 复用已登录的系统 Tailscale 和 Serve。无需桌面应用或额外
 | 现象 | 先检查什么 |
 | --- | --- |
 | 首次授权后仍连接不上 | 回到应用，确认手机节点已获批准，保存的地址与 Serve 显示的 HTTPS 根地址一致，设备策略允许访问该主机的 443 端口。 |
-| 电脑健康检查正常，手机打不开 | 本机健康检查只覆盖网关进程。用 `tailscale serve status` 核对 Unix 套接字目标，再检查电脑是否休眠、手机节点是否在线。 |
+| 电脑健康检查正常，手机打不开 | 本机健康检查只覆盖网关进程。用 `tailscale serve status` 核对当前系统对应的转发目标，再检查电脑是否休眠、手机节点是否在线。 |
 | 切网后列表可见，聊天不更新 | 缓存内容不能证明在线。保持应用在前台，检查是否能刷新列表并读到最新消息。若仅某个会话异常，再检查原桌面客户端或业务 SSH 目标。 |
 | 同一设备有时快、有时慢 | 在手机实际访问时用电脑上的 `tailscale status` 查看对应节点，分别记录直连和 DERP 中继。节点离线或只有探测结果时，不能据此判断业务流量路径。 |
 

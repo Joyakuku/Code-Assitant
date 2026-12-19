@@ -2,6 +2,17 @@
 
 使用 Linux、发行版 Python（本次为 3.14）、OpenSSL、Node.js 24、npm 和 Go 1.27.5。Python 需支持 `os.posix_spawn(..., setsid=True)` 才能执行 Linux ZCode 进程隔离夹具。所有业务测试使用临时数据，请勿连接个人聊天或已部署网关。
 
+## 跨平台网关
+
+在 Windows、macOS 和 Linux 上使用 Python 3.13。仓库根目录下先执行第一条，它会创建测试使用的 `.tmp`。Windows 可将 `python` 替换成 `py -3`。
+
+```sh
+python -B scripts/test-backend.py -p test_gateway_platforms.py
+python -B -m unittest discover -s tests -p test_platform.py -k test_gateway_process_start_auth_and_graceful_stop -v
+```
+
+Windows 测试使用临时命名管道和跨进程 TCP，macOS 读取两个进程的 Unix 凭据。仅在对应系统执行原生用例。启停用例使用合成 MagicDNS 名称与空数据目录。实际 Serve 访问需另行按[操作说明](../docs/getting-started.md)在获准设备检查。
+
 ## 源码回归
 
 ```sh

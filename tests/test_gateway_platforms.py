@@ -35,6 +35,24 @@ def table(*rows):
 
 
 class TransportChecks(unittest.TestCase):
+    @patch('bridge.api.tailnet.subprocess.check_output')
+    def test_origin_requires_connected_node_and_supported_service(self, status):
+        for value in (None, {}, {'BackendState': 'Stopped', 'Self': {'DNSName': HOST}},
+                      {'BackendState': 'Running', 'Self': {'DNSName': 'wrong.example.org'}}):
+            status.return_value = json.dumps(value)
+            with self.assertRaises(ValueError):
+                tailnet.local_origin()
+        status.return_value = json.dumps({'BackendState': 'Running', 'Self': {'DNSName': HOST + '.'}})
+        with patch.object(sys, 'platform', 'win32'), patch.object(win, '_control', side_effect=OSError):
+            with self.assertRaisesRegex(ValueError, 'Get-Service'):
+                tailnet.local_origin()
+        if hasattr(socket, 'AF_UNIX'):
+            with patch.object(sys, 'platform', 'darwin'), patch.object(mac, 'CONTROL_SOCKET', '.tmp/missing-' + uuid.uuid4().hex):
+                with self.assertRaisesRegex(ValueError, 'tailscaled.socket'):
+                    tailnet.local_origin()
+        with patch.object(sys, 'platform', 'linux'):
+            self.assertEqual(tailnet.local_origin(), ORIGIN)
+
     def test_owner_requires_unique_live_client_tuple(self):
         wrong = [row(SERVER, CLIENT), row(('127.0.0.2', CLIENT[1])), row(server=('127.0.0.2', SERVER[1])),
                  row((LOOPBACK, 49998)), row(server=(LOOPBACK, 8789))]
