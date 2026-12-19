@@ -2,6 +2,17 @@
 
 ## v0.10.0 私网版本更新
 
+### 公开发行复核
+
+[正式版 v0.10.0](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.10.0) 对应 [6e135fe](https://github.com/Joyakuku/Code-Assitant/commit/6e135fe85cbf01b9b0e1a179f9dfa5b89b82a648)。[标签检查](https://github.com/Joyakuku/Code-Assitant/actions/runs/50507663829)通过 Linux、macOS、Windows 网关和源码任务。[签名任务](https://github.com/Joyakuku/Code-Assitant/actions/runs/50507663824)复下载草稿并核对提交、日志和摘要后签发清单。
+
+- 从 GitHub 公开入口重新取得全部七份文件。OpenSSL 和 Python cryptography 验签通过，四个发行物的字节数和 SHA-256 与发布源一致。公开 APK 的分段下载合并后与本机构建逐字节一致。
+- 空缓存的独立网关检查时只取得清单和签名。手动请求网关包后能提取并复核 791 个文件。以缺少最后 256 KiB 的文件实测 GitHub 范围请求，补齐后全文件摘要一致。
+- 从公开 ZIP 导入网关代码，在隔离的私网监听器验证四个渠道、APK 范围读取和未授权拒绝。使用真实发行文件和测试代理身份，未切换任何生产服务。
+- 第二台隔离 Android API 30 模拟器验证公开签名渠道。旧 APK 与 v0.9.2 的公开摘要相同，构建号从 2 覆盖到 4。UID 和初装时间未改变，更新前后均可启动。本项走 ADB，不覆盖应用内确认流程。
+
+### 发布候选验收
+
 覆盖[移动端版本更新](docs/private-releases.md)、[电脑升级](docs/gateway-upgrade.md)及[发行流程](docs/mobile-release.md)。以下为候选版本验收，只用专用测试数据核对合成草稿及加密偏好。
 
 | 范围 | 观察结果 | 边界 |
