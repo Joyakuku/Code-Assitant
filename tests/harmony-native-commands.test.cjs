@@ -14,7 +14,7 @@ const code = stripTypeScriptTypes([
   service('OfflineArchive'), online.slice(0, online.indexOf('function listPath(')),
   online.slice(online.indexOf('class ReaderSnapshot'), online.indexOf('function recentDelta')),
   service('ComposerCommands'), service('NativeDraft'), service('NativeCommands'), service('DraftTransfer'), service('SideTransfer'),
-  'Object.assign(globalThis, { OfflineArchive, ReaderSnapshot, NativeCommands, DraftTransfer, SideTransfer });'
+  'Object.assign(globalThis, { OfflineArchive, ReaderSnapshot, NativeCommands, DraftTransfer, SideTransfer, CommandLedger });'
 ].join('\n'));
 const key = (id, host = 'local') => JSON.stringify(['codex', host, id]);
 const digest = c => c.repeat(64);
@@ -86,7 +86,7 @@ async function fixture(t) {
     sideParent: session, parentAccount: proof.draftAccount
   });
   const sideEditor = () => new context.SideTransfer(origin, randomUUID(), reader, data.side, current, archive, account);
-  return Object.assign(data, { context, archive, account, proof, root, child, session, side, live:{...proof},
+  return Object.assign(data, { reader, context, archive, account, proof, root, child, session, side, live:{...proof},
     commands, open, sideEditor, read, save, posts: () => data.calls.filter(c => c.body) });
 }
 
@@ -594,6 +594,33 @@ test('A08 preflight scope ends before claim and on every early exit, never reach
   assert.equal(f.posts().length,2);
 });
 
+test('A08 recent delivery preflight is single-use and never replaces final authorization or unknown checks',async t=>{
+  for(const problem of ['ok','denied','wrong-id','missing','changed','waiting','known','check']){
+    const f=await fixture(t),id=randomUUID(),steps=[];
+    f.access=problem!=='denied';
+    f.reader.recent=async(session,offset,preview,send,show,op,checks,prior,lookup)=>{
+      steps.push('recent');
+      if(problem==='check'){assert.equal(lookup,undefined);return f.live;}
+      assert.equal(lookup.id,id);assert.equal(lookup.account,f.proof.draftAccount);
+      assert.equal(lookup.cookie,f.cookie);assert.equal(lookup.receipt,undefined);
+      lookup.requested=true;
+      if(problem!=='missing')lookup.receipt={deliveryVersion:1,id:problem==='wrong-id'?randomUUID():id,
+        account:lookup.account,ready:problem!=='waiting',status:problem==='known'?'accepted':'notFound'};
+      if(problem==='changed')f.cookie='other';
+      return f.live;
+    };
+    f.inspectBatch=step=>steps.push(step);
+    f.respond=({body})=>body?{id,status:'accepted'}:
+      {deliveryVersion:1,account:f.proof.draftAccount,status:'accepted',ready:false};
+    const result=await f.commands().send(f.proof,{id,mode:'send',text:'fixture'},
+      async()=>{steps.push('claim');return true;},async()=>true,false,problem==='check');
+    assert.equal(result,({ok:'submitted',waiting:'waiting',check:'submitted'})[problem]||'blocked');
+    assert.equal(f.posts().length,problem==='ok'?1:0);
+    if(problem==='ok')assert.deepEqual(steps,['recent','auth','claim','post']);
+    if(problem==='check')assert.deepEqual(steps,['recent','delivery']);
+  }
+});
+
 test('A11 new temporary sibling requires explicit support and a fresh creation receipt', async t => {
   const f=await fixture(t), next=randomUUID();
   f.items=[{temporary:true,session:f.side.verifiedSession}];
@@ -612,4 +639,69 @@ test('A11 receiving an old child for a new temporary intent is uncertain and can
   const create=()=>f.commands().sideLifecycle(f.proof,'create-temporary','','');
   assert.equal(await create(),'unknown'); assert.equal(await create(),'blocked');
   assert.equal(f.posts().length,1);
+});
+
+test('a new writer with the same account and session cannot adopt a prior send', async t => {
+  const f = await fixture(t);
+  f.proof.writerScope = f.live.writerScope = 'owner-1';
+  const {draft,transfer} = await f.open();
+  draft.fields.text = '原账号文字';
+  await draft.store();
+  f.live.writerScope = 'owner-2';
+  assert.equal(transfer.refresh(f.live),false);
+  assert.equal(await transfer.submit('send'),'blocked');
+  assert.equal(f.posts().length,0);
+  await transfer.release();
+});
+
+test('temporary text is scoped to a writer and a revoked writer cannot refill memory', async t => {
+  const f = await fixture(t);
+  Object.assign(f.side,{temporary:true,draftAccount:'temporary:'+f.child,writerScope:'first'});
+  const editor=f.sideEditor(); await editor.open('','');
+  editor.fields.text='仅限原窗口'; assert(await editor.save()); await editor.release();
+  f.side.writerScope='second';
+  const next=f.sideEditor(); await next.open('','');
+  assert.equal(next.fields.text,'');
+  next.fields.text='新窗口';
+  const gate=Promise.withResolvers(),wait=f.archive.serial(()=>gate.promise);
+  const saving=next.save();
+  f.context.CommandLedger.clearTemporary();
+  gate.resolve();await wait;assert.equal(await saving,false);await next.release();
+  const final=f.sideEditor();await final.open('','');assert.equal(final.fields.text,''); await final.release();
+  assert.equal(f.posts().length,0);
+});
+
+test('a changed writer cannot reopen or overwrite a saved root or ordinary child draft', async t => {
+  const f=await fixture(t);
+  f.proof.writerScope=f.live.writerScope=f.side.writerScope=digest('a');
+  const {draft,transfer}=await f.open();
+  draft.fields.text='主聊保留'; await draft.store(); await transfer.release();
+  const side=f.sideEditor(); await side.open('','');
+  side.fields.text='侧聊保留'; assert(await side.save()); await side.release();
+  f.proof.writerScope=f.live.writerScope=f.side.writerScope=digest('b');
+  await assert.rejects(f.open(),/归属/);
+  await assert.rejects(f.sideEditor().open('',''),/归属/);
+  f.proof.writerScope=f.live.writerScope=f.side.writerScope=digest('a');
+  const again=await f.open(); assert.equal(again.draft.fields.text,'主聊保留'); await again.transfer.release();
+  const original=f.sideEditor(); await original.open('','');
+  assert.equal(original.fields.text,'侧聊保留'); await original.release();
+  assert.equal(f.posts().length,0);
+});
+
+test('temporary draft capacity refuses a new save without evicting existing unsent edits', async t => {
+  const f=await fixture(t);
+  const children=Array.from({length:13},()=>randomUUID());
+  const open=async id=>{
+    Object.assign(f.side,{temporary:true,verifiedSession:key(id),page:{session:key(id)},draftAccount:'temporary:'+id});
+    const editor=f.sideEditor(); await editor.open('',''); return editor;
+  };
+  for(const [index,id] of children.entries()){
+    const editor=await open(id); editor.fields.text='保留'+index;
+    assert.equal(await editor.save(),index<12);
+    assert.equal(editor.fields.text,'保留'+index);
+    await editor.release();
+  }
+  const first=await open(children[0]); assert.equal(first.fields.text,'保留0');
+  first.fields.text='继续写'; assert(await first.save()); await first.release();
+  assert.equal(f.posts().length,0);
 });

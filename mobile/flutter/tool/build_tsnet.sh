@@ -3,7 +3,7 @@ set -euo pipefail
 app=$(cd "$(dirname "$0")/.." && pwd)
 cd "$app/../harmony/tsnet"
 bin="${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-# Attach the two lifecycle JNI exports without writing to the upstream module.
+# Attach the lifecycle JNI exports without writing to the upstream module.
 mkdir -p "$app/build"
 scratch=$(mktemp -d "$app/build/tsnet.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -23,7 +23,7 @@ for arch in arm64 amd64; do
     go build -overlay="$scratch/overlay.json" -mod=readonly -buildvcs=false -trimpath -tags=ts_omit_logtail,netcgo \
     -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" -buildmode=c-shared -o "$out/libbridge_tsnet.so" .
   "$bin/llvm-nm" -D --defined-only "$out/libbridge_tsnet.so" > "$scratch/exports"
-  for method in start status stop park wake; do
+  for method in start status stop park wake revision waitPhase; do
     grep -F " Java_io_github_try2love_codexbridge_PrivateNetwork_$method" "$scratch/exports" | grep -E "${method}$"
   done
 done

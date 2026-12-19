@@ -28,10 +28,20 @@ async function measure(code,variant,delay,iteration,lost=false){
         const body=JSON.parse(raw);
         assert.equal(route,'post');assert.equal(body.text,'fixture');assert.equal(body.sessionId,id);
         assert.equal(headers['X-CSRF-Token'],auth.csrf);
+        frame.bytes=lost?0:Buffer.byteLength(JSON.stringify({id:body.id,status:'accepted'}));
         if(lost)throw Error('lost');
         return {id:body.id,status:'accepted'};
       }
-      return structuredClone({auth,catalog,recent:page,lookup:{deliveryVersion:1,account,status:'notFound',ready:true}}[route]);
+      const reply=structuredClone({auth:{...auth,recentDelivery:1},catalog,recent:page,
+        lookup:{deliveryVersion:1,account,status:'notFound',ready:true}}[route]);
+      const query=new URLSearchParams(path.split('?')[1]);
+      if(route==='recent' && query.has('deliveryId')){
+        assert.equal(query.get('account'),account);
+        assert.equal(query.get('gatewayId'),auth.sessionSync.gatewayId);
+        reply.delivery={id:query.get('deliveryId'),deliveryVersion:1,account,status:'notFound',ready:true};
+      }
+      frame.bytes=Buffer.byteLength(JSON.stringify(reply));
+      return reply;
     };
     const reader=new code.OnlineReader(archive,owner,base,()=>true);
     const proof=await reader.recent(session);
@@ -47,6 +57,9 @@ async function measure(code,variant,delay,iteration,lost=false){
     start=performance.now();
     await Promise.all([host.submitEditor('send'),host.submitEditor('send')]);
     result.end=elapsed();
+    result.heap=process.memoryUsage().heapUsed;
+    assert.equal(frames.at(-2)?.route,'auth');
+    assert.equal(frames.at(-1)?.route,'post');
     result.success=!result.rejected&&result.posts===1&&result.unknown===lost&&frames.at(-1)?.route==='post';
     return result;
   }finally{sql.close();}

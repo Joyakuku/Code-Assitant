@@ -7,6 +7,7 @@ class FoldingFixture extends Fixture {
     populate();
   }
   int processReads = 0;
+  Json summary = {};
   bool bad = false;
   Completer<void>? processGate;
   String public = '正在核对缓存的写入顺序';
@@ -62,10 +63,13 @@ class FoldingFixture extends Fixture {
       final result = <String, dynamic>{
         'rows': [
           {
-            'role': 'reasoning',
+            'role': 'activity',
+            'kind': 'reasoning',
+            'title': '思考摘要',
             'key': 'reason',
             'turnId': 't',
             'text': '检查请求序号是否递增',
+            ...summary,
           },
           if (messages[1]['processCount'] != 1) ...[
             {

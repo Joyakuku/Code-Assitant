@@ -29,6 +29,9 @@ class QuestionForms {
   final _drafts = <String, ResponseDraft>{};
   final _submitted = <String>{};
   bool presenting = false;
+  final _manual = <String>{};
+  void hold(List<Json> cards) => _manual.addAll(cards.map(_key));
+  bool manual(Json card) => _manual.contains(_key(card));
 
   String _key(Json card) => jsonEncode([
     card['id'],
@@ -48,10 +51,12 @@ class QuestionForms {
       _owner = owner;
       _drafts.clear();
       _submitted.clear();
+      _manual.clear();
     }
-    if (_drafts.isEmpty && _submitted.isEmpty) return;
+    if (_drafts.isEmpty && _submitted.isEmpty && _manual.isEmpty) return;
     final active = cards.map(_key).toSet();
     _drafts.removeWhere((key, _) => !active.contains(key));
+    _manual.removeWhere((key) => !active.contains(key));
     _submitted.removeWhere((key) => !active.contains(key));
   }
 
@@ -61,6 +66,7 @@ class QuestionForms {
       _submitted.isEmpty || !_submitted.contains(_key(card));
   bool waiting(Json card) =>
       rows(card['questions']).isNotEmpty &&
+      !manual(card) &&
       available(card) &&
       !_drafts.containsKey(_key(card));
   bool deferred(Json card) =>

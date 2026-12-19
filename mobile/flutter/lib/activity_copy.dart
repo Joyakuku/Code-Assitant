@@ -21,11 +21,13 @@ class ActivityText {
       (offset == length || offset == length + 2);
 
   Map<ActivityPart, String> get choices => {
-    if (row['role'] == 'activity' && !isProcess(row)) ...{
-      if (!split) ActivityPart.body: '完整内容',
-      if (split && length > 0)
+    if (row['role'] == 'activity' &&
+        !isProcess(row) &&
+        !isReasoning(row) &&
+        split) ...{
+      if (length > 0)
         ActivityPart.input: row['kind'] == 'commandExecution' ? '命令' : '输入',
-      if (split && (length == 0 || offset > length)) ActivityPart.output: '输出',
+      if (length == 0 || offset > length) ActivityPart.output: '输出',
     },
   };
 
@@ -33,7 +35,6 @@ class ActivityText {
     if (!choices.containsKey(part) || text.isEmpty || text.length > 524288) {
       throw StateError('内容不可用');
     }
-    if (part == ActivityPart.body) return text;
     final runes = text.runes;
     final end = length as int, start = offset as int;
     if (start > runes.length ||

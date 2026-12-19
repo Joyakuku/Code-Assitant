@@ -98,6 +98,21 @@ class _DetailPageState extends State<DetailPage> {
         next = result['next'];
         items.add(result);
         if (next == null && widget.row == widget.reading.root) {
+          if (items.any((part) => rows(part['files']).isNotEmpty) &&
+              total != null &&
+              total! <= 2000000) {
+            for (final part in items) {
+              if (rows(part['files']).isEmpty) continue;
+              await prepareReferences(part, str(part['text']), grants: true);
+              if (!mounted || !widget.reading.current) return;
+            }
+            await prepareReferences(
+              widget.row,
+              items.map((part) => str(part['text'])).join(),
+              grants: true,
+            );
+            if (!mounted || !widget.reading.current) return;
+          }
           files = bodyFiles(widget.reading, items);
         }
       }
@@ -159,30 +174,22 @@ class _DetailPageState extends State<DetailPage> {
       key: PageStorageKey(('step', r['key'], r['version'])),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                str(r['title'] ?? r['toolName']).isNotEmpty
-                    ? str(r['title'] ?? r['toolName'])
-                    : switch ((r['role'], r['kind'], r['phase'])) {
-                        ('assistant', _, 'commentary') => '进度',
-                        ('reasoning', _, _) || (_, 'reasoning', _) => '思考摘要',
-                        ('assistant', _, _) => '回复',
-                        ('user', _, _) => inputAuthor(r),
-                        (_, 'commandExecution', _) => '命令',
-                        (_, 'webSearch', _) => '网页搜索',
-                        (_, 'plan', _) => '计划',
-                        _ => str(r['kind']).isEmpty ? '执行步骤' : str(r['kind']),
-                      },
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-            ),
-            if (text.isNotEmpty && r['role'] != 'activity')
-              copyButton(context, text),
-          ],
+        Text(
+          str(r['title'] ?? r['toolName']).isNotEmpty
+              ? str(r['title'] ?? r['toolName'])
+              : switch ((r['role'], r['kind'], r['phase'])) {
+                  ('assistant', _, 'commentary') => '进度',
+                  ('reasoning', _, _) || (_, 'reasoning', _) => '思考摘要',
+                  ('assistant', _, _) => '回复',
+                  ('user', _, _) => inputAuthor(r),
+                  (_, 'commandExecution', _) => '命令',
+                  (_, 'webSearch', _) => '网页搜索',
+                  (_, 'plan', _) => '计划',
+                  _ => str(r['kind']).isEmpty ? '执行步骤' : str(r['kind']),
+                },
+          style: Theme.of(context).textTheme.titleMedium,
         ),
-        if (r['role'] == 'activity' &&
+        if (ActivityText(r).choices.isNotEmpty &&
             (text.isNotEmpty || r['truncated'] == true))
           ActivityCopy(widget.reading, r, key: ObjectKey(r), disabled: loading),
         if (planSource(r)) PlanList(r),
@@ -219,7 +226,13 @@ class _DetailPageState extends State<DetailPage> {
           actions: [
             if (valid &&
                 !process &&
-                widget.row['role'] != 'activity' &&
+                widget.origin == null &&
+                !loading &&
+                !failed &&
+                items.isNotEmpty &&
+                widget.row['role'] == 'assistant' &&
+                widget.row['phase'] == 'final_answer' &&
+                !isReasoning(widget.row) &&
                 next == null)
               copyButton(context, items.map((r) => str(r['text'])).join()),
           ],
@@ -230,8 +243,8 @@ class _DetailPageState extends State<DetailPage> {
               : Column(
                   children: [
                     if (!process &&
-                        widget.row['role'] == 'activity' &&
-                        items.isNotEmpty)
+                        items.isNotEmpty &&
+                        ActivityText(effectiveRow).choices.isNotEmpty)
                       ActivityCopy(
                         widget.reading,
                         effectiveRow,

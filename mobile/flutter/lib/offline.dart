@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'preferences.dart';
+import 'image_digest.dart';
 import 'draft_quotes.dart';
 import 'draft_usage.dart';
 import 'draft_cursor.dart';
@@ -773,6 +774,7 @@ class OfflineShelf {
         'role',
         'title',
         'kind',
+        'phase',
         'text',
         'output',
         'version',
@@ -796,7 +798,7 @@ class OfflineShelf {
     _require(key.isNotEmpty && keys.add(key));
     final result = {
       ..._record(row),
-      for (final k in ['status', 'toolName', 'phase'])
+      for (final k in ['status', 'toolName'])
         if (row[k] is String) k: row[k],
       for (final k in ['activityInputLength', 'activityOutputOffset'])
         if (row[k] is int) k: row[k],
@@ -840,6 +842,9 @@ class OfflineShelf {
         right.remove('truncated');
         right['text'] = left['text'];
       }
+      // Older archives omitted the top-level phase. Compare their original
+      // fields without inferring a result or rewriting the saved record.
+      if (!left.containsKey('phase')) right.remove('phase');
       _require(jsonEncode(_record(left)) == jsonEncode(right));
     }
     if (tail == page.length - 1) return false;

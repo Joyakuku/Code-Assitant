@@ -10,13 +10,41 @@ class LaunchReading {
     this.rows,
     this.prefs,
     this.mark,
-    this.open,
-  );
+    this.open, [
+    SessionEditor? active,
+  ]) : editor = active ?? SessionEditor();
   final String scope, binding, title;
   final List<Json> rows;
   final DisplayPreferences prefs;
   final ReadingPosition? mark;
+  // A user gesture during the network wait supersedes the saved bookmark.
+  bool moved = false;
+  ReadingPosition? currentMark;
+  void moveTo(ReadingPosition? point) {
+    moved = true;
+    currentMark = point;
+  }
+
   final List<(String, String)> open;
+  // Transient only. The encrypted projection never contains editor contents.
+  List<Json>? mountedRows;
+  BodyShelf? completed;
+  final comments = <(String, String, String), List<Json>>{};
+  DraftQuotes? quotes;
+  List<String> fileNames = const [];
+  final SessionEditor editor;
+  String? get input => editor.text;
+  set input(String? value) => editor.text = value;
+  TextSelection? get selection => editor.selection;
+  set selection(TextSelection? value) => editor.selection = value;
+  bool get edited => editor.dirty;
+  set edited(bool value) => editor.dirty = value;
+  // Eligibility belongs to the document. A previous partition check cannot
+  // authorize typing while the foreground window is validating its owner.
+  bool mayEdit = false;
+  bool _partitionVerified = true;
+  bool get editable => mayEdit && _partitionVerified;
+  String get editorKey => jsonEncode([scope, binding]);
   String get chat => jsonDecode(binding)[0] as String;
   String get encoded => jsonEncode({
     'scope': scope,
@@ -39,6 +67,119 @@ class LaunchReading {
       out.write(cluster);
     }
     return out.isEmpty ? '' : '$out…';
+  }
+
+  // A cold projection may outlive the process. Keep only counts, geometry,
+  // and indices into the bounded excerpt, never a file route or a body page.
+  static Json decoration(Reading source, String text, {required bool warm}) {
+    final row = source.root, s = source.snapshot;
+    if (row['role'] == 'fileChanges') {
+      final changes = TurnChanges.parse(row);
+      if (changes == null) return {};
+      return {
+        'changes': [
+          changes.files.length,
+          changes.added,
+          changes.removed,
+          changes.basis == '净变更',
+          TurnReview(source).matches(source.messages),
+        ],
+      };
+    }
+    final body = source.bodies.lookup(s, row);
+    final retained = source.bodies.display(s, row);
+    // Most history rows were never on screen. Without a file manifest,
+    // postpone their display-only path scan until a row is actually built.
+    final lazy =
+        warm &&
+        retained == null &&
+        body?.files.isNotEmpty != true &&
+        source.replyFiles.files(row).isEmpty;
+    final layout = lazy
+        ? ReplyLayout.none
+        : retained?.layout ??
+              ReplyLinks(
+                source.replyFiles,
+                row,
+                body?.text ?? str(row['text']),
+                body?.files,
+              ).display(row);
+    final attachments = attachmentLabels(source);
+    final id = warm ? null : displayBodyKey(s, row);
+    final complete =
+        retained?.text ?? (body?.complete == true ? body?.text : null);
+    return {
+      if (lazy) 'parsePaths': true,
+      if (!layout.empty)
+        if (warm) 'layout': layout else 'references': layout.encode(row, text),
+      if (attachments.isNotEmpty)
+        if (warm)
+          'badges': attachments
+        else
+          'labels': ReplyLayout.labels(attachments, text),
+      if (row['truncated'] == true) 'paged': true,
+      if (!warm && complete != null && complete == text && id != null)
+        'bodyKey': id,
+      if ((source.side?.answers ?? source.w.answers).containsKey(row['key']))
+        'answer': true,
+    };
+  }
+
+  void restoreBodies(Workbench w, Snapshot fresh) {
+    final displayed = {
+      for (final row in rows)
+        if (row['bodyKey'] != null) row['key']: row,
+    };
+    if (displayed.isEmpty) return;
+    for (final row in (fresh.wire['rows'] as List).whereType<Json>()) {
+      final saved = displayed[row['key']];
+      if (saved == null ||
+          saved['version'] != row['version'] ||
+          saved['role'] != row['role'] ||
+          saved['bodyKey'] != displayBodyKey(fresh, row)) {
+        continue;
+      }
+      final layout = ReplyLayout.decode(saved);
+      if (layout != null) {
+        w.bodies.rememberDisplay(fresh, row, (
+          text: str(saved['text']),
+          layout: layout,
+        ));
+      }
+    }
+  }
+
+  static bool publicRow(Json row) =>
+      ['user', 'assistant'].contains(row['role']) &&
+      !isProcess(row) &&
+      !isReasoning(row) &&
+      row['interaction'] != 'response' &&
+      [null, '', 'commentary', 'final_answer'].contains(row['phase']) &&
+      ![
+        'plan',
+        'loading',
+        'placeholder',
+        'contextCompaction',
+      ].contains(row['kind']);
+
+  static Json warmRow(Reading source) {
+    final row = source.root, s = source.snapshot;
+    final text =
+        source.bodies.display(s, row)?.text ??
+        source.bodies.lookup(s, row)?.text ??
+        str(row['text']);
+    return {
+      'key': row['key'],
+      'version': str(row['version']),
+      'role': row['role'],
+      'text': text,
+      ...decoration(source, text, warm: true),
+      if (row['role'] == 'user') 'timestamp': row['timestamp'],
+      if (delegatedInput(row)) 'kind': 'functionCallOutput',
+      'actions':
+          (source.side?.answers ?? source.w.answers).containsKey(row['key']) ||
+          legacyReply(row),
+    };
   }
 
   static LaunchReading? capture(Workbench w) {
@@ -64,8 +205,12 @@ class LaunchReading {
         )) {
       return null;
     }
-    final items = w._screenItems ?? w.messages;
-    final anchor = w.location;
+    final layout = w._visibleLayout;
+    final items = layout.items;
+    final owner = layout.hiddenBy[w.location?.key];
+    final anchor = owner != null && w.location!.unique(w.messages)
+        ? ReadingPosition.at(owner)
+        : w.location;
     final start = anchor == null ? -1 : items.indexWhere(anchor.matches);
     final list = <Json>[];
     int remaining = 24000;
@@ -80,8 +225,25 @@ class LaunchReading {
     for (final r in projected) {
       if (list.length == 10 || remaining < 2) break;
       var text = str(r['text']);
-      if (!['assistant', 'user'].contains(r['role']) ||
-          text.trim().isEmpty ||
+      if (r['role'] == 'fileChanges') {
+        final summary = decoration(Reading(w, r), '', warm: false);
+        if (summary.isNotEmpty && seen.add(str(r['key']))) {
+          list.add({
+            'key': r['key'],
+            'version': r['version'],
+            'role': 'fileChanges',
+            'text': '',
+            ...summary,
+          });
+        }
+        continue;
+      }
+      if (isProcess(r) ||
+          isReasoning(r) ||
+          !['assistant', 'user'].contains(r['role']) ||
+          text.trim().isEmpty &&
+              (r['attachments'] is! List ||
+                  (r['attachments'] as List).isEmpty) ||
           r['interaction'] == 'response' ||
           r['truncated'] == true && r['role'] != 'assistant' ||
           ![null, '', 'commentary', 'final_answer'].contains(r['phase']) ||
@@ -97,18 +259,31 @@ class LaunchReading {
       if (key.isEmpty || !seen.add(key)) continue;
       final body = r['truncated'] == true ? w.bodies.lookup(s, r) : null;
       text = _excerpt(
-        body?.text ?? text,
+        w.bodies.display(s, r)?.text ?? body?.text ?? text,
         remaining,
-        partial: r['truncated'] == true && body?.complete != true,
+        partial:
+            r['truncated'] == true &&
+            body?.complete != true &&
+            w.bodies.display(s, r) == null,
       );
-      if (text.trim().isEmpty) continue;
+      if (text.trim().isEmpty &&
+          (r['attachments'] is! List || (r['attachments'] as List).isEmpty)) {
+        continue;
+      }
       remaining -= text.length;
       list.add({
         'key': str(r['key']),
         'role': r['role'],
         'text': text,
         'version': str(r['version']),
+        ...decoration(Reading(w, r), text, warm: false),
         if (delegatedInput(r)) 'kind': 'functionCallOutput',
+        if (r['role'] == 'user' &&
+            (r['timestamp'] is num ||
+                r['timestamp'] is String && r['timestamp'].length <= 64))
+          'timestamp': r['timestamp'],
+        if (w.answers.containsKey(key) || legacyReply(r)) 'actions': true,
+        if (w._expanded.any((t) => t.$2 == key)) 'expanded': true,
         if (w._headers.containsKey(r['key'])) 'summary': w._headers[r['key']],
       });
     }
@@ -144,23 +319,71 @@ class LaunchReading {
       return null;
     }
     final chat = str(parts.first), entry = savedEntry(chat);
-    if (entry == null || await io.read('last:$scope') != chat) return null;
-    final prefs = DisplayPreferences.decode(
-      await io.read(preferenceKey(scope)),
-    );
+    if (entry == null) return null;
+    final values = await Future.wait([
+      io.read('last:$scope'),
+      io.read(preferenceKey(scope)),
+    ]);
+    if (values.first != chat) return null;
+    final prefs = DisplayPreferences.decode(values.last);
     if (prefs.startup != 'recent' || prefs.hidden.contains(entry)) return null;
     final list = (data['rows'] as List).cast<Json>();
     final keys = <String>{};
     int remaining = 24000;
     if (list.isEmpty || list.length > 10) return null;
     for (final row in list) {
+      if (row['role'] == 'fileChanges') {
+        if (row['changes'] case [
+          int count,
+          int plus,
+          int minus,
+          bool _,
+          bool _,
+        ]) {
+          if (str(row['key']).isEmpty ||
+              !keys.add(row['key']) ||
+              row['version'] is! String ||
+              row['text'] != '' ||
+              row.length != 5 ||
+              count < 1 ||
+              count > 512 ||
+              plus < 0 ||
+              minus < 0 ||
+              plus > count * 0x7fffffff ||
+              minus > count * 0x7fffffff) {
+            return null;
+          }
+          continue;
+        }
+        return null;
+      }
+      final labels = ReplyLayout.readLabels(
+        row['labels'] ?? [],
+        str(row['text']),
+      );
+      if (labels == null ||
+          ReplyLayout.decode(row) == null ||
+          row['paged'] != null && row['paged'] != true ||
+          row['answer'] != null && row['answer'] != true ||
+          row['bodyKey'] != null &&
+              (row['paged'] != true ||
+                  !RegExp(r'^[a-f0-9]{64}$').hasMatch(str(row['bodyKey'])))) {
+        return null;
+      }
       remaining -= str(row['text']).length;
       if (remaining < 0 ||
           str(row['key']).isEmpty ||
           !keys.add(str(row['key'])) ||
           !['user', 'assistant'].contains(row['role']) ||
-          str(row['text']).trim().isEmpty ||
+          str(row['text']).trim().isEmpty && labels.isEmpty ||
           row['version'] is! String ||
+          row['summary'] != null &&
+              (row['summary'] is! String || row['summary'].length > 96) ||
+          row['expanded'] != null && row['expanded'] is! bool ||
+          row['actions'] != null && row['actions'] is! bool ||
+          row['timestamp'] != null &&
+              row['timestamp'] is! num &&
+              !(row['timestamp'] is String && row['timestamp'].length <= 64) ||
           row.keys.any(
             (k) => !{
               'key',
@@ -168,6 +391,14 @@ class LaunchReading {
               'text',
               'version',
               'summary',
+              'references',
+              'labels',
+              'answer',
+              'paged',
+              'bodyKey',
+              'timestamp',
+              'actions',
+              'expanded',
               'kind',
             }.contains(k),
           )) {
@@ -190,6 +421,108 @@ class LaunchReading {
   }
 }
 
+// A live route owns its display even if the cold excerpt is empty or the
+// user's startup destination is blank. Only the separately filtered excerpt
+// can enter the encrypted launch record.
+final class WarmReading extends LaunchReading {
+  Map<String, Json> retained = const {};
+
+  WarmReading._(
+    Workbench w,
+    Snapshot s,
+    ReadingPosition? point,
+    LaunchReading? cold,
+  ) : super(
+        w.scope,
+        s.binding,
+        s.chat.title,
+        cold?.rows ?? const [],
+        w.preferences,
+        point,
+        w._expanded,
+        w.session.editor,
+      );
+
+  static WarmReading? fromSession(Workbench w, {LaunchReading? cold}) {
+    final s = w.view;
+    if (s == null ||
+        !w.connected ||
+        w.suspended ||
+        !w.localLaunchEnabled ||
+        w._screenSuppressed == w.generation ||
+        w.preferencesInvalid ||
+        w.preferences.hidden.contains(s.chat.entry.id) ||
+        w.selected?.key != s.chat.key ||
+        w.entry != s.chat.entry ||
+        s.access['readable'] == false ||
+        s.wire['readable'] == false ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(s.account) ||
+        w.library.supported && !w.archiveAvailable ||
+        [s.chat.row, s.meta].any(
+          (m) =>
+              m['archived'] == true ||
+              m['temporary'] == true ||
+              m['sideChat'] == true ||
+              m['attachedParent'] != null ||
+              m['readable'] == false,
+        )) {
+      return null;
+    }
+    final layout = w._visibleLayout;
+    final owner = layout.hiddenBy[w.location?.key];
+    final point = owner != null && w.location!.unique(w.messages)
+        ? ReadingPosition.at(owner)
+        : w.location;
+    final editable =
+        w.recovery.compose && !w.busy && !w.projectBusy && w.pending.isEmpty;
+    return WarmReading._(w, s, point, cold)
+      .._retainVisible(w)
+      ..mayEdit = editable;
+  }
+
+  // No disk limit or serialization on the warm rendering path. Project
+  // unavailable rows to stable slots. Do not retain tool payloads or grants.
+  void _retainVisible(Workbench w) {
+    if (w.useDelta) {
+      final visible = w._visibleLayout.items.map((r) => r['key']).toSet();
+      retained = RecentDelta.retain(
+        w.view!,
+        (row) => visible.contains(row['key']) && LaunchReading.publicRow(row),
+      );
+    }
+    completed = w.bodies.displayCopy(w.view!, w.replyFiles);
+    comments.addAll(w._screenComments);
+    quotes = w.quotes;
+    fileNames = [for (final file in w.files) str(file.row['name'])];
+    mountedRows = [
+      for (final row in w._visibleLayout.items)
+        {
+          'key': row['key'],
+          'version': str(row['version']),
+          'role': row['role'],
+          if (LaunchReading.publicRow(row)) ...{
+            ...LaunchReading.warmRow(Reading(w, row)),
+            if (w._headers.containsKey(row['key']))
+              'summary': w._headers[row['key']],
+            if (w._expanded.any((t) => t.$2 == row['key'])) 'expanded': true,
+          } else if (row['role'] == 'fileChanges') ...{
+            ...LaunchReading.decoration(Reading(w, row), '', warm: true),
+          } else ...{
+            'slot': true,
+            if (isProcess(row)) 'turnId': row['turnId'],
+            if (comments.containsKey(_groupKey(row)))
+              'comments': comments[_groupKey(row)],
+            'text':
+                w._screenComments[_groupKey(row)]
+                    ?.map((e) => str(e['text']))
+                    .join('\n') ??
+                '',
+          },
+        },
+    ];
+  }
+}
+
 String _screenKey(String host) => 'launch-reading:v1:$host';
 const _enabledKey = 'local:launch-reading:v1';
 
@@ -209,6 +542,7 @@ extension ReadingRecovery on Workbench {
       return;
     }
     final key = _groupKey(root);
+    final previous = _screenComments[key];
     final comments = <Json>[];
     var remaining = 24000;
     for (final r in steps.reversed) {
@@ -221,16 +555,28 @@ extension ReadingRecovery on Workbench {
           str(r['text']).trim().isEmpty) {
         continue;
       }
+      final preview = str(r['text']);
+      final old = r['truncated'] == true
+          ? previous
+                ?.where(
+                  (row) =>
+                      row['key'] == r['key'] &&
+                      row['version'] == r['version'] &&
+                      str(row['text']).startsWith(preview),
+                )
+                .firstOrNull
+          : null;
       final text = LaunchReading._excerpt(
-        str(r['text']),
+        old == null ? preview : str(old['text']),
         remaining,
-        partial: r['truncated'] == true,
+        partial: old == null && r['truncated'] == true,
       );
       remaining -= text.length;
       comments.add({
         'key': r['key'],
         'version': r['version'],
         'role': 'assistant',
+        'phase': 'commentary',
         'text': text,
       });
     }
@@ -241,6 +587,17 @@ extension ReadingRecovery on Workbench {
       _screenComments.remove(_screenComments.keys.first);
     }
     scheduleScreen();
+  }
+
+  List<Json> resumedComments(int ticket, String binding, Json root) {
+    if (ticket != generation ||
+        view?.binding != binding ||
+        !localLaunchEnabled ||
+        _screenSuppressed == generation ||
+        !resumedTarget(draftKey)) {
+      return const [];
+    }
+    return _screenComments[_groupKey(root)] ?? const [];
   }
 
   void completeScreenComment(int ticket, Json root, Json item, String text) {
@@ -271,7 +628,10 @@ extension ReadingRecovery on Workbench {
   }
 
   Future<void> _writeScreen(String name, String? data) {
-    final result = _screenWrites.then((_) => io.save(_screenKey(name), data));
+    final result = _screenWrites.then((_) async {
+      await io.save(_screenKey(name), data);
+      if (data == null) _lastScreen = null;
+    });
     _screenWrites = result.catchError((Object _) {});
     return result;
   }
@@ -316,21 +676,32 @@ extension ReadingRecovery on Workbench {
     unawaited(_writeScreen(name, null).catchError((Object _) {}));
   }
 
-  void screenRows(
-    List<Json> items,
-    Map<String, String> labels,
-    List<(String, String)> expanded,
-  ) {
-    _screenItems = items;
-    _headers = labels;
-    _expanded = expanded;
+  // A refresh can complete immediately before pause, ahead of the next
+  // widget build. Apply the same disclosure rules even in that interval.
+  TurnLayout get _visibleLayout {
+    final current = _screenLayout;
+    if (current != null) return current;
+    final s = view!;
+    final turns = TurnChoices()..restore(s.binding, _expanded);
+    final layout = turns.project(
+      s,
+      messages,
+      answers,
+      complete: (row) => bodies.lookup(s, row)?.complete == true,
+    );
+    session.record(layout);
+    return layout;
+  }
+
+  void screenRows(TurnLayout layout) {
+    session.record(layout);
     scheduleScreen();
   }
 
   void releaseScreen(int ticket) {
     if (ticket == generation && !_disposed) {
       _screenTimer?.cancel();
-      if (_screenItems != null) saveScreen();
+      if (_screenLayout != null) saveScreen();
     }
   }
 
@@ -350,23 +721,96 @@ extension ReadingRecovery on Workbench {
     if (!localLaunchEnabled || _screenSuppressed == generation) return null;
     final local = LaunchReading.capture(this);
     if (local != null) {
-      final data = local.encoded;
-      if (data != _lastScreen && data.length <= 160000) {
-        _lastScreen = data;
-        unawaited(
-          _writeScreen(host, data).catchError((Object _) {
-            if (_lastScreen == data) _lastScreen = null;
-          }),
-        );
-      }
+      // Queue the immutable, bounded disk projection. Erasure uses the same
+      // lane so a delayed save cannot restore a cleared preview.
+      final name = host;
+      _screenWrites = _screenWrites
+          .then((_) async {
+            final data = local.encoded;
+            if (data.length > 160000 || data == _lastScreen) return;
+            await io.save(_screenKey(name), data);
+            _lastScreen = data;
+          })
+          .catchError((Object _) {
+            _lastScreen = null;
+          });
     }
     return local;
   }
 
+  // Read only the original encrypted partition. Never consult a different
+  // account's drafts while the gateway is being verified.
+  Future<void> prepareLocalInput(LaunchReading local) async {
+    bool current() =>
+        !_disposed &&
+        identical(local, launchReading) &&
+        view == null &&
+        recovery.compose &&
+        localLaunchEnabled;
+    if (!current() || local is WarmReading || local.input != null) return;
+    try {
+      final owner = DraftUsage.owner(local.scope), key = local.editorKey;
+      final values = await Future.wait([
+        io.read('draft:$key'),
+        io.read('cursor:$key'),
+        io.read('pending:$key'),
+      ]);
+      if (!current() ||
+          (values[2] ?? '').isNotEmpty ||
+          await io.read('offline-owner:$host') != owner ||
+          !current() ||
+          local.edited ||
+          local.input != null) {
+        return;
+      }
+      local.input = values[0] ?? '';
+      local.selection = DraftCursor.parse(local.input!, values[1]);
+      local.mayEdit = true;
+      if (local.editable) resumeTiming?.call(Stage.localEditable);
+      _changedStartup();
+    } catch (_) {
+      /* Leave the editor locked until authoritative reload. */
+    }
+  }
+
+  void typeLocally(LaunchReading local, String value, TextSelection selection) {
+    if (!identical(displayReading, local) ||
+        (view != null && !pickerPaused) ||
+        !local.editable ||
+        !recovery.compose ||
+        !WidgetsBindingState.foreground) {
+      return;
+    }
+    local.editor.change(value, selection);
+  }
+
   Future<void> retryReading() async {
     final local = launchReading;
-    if (local == null || phase.isNotEmpty || connected) return;
-    await connect('https://$host', startupOwner: DraftUsage.owner(local.scope));
+    if (phase.isNotEmpty ||
+        connected ||
+        suspended ||
+        !WidgetsBindingState.foreground) {
+      return;
+    }
+    if (local == null) {
+      if (awaitingResume) {
+        await connect('https://$host', resuming: true);
+      }
+      return;
+    }
+    if (local is WarmReading) {
+      _resume = (scope: local.scope, chat: local.chat, binding: local.binding);
+      await connect(
+        'https://$host',
+        resuming: true,
+        startupOwner: DraftUsage.owner(local.scope),
+      );
+    } else {
+      await connect(
+        'https://$host',
+        startupOwner: DraftUsage.owner(local.scope),
+      );
+    }
   }
 
   void dismissReading() {

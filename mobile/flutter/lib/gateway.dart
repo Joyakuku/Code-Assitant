@@ -105,8 +105,15 @@ const planMethod = 'item/plan/requestImplementation';
 
 class Entry {
   Entry(this.id, this.name, this.create);
-  final String id, name;
-  final bool create;
+  final String id;
+  String name;
+  bool create;
+  void update(Entry current) {
+    if (current.id != id) throw StateError('接入已变化');
+    name = current.name;
+    create = current.create;
+  }
+
   static final _wsl = RegExp(r'^wsl:[a-f0-9]{32}$');
   static final _codex = RegExp(r'^codex(?::[a-f0-9]{32})?$');
   static bool wslId(String value) => _wsl.hasMatch(value);
@@ -164,6 +171,11 @@ class Chat {
   Chat(this.entry, this.row);
   final Entry entry;
   final Json row;
+  // A detached WSL reader can explicitly reconnect only when its nested
+  // access is read-only and the whole directory is not locked. Keep both
+  // wire fields intact, and apply their union to all ordinary writes.
+  bool get readOnly =>
+      row['readOnly'] == true || obj(row['access'])['readOnly'] == true;
   String get id => str(row['id']);
   String get title =>
       str(row['title']).trim().isEmpty ? '新对话' : str(row['title']);
@@ -233,7 +245,7 @@ class Snapshot {
   bool get deep => chat.entry.deep;
   bool get writable =>
       RegExp(r'^[a-f0-9]{64}$').hasMatch(account) &&
-      chat.row['readOnly'] != true &&
+      !chat.readOnly &&
       (!chat.entry.wsl ||
           wire['readOnly'] != true &&
               meta['cwd'] == chat.row['cwd'] &&
@@ -421,31 +433,63 @@ class Snapshot {
 }
 
 class Gateway {
-  Gateway(this.io);
+  Gateway(this.io, {this.authScope});
   final Transport io;
+  // Capture the owner at dispatch. Even a definitive denial from a previous
+  // request cannot withdraw a replacement session on the same gateway.
+  final ({String? entry, void Function() reject}) Function()? authScope;
   String identity = '', gatewayId = '';
   List<Entry> entries = [];
+  bool supportsReleases = false,
+      supportsResume = false,
+      supportsContinuity = false,
+      supportsBackground = false;
   Set<String> discoveredTopics = const {};
   Future<List> authenticate({void Function(Set<String>)? updateSupport}) async {
-    final a = await io.request('/api/auth');
+    final scope = authScope?.call();
+    final Json a;
+    try {
+      a = await io.request('/api/auth');
+    } on GatewayHttpFailure catch (error) {
+      if (error.denied) scope?.reject();
+      rethrow;
+    }
     final sync = obj(a['sessionSync']);
+    final enabled = a['enabledClients'];
     final next = jsonEncode([sync['gatewayId'], sync['identity']]);
     if (a['authenticated'] != true ||
+        enabled is! List ||
+        enabled.any((id) => id is! String || id.isEmpty) ||
+        scope?.entry != null && !enabled.contains(scope?.entry) ||
         sync['version'] != 1 ||
         str(sync['gatewayId']).isEmpty ||
         str(sync['identity']).isEmpty ||
-        identity.isNotEmpty && identity != next) {
+        identity.isNotEmpty && identity != next ||
+        a.containsKey('sessionResume') &&
+            (a['sessionResume'] is! int ||
+                !const [0, 1].contains(a['sessionResume']))) {
+      scope?.reject();
       throw GatewayIdentityRejected();
     }
+    supportsReleases =
+        a['online'] != false && a['releases'] is int && a['releases'] == 1;
+    supportsResume = a['sessionResume'] == 1;
+    supportsContinuity = a['sessionContinuity'] == 1;
     identity = next;
     gatewayId = sync['gatewayId'];
     final topics = a['updateTopics'];
+    supportsBackground =
+        a['backgroundTasks'] is int &&
+        a['backgroundTasks'] == 1 &&
+        a['online'] != false &&
+        topics is List &&
+        topics.contains('tasks');
     updateSupport?.call(
       a['online'] != false && topics is List
           ? topics.whereType<String>().toSet()
           : const <String>{},
     );
-    return a['enabledClients'] as List;
+    return enabled;
   }
 
   Future<DeliverySettings> deliverySettings({
@@ -507,13 +551,19 @@ class Gateway {
     return next;
   }
 
+  Future<List> identify() => authenticate(
+    updateSupport: (topics) => discoveredTopics = Set.unmodifiable(topics),
+  );
+
   Future<void> discover() async {
-    final enabled = await authenticate(
-      updateSupport: (topics) => discoveredTopics = Set.unmodifiable(topics),
-    );
+    entries = await clients(await identify());
+  }
+
+  Future<List<Entry>> clients(List enabled, {bool Function()? current}) async {
     var data = await io.request('/api/clients');
     for (var i = 0; i < 8 && data['pending'] == true; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (current?.call() == false) throw StateError('连接已取消');
       data = await io.request('/api/clients');
     }
     if (data['pending'] == true ||
@@ -559,7 +609,7 @@ class Gateway {
         );
       }
     }
-    entries = found.values.toList();
+    return found.values.toList();
   }
 
   Future<({List<Chat> chats, bool more})> directory(
@@ -579,6 +629,22 @@ class Gateway {
     final data = await io.request(
       entry.listing(offset, query, member, archived: archived),
     );
+    return decodeDirectory(
+      entry,
+      data,
+      offset: offset,
+      member: member,
+      archived: archived,
+    );
+  }
+
+  ({List<Chat> chats, bool more}) decodeDirectory(
+    Entry entry,
+    Json data, {
+    int offset = 0,
+    String member = '',
+    bool archived = false,
+  }) {
     if (data['pending'] == true ||
         data['sessions'] is! List ||
         data['complete'] == false ||

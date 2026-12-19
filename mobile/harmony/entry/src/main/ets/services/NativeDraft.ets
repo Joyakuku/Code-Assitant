@@ -238,7 +238,7 @@ export class DraftFields {
   select(start: number, end: number): void {
     if (!Number.isInteger(start) || !Number.isInteger(end)) { return; }
     this.start = Math.max(0, Math.min(start, this.text.length));
-    this.end = Math.max(this.start, Math.min(end, this.text.length));
+    this.end = Math.max(0, Math.min(end, this.text.length));
   }
   value(): ArchiveObject {
     return { 'text': this.text, 'selectionStart': this.start, 'selectionEnd': this.end, 'quotes': this.quotes.slice() };
@@ -418,7 +418,9 @@ export class NativeDraft {
       this.started = true;
     } finally { this.busy = false; }
   }
-  async bindOnline(gateway: string, account: string, passive: boolean = false): Promise<void> {
+  private writerScope: string = '';
+  afterEdit: (() => void) | null = null;
+  async bindOnline(gateway: string, account: string, passive: boolean = false, writerScope: string = ''): Promise<void> {
     if (!this.started || this.sealed || this.busy || !this.owner || !/^[a-f0-9]{64}$/.test(gateway) ||
         !/^[a-f0-9]{64}$/.test(account)) { throw new Error('请核对编辑权限'); }
     await this.checkOwner();
@@ -427,6 +429,12 @@ export class NativeDraft {
       if (row['revision'] !== this.stamp) { throw new Error('草稿已变化'); }
       if (row['value'] && (this.saved['account'] !== account || this.saved['gateway'] !== gateway ||
           !Array.isArray(this.saved['outbox']))) { throw new Error('本机草稿归属待确认'); }
+      // Old rows retain the original account and gateway checks. Stamp the
+      // digest only on a user write, never as a side effect of passive reading.
+      if (this.saved['writerScope'] !== undefined && this.saved['writerScope'] !== writerScope) {
+        throw new Error('本机草稿归属待确认');
+      }
+      this.writerScope = writerScope;
       if (this.saved['canSend'] === true) { return row; }
       const next = cloneDraft(this.saved);
       next['account'] = account; next['gateway'] = gateway; next['canSend'] = true;
@@ -493,7 +501,7 @@ export class NativeDraft {
       this.saved['account'] === account && !this.pending().length;
   }
   async seal(): Promise<void> {
-    this.sealed = true;
+    this.sealed = true; this.afterEdit = null;
     // Drain the write already accepted before handing storage back.
     await this.archive.serial(async () => null);
   }
@@ -569,6 +577,12 @@ export class NativeDraft {
     return this.persistRecord(row, record, !!id);
   }
   private async persistRecord(row: ArchiveObject, record: ArchiveObject, intent: boolean): Promise<ArchiveObject> {
+    if (this.writerScope) {
+      if (record['writerScope'] !== undefined && record['writerScope'] !== this.writerScope) {
+        throw new Error('本机草稿归属待确认');
+      }
+      record['writerScope'] = this.writerScope;
+    }
     let result: ArchiveObject;
     try {
       result = await this.archive.composer(this.account, 'composerWrite',
@@ -645,6 +659,7 @@ export class NativeDraft {
       const result = await this.archive.serial(() => this.commit(fields, message, id)) as ArchiveObject;
       this.adopt(result);
       if (queue && JSON.stringify(this.fields.value()) === submitted) { this.fields = new DraftFields(this.saved['draft'] as ArchiveObject); }
+      this.afterEdit?.();
     } finally { this.busy = false; }
   }
 }

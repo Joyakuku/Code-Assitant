@@ -6,7 +6,7 @@ import { Approval } from './Approval';
 import { DeviceBinding } from './DeviceBinding';
 import { GatewayHttp, GatewayOperation, GatewayReadBatch } from './GatewayHttp';
 import { ArchiveAccount, ArchiveObject, OfflineArchive } from './OfflineArchive';
-import { OnlineReader, ReaderSnapshot, SessionTarget, SideThread } from './OnlineReader';
+import { OnlineReader, ReaderSnapshot, SessionTarget, SideThread, SendLookup } from './OnlineReader';
 import { childId } from './ProjectTools';
 
 const commandHash = /^[a-f0-9]{64}$/;
@@ -17,7 +17,7 @@ function commandCopy(value: ArchiveObject): ArchiveObject {
 }
 
 export function sameWriter(prior: ReaderSnapshot, fresh: ReaderSnapshot): boolean {
-  return !!prior.binding && prior.binding === fresh.binding && !prior.denied && !fresh.denied &&
+  return !!prior.binding && prior.binding === fresh.binding && prior.writerScope === fresh.writerScope && !prior.denied && !fresh.denied &&
     prior.verifiedSession === fresh.verifiedSession && fresh.page?.session === prior.verifiedSession &&
     prior.page?.session === prior.verifiedSession && prior.directory === fresh.directory &&
     !!prior.draftGateway && prior.draftGateway === fresh.draftGateway && prior.draftAccount === fresh.draftAccount &&
@@ -30,6 +30,16 @@ export function sameWriter(prior: ReaderSnapshot, fresh: ReaderSnapshot): boolea
 // deliberately absent from the root history and auto-delivery indexes.
 export class CommandLedger {
   private static temporaryDrafts: Map<string, ArchiveObject> = new Map();
+  // Never evict unsent text. At capacity a new save stays in the editor.
+  private static readonly temporaryLimit: number = 12;
+  private static generation: number = 0;
+  private generation: number = CommandLedger.generation;
+  private writerScope: string;
+  private memoryKey: string;
+  static clearTemporary(): void {
+    CommandLedger.generation++;
+    CommandLedger.temporaryDrafts.clear();
+  }
   private key: string;
   private archive: OfflineArchive;
   private account: ArchiveAccount;
@@ -37,7 +47,9 @@ export class CommandLedger {
   private current: () => boolean;
 
   constructor(archive: OfflineArchive, account: ArchiveAccount, proof: ReaderSnapshot, current: () => boolean) {
-    this.archive = archive; this.account = account; this.temporary = proof.temporary; this.current = current;
+    this.archive = archive; this.account = account; this.temporary = proof.temporary;
+    this.writerScope = proof.writerScope;
+    this.current = () => current() && (!this.temporary || this.generation === CommandLedger.generation);
     const target = new SessionTarget(proof.verifiedSession);
     if (!commandHash.test(proof.draftGateway) || (proof.temporary ? proof.draftAccount !== 'temporary:' + target.id :
         !commandHash.test(proof.draftAccount))) { throw new Error('无法核对会话身份'); }
@@ -49,6 +61,7 @@ export class CommandLedger {
     } else if (proof.temporary) { throw new Error('临时侧聊缺少主聊'); }
     this.key = 'native-commands-v1:' + JSON.stringify([account.gateway, account.identity, proof.draftGateway,
       proof.draftAccount, proof.sideParent, proof.parentAccount, proof.verifiedSession, proof.temporary]);
+    this.memoryKey = JSON.stringify([this.key, account.epoch, account.revision]);
   }
   private async readRow(): Promise<ArchiveObject> {
     const active = await this.archive.current(this.account);
@@ -58,8 +71,8 @@ export class CommandLedger {
   private contents(row: ArchiveObject): ArchiveObject {
     const data = commandCopy((row['value'] as ArchiveObject) || {});
     if (this.temporary) {
-      const scope = JSON.stringify([this.key, this.account.epoch, this.account.revision]);
-      const memory = CommandLedger.temporaryDrafts.get(scope);
+      const saved = CommandLedger.temporaryDrafts.get(this.memoryKey);
+      const memory = saved?.['writerScope'] === this.writerScope ? saved : undefined;
       data['sideDraft'] = memory?.['sideDraft'] ? commandCopy(memory['sideDraft'] as ArchiveObject) : null;
       data['editor'] = memory?.['editor'] ? commandCopy(memory['editor'] as ArchiveObject) : null;
     }
@@ -74,22 +87,26 @@ export class CommandLedger {
   }
   async change(update: (record: ArchiveObject) => boolean): Promise<boolean> {
     return await this.archive.serial(async (): Promise<boolean> => {
+      if (!this.current()) { return false; }
       const row = await this.readRow();
       const data = this.contents(row);
       if (!this.current() || !update(data)) { return false; }
       const draft = data['sideDraft'] as ArchiveObject | null, editor = data['editor'] as ArchiveObject | null;
       // Do not persist temporary chat content. An outstanding opaque request
       // ID survives process death so a missing response cannot trigger a retry.
-      if (this.temporary) { data['sideDraft'] = null; data['editor'] = null; }
+      if (this.temporary) {
+        if ((draft || editor) && !CommandLedger.temporaryDrafts.has(this.memoryKey) &&
+            CommandLedger.temporaryDrafts.size >= CommandLedger.temporaryLimit) { return false; }
+        data['sideDraft'] = null; data['editor'] = null;
+      }
       const saved = await this.archive.composer(this.account, 'composerWrite',
         { 'sessionId': this.key, 'revision': row['revision'], 'value': data });
-      if (saved['applied'] !== true) { return false; }
+      if (saved['applied'] !== true || !this.current()) { return false; }
       if (this.temporary) {
-        const scope = JSON.stringify([this.key, this.account.epoch, this.account.revision]);
         if (draft || editor) {
-          CommandLedger.temporaryDrafts.set(scope, commandCopy({ 'sideDraft': draft, 'editor': editor }));
+          CommandLedger.temporaryDrafts.set(this.memoryKey, commandCopy({ 'writerScope': this.writerScope, 'sideDraft': draft, 'editor': editor }));
         }
-        else { CommandLedger.temporaryDrafts.delete(scope); }
+        else { CommandLedger.temporaryDrafts.delete(this.memoryKey); }
       }
       return this.current();
     }) as boolean;
@@ -114,10 +131,10 @@ export class NativeCommands {
       (proof.sideParent ? proof.sideEditable : proof.canCompose) && this.account.status === 'valid';
   }
   private async verify(proof: ReaderSnapshot, forSend: boolean = false, operation?: GatewayOperation,
-    checks?: GatewayReadBatch): Promise<ReaderSnapshot> {
+    checks?: GatewayReadBatch, lookup?: SendLookup): Promise<ReaderSnapshot> {
     if (!this.valid(proof)) { throw new Error('当前会话不可写'); }
     const fresh = proof.sideParent ? await this.reader.sideWriteProof(proof, forSend, operation) :
-      await this.reader.recent(proof.verifiedSession, proof.listOffset, undefined, forSend, undefined, operation, checks);
+      await this.reader.recent(proof.verifiedSession, proof.listOffset, undefined, forSend, undefined, operation, checks, proof, lookup);
     if (!fresh || !this.valid(proof) || !sameWriter(proof, fresh)) { throw new Error('当前会话已变化'); }
     return fresh;
   }
@@ -443,7 +460,9 @@ export class NativeCommands {
     const checks: GatewayReadBatch | undefined = !proof.sideParent && mode === 'send' ? {} : undefined;
     return this.once(proof, async (): Promise<string> => {
       operation?.mark('verify');
-      const fresh = await this.verify(proof, true, operation, checks), target = new SessionTarget(fresh.verifiedSession);
+      const lookup: SendLookup | undefined = checks && !check && !queued ?
+        { id: id, account: proof.draftAccount, cookie: DeviceBinding.cookies(this.base) } : undefined;
+      const fresh = await this.verify(proof, true, operation, checks, lookup), target = new SessionTarget(fresh.verifiedSession);
       operation?.mark('verified');
       const side = !!fresh.sideParent;
       if (!check && (side ? fresh.sideTurn !== proof.sideTurn || !fresh.sideModes.includes(mode) :
@@ -469,8 +488,10 @@ export class NativeCommands {
         path = this.route(target, 'delivery') + '&id=' + id + '&account=' + fresh.draftAccount +
           '&gatewayId=' + encodeURIComponent(this.account.gateway);
         const cookie = DeviceBinding.cookies(this.base);
-        const receipt = await this.http.json(this.base, path, cookie, undefined, {}, operation, checks) as ArchiveObject;
-        if (!this.valid(fresh) || !cookie || cookie !== DeviceBinding.cookies(this.base) ||
+        if (lookup && lookup.cookie !== cookie) { return 'blocked'; }
+        const receipt = lookup?.requested ? lookup.receipt :
+          await this.http.json(this.base, path, cookie, undefined, {}, operation, checks) as ArchiveObject;
+        if (!receipt || (lookup?.requested && receipt['id'] !== id) || !this.valid(fresh) || !cookie || cookie !== DeviceBinding.cookies(this.base) ||
             receipt['deliveryVersion'] !== 1 || receipt['account'] !== fresh.draftAccount) { return 'blocked'; }
         if (check || receipt['status'] !== 'notFound') {
           if (!check && !queued) { return 'blocked'; }

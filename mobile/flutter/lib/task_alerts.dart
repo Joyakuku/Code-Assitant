@@ -74,9 +74,31 @@ class AlertFeed {
     this.host,
     this.scope,
     this.visible,
-    this.report,
-  );
+    this.report, {
+    this.backgroundGeneration,
+    this.discover,
+    this.reject,
+  });
+  final Future<void> Function()? discover;
+  final void Function()? reject;
+  final int? backgroundGeneration;
   final Gateway api;
+  // A foreground feed and its passive successor use the same durable cursor.
+  // Serialize the read/post/commit transaction across ownership changes.
+  static final _delivery = Expando<Future<void>>();
+  Future<void> _deliver() async {
+    final pending = _delivery[api.io];
+    final done = Completer<void>();
+    _delivery[api.io] = done.future;
+    try {
+      await pending;
+      if (!_closed) await _receive();
+    } finally {
+      done.complete();
+      if (_delivery[api.io] == done.future) _delivery[api.io] = null;
+    }
+  }
+
   final AlertPort port;
   final String host, scope;
   final List<Entry> Function() visible;
@@ -100,6 +122,16 @@ class AlertFeed {
     unawaited(refresh());
   }
 
+  bool _rejected(Object failure) {
+    if (_closed) return true;
+    if (failure is GatewayIdentityRejected ||
+        failure is GatewayHttpFailure && failure.denied) {
+      reject?.call();
+      return _closed;
+    }
+    return false;
+  }
+
   void _watch() {
     if (_closed) return;
     void retry() {
@@ -121,7 +153,9 @@ class AlertFeed {
             }
           },
           onDone: retry,
-          onError: (_) => retry(),
+          onError: (Object failure) {
+            if (!_rejected(failure)) retry();
+          },
           cancelOnError: true,
         );
   }
@@ -136,10 +170,10 @@ class AlertFeed {
     try {
       do {
         _dirty = false;
-        await _receive();
+        await _deliver();
       } while (!_closed && _dirty);
-    } catch (_) {
-      if (!_closed) report('暂时无法接收提醒，请检查连接和通知权限');
+    } catch (failure) {
+      if (!_rejected(failure)) report('暂时无法接收提醒，请检查连接和通知权限');
     } finally {
       _reading = false;
     }
@@ -189,23 +223,51 @@ class AlertFeed {
     }
     Future<void> save(int n) =>
         api.io.save(key, jsonEncode({'streamId': stream, 'cursor': n}));
-    if (events.isNotEmpty) {
-      await api.authenticate();
-      if (_closed) return;
-    }
+    var allowed = events.isEmpty ? const [] : await api.authenticate();
+    var attemptedDiscovery = false;
+    if (_closed) return;
     for (final event in events) {
-      final entry = alertEntry(visible(), event);
-      if (entry == null) continue;
+      var entry = alertEntry(visible(), event);
+      if (entry == null) {
+        // A targeted resume publishes just the current entry. Never advance
+        // over another enabled target until discovery has resolved its scope.
+        final host = str(event['host']);
+        final id = host == 'local'
+            ? 'codex'
+            : host.startsWith('desktop:')
+            ? host.substring(8)
+            : host;
+        if (!allowed.contains(id) ||
+            api.entries.any((e) => e.id == id) ||
+            !RegExp(r'^(codex|deepseek)(:[a-f0-9]{32})?$').hasMatch(id) &&
+                !Entry.wslId(id) ||
+            alertEntry([Entry(id, '', false)], event) == null) {
+          continue;
+        }
+        // Join sidebar discovery if it is running. On failure the unchanged
+        // cursor lets the next feed signal or normal poll try again.
+        if (attemptedDiscovery || discover == null) return;
+        attemptedDiscovery = true;
+        await discover!();
+        if (_closed) return;
+        allowed = await api.authenticate();
+        if (_closed) return;
+        if (!allowed.contains(id)) continue;
+        if (!api.entries.any((e) => e.id == id)) return;
+        entry = alertEntry(visible(), event);
+        if (entry == null) continue;
+      }
+      if (!allowed.contains(entry.id)) continue;
       final route = {
         'host': host,
         'scope': scope,
         'entry': entry.id,
         'id': event['threadId'],
         'stream': stream,
+        'sequence': event['sequence'],
+        'backgroundGeneration': ?backgroundGeneration,
       };
       final title = str(event['title']), body = str(event['body']);
-      // Persist before posting. An interrupted OS call must not cause a second alert.
-      await save(event['sequence']);
       if (_closed) return;
       if (!await port.post(
         route,
@@ -215,6 +277,8 @@ class AlertFeed {
         throw StateError('通知不可用');
       }
       if (_closed) return;
+      await save(event['sequence']);
+      if (_closed) return;
     }
     if (!same || cursor != after) await save(cursor);
     if (!_closed) {
@@ -222,7 +286,7 @@ class AlertFeed {
         !enabled
             ? '电脑尚未开启手机通知'
             : await port.available()
-            ? '仅在前台连接时接收提醒'
+            ? '按后台保持设置接收任务提醒'
             : '请在系统设置中允许任务提醒',
       );
     }

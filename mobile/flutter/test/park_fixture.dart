@@ -5,16 +5,19 @@ import 'fixture.dart';
 class ParkFixture extends Fixture implements SuspendableTransport {
   int stops = 0, parks = 0, wakes = 0;
   bool parked = false;
+  int _epoch = 0;
   Completer<void>? delay;
   @override
   Future<void> park() async {
     parks++;
+    final ticket = ++_epoch;
     await delay?.future;
-    parked = true;
+    if (_epoch == ticket) parked = true;
   }
 
   @override
   Future<void> close() async {
+    _epoch++;
     stops++;
     parked = false;
   }

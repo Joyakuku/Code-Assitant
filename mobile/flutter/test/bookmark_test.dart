@@ -154,11 +154,7 @@ void main() {
         ),
       );
       await t.pumpAndSettle();
-      for (final f in [
-        find.byTooltip('更多操作'),
-        find.text('搜索对话内容'),
-        find.text('跨页查找上次阅读位置'),
-      ]) {
+      for (final f in [find.byTooltip('搜索对话内容'), find.text('跨页查找上次阅读位置')]) {
         await t.tap(f);
         await t.pumpAndSettle();
       }

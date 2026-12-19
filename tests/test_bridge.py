@@ -1750,6 +1750,32 @@ class HttpTests(unittest.TestCase):
         self.assertIn('Secure', headers['Set-Cookie'])
         return {'Cookie': headers['Set-Cookie'].split(';')[0], 'X-CSRF-Token': body['csrf']}
 
+    def test_recent_delivery_is_an_authenticated_read_of_one_exact_local_receipt(self):
+        from unittest.mock import Mock
+        from urllib.parse import urlencode
+        headers = self.login()
+        self.assertEqual(self.request('GET', '/api/auth', headers=headers)[2]['recentDelivery'], 1)
+        account, rid = 'a' * 64, str(uuid.uuid4())
+        params = {'host': 'local', 'mode': 'recent', 'limit': 40, 'deliveryId': rid, 'account': account,
+                  'gatewayId': self.server.auth.session_sync['gatewayId']}
+        prefix = '/api/sessions/' + THREAD + '/sync?'
+        route = prefix + urlencode(params)
+        data = {'meta': {'draftAccountIdentity': account, 'connected': True, 'access': {'canSend': True}}}
+        self.server.bridge.timeline_read = Mock(return_value=data)
+        self.server.bridge.offline_delivery = lookup = Mock(return_value={
+            'deliveryVersion': 1, 'ready': True, 'status': 'notFound', 'account': account})
+        self.assertEqual(self.request('GET', route)[0], 401)
+        for bad in [dict(gatewayId='changed'), dict(deliveryId='bad'), dict(mode='watch'), dict(indexOnly=1)]:
+            self.assertIn(self.request('GET', prefix + urlencode({**params, **bad}), headers=headers)[0], (400, 409))
+        self.assertNotIn('delivery', self.request('GET', route + '&deliveryId=' + rid, headers=headers)[2])
+        self.assertNotIn('delivery', self.request('GET', prefix + urlencode({**params, 'account': 'b'*64}), headers=headers)[2])
+        lookup.assert_not_called()
+        status, _, recent = self.request('GET', route, headers=headers)
+        self.assertEqual((status, recent['delivery']['id']), (200, rid))
+        lookup.assert_called_once_with(THREAD, rid, account, None)
+        self.assertNotIn('delivery', data)
+        self.assertNotIn('delivery', self.request('GET', prefix + 'host=local&mode=recent', headers=headers)[2])
+
     def test_offline_delivery_endpoint_validates_gateway_account_and_exact_send_body(self):
         from unittest.mock import Mock
         from urllib.parse import urlencode
@@ -2638,7 +2664,7 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             scripts = re.findall(r'<script (?:src|data-bridge-src)="([^"]+)"', response.read().decode())
             self.assertEqual([script.split('?', 1)[0] for script in scripts], ['/bootstrap.js', '/host.js', '/layout.js', '/vendor/markdown-it.min.js', '/vendor/katex/katex.min.js',
-                                       '/vendor/texmath.js', '/message-actions.js', '/markdown.js', '/i18n.js', '/downloads.js', '/image-viewer.js', '/timeline.js', '/account.js', '/modes.js', '/composer-toolbar-editor.js', '/attachments.js', '/activity.js', '/fast-mode.js', '/accounts.js', '/client-accounts.js', '/cli-access.js', '/wsl-accounts.js', '/floating-panel.js', '/git-panel.js', '/vendor/xterm/xterm.js', '/vendor/xterm/addon-fit.js', '/command-terminal-panel.js', '/terminal-panel.js', '/permissions.js', '/side-chat.js', '/agents-panel.js', '/file-actions.js', '/code-syntax.js', '/vendor/prism/source-view.min.js', '/source-view.js', '/pdf-preview.js', '/html-preview.js', '/workbench.js', '/list-sync.js', '/client-lifecycle.js', '/project-picker.js', '/desktop-sessions.js', '/client-navigation.js', '/app.js', '/presentation.js'])
+                                       '/vendor/texmath.js', '/message-actions.js', '/markdown.js', '/i18n.js', '/downloads.js', '/image-viewer.js', '/timeline.js', '/account.js', '/modes.js', '/composer-toolbar-editor.js', '/attachments.js', '/activity.js', '/fast-mode.js', '/accounts.js', '/client-accounts.js', '/cli-access.js', '/wsl-accounts.js', '/floating-panel.js', '/git-panel.js', '/vendor/xterm/xterm.js', '/vendor/xterm/addon-fit.js', '/command-terminal-panel.js', '/terminal-panel.js', '/permissions.js', '/side-chat.js', '/agents-panel.js', '/file-actions.js', '/code-syntax.js', '/vendor/prism/source-view.min.js', '/source-view.js', '/pdf-preview.js', '/html-preview.js', '/workbench.js', '/list-sync.js', '/client-lifecycle.js', '/project-picker.js', '/desktop-sessions.js', '/client-navigation.js', '/history-transfer.js', '/app.js', '/presentation.js'])
             for script in scripts:
                 conn.request('GET', script)
                 response = conn.getresponse()

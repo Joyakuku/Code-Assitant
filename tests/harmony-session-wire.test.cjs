@@ -6,6 +6,7 @@ const { readFileSync } = require('node:fs');
 const { stripTypeScriptTypes } = require('node:module');
 const { join } = require('node:path');
 const vm = require('node:vm');
+const { createHash } = require('node:crypto');
 
 const root = join(__dirname, '..');
 const script = readFileSync(join(__dirname, 'fixtures/harmony_session_wire.py'), 'utf8');
@@ -103,7 +104,9 @@ async function fixture(expected, scenario, selection = '') {
   }
   const env = vm.createContext({
     url: { URL: { parseURL: value => new URL(value) } },
-    util: { TextDecoder: { create: () => ({ decodeToString: data => new TextDecoder().decode(data) }) } },
+    Digest: { sha256: async bytes => createHash('sha256').update(bytes).digest('hex') },
+    util: { TextEncoder: class { encodeInto(text) { return new TextEncoder().encode(text); } },
+      TextDecoder: { create: () => ({ decodeToString: data => new TextDecoder().decode(data) }) } },
     MobileIdentity: { userAgent: () => 'fixture' }, PrivateNetwork: { endpoint: () => 'http://127.0.0.1:1' },
     DeviceBinding: { cookies: () => 'session=fixture', load: async () => ({ name: 'session', token: 'fixture' }),
       credential: () => ({ token: 'fixture' }) },

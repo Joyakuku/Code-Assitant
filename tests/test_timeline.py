@@ -13,6 +13,82 @@ def view(count=320, sequence=1):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_plain_rows_are_reused_without_annotations_or_stale_versions(self):
+        from bridge.features.sessions import sync
+        from unittest.mock import patch
+        from bridge.features.sessions import timeline as module
+        t = Timeline()
+        source = view(60)
+        t.update(source)
+        first = sync.read(t, 'recent')
+        t.rows[0]['attachments'] = [{'uploadId': 'private'}]
+        source['turns'][0]['messages'][-1]['text'] += ' revised'
+        source['sequence'] += 1
+        with patch.object(module, 'encoded', wraps=module.encoded) as encode:
+            t.update(source)
+        self.assertLess(encode.call_count, 10)
+        self.assertNotIn('attachments', t.rows[0])
+        self.assertNotEqual(first['rows'][-1]['version'], sync.read(t, 'recent')['rows'][-1]['version'])
+        for change in ('timestamp', 'model', 'reorder', 'owner'):
+            source['sequence'] += 1
+            turn = source['turns'][0]
+            if change == 'timestamp':
+                turn['messages'][4]['timestamp'] = 100
+            elif change == 'model':
+                turn['model'] = 'another'
+            elif change == 'owner':
+                source['owner'] = 'changed'
+            else:
+                turn['messages'].reverse()
+            t.update(source)
+            clean = Timeline()
+            clean.update(source)
+            self.assertEqual(t.rows, clean.rows)
+            self.assertEqual(t.versions[t.sequence], clean.versions[t.sequence])
+
+    def test_normalized_native_rows_reuse_plain_inputs_and_snapshot_recorded_labels(self):
+        from unittest.mock import patch
+        from bridge.features.sessions import timeline as module
+        state = {'turns': [{'turnId': str(i), 'startedAt': 7, 'model': 'previous', 'status': 'completed',
+                           'items': [{'id': 'q', 'type': 'userMessage', 'content': [{'type': 'text', 'text': 'hi'}]},
+                                     {'id': 'a', 'type': 'agentMessage', 'text': 'answer'}]} for i in range(30)]}
+        t = Timeline()
+        for seq in (1, 2):
+            source = normalize_state(state, item_limit=100)
+            source['sequence'] = seq
+            if seq == 2:
+                source['turns'][-1]['messages'][-1]['text'] = 'revision'
+            with patch.object(module, 'encoded', wraps=module.encoded) as encode:
+                t.update(source)
+        self.assertLess(encode.call_count, 10)
+        source['turns'][0]['_recordedReplyLabel']['model'] = 'updated'
+        source['sequence'] += 1
+        t.update(source)
+        self.assertEqual(t.rows[1]['model'], 'updated')
+        clean = Timeline()
+        clean.update(source)
+        self.assertEqual(t.rows, clean.rows)
+        self.assertEqual(t.versions[t.sequence], clean.versions[t.sequence])
+
+    def test_reorder_after_prepend_and_same_sequence_rebinding(self):
+        source = view(30)
+        t = Timeline()
+        t.update(source, limit=20)
+        t.update(source)
+        self.assertEqual(t.order_origin, -10)
+        messages = source['turns'][0]['messages']
+        messages[-2:] = messages[-2:][::-1]
+        source['sequence'] += 1
+        t.update(source)
+        clean = Timeline()
+        clean.update(source)
+        self.assertEqual(t.versions[t.sequence], clean.versions[t.sequence])
+        old_epoch = t.epoch
+        source['owner'] = 'another'
+        t.update(source)
+        self.assertNotEqual(t.epoch, old_epoch)
+        self.assertEqual(t.meta['owner'], 'another')
+
     def test_live_activity_survives_collapsed_process_without_replaying_history(self):
         timeline = Timeline()
         turn = {'id': 'real', 'status': 'inProgress', 'messages': []}
@@ -628,6 +704,27 @@ class BodyLengthTests(unittest.TestCase):
                 chunks.append(part['text'])
                 offset = part['next']
             self.assertEqual(''.join(chunks), text)
+
+    def test_deferred_prefix_is_pinned_to_the_selected_version(self):
+        from bridge.features.sessions import sync
+        timeline = Timeline()
+        data = view(1)
+        row = data['turns'][0]['messages'][0]
+        row['text'] = '原文🚩' * 30000
+        timeline.update(data, conversation=True)
+        key = timeline.rows[0]['key']
+        options = dict(tailFrom=key + ':70000', known={key: '0' * 24})
+        expected = sync.read(timeline, 'recent', **options)
+        deferred = []
+        actual = sync.read(timeline, 'recent', deferred_prefix=deferred, **options)
+        self.assertNotIn('bodyPrefix', actual)
+        self.assertEqual(len(deferred), 1)
+        row['text'] = '修订' * 50000
+        data['sequence'] += 1
+        timeline.update(data, conversation=True)
+        actual['bodyPrefix'] = deferred[0]()
+        self.assertEqual(actual, expected)
+        self.assertNotEqual(actual['bodyPrefix'], sync.read(timeline, 'recent', **options)['bodyPrefix'])
 
     def test_wide_body_requires_negotiation_and_prefix_proof_tracks_actual_unicode(self):
         import hashlib

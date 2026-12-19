@@ -189,9 +189,7 @@ extension SessionAttach on Workbench {
         offset: directoryOffset,
       );
       check(
-        member != null &&
-            member.key == original.chat.key &&
-            member.row['readOnly'] != true,
+        member != null && member.key == original.chat.key && !member.readOnly,
       );
       final next = await api.recent(member!);
       checkReading(next, null);

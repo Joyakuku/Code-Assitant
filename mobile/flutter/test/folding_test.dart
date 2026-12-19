@@ -11,6 +11,7 @@ import 'package:code_assistant/reading.dart';
 import 'package:code_assistant/session_window.dart';
 import 'package:code_assistant/side_chat.dart';
 import 'package:code_assistant/side_page.dart';
+import 'package:code_assistant/side_position.dart';
 import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/turn_folding.dart';
 import 'package:code_assistant/workbench.dart';
@@ -221,6 +222,148 @@ print(json.dumps([p,sync.read(t,mode,**options)]))
       }
     },
   );
+  test('a mobile submission receipt is not a pending approval', () async {
+    final result = await Process.run('python3', [
+      '-B',
+      '-c',
+      r'''
+import json
+from bridge.features.sessions import sync
+from bridge.features.sessions.model import normalize_item
+from bridge.features.sessions.timeline import Timeline
+t = Timeline()
+messages = [
+    normalize_item(dict(type='userMessage', id='q', clientUserMessageId='mobile-receipt',
+                        content=[dict(type='text',text='安装')])),
+    normalize_item(dict(type='agentMessage', id='c', phase='commentary', text='正在安装')),
+    normalize_item(dict(type='agentMessage', id='a', phase='final_answer', text='已安装')),
+]
+t.update(dict(id='11111111-1111-4111-8111-111111111111',sequence=1,requests=[],status='idle',
+              turns=[dict(id='t',status='completed',messages=messages)]), conversation=True)
+print(json.dumps(sync.read(t,'recent',limit=50)))
+''',
+    ], workingDirectory: '../..');
+    expect(result.exitCode, 0, reason: result.stderr.toString());
+    final s = Snapshot(w.view!.chat, obj(jsonDecode(result.stdout)));
+    final data = rows(s.wire['rows']);
+    expect(data.first['requestId'], 'mobile-receipt');
+    expect(project(data, view: s).items, [data.first, data.last]);
+    for (final status in [
+      'accepted',
+      'waitingForApproval',
+      'pending',
+      'cancelled',
+    ]) {
+      final q = {...data.first, 'status': status};
+      final items = [q, ...data.skip(1)];
+      expect(
+        project(items, view: s).items,
+        status == 'accepted' ? [q, data.last] : items,
+      );
+    }
+    final pending = Snapshot(s.chat, {
+      ...s.wire,
+      'meta': {
+        ...s.meta,
+        'requests': [
+          {'id': 'approval'},
+        ],
+      },
+    });
+    expect(project(data, view: pending).items, data);
+    expect(data.first['requestId'], 'mobile-receipt');
+  });
+  test(
+    'gateway answers and progress around accepted steering fold together',
+    () async {
+      final result = await Process.run('python3', [
+        '-B',
+        '-c',
+        r'''
+import json
+from bridge.features.sessions import sync
+from bridge.features.sessions.model import normalize_item
+from bridge.features.sessions.timeline import Timeline
+def user(key, text, steer=False):
+    item = dict(type='steeringUserMessage' if steer else 'userMessage', id=key,
+                clientUserMessageId='receipt-'+key)
+    if steer:
+        item['status']='accepted'
+    item['input' if steer else 'content']=[dict(type='text', text=text)]
+    return normalize_item(item)
+def choice(key):
+    payload=json.dumps([dict(questionItemId=key,question='选择哪项？',answer='第二项')])
+    return user(key, '<send_user_message_question_reply>\n'+payload+'\n</send_user_message_question_reply>',True)
+messages=[user('q','修复恢复'),normalize_item(dict(type='agentMessage', id='c',phase='commentary',text='核对中')),
+          choice('first'),user('s','也要保留性能',True),choice('second'),
+          normalize_item(dict(type='agentMessage',id='a',phase='final_answer',text='已修复'))]
+t=Timeline()
+t.update(dict(id='11111111-1111-4111-8111-111111111111',sequence=1,requests=[],status='idle',
+              turns=[dict(id='t',status='completed',messages=messages)]), conversation=True)
+print(json.dumps(sync.read(t,'recent',limit=50)))
+''',
+      ], workingDirectory: '../..');
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+      final s = Snapshot(w.view!.chat, obj(jsonDecode(result.stdout)));
+      final data = rows(s.wire['rows']);
+      expect(data.map((r) => r['kind']), [
+        'userMessage',
+        'processPage',
+        'steeringUserMessage',
+        'processPage',
+        'agentMessage',
+      ]);
+      expect(data[2]['requestId'], 'receipt-s');
+      expect(data[2]['originalQuestion'], false);
+      final folded = project(data, view: s);
+      expect(folded.items.map((r) => r['text']), ['修复恢复', '也要保留性能', '已修复']);
+      expect(folded.headers.values.single.count, 2);
+      choices.toggle(folded.headers.values.single);
+      final open = project(data, view: s);
+      expect(open.items, data);
+      choices.toggle(open.headers.values.single);
+      for (final flag in <Json>[
+        {'kind': 'userMessage', 'status': null},
+        {'status': 'accepted', 'requestId': null},
+        {'status': 'pending'},
+        {'status': 'waitingForApproval'},
+        {'status': 'cancelled'},
+        {'status': 'unknown'},
+        {'kind': 'approval'},
+        {'originalQuestion': null},
+        {
+          'requests': [
+            {'id': 'request'},
+          ],
+        },
+      ]) {
+        final items = [...data]..[2] = {...data[2], ...flag};
+        expect(
+          project(items, view: s).items,
+          flag.containsKey('requestId') || flag['kind'] == 'userMessage'
+              ? [items.first, items[2], items.last]
+              : items,
+          reason: '$flag',
+        );
+      }
+    },
+  );
+  test(
+    'versioned final body keeps its disclosure while details are pending',
+    () {
+      final data = [
+        ...w.messages.take(2),
+        {
+          ...w.messages.last,
+          'truncated': true,
+          'detailCursor': w.messages.last['key'],
+        },
+      ];
+      final projected = project(data);
+      expect(projected.headers.values.single.count, 1);
+      expect(projected.items, [data.first, data.last]);
+    },
+  );
   test('a failed tool does not invalidate a completed turn', () {
     final data = [
       w.messages.first,
@@ -272,6 +415,42 @@ print(json.dumps([p,sync.read(t,mode,**options)]))
       expect(w.draft, '保留输入');
     },
   );
+  testWidgets('a saved process offset cannot expand a completed answer', (
+    t,
+  ) async {
+    await w.remember(ReadingPosition.at(w.messages[1], 1200));
+    await start(t);
+    expect(io.processReads, 0);
+    expect(find.textContaining('展开思考与执行'), findsOneWidget);
+    expect(find.text(io.public, findRichText: true), findsNothing);
+    expect(find.text(io.messages.first['text']).hitTestable(), findsOneWidget);
+  });
+  testWidgets('completed steering never mounts inline process until opened', (
+    t,
+  ) async {
+    final extra = {
+      ...io.messages.first,
+      'kind': 'steeringUserMessage',
+      'key': 'extra',
+      'text': '保留我的补充',
+      'originalQuestion': false,
+      'requestId': 'receipt',
+      'status': 'accepted',
+    };
+    io.messages.insert(2, extra);
+    await w.refresh();
+    await t.pumpWidget(
+      UncontrolledProviderScope(container: store, child: const AssistantApp()),
+    );
+    await t.pumpAndSettle();
+    expect(io.processReads, 0);
+    expect(find.text('保留我的补充'), findsOneWidget);
+    await tap(t, find.textContaining('展开思考与执行'));
+    expect(find.text('flutter test'), findsOneWidget);
+    await tap(t, find.textContaining('收起思考与执行'));
+    expect(find.text('flutter test'), findsNothing);
+    expect(find.text('保留我的补充'), findsOneWidget);
+  });
   testWidgets(
     'live commentary updates, raw command and reasoning require disclosure',
     (t) async {
@@ -313,7 +492,11 @@ print(json.dumps([p,sync.read(t,mode,**options)]))
       expect(find.text('flutter test'), findsOneWidget);
       expect(find.text('输出已收起'), findsOneWidget);
       expect(find.text('全部通过'), findsNothing);
-      await tap(t, find.text('查看完整执行记录'));
+      expect(find.text('复制命令'), findsOneWidget);
+      expect(find.text('复制输出'), findsOneWidget);
+      expect(find.text('复制完整内容'), findsNothing);
+      expect(find.text('检查请求序号是否递增'), findsOneWidget);
+      await tap(t, find.byTooltip('完整详情'));
       expect(find.text('flutter test'), findsOneWidget);
       expect(find.text('全部通过'), findsNothing);
       await tap(t, find.text('输出'));
@@ -325,6 +508,30 @@ print(json.dumps([p,sync.read(t,mode,**options)]))
       expect(w.preferences.expandOutput, isFalse);
     },
   );
+  for (final text in ['', '已有摘要']) {
+    testWidgets('summary has no tool actions even if truncated: $text', (
+      t,
+    ) async {
+      io.summary = {'text': text, 'truncated': true};
+      await start(t, pure: true);
+      await tap(t, find.textContaining('展开思考与执行'));
+      expect(find.text('思考摘要'), findsNothing);
+      expect(find.text('复制完整内容'), findsNothing);
+      expect(find.text('查看完整步骤'), findsNothing);
+      expect(find.text('查看完整执行记录'), findsNothing);
+      expect(find.byTooltip('复制完整答复'), findsOneWidget);
+      if (text.isNotEmpty) {
+        expect(find.text('$text…'), findsOneWidget);
+      } else {
+        expect(find.byTooltip('收起过程预览'), findsNothing);
+        expect(find.byTooltip('展开过程预览'), findsNothing);
+      }
+      await tap(t, find.byTooltip('完整详情'));
+      expect(find.byTooltip('复制'), findsNothing);
+      expect(find.text('复制完整内容'), findsNothing);
+      expect(find.text('展开正文'), findsOneWidget);
+    });
+  }
   testWidgets('pure reasoning reads only after deliberate disclosure', (
     t,
   ) async {
@@ -472,6 +679,34 @@ print(json.dumps([p,sync.read(t,mode,**options)]))
       expect(w.selected?.id, first);
     },
   );
+  testWidgets('side history restores a collapsed step without opening it', (
+    t,
+  ) async {
+    final transport = SideReplyFixture();
+    final work = Workbench(transport);
+    addTearDown(() async {
+      work.dispose();
+      await transport.events.close();
+      await transport.ledger.events.close();
+    });
+    await work.connect(machine);
+    final space = SideSpace(work);
+    final dir = await space.directory();
+    final reader = SideReader(space, dir.find(SideFixture.saved)!);
+    await reader.refresh();
+    final index = reader.messages.indexWhere(isProcess);
+    expect(index, greaterThan(0));
+    final saved = SidePosition.at(reader, reader.messages, index, 990);
+    await t.pumpWidget(
+      MaterialApp(home: SideConversation(reader, initialPosition: saved)),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('展开思考与执行').hitTestable(), findsOneWidget);
+    expect(find.text('检查了缓存实现和读写路径'), findsNothing);
+    expect(transport.writes, isEmpty);
+    await t.pumpWidget(const SizedBox.shrink());
+    await work.disconnect();
+  });
   testWidgets('side disclosure and search stay on the original child', (
     t,
   ) async {

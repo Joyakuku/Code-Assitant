@@ -11,14 +11,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
-import java.security.SecureRandom
 
 /** An exported Activity can receive arbitrary Intents. Only opaque, random,
  * locally issued one-shot keys can resolve to an encrypted destination. */
 class TaskAlerts(
     private val activity: Activity,
-    private val read: () -> String?,
-    private val save: (String) -> Unit
+    read: () -> String?,
+    save: (String) -> Unit
 ) {
     companion object {
         const val PERMISSION = 7241
@@ -29,7 +28,7 @@ class TaskAlerts(
     private val manager = activity.getSystemService(NotificationManager::class.java)
     private var request: MethodChannel.Result? = null
     private var pending: String? = null
-    private val random = SecureRandom()
+    private val routes = AlertRoutes(read, save) { manager.cancel(it, 1) }
 
     fun receive(intent: Intent?): Boolean {
         val action = intent?.action ?: return false
@@ -40,15 +39,10 @@ class TaskAlerts(
         return true
     }
 
-    private fun routes() = JSONObject(read() ?: "{}")
-
     fun take(): String? {
         val token = pending ?: return null
         pending = null
-        val records = routes()
-        val route = records.remove(token) as? String ?: return null
-        save(records.toString())
-        return route
+        return routes.take(token)
     }
 
     fun available(): Boolean = manager.areNotificationsEnabled() &&
@@ -63,33 +57,26 @@ class TaskAlerts(
         } else result.success(available())
     }
 
+    fun detach() {
+        request?.success(false)
+        request = null
+        pending = null
+    }
+
     fun complete() {
         request?.success(available())
         request = null
     }
 
-    fun clear(host: String) {
-        val records = routes()
-        for (key in records.keys().asSequence().toList()) {
-            if (JSONObject(records.getString(key)).getString("host") == host) {
-                records.remove(key)
-                manager.cancel(key, 1)
-            }
-        }
-        save(records.toString())
+    fun clear(host: String) = routes.clear(host)
+
+    fun post(route: JSONObject, title: String, body: String): Boolean {
+        if (!available()) return false
+        routes.post(route) { token -> publish(token, title, body) }
+        return true
     }
 
-    fun post(route: String, title: String, body: String): Boolean {
-        if (!available() || route.length !in 1..8192) return false
-        val records = routes()
-        val token = ByteArray(32).also(random::nextBytes).joinToString("") { "%02x".format(it) }
-        while (records.length() >= 64) {
-            val old = records.keys().next()
-            records.remove(old)
-            manager.cancel(old, 1)
-        }
-        records.put(token, route)
-        save(records.toString())
+    private fun publish(token: String, title: String, body: String) {
         val target = Intent(activity, MainActivity::class.java).apply {
             action = ACTION + token
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -101,6 +88,5 @@ class TaskAlerts(
             .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE).build()
         manager.notify(token, 1, message)
-        return true
     }
 }

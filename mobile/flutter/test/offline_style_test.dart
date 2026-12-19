@@ -273,6 +273,46 @@ void main() {
     expect(mode(t, find.text('本机草稿')), Brightness.dark);
     expect(t.widget<TextField>(find.byType(TextField)).style?.fontSize, 20);
   });
+  testWidgets('only a saved complete result offers whole-message copy', (
+    t,
+  ) async {
+    final io = ProcessFixture();
+    io.messages.last
+      ..['phase'] = 'final_answer'
+      ..['text'] = '最终结果';
+    io.messages.insertAll(2, [
+      {
+        'key': 'progress',
+        'role': 'assistant',
+        'phase': 'commentary',
+        'text': '进度说明',
+      },
+      {
+        'key': 'summary',
+        'role': 'activity',
+        'kind': 'reasoning',
+        'text': '摘要文字',
+      },
+      {
+        'key': 'partial',
+        'role': 'assistant',
+        'phase': 'final_answer',
+        'truncated': true,
+        'text': '前半段',
+      },
+    ]);
+    t.view.physicalSize = const Size(600, 1450);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    await show(t, io);
+    await tap(t, title);
+    await tap(t, find.text('展开执行详情'));
+    expect(find.text('进度'), findsOneWidget);
+    expect(find.text('摘要文字'), findsOneWidget);
+    expect(find.text('最终结果', findRichText: true), findsOneWidget);
+    expect(find.byTooltip('复制'), findsOneWidget);
+    expect(find.text('复制完整内容'), findsNothing);
+  });
   testWidgets('system brightness remains live in the archive', (t) async {
     final platform = t.binding.platformDispatcher;
     addTearDown(platform.clearPlatformBrightnessTestValue);

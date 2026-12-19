@@ -21,6 +21,8 @@ class _Synthetic extends PrivateTransport {
     String host,
     void Function(String) report, {
     bool restoreOnly = false,
+    void Function(bool timedOut)? onRebuild,
+    void Function()? onProbe,
   }) async {
     await block?.future;
     await fixture.connect(host, report);
@@ -51,8 +53,10 @@ class _Synthetic extends PrivateTransport {
   }
 
   @override
-  Stream<void> observedUpdates(List<Json> specs, void Function() observed) =>
-      fixture.events.stream;
+  Stream<Set<int>> observedUpdates(
+    List<Json> specs,
+    void Function() observed,
+  ) => fixture.events.stream.map((_) => specs.asMap().keys.toSet());
 }
 
 Future<void> main() async {

@@ -6,13 +6,26 @@ const {stripTypeScriptTypes} = require('node:module');
 const {join} = require('node:path');
 const {runInNewContext} = require('node:vm');
 const {randomUUID, createHash} = require('node:crypto');
-const {gzipSync} = require('node:zlib');
+const {gzipSync, gunzipSync} = require('node:zlib');
 const root = process.cwd();
 const run = randomUUID();
 const script = ['ArchiveReader','OnlineReader'].map(name =>
   readFileSync(join(root,'mobile/harmony/entry/src/main/ets/services',name+'.ets'),'utf8')
     .replace(/^import .*;$/gm,'').replaceAll('export ','')).join('\n');
 const growth = process.argv.includes('--growth');
+function option(name, fallback, min, max) {
+  const arg = process.argv.find(s => s.startsWith('--' + name + '='));
+  if (!arg) return fallback;
+  const n = Number(arg.split('=')[1]);
+  if (!Number.isSafeInteger(n) || n < min || n > max) throw Error('invalid ' + name);
+  return n;
+}
+const delay = option('delay-ms',0,0,1000);
+const samples = option('samples',0,1,100);
+const size = option('points',0,1,1048576);
+const normal = process.argv.includes('--normal-only');
+const codecs = process.argv.includes('--codec-cost');
+if (growth && (delay || samples || size || normal || codecs)) throw Error('growth has its own fixed sequence');
 const source = growth ? '' : execFileSync('python3',['-B',join(__dirname,'fixture.py')], {encoding:'utf8',maxBuffer:32000000});
 const data = growth ? [] : source.trim().split('\n').map(line=>JSON.parse(line));
 const id = '00000000-0000-4000-8000-000000000001';
@@ -30,6 +43,30 @@ const env = {Digest:{sha256:async bytes=>digest(bytes)},util:{TextEncoder:class 
 const {OnlineReader,ReadingRoute,ReadingWindow} = runInNewContext(stripTypeScriptTypes(script)+
   '\n;({OnlineReader,ReadingRoute,ReadingWindow})',env);
 const digest = value => createHash('sha256').update(value).digest('hex');
+// Separate from the timed reader, using the gateway's minimum size and level.
+// This measures local zlib CPU only, not RCP, ArkUI or network latency.
+function codecCost(frames, payloads) {
+  let encodedBytes = 0, gzipUs = 0, inflateUs = 0;
+  for (const [i, payload] of payloads.entries()) {
+    const bytes = Buffer.from(payload);
+    if (frames[i].mode === 'auth' || bytes.length < 1024) {
+      encodedBytes += bytes.length;
+      continue;
+    }
+    let start = process.cpuUsage();
+    const compressed = gzipSync(bytes, {level: 5});
+    const encode = process.cpuUsage(start);
+    gzipUs += encode.user + encode.system;
+    encodedBytes += Math.min(bytes.length, compressed.length);
+    if (compressed.length >= bytes.length) continue;
+    start = process.cpuUsage();
+    const decoded = gunzipSync(compressed, {maxOutputLength: 2 * 1024 * 1024});
+    const decode = process.cpuUsage(start);
+    inflateUs += decode.user + decode.system;
+    if (!decoded.equals(bytes)) throw Error('gzip mismatch');
+  }
+  return {encodedBytes, gzipUs, inflateUs};
+}
 async function replay(item, fault, iteration) {
   const reader = new OnlineReader(archive,account,'fixture',()=>true,false,false);
   const op = randomUUID();
@@ -39,6 +76,7 @@ async function replay(item, fault, iteration) {
   let dropped = false;
   const start = performance.now();
   reader.http.json = async (_,path) => {
+    if (delay) await new Promise(resolve => setTimeout(resolve,delay));
     const query = new URLSearchParams(path.split('?')[1]);
     const mode = query.get('mode') || (path==='/api/auth'?'auth':'catalog');
     const key = mode==='body'?query.get('offset'):mode;
@@ -56,7 +94,9 @@ async function replay(item, fault, iteration) {
       bytes:Buffer.byteLength(json)});
     return result;
   };
-  const proof = await reader.recent(session);
+  let previewMs = null;
+  const proof = size ? await reader.recent(session,0,undefined,false,() => { previewMs ??= performance.now()-start; }) :
+    await reader.recent(session);
   const elapsed = performance.now()-start;
   const answer = proof?.page?.rows.at(-1);
   if (!answer) throw Error('fixture did not reach reader');
@@ -65,10 +105,11 @@ async function replay(item, fault, iteration) {
   const complete = !answer.truncated && answer.text === item.source && digest(answer.text)===digest(item.source);
   const presented = answer.presentation();
   const payloads = frames.filter(x=>!x.error).map(x=>wire.get(x.mode==='body'?String(x.offset):x.mode));
-  const result = {run,op,iteration,points:item.size,sourceBytes:Buffer.byteLength(item.source),fault,dropped,complete,
+  const result = {run,op,iteration,points:item.size,delay,previewMs,heap:process.memoryUsage().heapUsed,sourceBytes:Buffer.byteLength(item.source),fault,dropped,complete,
     copy:answer.answer===item.source,blocks:presented.length,elapsed,requests:frames.length,
     raw:frames.reduce((n,f)=>n+f.bytes,0),gzipCandidate:payloads.reduce((n,v)=>n+Math.min(Buffer.byteLength(v),gzipSync(v,{level:5}).length),0),
     frames};
+  if (codecs) result.codec = codecCost(frames.filter(x=>!x.error),payloads);
   console.log(JSON.stringify(result));
   if(process.argv.includes('--check') && (!complete || !result.copy || fault!==dropped)) throw Error('verification failed');
 }
@@ -108,9 +149,11 @@ async function stream() {
 }
 (async()=>{
   if (growth) return stream();
+  if (size && !data.some(item => item.size === size)) throw Error('unknown fixture size');
   for (const item of data) {
-    for (const fault of Object.keys(item.chunks).length ? [false,true] : [false]) {
-      for (let i=0;i<(item.size>100000 ? 2 : 10);i++) await replay(item,fault,i);
+    if (size && item.size !== size) continue;
+    for (const fault of !normal && Object.keys(item.chunks).length ? [false,true] : [false]) {
+      for (let i=0;i<(samples || (item.size>100000 ? 2 : 10));i++) await replay(item,fault,i);
     }
   }
 })().catch(e=>{console.error(e.message);process.exitCode=1;});

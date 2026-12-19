@@ -1,5 +1,6 @@
 import 'package:code_assistant/search_mark.dart';
 import 'package:code_assistant/main.dart';
+import 'package:code_assistant/message_search.dart';
 import 'package:code_assistant/reading_position.dart';
 import 'package:code_assistant/workbench.dart';
 import 'package:flutter/material.dart';
@@ -102,12 +103,31 @@ void main() {
       expect(io.writes, isEmpty);
     },
   );
+  testWidgets('toolbar opens search directly without changing the draft', (
+    t,
+  ) async {
+    await mount(t);
+    final input = find.byType(TextField).last;
+    await t.enterText(input, '未发送的内容');
+    await t.pumpAndSettle();
+    expect(find.byTooltip('更多操作'), findsNothing);
+    await tap(t, find.byTooltip('搜索对话内容'));
+    expect(find.byType(MessageSearch), findsOneWidget);
+    await t.enterText(find.byType(TextField).last, '第423条');
+    await t.pumpAndSettle();
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(t.widget<TextField>(input).controller!.text, '未发送的内容');
+    expect(w.draft, '未发送的内容');
+    expect(io.writes, isEmpty);
+    await w.disconnect();
+  });
+
   testWidgets(
     'find a distant result, reconnect at it, clear bookmark at bottom',
     (t) async {
       await mount(t);
-      await tap(t, find.byTooltip('更多操作'));
-      await tap(t, find.text('搜索对话内容'));
+      await tap(t, find.byTooltip('搜索对话内容'));
       await t.enterText(find.byType(TextField).last, '第423条');
       await t.pumpAndSettle();
       await tap(t, find.text('测试记录第423条', findRichText: true));
@@ -153,8 +173,7 @@ void main() {
     'explicitly load older content then navigate without starting a task',
     (t) async {
       await mount(t);
-      await tap(t, find.byTooltip('更多操作'));
-      await tap(t, find.text('搜索对话内容'));
+      await tap(t, find.byTooltip('搜索对话内容'));
       await t.enterText(find.byType(TextField).last, '较早');
       await t.pumpAndSettle();
       expect(find.text('已加载内容中没有匹配项'), findsOneWidget);

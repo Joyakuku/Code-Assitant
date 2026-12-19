@@ -1,5 +1,6 @@
 """Read-only discovery and history for existing Codex chats."""
 import copy
+import hashlib
 import uuid
 import re
 import os
@@ -59,11 +60,11 @@ def recorded_turn_label(payload):
     return {'model': payload.get('model') or settings.get('model'), 'effort': effort}
 
 
-def _reverse_lines(stream, end, *, split_cr=False):
+def _reverse_lines(stream, end, *, split_cr=False, start=0):
     """Assemble a long JSONL record only once, even across many read blocks."""
     fragments = []
-    while end:
-        size = min(end, 65536)
+    while end > start:
+        size = min(end - start, 65536)
         end -= size
         stream.seek(end)
         data = stream.read(size)
@@ -72,7 +73,7 @@ def _reverse_lines(stream, end, *, split_cr=False):
         # Carry the first fragment into the preceding block. Split only on LF
         # here so a CRLF spanning blocks stays intact. Keep original bytes.
         lines = data.split(b'\n')
-        if len(lines) == 1 and end:
+        if len(lines) == 1 and end > start:
             fragments.append(data)
             continue
         if fragments:
@@ -83,7 +84,7 @@ def _reverse_lines(stream, end, *, split_cr=False):
             line = lines[index]
             if index < len(lines)-1:
                 line += b'\n'
-            if index == 0 and end:
+            if index == 0 and end > start:
                 fragments.append(line)
             elif split_cr and b'\r' in line:
                 yield from reversed(line.splitlines(keepends=True))
@@ -552,12 +553,28 @@ class SessionStore:
                 before = os.fstat(stream.fileno())
                 identity = (str(resolved), thread_id, before.st_dev, before.st_ino,
                             before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                key = identity[:4]
                 with self.history_lock:
-                    if identity in self.input_time_cache:
-                        self.input_time_cache.move_to_end(identity)
-                        return self.input_time_cache[identity]
+                    old = self.input_time_cache.get(key)
+                    if old and old[0] == identity:
+                        self.input_time_cache.move_to_end(key)
+                        return old[1]
+                # Growth alone cannot prove append-only writes. Check all
+                # bytes from the last input (including its line boundary)
+                # through the old EOF before scanning just the new records.
+                start = 0
                 value = None
-                for line in _reverse_lines(stream, before.st_size):
+                position = before.st_size
+                found = False
+                if old and old[3] and old[0][4] < before.st_size:
+                    end, boundary = old[0][4], old[2]
+                    stream.seek(boundary)
+                    prefix = stream.read(end - boundary)
+                    verified = hashlib.sha256(prefix)
+                    if verified.digest() == old[3]:
+                        start, value = end, old[1]
+                for line in _reverse_lines(stream, before.st_size, start=start):
+                    position -= len(line)
                     if b'"user_message"' not in line and b'"item_completed"' not in line:
                         continue
                     try:
@@ -571,18 +588,33 @@ class SessionStore:
                         continue
                     if payload.get('type') == 'user_message':
                         value = event.get('timestamp')
+                        found = True
                         break
                     item = payload.get('item')
                     if (payload.get('type') == 'item_completed' and isinstance(item, dict)
                             and item.get('type') == 'UserMessage'):
                         value = payload.get('completed_at_ms', event.get('timestamp'))
+                        found = True
                         break
+                extend = start and not found
+                boundary = old[2] if extend else max(0, position - 1)
+                # Limit extra I/O and never checkpoint a partial last line.
+                proof = None
+                if before.st_size - boundary <= ROLLOUT_TIME_BYTES:
+                    checkpoint = start if extend else boundary
+                    stream.seek(checkpoint)
+                    suffix = stream.read(before.st_size - checkpoint)
+                    if suffix.endswith(b'\n'):
+                        hasher = verified if extend else hashlib.sha256()
+                        hasher.update(suffix)
+                        proof = hasher.digest()
                 after = os.fstat(stream.fileno())
                 if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                     return None
             with self.history_lock:
-                self.input_time_cache[identity] = value
+                self.input_time_cache[key] = (identity, value, boundary, proof)
+                self.input_time_cache.move_to_end(key)
                 while len(self.input_time_cache) > 512:
                     self.input_time_cache.popitem(last=False)
             return value
@@ -646,6 +678,49 @@ class SessionStore:
         if row.get('originator') in cls.CLI_ORIGINATORS or (row.get('originator') is None and row.get('source') == 'cli'):
             return 'cli'
         return 'other'
+
+    def task_index(self, *, exclude_ide=False):
+        """One metadata-only query for active turns, plus visible parent membership.
+
+        The gateway may never have opened a task started on the computer. The
+        native turn index discovers it without acquiring a follower or opening
+        individual transcripts. Older stores cannot prove that nothing is running.
+        """
+        with self._connect() as conn:
+            conn.execute('BEGIN')
+            columns = {r[1] for r in conn.execute('PRAGMA table_info(threads)')}
+            where = [self._owner_filter(columns)]
+            if exclude_ide:
+                where.append('NOT (' + self._source_filter(columns, 'ide') + ')')
+            if 'thread_source' in columns:
+                where.append("COALESCE(thread_source, '') != 'subagent'")
+            if 'source' in columns:
+                where.append("COALESCE(source, '') NOT LIKE '%\"subagent\"%'")
+            if 'archived' in columns:
+                where.append('COALESCE(archived, 0) = 0')
+            parent = 'attached_thread_parent_id' if 'attached_thread_parent_id' in columns else 'NULL'
+            members = dict(conn.execute('SELECT id, ' + parent + ' FROM threads WHERE ' + ' AND '.join(where)))
+            members = {sid: root for sid, root in members.items() if not root or root in members and not members[root]}
+            fields = {r[1] for r in conn.execute('PRAGMA table_info(thread_turns)')}
+            if not {'thread_id', 'turn_id', 'status'} <= fields:
+                return members, {}, False
+            active = {}
+            query = ("SELECT thread_id, turn_id, status FROM thread_turns "
+                     "WHERE status IS NULL OR status NOT IN ('completed','stopped','failed','interrupted','cancelled','canceled')")
+            for sid, turn, status in conn.execute(query):
+                if sid in members:
+                    active[sid] = (turn, status)
+            return members, active, True
+
+    def latest_task_turn(self, thread_id):
+        """Reconcile only the selected tail with the native execution index."""
+        with self._connect() as conn:
+            fields = {r[1] for r in conn.execute('PRAGMA table_info(thread_turns)')}
+            if not {'thread_id', 'turn_id', 'status', 'started_at'} <= fields:
+                return None
+            row = conn.execute('SELECT turn_id, status FROM thread_turns WHERE thread_id = ? '
+                               'ORDER BY started_at DESC LIMIT 1', (thread_id,)).fetchone()
+            return tuple(row) if row else None
 
     def notification_changes(self, since=0):
         """Only metadata changed since discovery; never read rollout history."""

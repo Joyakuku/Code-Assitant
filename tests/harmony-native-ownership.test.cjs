@@ -60,7 +60,8 @@ function identityFixture(){
     async request(base,path,cookie){
       assert.equal(base,origin);assert.equal(path,'/api/auth');assert.equal(cookie,state.cookie);
       if(state.gate)await state.gate.promise;
-      return {status:200,data:new TextEncoder().encode(JSON.stringify(state.auth)),
+      if(state.transport)throw Object.assign(new Error('transport'),{code:state.transport});
+      return {status:state.httpStatus??200,data:new TextEncoder().encode(JSON.stringify(state.auth)),
         headers:{'Set-Cookie':state.header??(issued+'; Path=/; Secure; HttpOnly')}};
     }
     async json(){return state.auth;}
@@ -106,4 +107,38 @@ test('A14 prior binding evidence survives an empty address list',async()=>{
   const store=Object.assign(new Store(),{prefs});
   assert.equal(await store.requiresHandoff(origin,true),true);
   assert.equal(await store.requiresHandoff(origin,false),true);
+});
+
+test('only unavailable transport can defer cold identity proof, without binding or granting access',async()=>{
+  for(const httpStatus of [408,502,503,504,401,403,302,500]){
+    const f=identityFixture();f.httpStatus=httpStatus;
+    if([408,502,503,504].includes(httpStatus))assert.equal(await f.connect(),false);
+    else await assert.rejects(f.connect());
+    assert.deepEqual([f.confirmed,f.binds,f.captures],[0,0,0]);
+  }
+  for(const transport of [1007900007,1007900028,1007900056,1007900060,1007900035,1007900042]){
+    const f=identityFixture();f.transport=transport;
+    if([1007900007,1007900028,1007900056].includes(transport))assert.equal(await f.connect(),false);
+    else await assert.rejects(f.connect());
+    assert.deepEqual([f.confirmed,f.binds,f.captures],[0,0,0]);
+  }
+  const f=identityFixture();assert.equal(await f.connect(),true);
+});
+
+test('a cold denial retires the matching saved preview grant, never a replacement cookie',async()=>{
+  for(const mode of ['denied','explicit','different','unavailable','late']){
+    const f=identityFixture();let rejected=0;
+    f.identity.unauthorized=()=>{rejected++;};
+    f.cookie='codex_mobile_session='+'x'.repeat(42);
+    if(mode==='different')f.cookie='codex_mobile_session='+'y'.repeat(42);
+    if(mode==='explicit')f.auth.authenticated=false;
+    else f.httpStatus=mode==='unavailable'?503:403;
+    if(mode==='late')f.gate=Promise.withResolvers();
+    const action=f.connect();
+    if(f.gate){await new Promise(setImmediate);f.identity.detach();f.gate.resolve();}
+    if(mode==='unavailable')assert.equal(await action,false);else await assert.rejects(action);
+    assert.equal(!!f.cleared,['denied','explicit'].includes(mode),mode);
+    assert.equal(rejected,['denied','explicit','different'].includes(mode)?1:0,mode);
+    assert.equal(f.confirmed,0);
+  }
 });

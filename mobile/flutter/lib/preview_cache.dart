@@ -1,5 +1,5 @@
 import 'dart:typed_data';
-import 'package:crypto/crypto.dart';
+import 'image_digest.dart';
 import 'documents.dart';
 import 'offline.dart';
 import 'transport.dart';
@@ -21,7 +21,7 @@ class _Transfer {
 }
 
 /// Only encoded image bytes live here. Each consumer still verifies access
-/// before joining the transfer and again before receiving its own copy.
+/// before joining the transfer and again before receiving an immutable view.
 class PreviewCache {
   final _saved = <_Resource, _Image>{};
   final _pending = <_Resource, _Transfer>{};
@@ -34,6 +34,29 @@ class PreviewCache {
   }
 
   Future<Uint8List> read(
+    PreviewTransport io,
+    Object scope,
+    String path, {
+    required bool Function() current,
+    required Future<void> Function() verify,
+    PreviewStore? store,
+    String? digest,
+    int? size,
+  }) async {
+    final result = await verified(
+      io,
+      scope,
+      path,
+      current: current,
+      verify: verify,
+      store: store,
+      digest: digest,
+      size: size,
+    );
+    return Uint8List.fromList(result.bytes);
+  }
+
+  Future<({Uint8List bytes, String digest})> verified(
     PreviewTransport io,
     Object scope,
     String path, {
@@ -124,7 +147,7 @@ class PreviewCache {
           }
         }
       }
-      return Uint8List.fromList(image.bytes);
+      return (bytes: image.bytes.asUnmodifiableView(), digest: image.digest);
     } catch (_) {
       // Leaving the viewport is not a rejection by the server. Preserve
       // cached bytes for the next independent conditional verification.
@@ -173,18 +196,20 @@ class PreviewCache {
       await response.data.listen(null).cancel();
       throw StateError('图片预览版本或大小无效');
     }
-    final buffer = BytesBuilder();
+    final bytes = Uint8List(unchanged ? 0 : response.length);
+    var received = 0;
     await for (final chunk in response.data) {
-      if (!active() ||
-          buffer.length + chunk.length > (unchanged ? 0 : response.length)) {
+      if (!active() || received + chunk.length > bytes.length) {
         throw StateError('图片传输已变化');
       }
-      buffer.add(chunk);
+      bytes.setRange(received, received + chunk.length, chunk);
+      received += chunk.length;
     }
     if (unchanged) return old!;
-    final bytes = buffer.takeBytes();
-    final hash = sha256.convert(bytes).toString();
-    if (response.length != bytes.length || tag != '"$prefix$hash"') {
+    if (received != bytes.length) throw StateError('图片传输已变化');
+    final hash = await imageDigest(bytes);
+    if (!active()) throw StateError('图片来源已切换');
+    if (tag != '"$prefix$hash"') {
       throw StateError('图片摘要与内容不符');
     }
     return (

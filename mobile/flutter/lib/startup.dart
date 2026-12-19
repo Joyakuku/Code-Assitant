@@ -77,24 +77,26 @@ extension StartupConnection on Workbench {
         !RegExp(r'^[a-f0-9]{64}$').hasMatch(owner)) {
       return;
     }
-    if (localLaunchEnabled) {
+    Future<LaunchReading?> excerpt(String expected) async {
       try {
-        final local = await LaunchReading.read(
-          io,
-          target,
-          owner,
-        ).timeout(const Duration(milliseconds: 350));
-        if (!valid()) return;
-        if (local != null &&
-            await io.read('offline-owner:$target') == owner &&
-            valid()) {
-          launchReading = local;
+        final page = await LaunchReading.read(io, target, expected);
+        if (page != null &&
+            visible() &&
+            await io.read('offline-owner:$target') == expected &&
+            visible()) {
+          return page;
         }
       } catch (_) {
-        /* A bad local projection must never prevent online verification. */
+        // Optional encrypted excerpts cannot block connection establishment.
       }
+      return null;
     }
-    if (!valid()) return;
-    await connect('https://$target', startupOwner: owner);
+
+    final cold = localLaunchEnabled
+        ? excerpt(
+            owner,
+          ).timeout(const Duration(milliseconds: 350), onTimeout: () => null)
+        : null;
+    await connect('https://$target', startupOwner: owner, coldReading: cold);
   }
 }

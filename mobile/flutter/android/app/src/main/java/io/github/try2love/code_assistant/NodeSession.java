@@ -68,6 +68,13 @@ final class NodeSession {
         }
     }
 
+    // A background reader can only continue an already verified route. This
+    // check cannot wake a node, complete a login or start another connection.
+    boolean readyForSync(String target) {
+        return !idle() && host.equals(target) && loginDeadline == 0
+                && sameRoute() && engine.phase().startsWith("ready:");
+    }
+
     // Activity.onStop and the Flutter pause event can arrive in either order.
     boolean park() {
         if (idle()) return false;
@@ -75,7 +82,7 @@ final class NodeSession {
         try {
             String phase = engine.phase();
             boolean eligible = loginDeadline != 0 ? authorizedInterval()
-                    : phase.startsWith("ready:") || phase.equals("parked");
+                    : phase.startsWith("ready:") || phase.equals("resuming") || phase.equals("parked");
             retained = eligible && engine.park();
             return retained;
         } finally {

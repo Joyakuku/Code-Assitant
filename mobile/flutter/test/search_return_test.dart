@@ -74,8 +74,7 @@ void main() {
         ),
       );
       await t.pumpAndSettle();
-      await tap(t, find.byTooltip('更多操作'));
-      await tap(t, find.text('搜索对话内容'));
+      await tap(t, find.byTooltip('搜索对话内容'));
     }
 
     final input = find.byType(TextField).last;

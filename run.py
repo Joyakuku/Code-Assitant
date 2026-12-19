@@ -12,6 +12,7 @@ from pathlib import Path
 from bridge.api.httpd import GatewayServer
 from bridge.api.tailnet import local_origin
 from bridge.app.lifecycle import GatewayControl
+from bridge.app.upgrade_gate import UpgradeGate
 from bridge.app.service import Bridge
 from bridge.features.notifications.channels import Notifications
 
@@ -31,9 +32,7 @@ def inherited_listener():
     return socket.socket(fileno=3)
 
 
-def main():
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
+def runtime_parser():
     parser = argparse.ArgumentParser(description="Code Assitant · Tailscale Serve 私网网关", allow_abbrev=False)
     parser.add_argument("--config", type=Path, default=ROOT / ".local/config.json")
     parser.add_argument("--port", type=int, default=8787, help="本机健康检查端口")
@@ -45,6 +44,26 @@ def main():
         parser.add_argument('--serve-port', type=int, default=8788, help='Windows 本机 Tailscale Serve 转发端口')
     elif sys.platform not in ('linux', 'darwin'):
         parser.error('私网网关支持 Linux、macOS 与 Windows')
+    return parser
+
+
+def launch_args(args):
+    argv = ['--port', str(args.port), '--codex-home', str(args.codex_home.resolve())]
+    if args.ipc_path:
+        argv.extend(['--ipc-path', args.ipc_path if sys.platform == 'win32' else str(Path(args.ipc_path).resolve())])
+    if args.codex_bin:
+        argv.extend(['--codex-bin', str(args.codex_bin.resolve())])
+    if sys.platform == 'win32':
+        argv.extend(['--serve-port', str(args.serve_port)])
+    if args.origin:
+        argv.extend(['--origin', args.origin])
+    return argv
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    parser = runtime_parser()
     args = parser.parse_args()
     if sys.platform == 'win32' and (not 1 <= args.serve_port <= 65535 or args.serve_port == args.port):
         parser.error('Serve 端口须为 1–65535 且与健康检查端口不同')
@@ -91,7 +110,26 @@ def start_gateway(args, parser, listener):
         private = GatewayServer(address, bridge, config, ROOT / 'web', directory,
                                 shared=server, listener=listener, serve_tcp=windows)
         try:
-            serve(directory, origin, bridge, server, private)
+            startup = {'root': str(ROOT), 'python': sys.executable, 'cwd': str(Path.cwd()),
+                       'argv': launch_args(args), 'port': args.port, 'servePort': getattr(args, 'serve_port', None),
+                       'origin': origin, 'socketActivation': listener is not None,
+                       'systemd': bool(os.environ.get('INVOCATION_ID'))}
+            trial = os.environ.pop('CODE_ASSITANT_GATEWAY_TRIAL', '')
+            # The loopback listener serves only health, including the trial
+            # probe. Block new work solely on the private business listener.
+            private.upgrade_gate = UpgradeGate(server, startup, trial)
+            try:
+                from bridge.features.releases.service import Releases
+                private.releases = Releases(directory)
+                private.releases.start()
+            except Exception:
+                private.releases = None
+                print('版本检查不可用，请用 manage.py check 核对本机环境', file=sys.stderr)
+            try:
+                serve(directory, origin, bridge, server, private)
+            finally:
+                if private.releases:
+                    private.releases.close()
         finally:
             private.server_close()
             if path is not None and listener is None:
@@ -125,7 +163,7 @@ def serve(directory, origin, bridge, server, private):
         control.start(server.shutdown, instance_id=server.instance_id, auth=server.auth, account=bridge.account.control,
                       notifications=notifications.control, accounts=bridge.accounts_control, harness=server.harness.control,
                       desktop_sessions=server.desktop_sessions.control, cli_access=bridge.cli_access_control,
-                      restart_impact=lambda: {**bridge.restart_impact(server.harness),
+                      upgrade=private.upgrade_gate, restart_impact=lambda: {**bridge.restart_impact(server.harness),
                                               **(server.streams.restart_impact() if server.streams else {})})
         server.desktop_sessions.start()
         print(f'Code Assitant Serve {origin}', flush=True)

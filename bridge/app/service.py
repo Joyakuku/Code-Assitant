@@ -5184,24 +5184,60 @@ class Bridge:
                 return
         self._refresh_async(session)
 
+    def continuity_stamp(self, thread_id):
+        """Read an existing local generation without touching or attaching it."""
+        if not self.local:
+            return None
+        with self.lock:
+            session = self.live.get(thread_id)
+        if session is None:
+            return None
+        revision = self.store.history_revision(thread_id)
+        if not revision:
+            return None
+        with session.condition:
+            stamp = (session.control_scope, session.sequence, session.connection_epoch,
+                     session.connected, tuple(revision))
+        # File metadata may block. The same id can now name a different owner.
+        with self.lock:
+            return stamp if self.live.get(thread_id) is session else None
+
     def sync_watch_source(self, thread_id):
         session = self.session(thread_id, background=True, attach=False)
+        cached = None
 
         def probe():
-            # Shared update streams replace the old per-chat polling viewers.
-            # Only their live source renews this lease; releasing the source
-            # stops renewal and leaves ordinary idle reclamation unchanged.
+            nonlocal cached
+            # The source renews only its original lease. Let the broker replace
+            # a stale observer through its ordinary unavailable/retry path.
+            now = time.monotonic()
             with self.lock:
-                current = self.live.get(thread_id) is session
-                if current:
-                    session.touched = time.monotonic()
-            if current and self.host == 'local' and not session.connected:
+                current = self.live.get(thread_id)
+                if current is None:
+                    # Removal is a passive invalidation. Never recreate an
+                    # evicted owner from the watcher alone.
+                    return session.sequence, None
+                if current is not session:
+                    raise StoreUnavailable('会话来源已变化，请重新读取')
+                session.touched = now
+            if self.host == 'local' and not session.connected:
                 self._recover_watched_desktop(session)
+            # Keep the condition wake and enabled checks at full cadence. Only
+            # coalesce file lookups for a positively idle local owner. The
+            # read/subscription fence always uses a fresh history_revision.
+            with session.condition:
+                state = session.state or {}
+                idle = (self.local and session.connected and not state.get('requests')
+                        and (state.get('threadRuntimeStatus') or {}).get('type') == 'idle')
+                generation = session.sequence, session.connection_epoch
+            if idle and cached and cached[0] == generation and now < cached[1]:
+                return generation[0], cached[2]
             try:
                 revision = self.store.history_revision(thread_id)
             except (OSError, RemoteUnavailable, StoreUnavailable):
                 revision = None
-            return session.sequence, revision
+            cached = (generation, now + 1, revision) if idle and revision else None
+            return generation[0], revision
 
         def wait(previous, delay):
             with session.condition:
@@ -5334,10 +5370,13 @@ class Bridge:
 
     def timeline_read(self, thread_id, mode='page', **options):
         sync_mode = options.pop('sync_mode', None)
-        session = (self.session(thread_id, background=True, attach=False) if sync_mode
-                   else self.session(thread_id, background=True))
+        passive = options.pop('_background_session', None)
+        session = passive
+        if session is None:
+            session = (self.session(thread_id, background=True, attach=False) if sync_mode
+                       else self.session(thread_id, background=True))
         conversation = options.get('projection') == 'conversation' or mode == 'process' or bool(sync_mode)
-        if sync_mode == 'recent' and self.host == 'local' and not options.get('indexOnly'):
+        if not passive and sync_mode == 'recent' and self.host == 'local' and not options.get('indexOnly'):
             # A notification scan may be the first observer after a restart.
             # A foreground page now owns the normal session lease. Do this
             # before reading history so releasing the scan cannot unfollow it.
@@ -5348,11 +5387,11 @@ class Bridge:
         if sync_mode:
             with session.sync_history_lock if sync_mode != 'watch' else nullcontext():
                 sync_revision = self._sync_history_source(session, sync_mode, options)
-            if sync_mode == 'watch':
+            if not passive and sync_mode == 'watch':
                 self._refresh_async(session)
         if mode == 'detail':
             options.pop('projection', None)
-        goal_available = self._refresh_session_goal(session)
+        goal_available = not passive and self._refresh_session_goal(session)
         # Expand saved history only when the reader reaches its loaded edge.
         if mode == 'page' and options.get('before'):
             with session.condition:
@@ -5368,12 +5407,16 @@ class Bridge:
                 saved = self._saved_history(session)
                 with session.condition:
                     session.set_history(saved)
+        prefix_jobs = []
         with session.condition:
-            session.access = self._access(session.origin, session)
+            if not passive:
+                session.access = self._access(session.origin, session)
             projection = session.sync_timeline if sync_mode else session.timeline
-            authoritative_view = self._overlay_native_goal(session, thread_id, session.timeline_view(conversation, sync_history=bool(sync_mode)))
-            authoritative_view['access'] = dict(session.access)
-            authoritative_view['goalActivationIds'] = sorted(self._goal_activation_ids(thread_id))
+            authoritative_view = session.timeline_view(conversation, sync_history=bool(sync_mode))
+            if not passive:
+                authoritative_view = self._overlay_native_goal(session, thread_id, authoritative_view)
+                authoritative_view['goalActivationIds'] = sorted(self._goal_activation_ids(thread_id))
+            authoritative_view['access'] = dict(session.access or {})
             projection.update(authoritative_view, limit=None if sync_mode else session.timeline_limit, conversation=conversation)
             if sync_mode:
                 projection.meta['syncPartialHead'] = bool(authoritative_view.get('turns') and
@@ -5386,12 +5429,21 @@ class Bridge:
             projection.meta.update(goal=authoritative_view.get('goal'), access=authoritative_view['access'])
             # Annotate the full projection, not only the returned page. Otherwise
             # older pages briefly render raw localImage paths after an upgrade.
-            self._annotate_upload_attachments(session, projection.rows)
-            self._merge_submission_attachments(session, projection.rows)
+            if not passive:
+                self._annotate_upload_attachments(session, projection.rows)
+                self._merge_submission_attachments(session, projection.rows)
             if mode == 'process':
                 return {**projection.process(**options), 'files': []}
             if sync_mode:
+                if not passive and sync_mode == 'recent' and options.get('tailFrom'):
+                    options['deferred_prefix'] = prefix_jobs
                 result = history_sync.read(projection, sync_mode, **options)
+                if passive:
+                    if sync_mode in ('recent', 'watch'):
+                        result['_backgroundTail'] = history_sync.background_tail(projection)
+                    if sync_mode == 'recent':
+                        result['meta'] = dict(result['meta'], host=self.host, hostLabel=self.host_label)
+                    return result
                 if sync_mode == 'body' and options.get('fileIndex') is not None:
                     return {**result, 'files': []}
                 if sync_mode == 'watch' or sync_mode == 'body' and result.get('notModified'):
@@ -5451,6 +5503,8 @@ class Bridge:
             media_items = [{'type': 'ImageView', 'path': path}
                            for row in (projection.rows[projection.positions[result['key']]:projection.positions[result['key']] + 1] if detail else file_rows)
                            for path in projection.image_views.get(row['key'], [])]
+        if prefix_jobs:
+            result['bodyPrefix'] = prefix_jobs[0]()
         # Resolve links in the delivered page, plus runtime ImageView evidence
         # retained separately from the paged message text.
         if not detail and sync_mode != 'process':
@@ -7722,30 +7776,35 @@ class Bridge:
                 payload["response"] = {"action": action, "content": content if action == "accept" else None}
         return mapping[method], payload
 
-    def assert_detachable(self):
-        """Check gateway-owned work before removing an already disabled entry."""
+    def _assert_writes_settled(self):
         with self.submit_lock, self.create_lock, self.message_lock:
             for ledger in (self.submissions, self.creations, self.message_actions, self.goal_commands):
                 if any(row.get('status', row.get('state')) in ('queued', 'unknown', 'pending', 'sent')
                        for row in ledger.values()):
-                    raise ValueError('此客户端有排队或待核对操作，请先处理后再移除')
+                    raise ValueError('此客户端有排队或待核对操作，请先处理后再继续')
             if any(not row.get('id') for row in self.creations.values()):
-                raise ValueError('此客户端有待核对的新建聊天，请先处理后再移除')
+                raise ValueError('此客户端有待核对的新建聊天，请先处理后再继续')
         if self.accounts:
             with self.accounts.lock:
                 if (self.accounts.enrollment or {}).get('phase') in ('starting', 'waiting'):
-                    raise ValueError('此客户端正在登录，请完成或取消登录后再移除')
+                    raise ValueError('此客户端正在登录，请完成或取消登录后再继续')
         with self.terminals.lock:
             if any(not job.done.is_set() for job in
                    (*self.terminals.jobs.values(), *self.terminals.sessions.values())):
-                raise ValueError('此客户端有未关闭的终端，请先关闭后再移除')
+                raise ValueError('此客户端有未关闭的终端，请先关闭后再继续')
+
+    def assert_detachable(self):
+        """Check gateway-owned work before removing an already disabled entry."""
+        Bridge._assert_writes_settled(self)
         if self.cli_sessions.cli_connections():
             raise ValueError('请先释放此客户端的 CLI 连接，再移除配置')
         with self.side_chats.lock:
             if any(not chat.closed for chat in self.side_chats.chats.values()):
                 raise ValueError('请先结束此客户端的旧侧边聊天，再移除配置')
 
-    def restart_impact(self, harness=None):
+    def restart_impact(self, harness=None, *, upgrade=False):
+        if upgrade:
+            Bridge._assert_writes_settled(self)
         impact = {}
         active = self.terminals.active_ids()
         if active:
@@ -7767,7 +7826,8 @@ class Bridge:
             with self.entries.lock:
                 sources.extend(self.entries.bridges.values())
         for source in sources:
-            for task, identifiers in source.restart_impact().items():
+            nested = source.restart_impact(upgrade=True) if upgrade else source.restart_impact()
+            for task, identifiers in nested.items():
                 impact.setdefault(task, []).append([source.host, identifiers])
         if harness is not None:
             self.accounts.assert_editable()

@@ -125,15 +125,23 @@ def select_page(timeline, mode, limit=20, before=None, start=None, end=None, tur
     if stop is None:
         return [], None, False, False
     default_count = 20 if mode == 'recent' else limit
-    anchors = [i for i in range(stop) if primary(source[i])]
-    first = anchors[-default_count] if len(anchors) >= default_count else 0
+    first = 0
     if mode == 'recent' and turnLimit is not None:
         recent_turns = set(list(dict.fromkeys(row['turnId'] for row in source[:stop]))[-turnLimit:])
         first = next((i for i, row in enumerate(source[:stop]) if row['turnId'] in recent_turns), 0)
+    else:
+        remaining = default_count
+        for i in range(stop - 1, -1, -1):
+            if primary(source[i]):
+                remaining -= 1
+                if remaining == 0:
+                    first = i
+                    break
     if not before and first:
         first_turn = source[first]['turnId']
-        initial = next((i for i, row in enumerate(source[:first])
-                        if row['turnId'] == first_turn and row['key'] in timeline.initial_users), None)
+        initial = timeline.initial_positions.get(first_turn)
+        if initial is not None and initial >= first:
+            initial = None
         if timeline.meta.get('syncPartialHead') and source[0]['turnId'] == first_turn:
             initial = None
         # Keep the exact recent quota plus the earlier input. The gap is
@@ -173,14 +181,27 @@ def _conditional(index, rows, version, known=None, ifVersion=None):
             **({'reusedBytes': reused_bytes} if reused_bytes else {})}
 
 
-def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), tailFrom=None, **options):
+def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), tailFrom=None, deferred_prefix=None, **options):
     if mode == 'range':
         options.setdefault('limit', 100)
     selected, before, has_more, complete = select_page(timeline, mode, **options)
-    selected = _bounded_rows(selected)
-    # Charge the contiguous page before dropping cached bodies, so cache
-    # residency never changes the history boundary.
-    costs = [len(encoded(row)) for row in selected]
+    # Charge the contiguous page before dropping cached bodies. Never cache
+    # annotations or file grants, only the bounded text and its scalar cost.
+    bounded, costs = [], []
+    for row in selected:
+        key = row['key']
+        cached = timeline.preview_costs.get(key)
+        if cached and cached[0] == row:
+            preview, cost = cached[1:]
+            item = row if preview == row['text'] else {**row, 'text': preview, 'truncated': True}
+        else:
+            item = _bounded_rows((row,))[0]
+            cost = len(encoded(item))
+            if 'text' in row and all(type(v) in (str, int, bool, type(None)) for v in row.values()):
+                timeline.preview_costs[key] = (row.copy(), item['text'], cost)
+        costs.append(cost)
+        bounded.append(item)
+    selected = bounded
     size = sum(costs)
     while len(selected) > 1 and size > PAGE_BYTES:
         if mode == 'range':
@@ -220,7 +241,7 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
     # matched range the caller's known keys are the previously observed members.
     # A collapsed conversation projection omits process children that remain
     # present in the flat source. Absence must be checked against both views.
-    present = timeline.conversation_positions.keys() | timeline.positions.keys()
+    present = timeline.conversation_positions.keys() | timeline.positions.keys() if mode == 'range' else ()
     deleted = sorted(set(known or ()) - present) if coverage['complete'] else []
     # Orders are relative to the loaded source, so prepending older records
     # may shift them even though the contents of this interval stay identical.
@@ -236,7 +257,7 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
             key, _, points = tailFrom.partition(':')
             if key in (known or {}) and any(row['key'] == key and row.get('truncated') and
                                             row.get('role') == 'assistant' for row in result['rows']):
-                prefix = timeline.prefix_proof(key, int(points))
+                prefix = timeline.prefix_proof(key, int(points), deferred=deferred_prefix)
                 if prefix:
                     result['bodyPrefix'] = prefix
     if heldText:
@@ -342,6 +363,20 @@ def wait_for_watch(read, wait_ms, source=None):
             value = read()
         before = after
     return {**value, 'waitSupported': True}
+
+
+def background_tail(timeline):
+    """Bind completion evidence to the same immutable tail as the watch digest."""
+    rows = timeline.conversation_rows
+    if not rows:
+        return None, not timeline.meta.get('loadingHistory')
+    tail = rows[-1]
+    if tail.get('turnStatus') == 'completed':
+        ready = any(row.get('role') == 'assistant' and row.get('phase') != 'commentary'
+                    and row['turnId'] == tail['turnId'] for row in rows[-20:])
+    else:
+        ready = tail.get('turnStatus') in ('failed', 'interrupted', 'stopped', 'cancelled', 'canceled')
+    return tail['turnId'], ready
 
 
 def watch(timeline, *, ifVersion=None):

@@ -13,7 +13,14 @@ export class PrivateNetwork {
   private parked: boolean = false;
   private resuming: boolean = false;
   private granting: boolean = false;
-  private chain: Promise<void> = Promise.resolve();
+  private waitingLogin: (() => void) | null = null;
+  private releaseLogin(): void {
+    const wake = this.waitingLogin;
+    this.waitingLogin = null;
+    wake?.();
+  }
+  // ArkWeb applies overrides process-wide, including across window replacement.
+  private static chain: Promise<void> = Promise.resolve();
   private selected: string = '';
   private static active: string = '';
   private static proxy: string = '';
@@ -52,7 +59,7 @@ export class PrivateNetwork {
   private configure(port: number): Promise<void> {
     // Keep inactive private hosts on a closed proxy, never send them to public DNS.
     const proxy = 'http://127.0.0.1:' + port;
-    this.chain = this.chain.catch(() => {}).then(() => new Promise<void>((resolve, reject) => {
+    PrivateNetwork.chain = PrivateNetwork.chain.catch(() => {}).then(() => new Promise<void>((resolve, reject) => {
       const config = new webview.ProxyConfig();
       config.insertProxyRule(proxy);
       for (const base of PrivateNetwork.routes) { config.insertBypassRule(base.slice(8)); }
@@ -60,11 +67,12 @@ export class PrivateNetwork {
       const timer = setTimeout(() => reject(new Error('私网代理设置超时')), 8000);
       webview.ProxyController.applyProxyOverride(config, () => { clearTimeout(timer); resolve(); });
     }));
-    return this.chain;
+    return PrivateNetwork.chain;
   }
 
   stop(): void {
     this.generation++;
+    this.releaseLogin();
     this.granting = false;
     this.selected = ''; this.parked = false; this.resuming = false;
     if (!this.running) { return; }
@@ -89,6 +97,7 @@ export class PrivateNetwork {
     this.configure(1).catch(() => {});
   }
   resume(): void {
+    this.releaseLogin();
     if (this.granting && this.parked) {
       this.parked = false;
       if (native.privateNet('resume|' + this.selected.slice(8)) !== 'resuming') { this.stop(); }
@@ -114,9 +123,22 @@ export class PrivateNetwork {
   routeCurrent(): boolean {
     try { return this.startedOn === this.snapshot(); } catch { return false; }
   }
+  private revision(): number {
+    if (!native.waitPhase) { return -1; }
+    const value = native.privateNet('revision');
+    return /^[0-9]{1,15}$/.test(value) ? Number(value) : -1;
+  }
+  private async wait(revision: number, until: number, fallback: number): Promise<void> {
+    const left = until - Date.now();
+    if (left <= 0) { return; }
+    if (revision >= 0) {
+      try { await native.waitPhase(revision, Math.min(1000, left)); return; } catch {}
+    }
+    await new Promise<void>(resolve => setTimeout(resolve, Math.min(left, fallback)));
+  }
   async open(context: common.UIAbilityContext, base: string, visible: () => boolean,
     message: (value: string) => void, deadline: number = Date.now() + 300000,
-    retryCold?: () => boolean): Promise<boolean> {
+    retryCold?: () => boolean, rebuilt: boolean = false): Promise<boolean> {
     if (!visible()) { return false; }
     if (this.connected(base) && this.routeCurrent()) { return true; }
     let reuse = false;
@@ -134,8 +156,10 @@ export class PrivateNetwork {
       if (!current() || !visible()) { return false; }
       message('正在连接 Tailscale 私网…');
 
+      let revision = this.revision();
       while (current() && native.privateNet('status') === 'closing' && Date.now() < deadline) {
-        await new Promise<void>(resolve => setTimeout(resolve, 200));
+        await this.wait(revision, deadline, 200);
+        revision = this.revision();
       }
       if (!current() || !visible()) { return false; }
       if (Date.now() >= deadline) { throw new Error('私网连接超时'); }
@@ -153,12 +177,13 @@ export class PrivateNetwork {
         this.stage?.('节点启动');
         status = native.privateNet(input);
       }
+      const fastStart = Date.now() + 700;
       while (current() && Date.now() < deadline) {
         if (reuse && !status.startsWith('ready:') && (Date.now() >= resumeUntil ||
           (status !== 'resuming' && status !== 'dialing'))) {
           // Only restart the transport. No application request has been sent.
           this.stage?.('节点重新建立');
-          return await this.open(context, base, visible, message, deadline);
+          return await this.open(context, base, visible, message, deadline, undefined, true);
         }
         if (status.startsWith('ready:') && visible()) {
           const port = Number(status.slice(6));
@@ -169,8 +194,8 @@ export class PrivateNetwork {
           await this.configure(port);
           if (!current() || !visible()) { return false; }
           if (this.startedOn !== this.snapshot()) {
-            if (Date.now() >= deadline) { throw new Error('网络变化，请重新连接'); }
-            return await this.open(context, base, visible, message, deadline);
+            if (rebuilt || Date.now() >= deadline) { throw new Error('网络变化，请重新连接'); }
+            return await this.open(context, base, visible, message, deadline, undefined, true);
           }
           if (reuse) { this.resuming = false; this.stage?.('节点已复用'); }
           this.stage?.('代理就绪');
@@ -185,7 +210,7 @@ export class PrivateNetwork {
           if (startingOnly && previous === 'starting' && visible() && !this.granting &&
               GatewayUrl.privateRoutes.has(base) && retryCold?.() && this.routeCurrent()) {
             this.stage?.('节点重新建立');
-            return await this.open(context, base, visible, message, deadline);
+            return await this.open(context, base, visible, message, deadline, undefined, true);
           }
           throw new Error('私网连接超时');
         }
@@ -203,8 +228,15 @@ export class PrivateNetwork {
         // Observe only local state. Connecting to the selected host and
         // validating its current peer map remain owned by the Go probe.
         previous = status;
-        await new Promise<void>(resolve => setTimeout(resolve, reuse || status === 'dialing' ? 50 : 350));
+        await this.wait(revision, reuse ? Math.min(resumeUntil, deadline) : deadline, reuse || status === 'dialing' ? 50 :
+          status === 'starting' && Date.now() < fastStart ? 100 : 350);
+        // The Go startup deadline already bounds browser authorization.
+        // While hidden wait for the ability event, without a polling timer.
+        if (current() && this.granting && this.parked) {
+          await new Promise<void>(resolve => { this.waitingLogin = resolve; });
+        }
         if (!current() || (!visible() && !this.granting)) { return false; }
+        revision = this.revision();
         status = native.privateNet('status');
       }
       if (current()) { throw new Error('私网连接超时'); }

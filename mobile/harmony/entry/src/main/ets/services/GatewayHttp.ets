@@ -1,4 +1,4 @@
-import { systemDateTime } from '@kit.BasicServicesKit';
+import { systemDateTime, zlib } from '@kit.BasicServicesKit';
 import { PrivateNetwork } from './PrivateNetwork';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { util } from '@kit.ArkTS';
@@ -138,10 +138,15 @@ export class GatewayHttp {
   private sessions: Set<rcp.Session> = new Set();
   private idle: IdleRead | null = null;
   private timeout: number;
-  constructor(timeout: number = 45000) { this.timeout = timeout; }
+  private generation: number = 0;
+  private compressReads: boolean = true;
+  constructor(timeout: number = 45000, compressReads: boolean = true) {
+    this.timeout = timeout; this.compressReads = compressReads;
+  }
 
   private close(session: rcp.Session): void { if (this.sessions.delete(session)) { session.close(); } }
   cancel(): void {
+    this.generation++;
     this.idle = null;
     for (const session of this.sessions) { this.close(session); }
   }
@@ -186,7 +191,7 @@ export class GatewayHttp {
 
   async request(base: string, path: string, cookie: string, limit: number,
     consume?: (data: ArrayBuffer) => void, body?: string | ArrayBuffer, extra: Record<string, string> = {},
-    operation?: GatewayOperation, reads?: GatewayReadBatch): Promise<GatewayResponse> {
+    operation?: GatewayOperation, reads?: GatewayReadBatch, gzip: boolean = false): Promise<GatewayResponse> {
     if (GatewayUrl.origin(base) !== base || !path.startsWith('/api/') ||
       /[%\\]|(?:^|\/)\.{1,2}(?:\/|$)/.test(path.split('?')[0]) || /[\r\n]/.test(cookie)) {
       throw new Error('无效网关请求');
@@ -244,7 +249,7 @@ export class GatewayHttp {
     try {
       const headers: Record<string, string> = {
         'Origin': GatewayUrl.httpOrigin(base), 'User-Agent': MobileIdentity.userAgent(),
-        'Content-Type': binary ? 'application/octet-stream' : 'application/json', 'Cache-Control': 'no-store', 'Accept-Encoding': 'identity'
+        'Content-Type': binary ? 'application/octet-stream' : 'application/json', 'Cache-Control': 'no-store', 'Accept-Encoding': gzip && body === undefined && !consume && !fields.length ? 'gzip' : 'identity'
       };
       headers['Cookie'] = cookie;
       if (id) { headers['X-Bridge-Sample'] = id; }
@@ -303,8 +308,50 @@ export class GatewayHttp {
 
   async json(base: string, path: string, cookie: string, body?: string, extra: Record<string, string> = {},
     operation?: GatewayOperation, reads?: GatewayReadBatch): Promise<Object> {
-    const response = await this.request(base, path, cookie, 2 * 1024 * 1024, undefined, body, extra, operation, reads);
+    const limit = 2 * 1024 * 1024, generation = this.generation;
+    const gzip = this.compressReads && body === undefined && !Object.keys(extra).length &&
+      /^\/api\/(?:sessions(?:\?|\/[a-f0-9-]{36}\/sync\?)|desktop-sessions\/[a-z]+\/(?:list|sync)\?)/.test(path);
+    let response = await this.request(base, path, cookie, limit, undefined, body, extra, operation, reads, gzip);
+    if (generation !== this.generation) { throw new Error('已取消'); }
     if (response.status !== 200) { throw new Error('网关请求失败 ' + response.status); }
-    return JSON.parse(util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(response.data)) as Object;
+    let bytes = response.data;
+    // Some RCP versions already return decoded bytes to onDataReceive.
+    // For raw gzip never trust the advertised size as an allocation bound.
+    if (gzip && bytes[0] === 31 && bytes[1] === 139) {
+      const encoding = Object.keys(response.headers).find((key: string) => key.toLowerCase() === 'content-encoding');
+      if (!encoding || String(response.headers[encoding]).toLowerCase() !== 'gzip' || bytes.length < 18) {
+        throw new Error('无效压缩响应');
+      }
+      const size = new DataView(bytes.buffer).getUint32(bytes.length - 4, true);
+      if (size > limit) { throw new Error('网关响应超过限制'); }
+      const decoded = await this.inflateJson(bytes, size);
+      if (generation !== this.generation) { throw new Error('已取消'); }
+      if (decoded) { bytes = decoded; }
+      else {
+        // Only a missing decoder may downgrade a safe GET. A malformed
+        // stream, transport failure or denial never causes a retry.
+        this.compressReads = false;
+        response = await this.request(base, path, cookie, limit, undefined, undefined, {}, operation, reads);
+        if (response.status !== 200) { throw new Error('网关请求失败 ' + response.status); }
+        bytes = response.data;
+      }
+    }
+    if (bytes.length > limit || generation !== this.generation) { throw new Error('网关响应已失效'); }
+    return JSON.parse(util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes)) as Object;
+  }
+
+  private async inflateJson(bytes: Uint8Array, size: number): Promise<Uint8Array | null> {
+    let zip: zlib.Zip;
+    const output = new ArrayBuffer(size + 1);
+    const stream: zlib.ZStream = { nextIn: bytes.buffer, availableIn: bytes.length, nextOut: output, availableOut: size + 1 };
+    try {
+      zip = await zlib.createZip();
+      if (await zip.inflateInit2(stream, 31) !== zlib.ReturnStatus.OK) { return null; }
+    } catch { return null; }
+    try {
+      if (await zip.inflate(stream, zlib.CompressFlushMode.FINISH) !== zlib.ReturnStatus.STREAM_END ||
+          stream.totalOut !== size || stream.totalIn !== bytes.length) { throw new Error('无效压缩响应'); }
+      return new Uint8Array(output, 0, size);
+    } finally { await zip.inflateEnd(stream); }
   }
 }

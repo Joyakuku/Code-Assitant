@@ -309,11 +309,49 @@ void main() {
   }
 
   testWidgets(
+    'general settings keep the selected background mode separate from alerts',
+    (t) async {
+      await mount(t);
+      await tap(t, find.byTooltip('对话列表'));
+      await tap(t, find.byTooltip('设置'));
+      await tap(t, find.text('通用'));
+      expect(find.text('后台保持'), findsOneWidget);
+      expect(w.preferences.background, 'smart');
+      expect(find.text('智能保持'), findsOneWidget);
+      expect(find.textContaining('当前网关不支持后台同步'), findsOneWidget);
+      for (final item in [('持久在线', 'always'), ('关闭', 'off')]) {
+        await tap(
+          t,
+          find.descendant(
+            of: find.byType(ChoiceChip),
+            matching: find.text(item.$1),
+          ),
+        );
+        expect(w.preferences.background, item.$2);
+        expect(w.preferences.alerts, isFalse);
+      }
+      t.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox());
+      await restart();
+      expect(w.preferences.background, 'off');
+      await w.disconnect();
+      io.identity = 'other';
+      await w.connect(machine);
+      expect(w.preferences.background, 'smart');
+      expect(io.writes, isEmpty);
+      await w.disconnect();
+    },
+  );
+
+  testWidgets(
     'settings change live theme and font, handle 200 percent text, split only on tablet',
     (t) async {
       await mount(t);
-      await tap(t, find.byTooltip('更多操作'));
-      await tap(t, find.text('设置'));
+      await tap(t, find.byTooltip('对话列表'));
+      await tap(t, find.byTooltip('设置'));
       await tap(t, find.text('外观'));
       await tap(t, find.text('深色'));
       await tap(t, find.text('大'));

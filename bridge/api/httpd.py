@@ -34,7 +34,7 @@ from bridge.app.service import SubmissionRejected
 from bridge.clients.uploads import DesktopUploads
 from bridge.clients.deepseek.legacy_gateway import Harness
 from bridge.clients.deepseek.legacy_proxy import proxy as harness_proxy
-from bridge.api import tailnet, app_stream
+from bridge.api import tailnet, app_stream, session_resume
 from bridge.features.sessions.app_stream import Streams
 from bridge.features.auth.auth import Auth, LoginRejected
 from bridge.clients.codex.ipc import IPCError
@@ -55,7 +55,8 @@ from bridge.api.mermaid_render import SHELL_PATH as MERMAID_SHELL_PATH, shell_cs
 LOG = logging.getLogger(__name__)
 from bridge.features.endpoints.registry import codex_list_hosts
 from bridge.api.assets import STATIC, FONT_ROUTE, PDF_CMAP_ROUTE, PDF_FONT_ROUTE, VERSION_KEY, served_asset_bytes
-from bridge.api import updates as update_api
+from bridge.api import updates as update_api, background, releases
+from bridge.features.sessions.task_status import TaskMonitor
 from bridge.features.network.updates import UpdateBroker
 
 
@@ -114,6 +115,7 @@ class GatewayServer(ThreadingHTTPServer):
         borrowed_updates = shared.updates if shared is not None else updates
         self.updates_owner = borrowed_updates is None
         self.updates = UpdateBroker() if self.updates_owner else borrowed_updates
+        self.mobile_tasks = shared.mobile_tasks if shared is not None else TaskMonitor()
         self.updates_closed = threading.Event()
         self.request_slot = threading.local()
         self.access_policy = shared.access_policy if shared is not None else {'localAccess': config.get('localAccess', True)}
@@ -263,6 +265,62 @@ class GatewayServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def host_directory(self, query, entry, source, feed, wsl_inventory_only, native_enabled, *, inventory=True):
+        if entry not in (None, 'desktop'):
+            raise ValueError('Codex 入口与主机范围不能同时指定')
+        host = query.get('host', ['local'])[0]
+        # A resume response contains only the selected member. Normal directory
+        # callers still need remoteHosts, including for cross-host uniqueness.
+        host_infos = {}
+        if inventory or host != 'local':
+            entries = getattr(self.server.bridge, 'entries', None)
+            registered = entries.hosts() if entries is not None and entry != 'desktop' else {}
+            if host.startswith('codex:'):
+                host_infos = {host: registered[host]} if host in registered else {}
+            else:
+                ssh = self.server.bridge.hosts.hosts() if native_enabled else {}
+                host_infos = codex_list_hosts(ssh, registered)
+        if host != 'local' and host not in host_infos:
+            raise ValueError('未知 Codex 主机')
+        member = query.get('member')
+        if member is not None and (len(member) != 1 or not re.fullmatch(
+                r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}', member[0])):
+            raise ValueError('会话标识无效')
+        offset = max(0, int(query.get('offset', [0])[0]))
+        host_info = host_infos.get(host, {})
+        options = dict(query=query.get('q', [''])[0][:200], limit=offset + 101,
+                       archived=query.get('archived', ['false'])[0] == 'true',
+                       source=source, include_sources=True,
+                       **({'pin_order': True} if query.get('order') == ['recent'] else {}))
+        if wsl_inventory_only:
+            rows, available, errors = [], [], []
+        elif host.startswith('wsl:'):
+            target = self.server.bridge.for_host(host)
+            options['source'] = 'wsl' if source in ('all', 'wsl') else 'desktop'
+            try:
+                rows, available = target.list(**options)
+                errors = []
+            except (RemoteUnavailable, StoreUnavailable) as exc:
+                rows, available = [], []
+                errors = [{'host': host, 'label': host_info['label'], 'error': str(exc)}]
+        else:
+            target = self.server.bridge.for_host(host)
+            if member and host == 'local':
+                options['member'] = member[0]
+            options.update(local_only=True,
+                           host_label=host_info.get('displayName') or host_info.get('alias') or host_info.get('label'))
+            rows, available = target.list(**options)
+            errors = target.host_errors
+        # Filter the original page only. Never look up a missing member
+        # outside its authorized window, or hide duplicate identifiers.
+        if member:
+            rows = [row for row in rows if row.get('id') == member[0]]
+        return {'sessions': rows, 'availableSources': available,
+                'unavailableHosts': errors,
+                'remoteHosts': list(host_infos) if host == 'local' else [],
+                'complete': not errors,
+                'notificationRead': {key: feed[key] for key in ('streamId', 'cursor')} if feed else None}
+
     def notification_page(self, read, host, thread_id):
         # Capture before the history read: a notification arriving during it
         # has not necessarily been displayed and must stay unread.
@@ -336,7 +394,10 @@ class Handler(BaseHTTPRequestHandler):
         title = method = host_label = ''
         reused_bytes = 0
         if isinstance(data, dict):
-            if urlsplit(self.path).path.endswith('/sync') and type(data.get('reusedBytes')) is int:
+            path = urlsplit(self.path).path
+            if path == '/api/session/resume' and isinstance(data.get('page'), dict):
+                data = data['page']
+            if (path.endswith('/sync') or path == '/api/session/resume') and type(data.get('reusedBytes')) is int:
                 reused_bytes = max(0, data['reusedBytes'])
             for view in (data.get('session'), data.get('meta'), data):
                 if not isinstance(view, dict):
@@ -617,7 +678,14 @@ class Handler(BaseHTTPRequestHandler):
             LOG.log(logging.INFO if operation else logging.DEBUG, 'HTTP transport id=%s ray=%s route=%s stage=received',
                      self._transport_trace['id'], ray, operation or 'static')
         try:
-            return self._handle_method(write)
+            gate = getattr(self.server, 'upgrade_gate', None)
+            if gate is None:
+                return self._handle_method(write)
+            with gate.request(path) as accepted:
+                if not accepted:
+                    self.close_connection = True
+                    return self.output(503, {'error': '电脑网关正在切换版本，请稍后重试'})
+                return self._handle_method(write)
         finally:
             if traced:
                 elapsed = (time.monotonic() - started) * 1000
@@ -682,7 +750,8 @@ class Handler(BaseHTTPRequestHandler):
                                          **({'draftIdentity': self.server.auth.draft_identity, 'sessionSync': self.server.auth.session_sync} if session else {'authStatus': self.rejection()}),
                                          **({'displayPreferences': {'version': 1, 'gatewayId': self.server.display_gateway_id, 'sync': True}} if session else {}),
                                          **({'windowStream': 1} if session and getattr(self.server,'streams',None) and session.get('trustedDevice') else {}),
-                                         **({'updateTopics': sorted(update_api.KINDS)} if session else {}),
+                                         **({'releases': 1} if session and getattr(self.server, 'releases', None) else {}),
+                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionContinuity': 1, 'backgroundTasks': 1} if session else {}),
                                          **({'enabledClients': self.server.desktop_sessions.navigation_clients() if self.server.desktop_sessions else ['codex']} if session else {}),
                                          **({'listCacheIdentity': hashlib.sha256((self.server.instance_id + '\0' + session['csrf']).encode()).hexdigest()} if session else {}),
                                          **({"computer": {"name": socket.gethostname(), "platform": platform.system()}} if session else {}),
@@ -696,6 +765,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._sample_verified = time.monotonic_ns() // 1000
             if path in ('/api/app-stream','/api/app-stream/media','/api/app-stream/input'):
                 return app_stream.serve(self,path,auth,write)
+            background_query = (parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                                if path.endswith('/sync') or write else query)
+            if path == '/api/mobile/tasks' or 'background' in background_query:
+                if write:
+                    return self.output(405, {'error': '后台同步仅允许读取'})
+                if path == '/api/mobile/tasks':
+                    if '?' in self.path:
+                        raise ValueError('任务状态不接受查询参数')
+                    result = self.server.mobile_tasks.snapshot(self.server)
+                else:
+                    result = background.read(self.server, path, background_query)
+                if self.authorized():
+                    return self.output(200, result)
+                return
+            if path == '/api/session/resume':
+                if not write or '?' in self.path:
+                    raise ValueError('请使用无查询参数的会话恢复请求')
+                return self.output(200, session_resume.resume(self, self.read_json()))
             if path == '/api/sketch-upload':
                 if (set(query) != {'grant', 'account', 'submission', 'client', 'sid', 'host'} or
                         any(len(v) != 1 for v in query.values()) or
@@ -726,6 +813,8 @@ class Handler(BaseHTTPRequestHandler):
                 except RecursionError:
                     raise ValueError('显示设置层级过深') from None
                 return self.output(200, {'gatewayId': self.server.display_gateway_id, **result})
+            if path.startswith('/api/releases/'):
+                return releases.serve(self, path, write, auth)
             if path == update_api.PATH:
                 return update_api.serve(self, write, auth)
             if path.startswith('/api/history-transfer/'):
@@ -1267,56 +1356,8 @@ class Handler(BaseHTTPRequestHandler):
                 feed = self.server.notifications.mobile.checkpoint() if self.server.notifications else None
                 entry = query.get('entry', [None])[0]
                 if query.get('scope', [None])[0] == 'host':
-                    if entry not in (None, 'desktop'):
-                        raise ValueError('Codex 入口与主机范围不能同时指定')
-                    host = query.get('host', ['local'])[0]
-                    host_infos = dict(self.server.bridge.hosts.hosts()) if native_enabled else {}
-                    entries = getattr(self.server.bridge, 'entries', None)
-                    registered = entries.hosts() if entries is not None and entry != 'desktop' else {}
-                    if host.startswith('codex:'):
-                        host_infos = {host: registered[host]} if host in registered else {}
-                    else:
-                        host_infos = codex_list_hosts(host_infos, registered)
-                    if host != 'local' and host not in host_infos:
-                        raise ValueError('未知 Codex 主机')
-                    member = query.get('member')
-                    if member is not None and (len(member) != 1 or not re.fullmatch(
-                            r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}', member[0])):
-                        raise ValueError('会话标识无效')
-                    offset = max(0, int(query.get('offset', [0])[0]))
-                    host_info = host_infos.get(host, {})
-                    options = dict(query=query.get('q', [''])[0][:200], limit=offset + 101,
-                                   archived=query.get('archived', ['false'])[0] == 'true',
-                                   source=source, include_sources=True,
-                                   **({'pin_order': True} if query.get('order') == ['recent'] else {}))
-                    if wsl_inventory_only:
-                        rows, available, errors = [], [], []
-                    elif host.startswith('wsl:'):
-                        target = self.server.bridge.for_host(host)
-                        options['source'] = 'wsl' if source in ('all', 'wsl') else 'desktop'
-                        try:
-                            rows, available = target.list(**options)
-                            errors = []
-                        except (RemoteUnavailable, StoreUnavailable) as exc:
-                            rows, available = [], []
-                            errors = [{'host': host, 'label': host_info['label'], 'error': str(exc)}]
-                    else:
-                        target = self.server.bridge.for_host(host)
-                        if member and host == 'local':
-                            options['member'] = member[0]
-                        options.update(local_only=True,
-                                       host_label=host_info.get('displayName') or host_info.get('alias') or host_info.get('label'))
-                        rows, available = target.list(**options)
-                        errors = target.host_errors
-                    # Filter the original page only. Never look up a missing member
-                    # outside its authorized window, or hide duplicate identifiers.
-                    if member:
-                        rows = [row for row in rows if row.get('id') == member[0]]
-                    return self.output(200, {'sessions': rows, 'availableSources': available,
-                                             'unavailableHosts': errors,
-                                             'remoteHosts': list(host_infos) if host == 'local' else [],
-                                             'complete': not errors,
-                                             'notificationRead': {key: feed[key] for key in ('streamId', 'cursor')} if feed else None})
+                    return self.output(200, self.host_directory(query, entry, source, feed,
+                                                                 wsl_inventory_only, native_enabled))
                 entry_options = {'entry': entry} if entry else {}
                 rows, available = self.server.bridge.list(
                     query=query.get("q", [""])[0][:200],
@@ -1868,6 +1909,21 @@ class Handler(BaseHTTPRequestHandler):
                 if action == 'permissions':
                     return self.output(200, bridge.linux_permission_options(thread_id))
                 if action == 'sync':
+                    # Optional local read-only preflight. Use the same account,
+                    # gateway and ID checks as GET delivery. Never dispatch here.
+                    observe = 'continuity' in query
+                    if observe and (query.pop('continuity') != ['1'] or side is not None or
+                                    bridge.host != 'local' or query.get('mode') != ['recent'] or 'deliveryId' in query):
+                        raise ValueError('会话接续范围无效')
+                    lookup = None
+                    if 'deliveryId' in query:
+                        if (side is not None or query.get('host') != ['local'] or bridge.host != 'local'
+                                or query.get('mode') != ['recent'] or not hasattr(bridge, 'offline_delivery')
+                                or set(query) - {'host', 'mode', 'limit', 'known', 'deliveryId', 'account', 'gatewayId'}):
+                            raise ValueError('请核对投递来源')
+                        lookup = delivery_request({**query, 'id': query['deliveryId']},
+                                                  self.server.auth.session_sync['gatewayId'], thread_id)
+                        query = {k: v for k, v in query.items() if k not in ('deliveryId', 'account', 'gatewayId')}
                     mode, options = sync_query(query)
                     if 'scan' in options:
                         raise ValueError('此会话不使用原生续页令牌')
@@ -1875,7 +1931,17 @@ class Handler(BaseHTTPRequestHandler):
                         return self.sync_watch(lambda: bridge.timeline_read(thread_id, 'sync', sync_mode=mode, **options),
                                                lambda: bridge.sync_watch_source(thread_id), options)
                     read = lambda: bridge.timeline_read(thread_id, 'sync', sync_mode=mode, **options)
-                    return self.output(200, self.notification_page(read, bridge.host, thread_id) if mode == 'recent' else read())
+                    fetch = lambda: self.notification_page(read, bridge.host, thread_id) if mode == 'recent' else read()
+                    data = session_resume.observed_page(self, thread_id, fetch) if observe else fetch()
+                    if lookup:
+                        rid, account = lookup
+                        meta = data.get('meta') or {}
+                        if (not data.get('pending') and not data.get('reset') and not meta.get('attachedParent')
+                                and not meta.get('temporary') and not meta.get('archived') and meta.get('connected')
+                                and meta.get('draftAccountIdentity') == account and (meta.get('access') or {}).get('canSend')):
+                            receipt = bridge.offline_delivery(thread_id, rid, account, None)
+                            data = {**data, 'delivery': {**receipt, 'id': rid}}
+                    return self.output(200, data)
                 if action in ('timeline', 'conversation'):
                     return self.output(200, self.notification_page(
                         lambda: bridge.timeline_read(thread_id, limit=int(query.get('limit', ['20'])[0]), before=query.get('before', [None])[0],
@@ -2033,6 +2099,9 @@ class Handler(BaseHTTPRequestHandler):
         except DesktopInternalError as exc:
             self.close_connection = True
             self.output(500, {"error": str(exc), "code": "desktop_internal"})
+        except background.Unavailable:
+            self.close_connection = True
+            self.output(409, {'error': '后台只读视图暂不可用，请回到前台核验', 'code': 'background_unavailable'})
         except SyncCursorChanged as exc:
             self.close_connection = True
             self.output(409, {"error": str(exc), "code": exc.code})

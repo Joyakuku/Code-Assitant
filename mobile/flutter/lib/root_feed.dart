@@ -9,7 +9,7 @@ class _RootFeed {
   final Entry entry;
   final Chat? chat;
   final void Function(Stage)? mark;
-  Timer? _poll, _retry, _merge, _directoryTimer;
+  Timer? _poll, _retry, _merge, _directoryTimer, _cooldown;
   bool _listing = false, _listAgain = false;
   StreamSubscription<void>? _stream;
   Set<String> _topics = const {};
@@ -30,6 +30,7 @@ class _RootFeed {
     _stream?.cancel();
     _stream = null;
     _merge?.cancel();
+    _cooldown?.cancel();
     _directoryTimer?.cancel();
     _listAgain = false;
     _retry?.cancel();
@@ -69,13 +70,29 @@ class _RootFeed {
         w.view?.chat.key == target.key &&
         w.view?.meta['temporary'] != true &&
         w.view?.meta['attachedParent'] == null;
+    final checkpoint = w.view?.wire['continuity'];
+    // Entry.listing always requests scope=host. Opening the sidebar changes
+    // how many local rows we read, not the origin or the live subscription.
+    final directory = entry.id == 'codex' && topics.contains('local-list')
+        ? 'local-list'
+        : 'list';
     final specs = <Json>[
-      if (topics.contains('list')) {'kind': 'list', ...entry.spec},
+      if (topics.contains(directory)) {'kind': directory, ...entry.spec},
       if (session)
-        {'kind': 'session', ...entry.spec, 'host': entry.host, 'id': target.id},
+        {
+          'kind': 'session',
+          ...entry.spec,
+          'host': entry.host,
+          'id': target.id,
+          if (entry.id == 'codex' &&
+              w.api.supportsContinuity &&
+              checkpoint is String &&
+              RegExp(r'^[a-f0-9]{32}$').hasMatch(checkpoint))
+            'continuity': checkpoint,
+        },
     ];
     _session = session;
-    _coversAll = topics.contains('list') && (target == null || session);
+    _coversAll = topics.contains(directory) && (target == null || session);
     if (specs.isEmpty || _attempts > 1) {
       syncInterval();
       return;
@@ -108,23 +125,42 @@ class _RootFeed {
     mark?.call(Stage.subscribed);
     try {
       final source = w.io;
-      final changes = source is FrameTransport
+      final indexed = source is FrameTransport;
+      final changes = indexed
           ? (source as FrameTransport).observedUpdates(specs, observed)
-          : source.updates(specs);
+          : source.updates(specs).map((_) => specs.asMap().keys.toSet());
       _stream = changes.listen(
-        (_) {
+        (indexes) {
           if (!valid()) return;
-          if (source is! FrameTransport) observed();
+          if (!indexed) observed();
+          if (indexed && chat != null) {
+            // Queue the list independently, even during a session burst.
+            final kinds = indexes.map((i) => specs[i]['kind']);
+            if (kinds.contains(directory)) _scheduleDirectory();
+            if (!kinds.contains('session')) return;
+          }
           if (_merge?.isActive == true) return;
-          _merge = Timer(const Duration(milliseconds: 140), () {
-            if (!valid()) return;
-            if (chat == null) {
-              unawaited(w.refresh());
-              return;
-            }
-            unawaited(w.refresh(directory: false));
-            _scheduleDirectory();
-          });
+          // Respond quickly after a quiet spell without increasing sustained
+          // traffic. Signals during a read still share one trailing refresh.
+          const interval = Duration(milliseconds: 140);
+          final fast =
+              session &&
+              w.view?.active == true &&
+              _cooldown?.isActive != true &&
+              w.refreshing != ticket;
+          _merge = Timer(
+            fast ? const Duration(milliseconds: 32) : interval,
+            () {
+              if (!valid()) return;
+              if (session) _cooldown = Timer(interval, () {});
+              if (chat == null) {
+                unawaited(w.refresh());
+                return;
+              }
+              unawaited(w.refresh(directory: false));
+              if (!indexed) _scheduleDirectory();
+            },
+          );
         },
         onError: ended,
         onDone: ended,

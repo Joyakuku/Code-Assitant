@@ -7,6 +7,15 @@ import 'transport.dart';
 
 typedef TurnIdentity = (String, String, String);
 
+// The gateway tags both the question and subsequent submissions in this
+// turn. Their delivery receipts are independent of outstanding approvals.
+bool _submittedInput(Json row) =>
+    row['role'] == 'user' &&
+    row['originalQuestion'] is bool &&
+    (row['interaction'] == null ||
+        row['originalQuestion'] == false && row['interaction'] == 'response') &&
+    (row['kind'] == 'userMessage' || row['kind'] == 'steeringUserMessage');
+
 bool _blocks(Json row) =>
     str(row['key']).isEmpty ||
     row['turnStatus'] != 'completed' ||
@@ -17,9 +26,10 @@ bool _blocks(Json row) =>
     row['processAlert'] != null &&
         !(isProcess(row) && row['processAlert'] == 'failed') ||
     row['alert'] != null ||
-    row['requestId'] != null ||
+    row['requestId'] != null && !_submittedInput(row) ||
     rows(row['requests']).isNotEmpty ||
-    ![null, '', 'completed', 'success', 'succeeded'].contains(row['status']);
+    ![null, '', 'completed', 'success', 'succeeded'].contains(row['status']) &&
+        !(row['status'] == 'accepted' && _submittedInput(row));
 
 String elapsedLabel(Iterable<Json> group) {
   final starts = <int>{}, ends = <int>{};
@@ -48,6 +58,41 @@ class TurnHeader {
   final int count;
 }
 
+// Measure before the slivers change. The first surviving row can start below
+// the viewport's top if the row above it just collapsed. Keep that signed
+// offset for this layout only, never in the persisted bookmark.
+({int index, double offset})? visibleRow(
+  GlobalKey viewport,
+  Map<String, GlobalKey> keys,
+  List<Json> previous, {
+  List<Json>? retained,
+}) {
+  final box = viewport.currentContext?.findRenderObject();
+  if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+  var best = double.infinity, index = -1;
+  for (final (i, row) in previous.indexed) {
+    final child = keys[row['key']]?.currentContext?.findRenderObject();
+    if (child is! RenderBox || !child.attached || !child.hasSize) continue;
+    final y = child.localToGlobal(Offset.zero, ancestor: box).dy;
+    if (!y.isFinite ||
+        y >= best ||
+        y >= box.size.height ||
+        y + child.size.height <= 0) {
+      continue;
+    }
+    // Warm slots can include display-only objects that cannot be serialized
+    // to prove an unversioned row. Leave those to the verified bookmark.
+    if (retained != null &&
+        (str(row['version']).isEmpty ||
+            !ReadingPosition.at(row).unique(retained))) {
+      continue;
+    }
+    best = y;
+    index = i;
+  }
+  return index < 0 ? null : (index: index, offset: -best);
+}
+
 // Never synthesize rows in the source timeline. Editing, file lookup,
 // search, approvals and paging all keep the original message identities.
 class TurnLayout {
@@ -56,10 +101,58 @@ class TurnLayout {
   final hiddenBy = <String, Json>{};
   final expanded = Set<Json>.identity();
 
+  bool differsFrom(List<Json> previous) {
+    if (previous.length != items.length) return true;
+    for (var i = 0; i < items.length; i++) {
+      final old = previous[i], next = items[i];
+      if (old['key'] != next['key'] ||
+          old['version'] != next['version'] ||
+          old['text'] != next['text'] ||
+          old['truncated'] != next['truncated']) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  ReadingPosition? retainVisible(
+    GlobalKey viewport,
+    Map<String, GlobalKey> keys,
+    List<Json> previous,
+  ) {
+    final point = visibleRow(viewport, keys, previous, retained: items);
+    if (point != null) {
+      return ReadingPosition.at(previous[point.index], point.offset);
+    }
+    // Nothing on screen survived. A hidden step belongs to its own
+    // question, but its offset has no meaning in the shorter disclosure.
+    final prior = visibleRow(viewport, keys, previous);
+    final owner = prior == null ? null : hiddenBy[previous[prior.index]['key']];
+    return owner == null ? null : ReadingPosition.at(owner);
+  }
+
+  TurnLayout();
+  TurnLayout.local(List<Json> rows) {
+    items.addAll(rows);
+    for (final row in rows) {
+      final summary = str(row['summary']);
+      if (summary.isEmpty) continue;
+      final disclosure = summary == '思考与执行' || summary.startsWith('思考与执行 · ');
+      headers[row] = TurnHeader(
+        ('', '', str(row['key'])),
+        disclosure
+            ? summary.replaceFirst(RegExp(r'^思考与执行( · )?'), '')
+            : summary,
+        row['expanded'] == true,
+        disclosure ? 1 : 0,
+      );
+    }
+  }
+
   Widget decorate(
     Json row,
     Widget child,
-    ValueChanged<TurnHeader> toggle, {
+    ValueChanged<TurnHeader>? toggle, {
     Key? key,
   }) {
     final header = headers[row];
@@ -67,36 +160,52 @@ class TurnLayout {
     return Column(
       key: key,
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        child,
-        if (header.count == 0)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Text(header.label, style: const TextStyle(fontSize: 13)),
-          )
-        else
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Padding(
-              padding: const EdgeInsets.only(left: 8, right: 8),
-              child: Semantics(
-                expanded: header.open,
-                child: TextButton.icon(
-                  onPressed: () => toggle(header),
-                  icon: Icon(
-                    header.open ? Icons.expand_less : Icons.expand_more,
-                  ),
-                  label: Text(
-                    '${header.open ? "收起" : "展开"}思考与执行${header.label.isEmpty ? "" : " · ${header.label}"}',
-                  ),
+      children: [child, TurnDisclosure(header, toggle)],
+    );
+  }
+}
+
+class TurnDisclosure extends StatelessWidget {
+  const TurnDisclosure(this.header, this.toggle, {super.key});
+  final TurnHeader header;
+  final ValueChanged<TurnHeader>? toggle;
+  @override
+  Widget build(BuildContext context) => header.count == 0
+      ? Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: Text(header.label, style: const TextStyle(fontSize: 13)),
+        )
+      : Align(
+          alignment: Alignment.centerLeft,
+          child: Padding(
+            padding: const EdgeInsets.only(left: 8, right: 8),
+            child: Semantics(
+              expanded: header.open,
+              child: TextButton.icon(
+                onPressed: toggle == null ? null : () => toggle!(header),
+                style: TextButton.styleFrom(
+                  disabledForegroundColor: Theme.of(
+                    context,
+                  ).colorScheme.primary,
+                ),
+                icon: Icon(header.open ? Icons.expand_less : Icons.expand_more),
+                label: Text(
+                  '${header.open ? "收起" : "展开"}思考与执行${header.label.isEmpty ? "" : " · ${header.label}"}',
                 ),
               ),
             ),
           ),
-      ],
-    );
-  }
+        );
 }
+
+// A versioned detail cursor proves which row owns the remaining text.
+// Folding needs only that structure. Copy and quote still need the full body.
+bool _displayable(Json row, bool Function(Json)? complete) =>
+    row['truncated'] != true ||
+    complete?.call(row) == true ||
+    row['detailCursor'] == row['key'] &&
+        str(row['text']).isNotEmpty &&
+        RegExp(r'^[a-f0-9]{24}$').hasMatch(str(row['version']));
 
 class TurnChoices {
   final _open = <TurnIdentity>{};
@@ -158,7 +267,7 @@ class TurnChoices {
       layout.items.add(question);
       if (question['role'] != 'user' ||
           question['originalQuestion'] != true ||
-          question['truncated'] == true && complete?.call(question) != true ||
+          !_displayable(question, complete) ||
           question['interaction'] == 'response' ||
           turn.isEmpty ||
           turn == 'history' ||
@@ -177,10 +286,7 @@ class TurnChoices {
           .whereType<Answer>()
           .singleOrNull;
       if (answer == null ||
-          answer.paged &&
-              answer.parts.any(
-                (r) => r['truncated'] == true && complete?.call(r) != true,
-              ) ||
+          answer.paged && answer.parts.any((r) => !_displayable(r, complete)) ||
           work.any((r) => _blocks(r) || r['originalQuestion'] == true)) {
         layout.items.addAll(work);
         continue;

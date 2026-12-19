@@ -1,0 +1,58 @@
+name: Sign release inventory
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft tag on main
+        required: true
+      inventory:
+        description: SHA-256 of reviewed SHA256SUMS and release notes
+        required: true
+permissions:
+  contents: write
+concurrency: sign-release
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main' && github.repository == 'Joyakuku/Code-Assitant'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release-manifest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify draft, source tag and reviewed attachment set
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          INVENTORY: ${{ inputs.inventory }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release view "$TAG" --json isDraft,assets,body > draft.json
+          jq -e '.isDraft and ([.assets[].name]|sort == ["Code-Assitant-Android-unsigned.apk","Code-Assitant-Android.apk","Code-Assitant-Gateway.zip","Code-Assitant-HarmonyOS-arm64-unsigned.hap","SHA256SUMS"])' draft.json
+          jq -jr .body draft.json > notes.txt
+          gh release download "$TAG" --dir artifacts
+          test "$(cat artifacts/SHA256SUMS notes.txt | sha256sum | cut -d' ' -f1)" = "$INVENTORY"
+          python3 -B scripts/release.py manifest artifacts --commit "$GITHUB_SHA" --tag "$TAG" --notes notes.txt
+      - name: Sign only the verified inventory
+        env:
+          UPDATE_MANIFEST_KEY: ${{ secrets.UPDATE_MANIFEST_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UPDATE_MANIFEST_KEY" > "$key"
+          unset UPDATE_MANIFEST_KEY
+          openssl pkeyutl -sign -rawin -inkey "$key" -in artifacts/update.json -out artifacts/update.json.sig
+      - name: Verify signature before attaching to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release.py verify artifacts --commit "$GITHUB_SHA" --tag "$TAG" --notes notes.txt
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" artifacts/update.json artifacts/update.json.sig

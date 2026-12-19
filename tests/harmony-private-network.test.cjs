@@ -43,7 +43,7 @@ test('Harmony private routing expires on suspend and cannot send to another gate
   assert.equal(P.endpoint(host),'http://127.0.0.1:43210');
   assert.throws(()=>P.endpoint('https://other.example.ts.net'));
   session.suspend();
-  await session.chain;
+  await P.chain;
   assert.throws(()=>P.endpoint(host));
   assert.equal(calls.at(-1),'stop');
   assert.deepEqual(rules,['http://127.0.0.1:43210','pc.example.ts.net','http://127.0.0.1:1','pc.example.ts.net']);
@@ -95,7 +95,7 @@ test('Only a visible selected host can publish an endpoint after delayed proxy i
  context.webview.ProxyController.applyProxyOverride=(_,done)=>{complete=done;};
  const pending=session.open({filesDir:'/app'},host,()=>visible,()=>{});
  await new Promise(setImmediate);visible=false;complete();assert.equal(await pending,false);
- await new Promise(setImmediate);complete();await session.chain;assert.throws(()=>P.endpoint(host));
+ await new Promise(setImmediate);complete();await P.chain;assert.throws(()=>P.endpoint(host));
 });
 test('Invalid native proxy ports fail closed',async()=>{
  for(const value of ['ready:0','ready:65536','ready:42.5','ready:not-a-port']){
@@ -150,7 +150,7 @@ function resumable() {
 test('Harmony parks a ready node, withdraws the endpoint and resumes with a new port only after validation',async()=>{
   const f=resumable(),s=f.session;
   await s.init({});await f.open();
-  s.suspend();s.suspend();await s.chain;
+  s.suspend();s.suspend();await f.PrivateNetwork.chain;
   assert.equal(f.calls.filter(v=>v==='suspend').length,1);
   assert.throws(()=>f.PrivateNetwork.endpoint(host));
   assert.equal(f.rules.at(-2),'http://127.0.0.1:1');
@@ -219,7 +219,7 @@ test('Harmony observes completed probes promptly without fast polling during sta
   const opening=s.open({filesDir:'/app'},host,()=>visible,value=>labels.push(value),5000);
   if(mode==='offline')await assert.rejects(opening,/无法连接电脑/);
   else assert.equal(await opening,['ready','login'].includes(mode));
-  assert.deepEqual(delays.slice(0,3),[350,350,350]);
+  assert.deepEqual(delays.slice(0,3),mode==='login'?[100,350,350]:[100,100,100]);
   assert(delays.length>3 && delays.slice(3).every(d=>d===50),'only the dial phase uses the short interval');
   if(['cancel','hidden','offline'].includes(mode))assert.throws(()=>P.endpoint(host));
   else assert.equal(P.endpoint(host),'http://127.0.0.1:43210');
@@ -271,4 +271,84 @@ test('Only an eligible foreground cold restore restarts a timed-out node once, b
     assert.equal(stages.filter(s=>s==='节点重新建立').length, restart ? 1 : 0, mode);
     session.stop();
   }
+});
+
+test('native phase wake is only a hint, revision precedes status and stop fences late completion',async()=>{
+  for (const cancel of [true,false]) {
+    const {PrivateNetwork:P,context,calls}=fixture();
+    const s=new P(); await s.init({});
+    let phase='closed', revision=0;
+    context.native.privateNet=cmd=>{
+      calls.push(cmd);
+      if (cmd==='revision') return String(revision);
+      if (cmd.startsWith('/')) {revision++;phase='ready:43210';return 'starting';}
+      if (cmd==='stop') {revision++;phase='closed';}
+      return phase;
+    };
+    context.native.waitPhase=async (seen,limit)=>{
+      assert.ok(seen<revision && limit<=1000);
+      if(cancel)s.stop();
+    };
+    assert.equal(await s.open({filesDir:'/app'},host,()=>true,()=>{}),!cancel);
+    assert.deepEqual(calls.slice(0,2),['revision','status']);
+    if(cancel)assert.throws(()=>P.endpoint(host));
+    else assert.deepEqual(calls.slice(-2),['revision','status']);
+  }
+});
+
+test('hidden browser authorization waits for visibility or explicit cancellation without status polling',async()=>{
+ for(const cancel of [true,false]){
+  const {PrivateNetwork:P,context,calls}=fixture(),s=new P(),wake=Promise.withResolvers();
+  let visible=true,authorized=false;
+  context.native.waitPhase=()=>wake.promise;
+  context.native.privateNet=v=>{
+   calls.push(v);
+   if(v==='revision')return '1';
+   if(v==='status')return authorized?'ready:43210':'closed';
+   if(v==='login')return 'https://login.tailscale.com/a/example';
+   if(v==='suspend')return 'parked';
+   if(v.startsWith('resume|')){authorized=true;return 'resuming';}
+   return v.startsWith('/')?'login':'closed';
+  };
+  await s.init({});
+  const pending=s.open({filesDir:'/app'},host,()=>visible,()=>{});
+  await s.authorize({startAbility:async()=>{}});
+  visible=false;s.suspend();
+  const before=calls.length;
+  wake.resolve();await new Promise(setImmediate);
+  assert.equal(calls.length,before);
+  assert.throws(()=>P.endpoint(host));
+  if(cancel)s.stop();else{visible=true;s.resume();}
+  assert.equal(await pending,!cancel);
+  assert.equal(s.waitingLogin,null);
+  if(cancel)assert.throws(()=>P.endpoint(host));else assert.equal(P.endpoint(host),'http://127.0.0.1:43210');
+  s.stop();
+ }
+});
+
+test('a second route change spends no additional node rebuild or proxy publication',async()=>{
+ const {PrivateNetwork:P,context,calls}=fixture(),s=new P();
+ let handle=1;
+ context.connection.getDefaultNetSync=()=>({netId:handle});
+ context.webview.ProxyController.applyProxyOverride=(_,done)=>{handle++;done();};
+ await s.init({});
+ await assert.rejects(s.open({filesDir:'/app'},host,()=>true,()=>{}),/网络变化/);
+ assert.equal(calls.filter(v=>v.startsWith('/')).length,2);
+ assert.throws(()=>P.endpoint(host));
+});
+
+test('replacement window serializes global proxy changes behind the prior withdrawal',async()=>{
+ const {PrivateNetwork:P,context}=fixture(),old=new P(),next=new P();
+ const pending=[];
+ await old.init({});await next.init({});
+ await old.open({filesDir:'/app'},host,()=>true,()=>{});
+ context.webview.ProxyController.applyProxyOverride=(_,done)=>{pending.push(done);};
+ old.stop();
+ const opening=next.open({filesDir:'/app'},host,()=>true,()=>{});
+ await new Promise(setImmediate);
+ const withdrawals=pending.length;
+ pending.shift()();await new Promise(setImmediate);pending.shift()();
+ assert.equal(await opening,true);
+ assert.equal(withdrawals,1);
+ assert.equal(P.endpoint(host),'http://127.0.0.1:43210');
 });

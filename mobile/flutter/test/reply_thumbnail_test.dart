@@ -279,7 +279,7 @@ void main() {
       io.reads.single.$1,
       '/api/sessions/$first/files/${'d' * 64}?host=local',
     );
-    expect(io.rangesRead, greaterThanOrEqualTo(3));
+    expect(io.rangesRead, 2); // Before transfer and after digest validation.
   });
   testWidgets('refresh with same markdown drops old grant', (t) async {
     await mount(t);
@@ -412,13 +412,13 @@ void main() {
       expect(io.calls, isEmpty);
       scroll.jumpTo(1650);
       await t.pumpAndSettle();
-      expect(io.calls.where((p) => p.contains('&info=1')), hasLength(4));
+      expect(io.calls.where((p) => p.contains('&info=1')), hasLength(2));
       expect(io.reads, hasLength(1));
       scroll.jumpTo(0);
       await t.pumpAndSettle();
       io.gate!.complete();
       await t.pumpAndSettle();
-      expect(io.calls.where((p) => p.contains('&info=1')), hasLength(4));
+      expect(io.calls.where((p) => p.contains('&info=1')), hasLength(2));
       expect(visibleImage, findsNothing);
     },
   );

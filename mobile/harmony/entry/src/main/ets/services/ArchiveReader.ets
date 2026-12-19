@@ -713,6 +713,15 @@ export class ReadingRow {
   }
   private markup: ReadingMarkup | null = null;
   // Only a complete, contiguous body may enable Markdown, copy and quote.
+  private countedText: string = '';
+  private countedPoints: number = 0;
+  points(): number {
+    if (this.countedText !== this.text) {
+      this.countedText = this.text;
+      this.countedPoints = readingPoints(this.text);
+    }
+    return this.countedPoints;
+  }
   finishBody(text: string): void {
     if (!this.truncated || !text || !text.startsWith(this.text)) { return; }
     this.text = text; this.truncated = false; this.markup = null; this.resumeOffset = 0;
@@ -1195,6 +1204,7 @@ export class ReadingStyle {
 }
 
 export class ReadingPage {
+  previewOwner: string = '';
   // Only a manual scroll during this launch crosses the preview / live boundary.
   display: Record<string, string> = {};
   anchor: string = '';
@@ -1431,7 +1441,7 @@ export async function activityText(route: ReadingRoute, shown: ReadingRow, part:
 // Read transport chunks behind a single message. Offline rows can use
 // UTF-16 offsets. The live gateway always counts Unicode code points.
 export async function completeReadingBody(row: ReadingRow, session: string, online: boolean,
-  read: (route: ReadingRoute) => Promise<ReadingPage | null>): Promise<void> {
+  read: (route: ReadingRoute, expected: number) => Promise<ReadingPage | null>): Promise<void> {
   if (!row.truncated || !row.key || !row.version || !['user', 'assistant', 'error'].includes(row.role)) { return; }
   const route = new ReadingRoute('recent', session).detail(row);
   const start = online ? row.resumeOffset : 0;
@@ -1439,7 +1449,7 @@ export async function completeReadingBody(row: ReadingRow, session: string, onli
   let cursor = start ? String(start) : '', points = start, units = start ? row.text.length : 0;
   let byPoints = true, byUnits = !online, expected = row.bodyLength;
   while (true) {
-    const page = await read(route.advance(cursor));
+    const page = await read(route.advance(cursor), expected);
     if (!page) {
       if (online && points > start) {
         const prefix = parts.join('');
@@ -1453,7 +1463,7 @@ export async function completeReadingBody(row: ReadingRow, session: string, onli
     const part = page.rows[0], text = part.text;
     if (part.key !== row.key || part.version !== row.version || part.bodyOffset !== Number(cursor) ||
         part.truncated || part.bodyNext !== page.next || !text || text.length > (online ? 131072 : 65536)) { return; }
-    const count = readingPoints(text);
+    const count = part.points();
     if (count < 0) { return; }
     if (online && expected >= 0 && part.bodyLength !== expected) { return; }
     expected = part.bodyLength;

@@ -4,7 +4,7 @@
 
 在 Linux 上用干净的发布提交构建。运行 [Android](../mobile/flutter/README.md#构建) 和 [鸿蒙](../mobile/harmony/README.md#构建与验证) 的对应检查。GitHub 标签描述整套发行物，各端应用版本独立。重新构建移动端发布包前递增 Android 的构建号和鸿蒙的 `versionCode`。鸿蒙 `versionName` 与根目录 `package.json` 保持一致。v0.9.1 对应 Android 0.1.0（2）和 HarmonyOS 2.2.3（144）。
 
-仅更新网关的版本可以沿用上一版已核验的移动端附件。此时保持应用版本号、签名和文件散列不变，标签保留对应的移动端源码，发行说明标注原版本。跳过重建，校验原文件后按[发布与复核](#发布与复核)上传三个同名附件，保持 README 的下载入口有效。
+仅更新网关时可以沿用上一版已核验的移动端附件，版本号、签名和文件散列保持不变。标签保留对应移动端源码，发行说明标注原版本。每次新标签都要生成独立清单。用户操作见[私网更新](private-releases.md)与[网关迁移](gateway-upgrade.md)。
 
 ## 准备文件
 
@@ -34,33 +34,38 @@ apk="$out/Code-Assitant-Android.apk"
 "$tools/aapt" dump badging "$apk" | grep -E '^package:|^native-code:'
 python3 -B scripts/build-mobile-harmony.py --tools "$HARMONY_TOOLS" --output-dir "$out/build"
 cp "$out"/build/*-HarmonyOS-unsigned.hap "$out/Code-Assitant-HarmonyOS-arm64-unsigned.hap"
-python3 -B scripts/check-artifact-privacy.py "$out"/*.apk "$out"/*.hap
-(cd "$out" && sha256sum *.apk *.hap > SHA256SUMS && sha256sum -c SHA256SUMS)
+cp mobile/flutter/build/app/outputs/apk/release/app-release-unsigned.apk "$out/Code-Assitant-Android-unsigned.apk"
+python3 -B scripts/release.py archive "$out"
+python3 -B scripts/check-artifact-privacy.py "$out"/*.apk "$out"/*.hap "$out"/*.zip
+python3 -B scripts/release.py checksums "$out" --tag "$TAG" --commit "$(git rev-parse HEAD)"
+(cd "$out" && sha256sum -c SHA256SUMS)
 ```
 
 Android 发布构建让 Flutter 重新生成插件注册表，避免带入调试环境的集成测试插件。核对包名、两种 ABI、版本号和签名证书。首次公开 APK 的签名证书 SHA-256 为 `673fe0b48847a15c9d20fb6d4fd442a9f7f191e09af6decf1f106e5fcab991df`。签名不符时先检查原密钥。鸿蒙只上传上述构建脚本输出的未签名 HAP，禁止上传绑定私有设备的调试包、描述文件或签名资料。
 
 ## 发布与复核
 
-在获得当次发布授权后，确认目标仓库、发布提交和新标签。把版本说明写入 `$out/notes.md`，注明安装条件、变化和未做的设备验证。先推送新标签并上传草稿，只选三个公开附件。
+[签名任务](../.github/workflows/release.yml)只从 main 运行。首次配置 release-manifest 环境，限定 main 分支，独立的 Ed25519 清单私钥保存为 UPDATE_MANIFEST_KEY。公钥同时固定在网关和双端。密钥轮换先在旧密钥签发的版本加入新公钥和编号，再切换签名。未验证的公钥不能通过下载清单引入。
+
+核对 main、轻量标签和发布提交完全相同。`gateway-version.json` 的 tag 必须对应目标版本。网关发布序号按主版本乘一百万、次版本乘一千再加修订号计算。核对 APK 证书、包名、版本、两种 ABI、HAP 元数据和网关资源后，只上传四个公开安装文件和 SHA256SUMS。未签名 APK 供原调试签名渠道在本机签名，不能直接安装。设备专用签名文件、原签名参考和工具目录留在本机。
 
 ```bash
 repo=Joyakuku/Code-Assitant
-git tag "$TAG" HEAD
-git push origin "refs/tags/$TAG"
-gh release create "$TAG" --repo "$repo" --verify-tag --draft \
-  --title "Code Assitant $TAG" --notes-file "$out/notes.md" \
-  "$out/Code-Assitant-Android.apk" "$out/Code-Assitant-HarmonyOS-arm64-unsigned.hap" "$out/SHA256SUMS"
-gh release view "$TAG" --repo "$repo" --json tagName,isDraft,assets
+commit=$(git rev-parse HEAD)
+gh release create "$TAG" --repo "$repo" --verify-tag --draft --title "Code Assitant $TAG" --notes-file "$out/notes.md" "$out"/Code-Assitant-* "$out/SHA256SUMS"
+gh release view "$TAG" --repo "$repo" --json body --template '{{.body}}' > "$out/reviewed.txt"
+inventory=$(cat "$out/SHA256SUMS" "$out/reviewed.txt" | sha256sum | cut -d' ' -f1)
+gh workflow run release.yml --repo "$repo" --ref main -f tag="$TAG" -f inventory="$inventory"
 ```
 
-核对草稿的附件名称、大小、SHA-256 和版本说明。确认发布为最新正式版后执行以下命令。README 使用 `releases/latest/download/` 和固定文件名，更新版本时继续使用相同文件名。旧版本保留原附件。
+发行说明使用不含本机信息的纯文本。工作流复核所选草稿和摘要，签署原始清单字节并附上 update.json 与 update.json.sig。签名任务成功后，下载草稿并独立复核。范围、标签、签名、兼容协议或审核出现异常时保留草稿。经本次发布授权和验证后才公开，再从公开地址复下载。
 
 ```bash
+gh release download "$TAG" --repo "$repo" --dir "$out/review"
+python3 -B scripts/release.py verify "$out/review" --tag "$TAG" --commit "$commit" --notes "$out/reviewed.txt"
 gh release edit "$TAG" --repo "$repo" --draft=false --latest
-gh release download --repo "$repo" --dir "$out/check" --pattern 'Code-Assitant-*' --pattern SHA256SUMS
-cmp "$out/SHA256SUMS" "$out/check/SHA256SUMS"
-(cd "$out/check" && sha256sum -c SHA256SUMS)
+gh release download "$TAG" --repo "$repo" --dir "$out/public"
+python3 -B scripts/release.py verify "$out/public" --tag "$TAG" --commit "$commit" --notes "$out/reviewed.txt"
 ```
 
-此流程更新 GitHub 下载入口。设备端仍由用户下载并安装，网关不代为推送或安装应用。
+已发布文件不原地替换。公开后出现问题时停止继续分发问题版本，已迁移的网关按[回退步骤](gateway-upgrade.md)恢复旧版本，移动端使用同证书和更高构建号发布修复。

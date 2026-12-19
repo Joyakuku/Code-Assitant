@@ -1,0 +1,19 @@
+{
+  "columns": ["elapsedMs","event","display","draft","canSend","writes"],
+  "steps": [
+    [0,"open","verified","半句",true,0],
+    [1,"hide","hidden","半句",false,0],
+    [5001,"show","local","半句",false,0],
+    [5010,"edit","local","接着写",false,0],
+    [5030,"hide","hidden","接着写",false,0],
+    [5035,"show","local","接着写",false,0],
+    [5040,"late","local","接着写",false,0],
+    [5100,"finish","verified","接着写",true,0],
+    [5110,"lost","verified","接着写",false,1],
+    [5120,"hide","hidden","接着写",false,1],
+    [5130,"show","local","接着写",false,1],
+    [5160,"verify","verified","接着写",false,1],
+    [5170,"revoke","empty","",false,1],
+    [5200,"restart","empty","",false,1]
+  ]
+}

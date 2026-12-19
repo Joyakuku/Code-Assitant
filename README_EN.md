@@ -2,6 +2,10 @@
 
 [中文](README.md) · [Setup guide (中文)](docs/getting-started.md) · [Releases](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [Changelog](CHANGELOG.md) · [Verification](VERIFICATION.md)
 
+[Private updates](docs/private-releases.md) · [Gateway migration and rollback](docs/gateway-upgrade.md) · [Gateway ZIP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Gateway.zip)
+
+Install the first compatible build manually with the original signing identity. Open Settings → About → Version updates for later releases. The default checks for updates and waits for you to download. Your computer verifies the signed inventory and serves packages privately. Gateway installation always requires confirmation at the local terminal.
+
 Follow a coding task from your phone or tablet while the original client keeps running on your computer. Read replies, answer questions, approve actions, inspect changes and open a project terminal. Available actions depend on the connected client and its permissions.
 
 The gateway runs on Windows, macOS and Linux and serves a browser workspace and two native clients. [Android](mobile/flutter/README.md) uses Flutter and supports Android 8 or later on ARM64 and x86_64. [HarmonyOS](mobile/harmony/README.md) uses ArkUI on ARM64, with a focus on the 8.8-inch MatePad Mini. Sketch replies and single-window streaming are experimental HarmonyOS features.
@@ -34,6 +38,12 @@ sudo "$(command -v tailscale)" serve --bg --https=443 "unix:$(pwd -P)/.local/ser
 **Connect** — Run `tailscale serve status` in another terminal. Copy only the HTTPS root URL ending in `.ts.net`. Open the HTTPS root URL in an authorized browser, or enter the same URL in the mobile app. Approve the embedded tsnet node in your browser. Port 8787 is only for local health checks. See the [deployment guide](docs/tailscale.md) for service management.
 
 Reading history does not activate a session. If a write loses its acknowledgement, check the original conversation before acting again. The gateway preserves the original provider, credentials and working directory. Your coding tools may still contact their configured model providers.
+
+## Returning to a conversation
+
+In the current Android and HarmonyOS source builds, you can keep reading locally verified content during a reconnect. If the app can verify which account and conversation own the draft, you can keep typing. Sending, approvals and terminal commands require a fresh online check. The app will not automatically retry an interrupted send.
+
+Android can recover saved drafts after device and account verification. On HarmonyOS, copy any unsent text you need before switching conversations or closing the app. The system can reclaim in-memory edits. See the [device checks and limits](VERIFICATION.md) for the builds tested.
 
 ## Credits and license
 

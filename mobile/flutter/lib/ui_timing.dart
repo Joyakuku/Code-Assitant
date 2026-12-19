@@ -6,7 +6,7 @@ import 'package:flutter/widgets.dart';
 enum Surface {
   drawer('会话栏'),
   workspace('工作区'),
-  menu('菜单'),
+  search('搜索对话内容'),
   settings('设置'),
   chat('切换会话'),
   project('目录与文件'),

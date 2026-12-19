@@ -348,7 +348,16 @@ async function openHarness(){
   catch(error){toast(error);}
 }
 $('harness-open').onclick=openHarness;
-$('history-transfer-open').onclick=()=>{$('appearance-dialog').close();return window.BridgeHistoryTransfer?.open();};
+async function connectHistoryTransfer(open){
+  const cache=window.BridgeChatSyncCache, owner=cache?.owner;
+  if(!window.CodexBridgeNativeOffline||!owner)return;
+  try{
+    if(!window.BridgeHistoryTransfer)await window.BridgeFeatures.load('history-transfer');
+    if(cache.owner!==owner||!window.CodexBridgeNativeOffline)return;
+    await window.BridgeHistoryTransfer.connect(api,{open});
+  }catch(error){if(open&&cache.owner===owner)toast(error);}
+}
+$('history-transfer-open').onclick=()=>{$('appearance-dialog').close();return connectHistoryTransfer(true);};
 $('transfer-usage').onclick=()=>window.BridgeTransferSettings?.usage(api);
 $('transfer-logout').hidden=BridgeHost.isNativeApp();$('transfer-logout').onclick=()=>$('logout').click();
 for(const id of ['transfer-clear','logged-out-cache'])if($(id)){
@@ -373,7 +382,7 @@ async function enter(authInfo){
   if(!verified.authenticated)throw Error(t('登录状态暂不可用'));
   void window.BridgeDisplayPreferences?.bind(verified,api);
   await window.BridgeChatSyncCache?.bind(verified);
-  void window.BridgeHistoryTransfer?.connect(api,{open:historyTransferRequested});historyTransferRequested=false;
+  void connectHistoryTransfer(historyTransferRequested);historyTransferRequested=false;
   $('history-transfer-open').hidden=!window.CodexBridgeNativeOffline;
   $('transfer-usage').hidden=!window.BridgeChatSyncCache?.supported();
   if(draftGateway&&draftGateway!==(verified.draftIdentity||verified.sessionSync?.gatewayId||'')){attachments.reset();clearCodexProvisionalDrafts();if(typeof ChatTimeline!=='undefined')ChatTimeline.clearCache?.();}

@@ -61,7 +61,7 @@ abstract class Transport {
 }
 
 abstract interface class FrameTransport {
-  Stream<void> observedUpdates(List<Json> specs, void Function() observed);
+  Stream<Set<int>> observedUpdates(List<Json> specs, void Function() observed);
 }
 
 abstract interface class SuspendableTransport {
@@ -69,18 +69,35 @@ abstract interface class SuspendableTransport {
 }
 
 class PrivateFailure implements Exception {
-  const PrivateFailure(this.reason);
+  const PrivateFailure(this.reason, {this.retryable = false});
   final String reason;
+  final bool retryable;
 
-  factory PrivateFailure.fromPhase(String phase) =>
-      PrivateFailure(switch (phase) {
-        'storage' => '无法读取本机私网身份，请检查存储或重置授权',
-        'missing' => '私网中找不到这台电脑，请核对地址和设备授权',
-        'changed' => '网络已改变，请重新连接电脑',
-        'offline' => '电脑暂时无法访问，请检查私网和电脑在线状态',
-        'timeout' => '私网连接超时，请检查网络和设备授权',
-        _ => '私网未就绪，请检查网络和设备授权',
-      });
+  factory PrivateFailure.fromPhase(String phase) => PrivateFailure(
+    switch (phase) {
+      'storage' => '无法读取本机私网身份，请检查存储或重置授权',
+      'missing' => '私网中找不到这台电脑，请核对地址和设备授权',
+      'changed' => '网络已改变，请重新连接电脑',
+      'parked' => '私网节点已暂停，请重试',
+      'closing' || 'closed' => '私网连接已关闭，请重试',
+      'failed' => '私网节点启动或代理连接失败，请重试',
+      'offline' => '电脑暂时无法访问，请检查私网和电脑在线状态',
+      'timeout' => '私网连接超时，请检查网络和设备授权',
+      _ => '私网未就绪，请检查网络和设备授权',
+    },
+    retryable: const {
+      // Native lifecycle and proxy failures carry no authorization verdict.
+      'parked',
+      'closing',
+      'closed',
+      'failed',
+      'changed',
+      'offline',
+      'timeout',
+      'dialing',
+      'starting',
+    }.contains(phase),
+  );
 }
 
 abstract interface class BinaryTransport {
@@ -105,6 +122,17 @@ class GatewayHttpFailure extends HttpException {
   final int status;
   bool get denied => status == 401 || status == 403;
 }
+
+// Only positively identified connectivity failures may keep a reader.
+// Unknown schema, identity and permission errors fail closed.
+bool transientReadFailure(Object failure) =>
+    failure is TimeoutException ||
+    failure is SocketException ||
+    failure is GatewayHttpFailure &&
+        (failure.status >= 500 ||
+            failure.status == 408 ||
+            failure.status == 429) ||
+    failure is PrivateFailure && failure.retryable;
 
 class TerminalMissing implements Exception {}
 
@@ -202,9 +230,109 @@ class PrivateTransport
   static const channel = MethodChannel('code_assistant/private');
   String _host = '', _cookie = '', _csrf = '';
   HttpClient? _client;
+  // Invalidate all foreground requests (including ones awaiting headers) at
+  // handoff. Only the new passive reader may use the replacement client.
+  static final _readerKey = Object();
+  Object? _reader;
+  T asBackgroundReader<T>(T Function() operation) {
+    if (_client == null || _port <= 0 || _reader != null) {
+      throw StateError('连接已变化');
+    }
+    _epoch++;
+    _client!.close(force: true);
+    _client = _newClient(_port);
+    _reader = Object();
+    return runZoned(operation, zoneValues: {_readerKey: _reader});
+  }
+
+  static bool passiveRequest(String path, Object? body) {
+    if (path == '/api/updates' && body is Json) {
+      final specs = rows(body['specs']);
+      return body.length == 1 &&
+          specs.isNotEmpty &&
+          specs.first['kind'] == 'tasks' &&
+          specs.where((s) => s['kind'] == 'session').length <= 2 &&
+          specs.where((s) => s['kind'] == 'tasks').length == 1 &&
+          specs.where((s) => s['kind'] == 'notifications').length <= 1 &&
+          specs.length <= 4 &&
+          specs.length == (body['specs'] as List).length &&
+          specs.every(
+            (s) =>
+                s.length == 1 &&
+                    (s['kind'] == 'tasks' || s['kind'] == 'notifications') ||
+                s['kind'] == 'session' && s['background'] == true,
+          );
+    }
+    if (body != null ||
+        !path.startsWith('/api/') ||
+        path.contains('#') ||
+        path.contains('\\')) {
+      return false;
+    }
+    final uri = Uri.tryParse(path);
+    if (uri == null) return false;
+    if (path == '/api/auth' ||
+        path == '/api/mobile/tasks' ||
+        RegExp(r'^/api/mobile/events\?after=[0-9]+$').hasMatch(path)) {
+      return true;
+    }
+    return RegExp(
+          r'^/api/(sessions/[0-9a-f-]{36}|desktop-sessions/deepseek)/sync$',
+        ).hasMatch(uri.path) &&
+        uri.queryParameters['background'] == '1' &&
+        uri.queryParametersAll.values.every((v) => v.length == 1) &&
+        !uri.hasFragment &&
+        !uri.hasAuthority &&
+        const {'recent', 'watch', 'body'}.contains(uri.queryParameters['mode']);
+  }
+
   int _epoch = 0, _port = 0;
-  Future<String?> _call(String method) =>
-      channel.invokeMethod<String>(method, {'host': _host});
+  Future<({String phase, int? revision})> _phase(String method) async {
+    final value =
+        await channel.invokeMethod<String>(method, {
+          'host': _host,
+          'observe': true,
+        }) ??
+        '';
+    final cut = value.indexOf('|');
+    final revision = cut > 0 ? int.tryParse(value.substring(0, cut)) : null;
+    return (
+      phase: revision == null ? value : value.substring(cut + 1),
+      revision: revision,
+    );
+  }
+
+  Future<void> _waitNode(
+    int? revision,
+    int fallback,
+    Duration remaining,
+  ) async {
+    if (remaining.inMilliseconds <= 0) return;
+    if (revision != null) {
+      final ms = remaining.inMilliseconds.clamp(1, 800);
+      try {
+        if (await channel
+                .invokeMethod<bool>('waitNode', {
+                  'revision': revision,
+                  'millis': ms,
+                })
+                .timeout(Duration(milliseconds: ms)) ==
+            true) {
+          return;
+        }
+      } on TimeoutException {
+        return;
+      } on MissingPluginException {
+        // Older native components expose only a plain phase.
+      } on PlatformException {
+        // Re-read authoritative status after a bounded compatibility wait.
+      }
+    }
+    await Future<void>.delayed(
+      Duration(milliseconds: remaining.inMilliseconds.clamp(1, fallback)),
+    );
+  }
+
   final _descriptions = <String, String>{};
 
   @override
@@ -283,8 +411,26 @@ class PrivateTransport
   }
 
   String? _parked;
+  int? _authorization;
+  Completer<void>? _browserReturn;
+
+  // Only the current native login may span an external browser. The Activity
+  // parks the node and enforces the original deadline even with no Dart timer.
+  bool suspendAuthorization() {
+    if (_authorization != _epoch) return false;
+    _browserReturn ??= Completer<void>();
+    return true;
+  }
+
+  void resumeAuthorization() {
+    _browserReturn?.complete();
+    _browserReturn = null;
+  }
 
   void _withdraw() {
+    _reader = null;
+    _authorization = null;
+    resumeAuthorization();
     flushEdits();
     _epoch++;
     _client?.close(force: true);
@@ -307,6 +453,10 @@ class PrivateTransport
         _parked = _host;
         return;
       }
+    } on MissingPluginException {
+      // Android removes this handler and closes its node on engine cleanup.
+      if (ticket == _epoch && WidgetsBindingState.foreground) rethrow;
+      return;
     } on PlatformException {
       if (ticket != _epoch) return;
     }
@@ -316,7 +466,12 @@ class PrivateTransport
   @override
   Future<void> close() async {
     _withdraw();
-    await channel.invokeMethod('stop');
+    try {
+      await channel.invokeMethod('stop');
+    } on MissingPluginException {
+      // The host may already have disposed the channel during detach.
+      if (WidgetsBindingState.foreground) rethrow;
+    }
   }
 
   @override
@@ -348,13 +503,16 @@ class PrivateTransport
     String host,
     void Function(String) report, {
     bool restoreOnly = false,
+    void Function(bool timedOut)? onRebuild,
+    void Function()? onProbe,
   }) async {
+    _authorization = null;
+    resumeAuthorization();
     final ticket = ++_epoch;
     _host = serveHost('https://$host');
     final watch = Stopwatch()..start();
-    var opened = false, started = false;
+    var started = false;
     final retained = _parked;
-    _parked = null;
     if (retained != null) {
       // This is the only retry boundary. No gateway HTTP has been issued.
       var ready = '';
@@ -366,16 +524,24 @@ class PrivateTransport
                   .invokeMethod<bool>('wake', {'host': host})
                   .timeout(limit) ==
               true) {
+            if (ticket == _epoch) onProbe?.call();
             while (ticket == _epoch && watch.elapsed < limit) {
-              final state =
-                  await _call('status').timeout(limit - watch.elapsed) ?? '';
+              final observed = await _phase(
+                'status',
+              ).timeout(limit - watch.elapsed);
+              final state = observed.phase;
               if (ticket != _epoch || watch.elapsed >= limit) break;
               if (state.startsWith('ready:')) {
                 ready = state;
                 break;
               }
-              if (state != 'dialing' && state != 'starting') break;
-              await Future<void>.delayed(const Duration(milliseconds: 100));
+              if (state != 'resuming' &&
+                  state != 'dialing' &&
+                  state != 'starting' &&
+                  state != 'parked') {
+                break;
+              }
+              await _waitNode(observed.revision, 100, limit - watch.elapsed);
             }
           }
         } on TimeoutException {
@@ -387,51 +553,84 @@ class PrivateTransport
       if (ticket != _epoch || !WidgetsBindingState.foreground) {
         throw StateError('连接已取消');
       }
+      _parked = null;
       if (ready.isNotEmpty) {
         report('已复用私网节点');
         return _attach(ready, ticket, report);
       }
+      onRebuild?.call(watch.elapsed >= const Duration(milliseconds: 3500));
       report('正在重新建立私网');
       await channel.invokeMethod('stop');
       if (ticket != _epoch) throw StateError('连接已取消');
     }
     report('正在启动私网');
+    var dialing = false;
+    Duration? parkedSince;
     while (ticket == _epoch && watch.elapsed < const Duration(minutes: 5)) {
+      final waiting = _browserReturn;
+      if (waiting != null) {
+        await waiting.future;
+        continue;
+      }
+      final observed = await _phase(started ? 'status' : 'load');
+      if (ticket != _epoch) break;
+      if (_browserReturn != null) continue;
       if (!started) {
-        final phase = await _call('load');
+        final phase = observed.phase;
         if (ticket != _epoch) break;
         if (phase != 'closing') {
           final result = await channel.invokeMethod<Object>('start', {
             'host': _host,
             if (restoreOnly) 'restoreOnly': true,
           });
+          if (ticket != _epoch) break;
           if (restoreOnly && result != true) {
             throw const PrivateFailure('请点按已保存的电脑重新授权');
           }
           started = true;
+          continue;
         }
       } else {
-        final state = await _call('status') ?? '';
+        final state = observed.phase;
         if (ticket != _epoch) break;
-        if (state == 'login' && !opened) {
+        if (state != 'parked') parkedSince = null;
+        if (state == 'login' && _authorization != ticket) {
           if (restoreOnly) throw const PrivateFailure('请点按已保存的电脑重新授权');
+          _authorization = ticket;
           report('请在浏览器中授权后返回');
-          opened = true;
           await channel.invokeMethod('login', {'host': host});
         } else if (state.startsWith('ready:') &&
             WidgetsBindingState.foreground) {
           return _attach(state, ticket, report);
-        } else if (state == 'parked' && opened) {
-          // Android withdrew the proxy while the authorization tab is visible.
+        } else if (state == 'parked') {
+          // onPause can precede Flutter's hidden event. Allow a brief focus
+          // change to settle without attaching a proxy or restarting login.
+          // The browser flow has its own longer authorization deadline.
+          if (_authorization != ticket) {
+            parkedSince ??= watch.elapsed;
+            if (watch.elapsed - parkedSince >= const Duration(seconds: 2)) {
+              throw PrivateFailure.fromPhase(state);
+            }
+          }
         } else if (state == 'dialing') {
-          report('正在连接电脑');
+          if (!dialing) report('正在连接电脑');
         } else if (!['starting', 'login', 'dialing'].contains(state) &&
             !state.startsWith('ready:')) {
           throw PrivateFailure.fromPhase(state);
         }
+        dialing = state == 'dialing';
       }
-      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (_browserReturn != null) continue;
+      final until = parkedSince == null
+          ? const Duration(minutes: 5)
+          : parkedSince + const Duration(seconds: 2);
+      await _waitNode(
+        observed.revision,
+        dialing ? 100 : 350,
+        until - watch.elapsed,
+      );
     }
+    if (ticket != _epoch) throw StateError('连接已取消');
     throw PrivateFailure.fromPhase('timeout');
   }
 
@@ -446,14 +645,17 @@ class PrivateTransport
     if (ticket != _epoch || !WidgetsBindingState.foreground) {
       throw StateError('连接已取消');
     }
+    _authorization = null;
     _port = port;
     _cookie = cookie ?? '';
-    _client = HttpClient()
-      ..findProxy = ((_) => 'PROXY 127.0.0.1:$port')
-      ..connectionTimeout = const Duration(seconds: 15)
-      ..userAgent = 'BridgeMobile/0.1.0-Android CodeAssistant/0.1.0';
+    _client = _newClient(port);
     report('正在核验电脑');
   }
+
+  HttpClient _newClient(int port) => HttpClient()
+    ..findProxy = ((_) => 'PROXY 127.0.0.1:$port')
+    ..connectionTimeout = const Duration(seconds: 15)
+    ..userAgent = 'BridgeMobile/0.1.0-Android CodeAssistant/0.1.0';
 
   Future<({HttpClientResponse response, Stream<List<int>> data})> _open(
     String path,
@@ -493,6 +695,8 @@ class PrivateTransport
   }) async {
     final client = _client;
     if (client == null ||
+        !identical(Zone.current[_readerKey], _reader) ||
+        _reader != null && !passiveRequest(path, body) ||
         !path.startsWith('/api/') ||
         path.contains('#') ||
         path.contains('\\')) {
@@ -502,7 +706,7 @@ class PrivateTransport
     if (uri.host != _host ||
         uri.port != 443 ||
         !uri.path.startsWith('/api/') ||
-        await _call('status') != 'ready:$_port' ||
+        (await _phase('status')).phase != 'ready:$_port' ||
         client != _client) {
       throw StateError('路由已变化');
     }
@@ -690,7 +894,9 @@ class PrivateTransport
   @override
   Future<Json> request(String path, [Json? body]) async {
     final epoch = _epoch;
-    final limit = Uri.parse(path).path.endsWith("/terminal")
+    final limit = path.startsWith('/api/releases/')
+        ? 512 * 1024
+        : Uri.parse(path).path.endsWith("/terminal")
         ? 2097152
         : 16777216;
     final reply = await _open(path, body, seconds: 35);
@@ -724,7 +930,7 @@ class PrivateTransport
   Stream<void> updates(List<Json> specs) => observedUpdates(specs, () {});
 
   @override
-  Stream<void> observedUpdates(List<Json> specs, void Function() observed) {
+  Stream<Set<int>> observedUpdates(List<Json> specs, void Function() observed) {
     final epoch = _epoch;
     final parser = UpdateFrames(specs.length);
     return watchUpdates(
@@ -742,6 +948,7 @@ class PrivateTransport
         return reply.data;
       },
       () => epoch == _epoch,
+      includeUnavailable: specs.any((s) => s['kind'] == 'tasks'),
       observed: observed,
     );
   }

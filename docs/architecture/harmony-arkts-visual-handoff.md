@@ -23,11 +23,15 @@
 
 ## 数据与写入
 
-原生读取短时保留已核实的展示内容。启动候选每台电脑限一条本机 Codex 主聊，最多十条、合计 131072 个 UTF-16 代码单元。序列化后限 163840 个单元，超限从最早的整条记录开始移除。较长的多段答复按 Markdown 块分组渲染，原文和引用归属不变。身份、账号、归档代次与清理版本须匹配。附件描述、审批凭据和在线写入资格不进预览。参见[阅读连续性](../../.agents/notes/implemented/architecture/2026-12-15-harmony-reading-continuity.md)和[私网生命周期](private-link.md)。
+原生读取短时保留已核实的展示内容。启动候选每台电脑限一条本机 Codex 或 DeepSeek 主聊，最多十条、合计 131072 个 UTF-16 代码单元。序列化后限 163840 个单元，超限从最早的整条记录开始移除。较长的多段答复按 Markdown 块分组渲染，原文和引用归属不变。身份、账号、归档代次与清理版本须匹配。附件描述、审批凭据和在线写入资格不进预览。参见[阅读连续性](../../.agents/notes/implemented/architecture/2026-12-15-harmony-reading-continuity.md)和[私网生命周期](private-link.md)。
 
 被动查看不启动或切换桌面会话。写入前重新核验目标、账号、会话归属、目录和对应能力。只有显式点击才可请求在电脑端打开。新建只按回执中的会话 ID 打开，列表落后仅重读，不能重复创建。未知结果保留核对依据。旧网页独有的附件、草稿、终端和未确认发送不能推定已交接。参见[单一输入框](../../.agents/notes/implemented/simplification/2026-12-14-harmony-single-composer.md)与[桌面轮次对齐](../../.agents/notes/implemented/architecture/2026-12-14-harmony-desktop-turns.md)。
 
 ## 构建和证据
+
+- 入口的可见性、目标与代次通过 [SessionRuntime](../../mobile/harmony/entry/src/main/ets/services/SessionRuntime.ets) 和普通方法访问。此次签名调试包在平板上未取得 ArkUI 组件的访问器值，导致已有电脑和本机账号时仍停在连接页。Node 的 TypeScript 回放不能验证 ArkUI 编译产物。
+- 对有已保存地址和预览授权的设备，检查冷启动自动连接、主机不可达时的阅读页、核验中切后台再返回，以及重连成功后列表与输入框的边界。进程号相同也可能已经丢失阅读页。只记录控件类型、边界和阶段，不采集对话内容。逐帧、输入法和真实耗电单独验收。
+- 本机预览的编辑归属只保存带版本的比较摘要。旧记录仍可阅读，须在线核验并重存后才可在预览中编辑。原稿非空、有附件或需要核对时，冲突文字暂留当前窗口的“下一条”，不能据此提交、替换原稿或清除待核对发送。
 
 - 原整页宿主已移出本仓库。普通对话由 ArkUI 渲染。局部 Web 入口为 `pages/ReadingPreview.ets` 和 `pages/TerminalPanel.ets`。不得接入整页在线工作台、完整离线网页或通用原生桥。
 - [资源准备](../../scripts/prepare-harmony.py)和[构建检查](../../scripts/build-mobile-harmony.py)共同约束资源与许可。核验干净工程、HAP 清单和编译后的入口，排除旧页面及遗留产物。其他端继续维护各自的 Web 资源。

@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { OfflineArchive, ArchiveAccount } from './OfflineArchive';
-import { GatewayHttp } from './GatewayHttp';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { GatewayHttp, GatewayResponse } from './GatewayHttp';
 import { DocumentGuard } from './DocumentGuard';
 import { DeviceBinding } from './DeviceBinding';
 
@@ -32,7 +33,15 @@ export class NativeIdentity {
     const base = this.guard.base;
     return this.guard.accepts(base, base, generation) && DeviceBinding.cookies(base) === cookie;
   }
-  async connect(base: string, generation: number, selected: () => boolean): Promise<void> {
+  private async rejectBinding(base: string, cookie: string, valid: () => boolean): Promise<void> {
+    this.unauthorized?.();
+    const revision = DeviceBinding.revision;
+    const saved = await DeviceBinding.load(base);
+    if (!saved || !valid() || revision !== DeviceBinding.revision || DeviceBinding.cookies(base) !== cookie ||
+        DeviceBinding.credential(cookie, saved.name)?.token !== saved.token) { return; }
+    await DeviceBinding.clear(base).catch(() => {});
+  }
+  async connect(base: string, generation: number, selected: () => boolean): Promise<boolean> {
     const revision = this.authorizationRevision;
     const valid = (): boolean => revision === this.authorizationRevision && selected() &&
       this.guard.accepts(base, this.guard.base, generation);
@@ -40,10 +49,25 @@ export class NativeIdentity {
     await DeviceBinding.restore(base, valid);
     if (!valid()) { throw new Error('登录已变化'); }
     let cookie = DeviceBinding.cookies(base);
-    const response = await this.http.request(base, '/api/auth', cookie, 2097152);
-    if (!valid() || !this.current(generation, cookie) || response.status !== 200) { throw new Error('无法核对连接'); }
+    // Only a temporary loss of transport can defer proof. An invalid
+    // credential, redirect or certificate must still fail closed.
+    let response: GatewayResponse;
+    try { response = await this.http.request(base, '/api/auth', cookie, 2097152); }
+    catch (error) {
+      const code = (error as BusinessError).code;
+      if (valid() && this.current(generation, cookie) &&
+          [1007900005, 1007900006, 1007900007, 1007900028, 1007900052, 1007900055, 1007900056].includes(code)) {
+        return false;
+      }
+      throw error as Error;
+    }
+    if (!valid() || !this.current(generation, cookie)) { throw new Error('登录已变化'); }
+    if ([408, 502, 503, 504].includes(response.status)) { return false; }
+    if (response.status === 401 || response.status === 403) { await this.rejectBinding(base, cookie, valid); }
+    if (response.status !== 200) { throw new Error('无法核对连接'); }
     const auth = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(response.data)) as AuthProof;
     const sync = auth.sessionSync, name = auth.cookieName || 'codex_mobile_session';
+    if (auth.authenticated === false) { await this.rejectBinding(base, cookie, valid); }
     if (auth.authenticated !== true || sync?.version !== 1 || !sync.gatewayId || !sync.identity) {
       throw new Error('无法确认电脑身份');
     }
@@ -76,6 +100,7 @@ export class NativeIdentity {
     }
     this.account = account; this.cookie = cookie;
     this.authorized?.(account, base, cookie, sync.gatewayId);
+    return true;
   }
   owns(account: ArchiveAccount, base: string): boolean {
     return this.guard.base === base && this.account?.id === account.id && this.account.epoch === account.epoch &&

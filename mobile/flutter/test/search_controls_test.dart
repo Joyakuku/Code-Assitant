@@ -126,8 +126,7 @@ void main() {
         await tap(t, find.text('修复分支切换时的闪烁'));
         await tap(t, find.byTooltip('查找离线内容'));
       } else {
-        await tap(t, find.byTooltip('更多操作'));
-        await tap(t, find.text('搜索对话内容'));
+        await tap(t, find.byTooltip('搜索对话内容'));
       }
       await t.enterText(find.byType(TextField).last, 'atlas');
       await t.pumpAndSettle();

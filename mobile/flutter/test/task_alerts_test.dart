@@ -68,6 +68,65 @@ void main() {
     return port.posted.single;
   }
 
+  test(
+    'unknown enabled entry retries discovery on the next alert signal',
+    () async {
+      await enable();
+      w.api.entries = [w.api.entries.first];
+      io.inbox.addAll([io.alert(2, host: cli), io.alert(3)]);
+      io.cursor = 3;
+      io.failClients = true;
+      io.events.add(null);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(cursor(), 1);
+      expect(port.posted, isEmpty);
+      io.failClients = false;
+      io.events.add(null);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(port.posted.map((e) => e['entry']), [cli, 'codex']);
+      expect(cursor(), 3);
+    },
+  );
+  test(
+    'refused post preserves the event for the next verified consumer',
+    () async {
+      await feed.refresh();
+      io.inbox.add(io.alert(++io.cursor));
+      port.granted = false;
+      await feed.refresh();
+      expect(cursor(), 1);
+      expect(port.posted.single['sequence'], 2);
+      port.granted = true;
+      final passive = AlertFeed(
+        w.api,
+        port,
+        w.host,
+        w.scope,
+        () => w.visibleEntries,
+        (_) {},
+        backgroundGeneration: 17,
+      );
+      await Future.wait([passive.refresh(), feed.refresh()]);
+      expect(cursor(), 2);
+      expect(port.posted, hasLength(2));
+      expect(port.posted.last['backgroundGeneration'], 17);
+      passive.close();
+    },
+  );
+  test('partial discovery must not consume an unseen CLI alert', () async {
+    await feed.refresh();
+    final known = w.api.entries;
+    w.api.entries = [known.first];
+    io.inbox.addAll([io.alert(2, host: cli), io.alert(3)]);
+    io.cursor = 3;
+    await feed.refresh();
+    expect(cursor(), 1);
+    expect(port.posted, isEmpty);
+    w.api.entries = known;
+    await feed.refresh();
+    expect(port.posted.map((e) => e['entry']), [cli, 'codex']);
+    expect(cursor(), 3);
+  });
   test('disabled by default and refusal never starts a subscription', () async {
     expect(io.reads, 0);
     port.granted = false;
@@ -181,6 +240,18 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(port.posted, hasLength(1));
       expect(cursor(), 3);
+    },
+  );
+  test(
+    'notification authentication rejection withdraws the active session',
+    () async {
+      await enable();
+      io.otherIdentity = true;
+      io.addAlert();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(w.connected, isFalse);
+      expect(w.view, isNull);
+      expect(port.posted, isEmpty);
     },
   );
   test('identity changed during receive prevents disclosure', () async {

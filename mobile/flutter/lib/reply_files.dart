@@ -1,8 +1,8 @@
-import 'package:crypto/crypto.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:markdown/markdown.dart' as md;
+import 'package:flutter/foundation.dart' show compute;
 import 'documents.dart';
 import 'gateway.dart';
 import 'project.dart';
@@ -11,6 +11,8 @@ import 'reading.dart';
 import 'passive_scope.dart';
 import 'transport.dart';
 import 'workbench.dart';
+
+part 'reply_syntax.dart';
 
 final _version = RegExp(r'^[a-f0-9]{24}$');
 final _identifier = RegExp(r'^[a-f0-9]{64}$');
@@ -36,11 +38,18 @@ bool _allowed(String path) {
       ).hasMatch(path.replaceFirst(_line, ''));
 }
 
+// Markdown destinations may be percent-encoded while the manifest carries
+// literal Unicode. Escape only non-ASCII runs and decode exactly once, keeping
+// reserved delimiters, malformed percent escapes and scheme checks intact.
+final _unicode = RegExp(r'[^\x00-\x7f]+', unicode: true);
+String _encoded(String raw) =>
+    raw.replaceAllMapped(_unicode, (m) => Uri.encodeComponent(m[0]!));
+
 String _normal(String raw) {
   final path = raw.replaceAll(RegExp(r'^[ \t]+|[ \t]+$'), '');
   if (!_allowed(path)) return '';
   try {
-    final decoded = Uri.decodeFull(path);
+    final decoded = Uri.decodeFull(_encoded(path));
     if (!_allowed(decoded)) return '';
     return decoded;
   } catch (_) {
@@ -56,7 +65,7 @@ String displayReference(String raw) {
   );
   if (path.isEmpty) return '';
   try {
-    final decoded = Uri.decodeComponent(raw);
+    final decoded = Uri.decodeComponent(_encoded(raw));
     if (!_allowed(decoded) ||
         RegExp(
           r'[\u0080-\u009f\u061c\u200e\u200f\u2028\u2029]',
@@ -143,7 +152,15 @@ class FileIndex {
   }
 
   Map<String, ReplyFile> bind(Json row, {int limit = 262144}) {
-    final text = str(row['text']);
+    return _bind(row, row, str(row['text']), limit);
+  }
+
+  Map<String, ReplyFile> _bind(
+    Json row,
+    Json syntaxKey,
+    String text,
+    int limit,
+  ) {
     if (_byReference.isEmpty ||
         !['assistant', 'user'].contains(row['role']) ||
         row['interaction'] == 'response' ||
@@ -153,46 +170,10 @@ class FileIndex {
         text.length > limit) {
       return const {};
     }
-    final result = <String, ReplyFile>{};
-    void collect(String raw) {
-      final ref = _normal(raw), file = _byReference[ref];
-      if (file != null) result[ref] = file;
-    }
-
-    void visit(md.Node node) {
-      if (node is md.Element) {
-        if (['code', 'pre'].contains(node.tag)) return;
-        if (node.tag == 'a') collect(node.attributes['href'] ?? '');
-        if (node.tag == 'img') collect(node.attributes['src'] ?? '');
-        node.children?.forEach(visit);
-      } else if (node is md.Text) {
-        for (final m in RegExp(
-          r':codex-file-citation\{([^{}\n]{1,8192})\}',
-        ).allMatches(node.text)) {
-          final attrs = m[1]!.trim();
-          final fields = RegExp(
-            r'(path|artifact_kind|purpose)="([^"\n]*)"',
-          ).allMatches(attrs).toList();
-          if (fields.map((f) => f[0]).join(' ') != attrs ||
-              fields.map((f) => f[1]).toSet().length != fields.length) {
-            continue;
-          }
-          for (final field in fields) {
-            if (field[1] == 'path') collect(field[2]!);
-          }
-        }
-      }
-    }
-
-    try {
-      md.Document(
-        extensionSet: md.ExtensionSet.gitHubFlavored,
-        encodeHtml: false,
-      ).parseLines(const LineSplitter().convert(text)).forEach(visit);
-    } catch (_) {
-      return const {};
-    }
-    return result;
+    return {
+      for (final ref in _syntaxFor(syntaxKey, text).grants)
+        ref: ?_byReference[ref],
+    };
   }
 }
 
@@ -202,11 +183,25 @@ class ReplyFiles {
   final _bound = Map<Json, Map<String, ReplyFile>>.identity();
   void reset() => _bound.clear();
   void update(Snapshot s, Json wire, List<Json> page, List<Json> merged) {
+    // An identical refresh can replace the Map object. Transfer syntax
+    // across that single revision, never a grant or a previous reader.
+    final previous = {for (final row in _bound.keys) row['key']: row};
     final live = Set<Json>.identity()..addAll(merged);
     _bound.removeWhere((k, v) => !live.contains(k));
-    if (s.deep || !_version.hasMatch(str(s.wire['sourceVersion']))) return;
+    if (s.deep || !_version.hasMatch(str(s.wire['sourceVersion']))) {
+      // An unchanged row can survive a delta, but its grant cannot.
+      page.forEach(_bound.remove);
+      return;
+    }
     final index = FileIndex(wire, str(s.meta['cwd']));
     for (final row in page) {
+      final old = previous[row['key']];
+      if (old != null && !identical(old, row)) {
+        if (row['version'] == old['version'] && row['text'] == old['text']) {
+          _syntax[row] ??= _syntax[old];
+          _expanded[row] ??= _expanded[old];
+        }
+      }
       final files = index.bind(row);
       if ((restrictToSession || s.meta['attachedParent'] != null) &&
           files.isNotEmpty) {
@@ -296,7 +291,7 @@ Map<ReplyFile, Json> bodyFiles(Reading reading, List<Json> pieces) {
     final list = rows(piece['files']);
     if (list.isEmpty) continue;
     final index = FileIndex(piece, str(s.meta['cwd']));
-    final found = index.bind({...root, 'text': text});
+    final found = index._bind(root, piece, text, 262144);
     for (final entry in found.entries) {
       if (!reading.mainChat && entry.value.localProject) continue;
       candidates[entry.key] = (entry.value, piece);
@@ -312,7 +307,7 @@ Map<ReplyFile, Json> bodyFiles(Reading reading, List<Json> pieces) {
         if (seen.add(jsonEncode(d))) d,
     ],
   }, str(s.meta['cwd']));
-  final all = index.bind({...root, 'text': buffer.toString()}, limit: 4000000);
+  final all = index._bind(root, root, buffer.toString(), 4000000);
   return {
     for (final entry in candidates.entries)
       if (all[entry.key]?.same(entry.value.$1) == true)
@@ -464,6 +459,15 @@ class ReplySource {
     void Function(int, int)? progress,
   }) async {
     final now = await checkedInfo(expected);
+    return _download(now, consume, progress);
+  }
+
+  Future<T> _download<T>(
+    ReplyInfo now,
+    Future<T> Function(File) consume,
+    void Function(int, int)? progress,
+  ) {
+    check();
     return verifiedDownload(
       w.io as BinaryTransport,
       route,
@@ -482,11 +486,23 @@ class ReplySource {
     );
   }
 
+  Future<Uint8List> thumbnail(bool Function() visible) async {
+    _require(file.image);
+    final now = await info();
+    _require(visible());
+    return _preview(now);
+  }
+
   Future<Uint8List> preview(ReplyInfo info) async {
     _require(info.size <= (file.image ? 20 * mib : 2 * mib));
+    return _preview(await checkedInfo(info));
+  }
+
+  Future<Uint8List> _preview(ReplyInfo now) async {
+    check();
+    _require(now.size <= (file.image ? 20 * mib : 2 * mib));
     if (file.image && reading.reusablePreview) {
-      final now = await checkedInfo(info);
-      final bytes = await w.previews.read(
+      final image = await w.previews.verified(
         w.io as PreviewTransport,
         reading.previewScope,
         route,
@@ -497,11 +513,11 @@ class ReplySource {
         verify: verify,
       );
       check();
-      final hash = sha256.convert(bytes).toString();
+      final hash = image.digest;
       _require(_verifiedDigest == null || _verifiedDigest == hash);
       _verifiedDigest = hash;
-      return bytes;
+      return image.bytes;
     }
-    return read(info, (f) => f.readAsBytes());
+    return _download(now, (f) => f.readAsBytes(), null);
   }
 }

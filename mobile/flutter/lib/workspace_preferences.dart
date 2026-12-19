@@ -1,5 +1,11 @@
 part of 'workbench.dart';
 
+typedef _SavedPreferences = ({
+  DisplayPreferences prefs,
+  String? raw,
+  bool invalid,
+});
+
 extension WorkspacePreferences on Workbench {
   List<Entry> get visibleEntries => api.entries
       .where((e) => e == entry || !preferences.hidden.contains(e.id))
@@ -7,20 +13,30 @@ extension WorkspacePreferences on Workbench {
   String get _preferenceKey => preferenceKey(scope);
   int get preferenceBytes => utf8.encode(_rawPreferences ?? '').length;
 
-  Future<void> _loadPreferences(int ticket) async {
+  Future<_SavedPreferences> _readPreferences(String ownerScope) async {
     DisplayPreferences next = DisplayPreferences.fallback;
     String? raw;
     var failed = false;
     try {
-      raw = await io.read(_preferenceKey).timeout(const Duration(seconds: 4));
+      raw = await io
+          .read(preferenceKey(ownerScope))
+          .timeout(const Duration(seconds: 4));
       next = DisplayPreferences.decode(raw);
     } catch (_) {
       failed = true;
     }
+    return (prefs: next, raw: raw, invalid: failed);
+  }
+
+  Future<void> _loadPreferences(
+    int ticket, {
+    Future<_SavedPreferences>? prefetched,
+  }) async {
+    final result = await (prefetched ?? _readPreferences(scope));
     if (ticket != connection) return;
-    _rawPreferences = raw;
-    preferences = next;
-    preferencesInvalid = failed;
+    _rawPreferences = result.raw;
+    preferences = result.prefs;
+    preferencesInvalid = result.invalid;
   }
 
   Future<void> reloadPreferences(int ticket) async {

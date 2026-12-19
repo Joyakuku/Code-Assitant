@@ -2,6 +2,9 @@ part of 'workbench.dart';
 
 extension DraftFiles on Workbench {
   bool get canSubmit =>
+      connected &&
+      !suspended &&
+      !pickerPaused &&
       !outbox.occupied &&
       !SlashInput(draft).reserved &&
       recovery.compose &&
@@ -44,10 +47,12 @@ extension DraftFiles on Workbench {
     Snapshot expected,
     int ticket, {
     bool writable = true,
+    bool Function()? active,
     void Function(Set<String>)? updateSupport,
   }) async {
     void verify(bool ok) {
       if (!ok ||
+          active?.call() == false ||
           ticket != generation ||
           !connected ||
           view?.binding != expected.binding ||
@@ -67,7 +72,7 @@ extension DraftFiles on Workbench {
     );
     verify(
       member != null &&
-          (!writable || member.row['readOnly'] != true) &&
+          (!writable || !member.readOnly) &&
           member.row['cwd'] == chat.row['cwd'],
     );
     final fresh = await api.recent(member!);

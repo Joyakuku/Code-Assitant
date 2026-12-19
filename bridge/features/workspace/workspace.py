@@ -133,6 +133,31 @@ def _has_git_component(parts):
     return any(part.rstrip(' .').casefold() == '.git' for part in parts)
 
 
+# Store only the name order, never descriptors, file data or metadata.
+# Each request must reopen the validated path and stat its own visible page.
+_NAME_PAGES = {}
+_NAME_LOCK = threading.Lock()
+
+
+def _directory_key(directory, fd, hidden, query, sort):
+    info = os.fstat(fd)
+    return (str(directory), info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns,
+            info.st_size, bool(hidden), query, sort)
+
+
+def _name_page(names, parts, fd):
+    result = []
+    for name in names:
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError:
+            return None
+        kind = 'directory' if stat.S_ISDIR(info.st_mode) else 'file' if stat.S_ISREG(info.st_mode) else 'blocked'
+        result.append({'name': name, 'path': '/'.join(parts + [name]), 'kind': kind,
+                       'size': info.st_size if kind == 'file' else None, 'modified': info.st_mtime})
+    return result
+
+
 class Workspace:
     def __init__(self, root):
         if not root or not Path(root).is_absolute():
@@ -190,10 +215,21 @@ class Workspace:
                 or sort not in ('name-asc', 'name-desc', 'modified-asc', 'modified-desc', 'size-asc', 'size-desc')):
             raise ValueError('目录查询无效')
         rows = []
+        query = search.casefold()
         with self.directory(parts) as (directory, fd):
+            key = _directory_key(directory, fd, hidden, query, sort) if fd is not None and sort.startswith('name-') else None
+            if key and offset:
+                with _NAME_LOCK:
+                    cached = _NAME_PAGES.get(key)
+                if cached and time.monotonic() - cached[0] < 30:
+                    names = cached[1]
+                    page = _name_page(names[offset:offset + 200], parts, fd)
+                    if page is not None and key == _directory_key(directory, fd, hidden, query, sort):
+                        return {'project': self.root.name, 'path': path, 'entries': page, 'total': len(names),
+                                'nextOffset': offset + 200 if len(names) > offset + 200 else None, 'sort': sort}
             with os.scandir(fd if fd is not None else directory) as entries:
                 for entry in entries:
-                    if entry.name.startswith('.bridge-upload-') or (not hidden and entry.name.startswith('.')) or search.casefold() not in entry.name.casefold():
+                    if entry.name.startswith('.bridge-upload-') or (not hidden and entry.name.startswith('.')) or query not in entry.name.casefold():
                         continue
                     try:
                         info = entry.stat(follow_symlinks=False)
@@ -204,11 +240,21 @@ class Workspace:
                         rows.append({'name': entry.name, 'path': '/'.join(parts + [entry.name]), 'kind': kind,
                                      'size': info.st_size if kind == 'file' else None, 'modified': info.st_mtime})
                     except OSError:
+                        key = None
                         continue
+            if key and key != _directory_key(directory, fd, hidden, query, sort):
+                key = None
         field = sort.split('-')[0]
         rows.sort(key=lambda item: (item['name'].casefold() if field == 'name' else item[field] or 0,
                                    item['name'].casefold(), item['name']), reverse=sort.endswith('-desc'))
         rows.sort(key=lambda item: item['kind'] != 'directory')
+        if key and 200 < len(rows) <= 50000:
+            names = tuple(item['name'] for item in rows)
+            if sum(map(len, names)) <= 1000000:
+                with _NAME_LOCK:
+                    if key not in _NAME_PAGES and len(_NAME_PAGES) >= 4:
+                        del _NAME_PAGES[next(iter(_NAME_PAGES))]
+                    _NAME_PAGES[key] = (time.monotonic(), names)
         return {'project': self.root.name, 'path': path, 'entries': rows[offset:offset + 200],
                 'total': len(rows), 'nextOffset': offset + 200 if len(rows) > offset + 200 else None, 'sort': sort}
 
@@ -652,7 +698,8 @@ class GitWorkspace:
             raise ValueError('未跟踪目录无效')
         if untracked_path:
             untracked_path = '/'.join(self.workspace.parts(untracked_path.rstrip('/'))) + '/'
-        context = self.repository_context()
+        # Porcelain already returns branch.oid, including unborn HEAD.
+        context = self.repository_context(read_head=False)
         if not context['available']: return context
         prefix = context['path_prefix']
         fingerprint = hashlib.sha256()
@@ -680,7 +727,7 @@ class GitWorkspace:
             except FileNotFoundError: pass
         for entry in entries:
             try:
-                info = (self.workspace.root / entry['path']).lstat()
+                info = os.lstat(os.path.join(self.workspace.root, entry['path']))
                 fingerprint.update(str((entry['path'], info.st_mtime_ns, info.st_ctime_ns, info.st_size)).encode('utf-8', 'replace'))
             except FileNotFoundError: pass
         snapshot = fingerprint.hexdigest()
@@ -721,7 +768,7 @@ class GitWorkspace:
                 'nextOffset': offset + len(page) if limit is not None and offset + len(page) < total else None,
                 'untrackedPath': untracked_path, 'section': section}
 
-    def repository_context(self):
+    def repository_context(self, *, read_head=True):
         """Prepare the repository boundary without enumerating working-tree changes."""
         code, top, _ = self.run(['rev-parse', '--show-toplevel'])
         if code: return {'available': False, 'message': '当前项目不是 Git 工作区，或仓库不可访问'}
@@ -731,8 +778,10 @@ class GitWorkspace:
         self.gitdir = Path(os.fsdecode(gitdir.rstrip(b'\n')))
         relative = self.workspace.root.relative_to(repository).as_posix()
         self.prefix = '' if relative == '.' else relative + '/'
-        code, head, _ = self.run(['rev-parse', '--verify', 'HEAD'])
-        commit = head.decode('ascii', 'ignore').strip() if code == 0 else '(initial)'
+        commit = None
+        if read_head:
+            code, head, _ = self.run(['rev-parse', '--verify', 'HEAD'])
+            commit = head.decode('ascii', 'ignore').strip() if code == 0 else '(initial)'
         return {'available': True, 'repository': repository.name, 'scope': relative, 'path_prefix': self.prefix, 'commit': commit}
 
     def blob(self, spec):

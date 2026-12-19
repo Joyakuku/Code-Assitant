@@ -214,5 +214,5 @@ test('Long model labels yield to the send button without changing model identity
  const controls=source('ComposerControls');
  assert.match(controls,/maxLines\(this.compactModel \? 1 : undefined\)/);
  assert.match(controls,/accessibilityText\(this.label \+ '，' \+ this.text\)/);
- assert.match(source('DraftPanel'),/text: this.modelLabel, compactModel: true[\s\S]*?\}\.layoutWeight\(1\)\s+if \(this.showSend\(\)\) \{\s+ComposerSend\(/);
+ assert.match(source('DraftPanel'),/text: this.modelLabel, compactModel: true[\s\S]*?\}\.layoutWeight\(1\)\.enabled\(!this.paused\)\s+if \(this.paused\)[\s\S]*?else if \(this.showSend\(\)\) \{\s+ComposerSend\(/);
 });

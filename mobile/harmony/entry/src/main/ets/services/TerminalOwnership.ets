@@ -11,6 +11,12 @@ class Lease {
 // input until the specific terminal is reconciled or explicitly closed.
 export class TerminalOwnership {
   private slots: Map<string, Lease> = new Map();
+  hasActivity(): boolean {
+    for (const lease of this.slots.values()) {
+      if (lease.handle || lease.uncertain) { return true; }
+    }
+    return false;
+  }
   update(origin: string, route: ArchiveObject, active: boolean): string {
     const action = route['action'], handle = route['handle'] as string, terminal = route['terminal'] as string;
     const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;

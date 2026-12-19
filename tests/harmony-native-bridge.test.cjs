@@ -68,12 +68,12 @@ test('Harmony native system colors accept only bounded colors and recheck the ac
  assert.equal(f.bridge.prompt(f.base,'codexbridge-system-bars:fixture-secret',JSON.stringify({top:'red',bottom:'#111111'})),null);
 });
 
-function httpFixture({status=200,effectiveUrl,parts=[Buffer.from('{"ok":true}')]}={}){
+function httpFixture({status=200,effectiveUrl,headers={},parts=[Buffer.from('{"ok":true}')]}={}){
  const requests=[],sessions=[];
  const context=vm.createContext({PrivateNetwork:{endpoint:base=>{assert.equal(base,'https://gateway.example.ts.net');return 'http://127.0.0.1:23456';}},Uint8Array,MobileIdentity:{userAgent:()=> 'BridgeMobile/fixture-HarmonyOS'},url:{URL:{parseURL:value=>new URL(value)}},util:{TextDecoder:{create:()=>({decodeToString:data=>new TextDecoder().decode(data)})}},rcp:{
   Request:class {constructor(url,method,headers){Object.assign(this,{url,method,headers});}},
   createSession(options){
-   const session={options,closed:0,close(){this.closed++;},async fetch(request){requests.push(request);for(const part of parts)(request.configuration||options.requestConfiguration).tracing.httpEventsHandler.onDataReceive(part.buffer.slice(part.byteOffset,part.byteOffset+part.byteLength));return {statusCode:status,headers:{},effectiveUrl};}};
+   const session={options,closed:0,close(){this.closed++;},async fetch(request){requests.push(request);for(const part of parts)(request.configuration||options.requestConfiguration).tracing.httpEventsHandler.onDataReceive(part.buffer.slice(part.byteOffset,part.byteOffset+part.byteLength));return {statusCode:status,headers,effectiveUrl};}};
    sessions.push(session);return session;
   }
  }});
@@ -403,4 +403,41 @@ test('A08 a single preflight hands off only an idle GET, preserving receiver tim
  assert.equal(sessions[0].closed,1);
  checks.finish();assert(sessions.every(s=>s.closed===1));
  assert.equal(reader.sessions.size+http.sessions.size,0);
+});
+
+test('JSON compression stays scoped to reads and rejects corrupt, oversized or cancelled results',async()=>{
+ const {gzipSync,gunzipSync}=require('node:zlib');
+ const base='https://gateway.example.ts.net',path='/api/sessions?member=fixture',token='session=fixture';
+ const raw=Buffer.from(JSON.stringify({text:'正文🌊'.repeat(4000)})),compressed=gzipSync(raw);
+ const fixtureFor=(data=compressed)=>{
+  const f=httpFixture({parts:[data],headers:{'Content-Encoding':'gzip'}});
+  f.context.zlib={ReturnStatus:{OK:0,STREAM_END:1},CompressFlushMode:{FINISH:4},createZip:async()=>({
+   async inflateInit2(s,bits){assert.equal(bits,31);return 0;},
+   async inflate(s){const result=gunzipSync(Buffer.from(s.nextIn),{maxOutputLength:s.availableOut});
+    new Uint8Array(s.nextOut).set(result);s.totalIn=s.availableIn;s.totalOut=result.length;return 1;},
+   async inflateEnd(){f.ended=true;}
+  })};
+  return f;
+ };
+ const f=fixtureFor();
+ assert.equal((await f.http.json(base,path,token)).text,JSON.parse(raw).text);
+ assert.equal(f.requests[0].headers['Accept-Encoding'],'gzip');assert(f.ended);
+ const decoded=httpFixture({parts:[raw],headers:{'content-encoding':'gzip'}});
+ await decoded.http.json(base,path,token);
+ await decoded.http.json(base,path,token,'{}',{'X-CSRF-Token':'fixture'});
+ await decoded.http.request(base,path,token,raw.length,undefined,undefined,{Range:'bytes=0-'});
+ await decoded.http.json(base,'/api/auth',token);
+ assert.deepEqual(decoded.requests.map(x=>x.headers['Accept-Encoding']),['gzip','identity','identity','identity']);
+ const huge=fixtureFor(gzipSync(Buffer.alloc(2*1024*1024+1)));
+ await assert.rejects(huge.http.json(base,path,token),/超过限制/);assert.equal(huge.requests.length,1);
+ const broken=Buffer.from(compressed);broken[broken.length-8]^=1;
+ const corrupt=fixtureFor(broken);await assert.rejects(corrupt.http.json(base,path,token));assert(corrupt.ended);
+ assert.equal(corrupt.requests.length,1);
+ const fallback=fixtureFor(),parts=[compressed];
+ const legacy=httpFixture({parts,headers:{'Content-Encoding':'gzip'}});
+ legacy.context.zlib={createZip:async()=>{parts[0]=raw;throw Error('decoder unavailable');}};
+ assert.equal((await legacy.http.json(base,path,token)).text,JSON.parse(raw).text);
+ assert.deepEqual(legacy.requests.map(x=>x.headers['Accept-Encoding']),['gzip','identity']);
+ fallback.context.zlib.createZip=async()=>{fallback.http.cancel();throw Error('closed');};
+ await assert.rejects(fallback.http.json(base,path,token),/取消/);assert.equal(fallback.requests.length,1);
 });

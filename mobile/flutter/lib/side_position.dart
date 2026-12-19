@@ -54,7 +54,10 @@ class SidePosition {
     return _anchor.resolve(reader.messages, earlier: false);
   }
 
-  Future<ReadingPosition?> restore(SideReader reader) async {
+  Future<ReadingPosition?> restore(
+    SideReader reader, {
+    bool Function()? current,
+  }) async {
     if (reader.invalid ||
         !reader.current ||
         binding != bindingDigest(reader.binding ?? '')) {
@@ -62,6 +65,7 @@ class SidePosition {
     }
     final visited = <String>{};
     for (int i = 0; i < 3; i++) {
+      if (current?.call() == false) return null;
       if (reader.messages.any((m) => m['key'] == _anchor.key) ||
           reader.before.isEmpty ||
           !visited.add(reader.before)) {

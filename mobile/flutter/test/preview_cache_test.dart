@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
 import 'package:code_assistant/history_image.dart';
 import 'package:code_assistant/preview_cache.dart';
 import 'package:code_assistant/reading.dart';
@@ -41,6 +42,66 @@ void main() {
     },
   );
   HistoryImage image() => HistoryImage(Reading(w, w.messages.first), 0);
+  test(
+    'large immutable download shares digest, but a 304 still checks access',
+    () async {
+      io.content = Uint8List(512 * 1024)..last = 30;
+      final hash = sha256.convert(io.content).toString();
+      io.tagOverride = '"$hash"';
+      var allowed = true;
+      Future<({Uint8List bytes, String digest})> load() => cache.verified(
+        io,
+        'scope',
+        'image',
+        current: () => true,
+        digest: hash,
+        verify: () async {
+          checks++;
+          if (!allowed) throw StateError('revoked');
+        },
+      );
+      final pair = await Future.wait([load(), load()]);
+      expect(pair.first.digest, hash);
+      expect(pair.last.bytes.last, 30);
+      expect(() => pair.first.bytes[0] = 1, throwsUnsupportedError);
+      allowed = false;
+      await expectLater(load(), throwsStateError);
+      expect(checks, 3);
+      expect(io.statuses, [200, 304]);
+    },
+  );
+
+  test(
+    'expanded syntax survives preview rebuilds and grants bind per response',
+    () async {
+      final row = <String, dynamic>{
+        'role': 'assistant',
+        'key': 'answer',
+        'turnId': 't',
+        'version': '1' * 24,
+        'text': '[preview](a.md)',
+      };
+      final full = '${row['text']}\n\n${'words ' * 36000} [other](b.md)';
+      await prepareReferences(row, full, grants: true);
+      final paths = displayPathsFor(row, full);
+      expect(paths, {'a.md', 'b.md'});
+      expect(displayPathsFor(row, row['text']), {'a.md'});
+      expect(identical(displayPathsFor(row, full), paths), isTrue);
+      expect(() => paths.add('extra'), throwsUnsupportedError);
+      final index = FileIndex({
+        'files': [
+          {'id': 'a' * 64, 'name': 'a.md', 'image': false, 'reference': 'a.md'},
+        ],
+      }, '');
+      expect(index.bind(row).keys, ['a.md']);
+      expect(FileIndex({}, '').bind(row), isEmpty);
+      row['version'] = '2' * 24;
+      row['text'] = '[changed](other.md)';
+      expect(index.bind(row), isEmpty);
+      expect(displayPathsFor(row, row['text']), {'other.md'});
+    },
+  );
+
   test(
     'ten concurrent independent readers share only the transfer and get isolated bytes',
     () async {

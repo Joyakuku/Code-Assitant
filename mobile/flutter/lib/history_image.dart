@@ -2,10 +2,11 @@ import 'picture_viewer.dart';
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
-import 'package:crypto/crypto.dart';
+import 'image_digest.dart';
 import 'package:flutter/material.dart';
 import 'documents.dart';
 import 'reading.dart';
+import 'reply_layout.dart';
 import 'transport.dart';
 
 /// Resolve only gateway-issued identifiers from a specific conversation row.
@@ -133,11 +134,11 @@ class HistoryImage {
       output.add(chunk);
     }
     final data = output.takeBytes();
+    final digest = await imageDigest(data);
     if (!current ||
         data.length != response.length ||
-        row['type'] == 'toolImage' &&
-            row['desktopId'] != sha256.convert(data).toString() ||
-        response.etag != '"${sha256.convert(data)}"') {
+        row['type'] == 'toolImage' && row['desktopId'] != digest ||
+        response.etag != '"$digest"') {
       throw StateError('图片校验失败');
     }
     await verifyVersion();
@@ -301,3 +302,14 @@ class _HistoryImagePageState extends State<HistoryImagePage> {
     },
   );
 }
+
+List<FileLabel> attachmentLabels(Reading source) => [
+  for (final (i, file) in rows(source.root['attachments']).indexed)
+    fileLabel(
+      source.root,
+      i,
+      validFileName(str(file['name'])) ? file['name'] : '附件',
+      HistoryImage(source, i).path.isNotEmpty,
+      attachment: true,
+    ),
+];

@@ -771,11 +771,11 @@ class DesktopSessions:
             self.model_capabilities[owned] = (identity, epoch, capabilities)
         return _copy_read(capabilities)
 
-    def _draft_account_identity(self, provider, sid, detail):
+    def _draft_account_identity(self, provider, sid, detail, *, selected_adapter=None):
         """Use verified account ownership only; unknown routes stay transient."""
         if provider in ('zcode', 'antigravity'):
             return detail.get('draftAccountIdentity', '')
-        adapter = self.adapters[provider]
+        adapter = self.adapters[provider] if selected_adapter is None else selected_adapter
         if provider == 'claude':
             with adapter.cli.lock, adapter.remote_cli.lock:
                 local = adapter.cli.index.get(sid)
@@ -1729,7 +1729,7 @@ class DesktopSessions:
         if provider == 'deepseek' and dsh_web.bound(adapter) and adapter.call('status').get('webProtocol') == 1:
             def web_revision():
                 self.require_enabled(provider)
-                if adapter is not self.adapters[provider]:
+                if adapter is not self.adapters.get(provider):
                     raise BridgeUnavailable('接入已变化')
                 return adapter.call('web-watch', sid)
             return web_revision, lambda old, delay: time.sleep(delay), .4
@@ -1825,7 +1825,7 @@ class DesktopSessions:
                 row['order'] -= order_origin
         return timeline
 
-    def history_sync(self, provider, sid, mode, options):
+    def history_sync(self, provider, sid, mode, options, *, background_adapter=None):
         self.require_enabled(provider)
         options = dict(options)
         transfer_attachments = options.pop('transfer', False)
@@ -1833,6 +1833,8 @@ class DesktopSessions:
         with self.read_lock:
             binding = self.binding_epochs[provider]
             adapter = getattr(self, 'adapters', {}).get(provider)
+            if background_adapter is not None and (provider != 'deepseek' or adapter is not background_adapter):
+                raise BridgeUnavailable('客户端状态已变化，请重试')
             identity = (provider, sid, binding, id(adapter))
             scope = (identity, mode, options)
             now = time.monotonic()
@@ -1855,7 +1857,20 @@ class DesktopSessions:
         # A single stable native tail shape lets subsequent process, body or
         # older requests independently revalidate the scan against its source.
         file_revision = DesktopSessions._history_transcript_revision(provider, adapter, sid)
-        newest = self.call(provider, 'detail', sid, {'historyLimit': 40, **native_options})
+
+        def detail(params):
+            if background_adapter is None:
+                return self.call(provider, 'detail', sid, params)
+            # Never index a lazy adapter or refresh its control/model catalog.
+            self.require_enabled(provider)
+            if dsh_web.bound(adapter):
+                params['webObserve'] = True
+            page = adapter.call('detail', sid, params)
+            if (page.get('session') or {}).get('id') != sid:
+                raise BridgeUnavailable('无法确认当前会话')
+            return page
+
+        newest = detail({'historyLimit': 40, **native_options})
         if adapter is None:
             with self.read_lock:
                 constructed = getattr(self, 'adapters', {}).get(provider)
@@ -1911,8 +1926,7 @@ class DesktopSessions:
                     current_signature = tail
                 else:
                     try:
-                        native = self.call(provider, 'detail', sid, {
-                            'historyLimit': 100, 'historyBefore': native_cursor, **native_options})
+                        native = detail({'historyLimit': 100, 'historyBefore': native_cursor, **native_options})
                     except ValueError:
                         if scan:
                             return {'pending': True, 'scanReset': True}
@@ -1991,6 +2005,15 @@ class DesktopSessions:
                 raise BridgeUnavailable('客户端状态已变化，请重试')
         if mode == 'recent':
             result['sourceVersion'] = watch_version
+        if background_adapter is not None:
+            if mode in ('recent', 'watch'):
+                result['_backgroundTail'] = history_sync.background_tail(watch_timeline)
+            if mode == 'recent':
+                account = self._draft_account_identity(provider, sid, newest, selected_adapter=adapter)
+                session = dict(newest['session'], draftAccountIdentity=account,
+                               connected=newest.get('connected') is True)
+                result.update(session=session, draftAccountIdentity=account, connected=session['connected'])
+            return result
         if transfer_attachments:
             result['transferAttachments'] = {row['key']: timeline.source_attachments[row['key']]
                                              for row in result.get('rows', ()) if row['key'] in timeline.source_attachments}
@@ -2479,6 +2502,33 @@ class DesktopSessions:
                 db.execute('UPDATE requests SET result=? WHERE id=?', (json.dumps(result), rid))
                 db.commit()
             return result
+
+    def background_listing(self, provider):
+        """Read one active directory. Never initialize clients or fan out detail reads."""
+        self.require_enabled(provider)
+        with self.read_lock:
+            adapter = self.adapters.get(provider)
+            binding = self.binding_epochs[provider]
+            if (adapter is None or self.closed.is_set() or self.binding_changes[provider]
+                    or not self.native_enabled(provider)):
+                raise BridgeUnavailable('接入暂不可读取')
+        status = adapter.call('status') if provider == 'deepseek' else adapter.status()
+        if not status.get('connected'):
+            raise BridgeUnavailable('接入尚未连接')
+        if provider == 'claude':
+            value = adapter.desktop_listing()
+            if status.get('cliAvailable'):
+                # The combined native list scans remote CLI sessions. It cannot
+                # establish a global idle state without waking those sources.
+                value = dict(value, complete=False)
+        else:
+            value = adapter.call('list')
+        self.require_enabled(provider)
+        with self.read_lock:
+            if (self.adapters.get(provider) is not adapter or self.binding_epochs[provider] != binding
+                    or self.binding_changes[provider] or self.closed.is_set()):
+                raise BridgeUnavailable('接入状态已变化')
+        return value
 
     def notification_rows(self):
         """Read live desktop state without connecting, activating or creating chats."""
@@ -4719,8 +4769,18 @@ class DesktopSessions:
             self._scan_wsl_inventory()
             return {**self.clients(refresh=True), 'errors': self.wsl_inventory_errors}
 
-    def assert_detachable(self):
-        """An unregistered owner must not discard work still held by Bridge."""
+    def assert_upgrade_idle(self):
+        """Check local work, including recovered and independent connectors."""
+        if self.instances is not None:
+            with self.instances.lock:
+                children = tuple(self.instances.children.values())
+            for child in children:
+                child.assert_upgrade_idle()
+        if self.account_operations or any(self.pending_resumes.values()):
+            raise ValueError("客户端登录或接续尚未完成")
+        DesktopSessions._assert_settled(self)
+
+    def _assert_settled(self):
         with self.db_lock:
             if any(json.loads(row[0]).get('status') in ('unknown', 'queued', 'pending')
                    for db in (self.db, *self.receipt_dbs.values())
@@ -4732,6 +4792,10 @@ class DesktopSessions:
                 if any(not job.done.is_set() for jobs in (terminals.jobs, terminals.sessions)
                        for job in jobs.values()):
                     raise ValueError('此客户端仍有网关终端或命令运行，请先关闭终端')
+
+    def assert_detachable(self):
+        """An unregistered owner must not discard work still held by Bridge."""
+        DesktopSessions._assert_settled(self)
         if self.instance.family == 'claude' and self._claude_native_cli_busy():
             raise ValueError('有 Claude Code 任务运行或等待确认，请先结束任务')
 

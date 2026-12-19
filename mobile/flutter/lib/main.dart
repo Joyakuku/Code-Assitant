@@ -1,3 +1,4 @@
+import 'release_page.dart';
 import 'dart:async';
 import 'ui_timing.dart';
 import 'reading_position.dart';
@@ -8,7 +9,7 @@ import 'workspace_drawer.dart';
 import 'timing_page.dart';
 import 'task_alerts.dart';
 import 'offline_page.dart';
-import 'settings_page.dart';
+import 'settings_page.dart' show StartupSwitch;
 import 'message_search.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -65,11 +66,12 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     final w = ref.read(workbenchProvider);
+    runtime = w.runtime;
     port = w.alerts;
     port?.listen(() {
       // A real notification supersedes a pending automatic connection.
       // Duplicate lifecycle callbacks alone must not cancel the first read.
-      notification++;
+      runtime.notification++;
       w.dismissReading();
       resume();
     });
@@ -82,8 +84,10 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
 
   AlertPort? port;
   bool checking = false, again = false;
+  late final SessionRuntime runtime;
   bool launch = true, preparing = true;
-  int intent = 0, notification = 0;
+  int get intent => runtime.intent;
+  int get notification => runtime.notification;
   bool canStart(int ticket) =>
       mounted &&
       ticket == intent &&
@@ -101,30 +105,43 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
     try {
       if (port != null) {
         await w.initialized;
-        if (!mounted || !WidgetsBindingState.foreground) return;
+        if (!mounted ||
+            !WidgetsBindingState.foreground ||
+            ticket != intent ||
+            alert != notification) {
+          return;
+        }
         final generation = w.generation;
         final route = await port!.take();
         if (!mounted ||
             !WidgetsBindingState.foreground ||
             ticket != intent ||
+            alert != notification ||
             generation != w.generation) {
           return;
         }
         if (route != null) {
           launch = false;
           finishPreparation();
-          if (w.restoringComputer) {
+          if (w.restoringComputer || w.resumingScreen && w.view == null) {
             final original = w.connection;
-            await w.disconnect();
+            // Keep the current host for the existing cross-computer confirmation.
+            await w.disconnect(pause: w.resumingScreen);
             if (!mounted ||
                 !WidgetsBindingState.foreground ||
+                ticket != intent ||
+                alert != notification ||
                 w.connection != original + 1) {
               return;
             }
           }
           final opened = await w.openAlert(
             route,
-            foreground: () => mounted && WidgetsBindingState.foreground,
+            foreground: () =>
+                mounted &&
+                ticket == intent &&
+                alert == notification &&
+                WidgetsBindingState.foreground,
             confirmSwitch: (target) => confirm(
               context,
               '切换电脑？',
@@ -132,7 +149,12 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
               '切换电脑',
             ),
           );
-          if (!mounted) return;
+          if (!mounted ||
+              ticket != intent ||
+              alert != notification ||
+              !WidgetsBindingState.foreground) {
+            return;
+          }
           if (opened) {
             Navigator.of(context).popUntil((page) => page.isFirst);
           } else {
@@ -153,6 +175,12 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
         );
       }
     } catch (_) {
+      if (!mounted ||
+          ticket != intent ||
+          alert != notification ||
+          !WidgetsBindingState.foreground) {
+        return;
+      }
       launch = false;
       finishPreparation();
       if (mounted) {
@@ -167,13 +195,15 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
           !w.connectOnLaunch) {
         finishPreparation();
       }
-      if (mounted && WidgetsBindingState.foreground && w.suspended) {
-        w.suspended = false;
-        w.connect('https://${w.host}', resuming: true);
-      }
       if (again) {
         again = false;
-        resume();
+        unawaited(resume());
+      } else if (mounted &&
+          ticket == intent &&
+          alert == notification &&
+          WidgetsBindingState.foreground &&
+          w.suspended) {
+        unawaited(w.resumeSession());
       }
     }
   }
@@ -190,24 +220,21 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
     final w = ref.read(workbenchProvider);
     if (state != AppLifecycleState.resumed) w.flushEdits();
     WidgetsBindingState.foreground = state == AppLifecycleState.resumed;
-    if (state == AppLifecycleState.paused) {
-      launch = false;
-      finishPreparation();
-      intent++;
-    }
-    if (w.picking && w.connected) {
-      if (state == AppLifecycleState.paused) w.pausePicker();
-      if (state == AppLifecycleState.resumed && w.pickerPaused) {
-        w.resumePicker();
-      }
+    if (state == AppLifecycleState.inactive) return;
+    if (state == AppLifecycleState.resumed) {
+      if (w.showWindow()) unawaited(resume());
       return;
     }
-    if (state == AppLifecycleState.paused &&
-        (w.connected || w.phase.isNotEmpty && !w.phase.contains('浏览器'))) {
-      w.disconnect(pause: !w.restoringComputer);
+    final detached = state == AppLifecycleState.detached;
+    if (!detached && !runtime.hidden) {
+      launch = false;
+      finishPreparation();
     }
-    if (state == AppLifecycleState.resumed) resume();
+    w.hideWindow(detached: detached);
   }
+
+  @override
+  void didHaveMemoryPressure() => ref.read(workbenchProvider).trimMemory();
 
   @override
   Widget build(BuildContext context) {
@@ -220,38 +247,42 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       }
     });
     final w = ref.watch(workbenchProvider);
-    if (w.view == null) {
+    final local = w.displayReading;
+    if (w.view == null && local == null) {
       _conversation = null;
       _readingKey = null;
       _bar = null;
       _barKey = null;
+      _barDisplay = null;
       if (!w.connected) {
         _side = null;
         _sideKey = null;
       }
     }
-    if (w.view == null &&
-        (w.launchReading != null ||
-            w.restoringComputer ||
-            w.resumingScreen ||
-            w.suspended ||
-            (preparing && w.connection == 0 && w.error.isEmpty))) {
+    if (local == null &&
+        (w.pickerPaused ||
+            w.view == null &&
+                (w.restoringComputer ||
+                    w.resumingScreen ||
+                    w.awaitingResume ||
+                    w.suspended ||
+                    (preparing && w.connection == 0 && w.error.isEmpty)))) {
       return RecoverySurface(
         w,
         onCancel: () {
           launch = false;
-          intent++;
+          runtime.intent++;
           finishPreparation();
           unawaited(w.disconnect());
         },
       );
     }
-    if (!w.connected) {
+    if (!w.connected && local == null) {
       return ConnectPage(
         w,
         onInteract: () {
           launch = false;
-          intent++;
+          runtime.intent++;
         },
       );
     }
@@ -275,15 +306,23 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       w.namingComputer,
       w.savingPreferences,
     );
-    if (_sideKey != sideKey) {
+    if (local == null && _sideKey != sideKey) {
       _sideKey = sideKey;
       _side = Sidebar(w, wide, key: ValueKey(w.entry));
     }
-    final side = _side!;
-    final target = WorkspaceTarget(w);
+    // Keep the drawer route while its contents change. The live Sidebar
+    // owns subscriptions and actions that cannot be reused while parked.
+    final side = local == null ? _side! : _ReadingSidebar(w, local);
+    final target = local == null ? WorkspaceTarget(w) : null;
+    final retained =
+        local?.mountedRows != null && local?.editorKey == _barDisplay?.key
+        ? _barDisplay
+        : null;
     return Scaffold(
       drawerEdgeDragWidth: 56,
-      endDrawer: target.current ? WorkspaceDrawer(target) : null,
+      endDrawer: target != null && target.current
+          ? WorkspaceDrawer(target)
+          : null,
       drawer: wide
           ? null
           : Drawer(
@@ -299,8 +338,38 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
           Expanded(
             child: Column(
               children: [
-                topBar(w, target, wide, largeType),
-                if (w.error.isNotEmpty)
+                if (local != null)
+                  AppBar(
+                    automaticallyImplyLeading: false,
+                    centerTitle: false,
+                    titleSpacing: wide ? 18 : 0,
+                    toolbarHeight: largeType ? 90 : 58,
+                    leading: wide ? null : _drawerButton(w),
+                    title: _heading(
+                      retained?.title ?? local.title,
+                      w.error.isNotEmpty
+                          ? '暂时离线'
+                          : retained?.subtitle ?? '正在恢复连接',
+                      w.error.isNotEmpty ? StatusTone.warn : StatusTone.idle,
+                      w.error.isNotEmpty ? '暂时离线' : '正在恢复连接',
+                    ),
+                    actions: [
+                      if (retained?.files == true)
+                        const IconButton(
+                          onPressed: null,
+                          icon: Icon(Icons.folder_outlined, size: 22),
+                        ),
+                      if (retained?.create == true)
+                        const IconButton(
+                          onPressed: null,
+                          icon: Icon(Icons.edit_square, size: 21),
+                        ),
+                      if (retained != null) _searchButton(null),
+                    ],
+                  )
+                else
+                  topBar(w, target!, wide, largeType),
+                if (w.error.isNotEmpty && local == null)
                   ListTile(
                     leading: const Icon(Icons.info_outline),
                     title: Text(w.error),
@@ -310,7 +379,9 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
                     ),
                   ),
                 Expanded(
-                  child: w.previewRows.isNotEmpty && w.view == null
+                  child: local != null
+                      ? conversation(w)
+                      : w.previewRows.isNotEmpty && w.view == null
                       ? StartupPreview(w)
                       : w.view == null
                       ? Center(
@@ -339,6 +410,9 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
   Widget? _conversation;
   Widget conversation(Workbench w) {
     final key = (
+      w.displayReading,
+      w.displayReading?.input,
+      w.displayReading?.editable,
       w.generation,
       w.navigation,
       w.view,
@@ -369,7 +443,10 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       _readingKey = key;
       _conversation = Conversation(
         w,
-        key: ValueKey((w.generation, w.draftKey, w.navigation)),
+        key: ValueKey((
+          w.displayReading?.editorKey ?? w.draftKey,
+          w.navigation,
+        )),
       );
     }
     return _conversation!;
@@ -379,6 +456,76 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
   Widget? _side;
   Object? _barKey;
   Widget? _bar;
+  // Keep only presentation values for the same mounted reader. Never reuse
+  // a live menu, WorkspaceTarget or callback after the transport is parked.
+  ({String key, String title, String subtitle, bool files, bool create})?
+  _barDisplay;
+
+  Widget _heading(
+    String name,
+    String subtitle,
+    StatusTone tone,
+    String status,
+  ) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(
+        name,
+        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 17),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      Row(
+        children: [
+          Semantics(
+            label: status,
+            child: StatusDot(tone: tone, size: 7),
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              subtitle,
+              style: TextStyle(
+                fontSize: 13,
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
+    ],
+  );
+
+  Widget _drawerButton(Workbench w) => Builder(
+    builder: (ctx) => IconButton(
+      tooltip: '对话列表',
+      onPressed: () {
+        w.timing.ui.start(Surface.drawer);
+        Scaffold.of(ctx).openDrawer();
+      },
+      icon: ReleaseBadge(w.releases, Icons.menu_rounded),
+    ),
+  );
+
+  Widget _searchButton(WorkspaceTarget? target) => IconButton(
+    tooltip: '搜索对话内容',
+    icon: const Icon(Icons.search_rounded),
+    onPressed: target == null || !target.current
+        ? null
+        : () {
+            if (!target.current) return;
+            target.w.timing.ui.start(Surface.search);
+            Navigator.push(
+              context,
+              MaterialPageRoute<void>(
+                builder: (_) => MessageSearch(target.w, target.ticket),
+              ),
+            );
+          },
+  );
+
   Widget topBar(
     Workbench w,
     WorkspaceTarget target,
@@ -386,6 +533,8 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
     bool largeType,
   ) {
     final chat = w.selected;
+    final files = target.allows(WorkspaceTool.files);
+    final create = w.recovery.compose && w.entry?.create == true;
     final key = w.view != null
         ? (
             target.ticket,
@@ -397,79 +546,42 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
             chat?.project,
             w.entry,
             w.busy,
-            w.view?.active,
-            w.view?.proof,
-            w.view?.writable,
-            w.pickerPaused,
-            w.recovery.compose,
+            files,
+            create,
             w.error,
-            w.archiveAvailable,
-            w.messages.isEmpty,
-            toolMask(target),
           )
         : null;
     if (key != null && key == _barKey && _bar != null) {
       return _bar!;
     }
     _barKey = key;
+    final name = chat?.title ?? 'Code Assitant';
+    final subtitle = [
+      w.entry?.name ?? '已连接',
+      if (chat != null) chat.project,
+    ].join('  ·  ');
+    _barDisplay = target.current
+        ? (
+            key: w.draftKey,
+            title: name,
+            subtitle: subtitle,
+            files: files,
+            create: create,
+          )
+        : null;
     return _bar = AppBar(
       automaticallyImplyLeading: false,
       toolbarHeight: largeType ? 90 : 58,
       centerTitle: false,
       titleSpacing: wide ? 18 : 0,
-      leading: wide
-          ? null
-          : Builder(
-              builder: (ctx) => IconButton(
-                tooltip: '对话列表',
-                onPressed: () {
-                  w.timing.ui.start(Surface.drawer);
-                  Scaffold.of(ctx).openDrawer();
-                },
-                icon: const Icon(Icons.menu_rounded),
-              ),
-            ),
+      leading: wide ? null : _drawerButton(w),
       title: Builder(
         builder: (ctx) {
-          final title = Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                chat?.title ?? 'Code Assitant',
-                style: const TextStyle(
-                  fontWeight: FontWeight.w600,
-                  fontSize: 17,
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              Row(
-                children: [
-                  Semantics(
-                    label: w.error.isEmpty ? '已连接' : '连接需要检查',
-                    child: StatusDot(
-                      tone: w.error.isEmpty ? StatusTone.ok : StatusTone.warn,
-                      size: 7,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      [
-                        w.entry?.name ?? '已连接',
-                        if (chat != null) chat.project,
-                      ].join('  ·  '),
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ],
-              ),
-            ],
+          final title = _heading(
+            name,
+            subtitle,
+            w.error.isEmpty ? StatusTone.ok : StatusTone.warn,
+            w.error.isEmpty ? '已连接' : '连接需要检查',
           );
           if (!target.current) return title;
           return Tooltip(
@@ -491,73 +603,89 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
         },
       ),
       actions: [
-        if (target.allows(WorkspaceTool.files))
+        if (files)
           IconButton(
             tooltip: '项目工作台',
             onPressed: () => target.launch(context, WorkspaceTool.files),
             icon: const Icon(Icons.folder_outlined, size: 22),
           ),
-        if (w.recovery.compose && w.entry?.create == true)
+        if (create)
           IconButton(
             tooltip: '新建对话',
             onPressed: w.busy ? null : () => newChat(context, w),
             icon: const Icon(Icons.edit_square, size: 21),
           ),
-        PopupMenuButton<String>(
-          key: ValueKey((target.ticket, target.binding)),
-          tooltip: '更多操作',
-          onOpened: () => w.timing.ui.start(Surface.menu),
-          onSelected: (v) {
-            if (v == 'search' && w.view != null) {
-              final ticket = w.generation;
-              Navigator.push(
-                context,
-                MaterialPageRoute<void>(
-                  builder: (_) => MessageSearch(w, ticket),
-                ),
-              );
-            }
-            for (final tool in WorkspaceTool.values) {
-              if (v == tool.name) target.launch(context, tool);
-            }
-            if (v == 'save') saveOffline(context, w);
-            if (v == 'offline') offlinePage(context, w, w.host);
-            if (v == 'refresh') {
-              w.entry == null ? w.reconnect() : w.refreshOnline();
-            }
-            if (v == 'exit') w.disconnect();
-            if (v == 'settings') settings(context, w);
-          },
-          itemBuilder: (_) => [
-            if (w.view != null)
-              const PopupMenuItem(value: 'search', child: Text('搜索对话内容')),
-            for (final tool in const [
-              WorkspaceTool.side,
-              WorkspaceTool.terminal,
-              WorkspaceTool.tasks,
-            ])
-              if (target.allows(tool))
-                PopupMenuItem(
-                  value: tool.name,
-                  child: Text(target.label(tool)),
-                ),
-            if (w.archiveAvailable && w.view != null && w.messages.isNotEmpty)
-              const PopupMenuItem(value: 'save', child: Text('保存离线记录')),
-            if (w.archiveAvailable)
-              const PopupMenuItem(value: 'offline', child: Text('离线记录')),
-            const PopupMenuItem(value: 'refresh', child: Text('刷新')),
-            const PopupMenuItem(value: 'settings', child: Text('设置')),
-            const PopupMenuItem(value: 'exit', child: Text('切换电脑')),
-          ],
-        ),
+        _searchButton(target),
       ],
     );
   }
+}
 
-  int toolMask(WorkspaceTarget target) => WorkspaceTool.values.fold(
-    0,
-    (mask, tool) => target.allows(tool) ? mask | (1 << tool.index) : mask,
-  );
+// Only the current reader has a local disclosure grant. Rebuild the
+// full directory from the verified connection when the handoff completes.
+class _ReadingSidebar extends StatelessWidget {
+  const _ReadingSidebar(this.w, this.local);
+  final Workbench w;
+  final LaunchReading local;
+
+  Future<void> _switchComputer(BuildContext context) async {
+    final ticket = w.connection;
+    if (!identical(w.displayReading, local)) return;
+    final leave = await confirm(
+      context,
+      '切换电脑？',
+      '将退出当前对话并返回电脑列表。恢复期间新输入的文字可能会丢失。',
+      '返回电脑列表',
+    );
+    if (!leave ||
+        !context.mounted ||
+        w.connection != ticket ||
+        !identical(w.displayReading, local)) {
+      return;
+    }
+    await w.disconnect();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final offline = w.error.isNotEmpty && !w.connected && w.phase.isEmpty;
+    final theme = Theme.of(context);
+    return ColoredBox(
+      color: theme.colorScheme.surfaceContainerLow,
+      child: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
+          children: [
+            ListTile(
+              title: Text('对话列表', style: theme.textTheme.titleLarge),
+              subtitle: Text(offline ? '暂时离线' : '正在恢复连接'),
+            ),
+            ListTile(
+              selected: true,
+              leading: const Icon(Icons.chat_bubble_outline_rounded),
+              title: Text(
+                local.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (offline)
+              ListTile(
+                leading: const Icon(Icons.refresh_rounded),
+                title: const Text('重试连接'),
+                onTap: w.retryReading,
+              ),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.computer_rounded),
+              title: const Text('切换电脑'),
+              onTap: () => _switchComputer(context),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class ConnectPage extends StatefulWidget {
@@ -943,6 +1071,8 @@ class RecoverySurface extends StatefulWidget {
 }
 
 class _RecoverySurfaceState extends State<RecoverySurface> {
+  final editor = TextEditingController();
+  final fieldKey = GlobalKey();
   Timer? timer;
   bool slow = false;
   @override
@@ -956,198 +1086,109 @@ class _RecoverySurfaceState extends State<RecoverySurface> {
   @override
   void dispose() {
     timer?.cancel();
+    editor.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final w = widget.w,
-        local = w.launchReading,
-        c = Theme.of(context).colorScheme;
-    final failed = w.error.isNotEmpty && w.phase.isEmpty && !w.connected;
+    final w = widget.w, c = Theme.of(context).colorScheme;
+    final size = MediaQuery.sizeOf(context);
+    final wide = size.width >= 760 && size.shortestSide >= 600;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (popped, _) {
         if (!popped) widget.onCancel();
       },
       child: Scaffold(
-        appBar: AppBar(
-          toolbarHeight: MediaQuery.textScalerOf(context).scale(16) > 23
-              ? 90
-              : 58,
-          leading: IconButton(
-            tooltip: '返回连接页',
-            onPressed: widget.onCancel,
-            icon: const Icon(Icons.arrow_back_rounded),
-          ),
-          titleSpacing: 0,
-          title: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                local?.title ?? 'Code Assitant',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (local == null && slow && w.host.isNotEmpty)
-                Text(
-                  w.host,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13, color: c.onSurfaceVariant),
-                ),
-              if (local != null)
-                Text(
-                  failed ? '离线 · 只读' : '本机预览 · 只读',
-                  style: TextStyle(fontSize: 13, color: c.onSurfaceVariant),
-                ),
+        body: Row(
+          children: [
+            if (wide) ...[
+              const SizedBox(width: 306),
+              const VerticalDivider(width: 1),
             ],
-          ),
-        ),
-        body: SafeArea(
-          top: false,
-          child: Column(
-            children: [
-              Expanded(
-                child: local == null
-                    ? const SizedBox.expand()
-                    : _LocalMessages(local, key: ObjectKey(local)),
-              ),
-              Container(
-                margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 8,
-                ),
-                constraints: const BoxConstraints(minHeight: 110),
-                decoration: BoxDecoration(
-                  color: c.surfaceContainerLow,
-                  borderRadius: BorderRadius.circular(24),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        failed
-                            ? '暂时离线'
-                            : slow
-                            ? '正在恢复上次连接'
-                            : '',
-                        style: TextStyle(color: c.onSurfaceVariant),
+            Expanded(
+              child: Column(
+                children: [
+                  AppBar(
+                    automaticallyImplyLeading: false,
+                    centerTitle: false,
+                    toolbarHeight:
+                        MediaQuery.textScalerOf(context).scale(16) > 23
+                        ? 90
+                        : 58,
+                    leading: IconButton(
+                      tooltip: '返回连接页',
+                      onPressed: widget.onCancel,
+                      icon: const Icon(Icons.arrow_back_rounded),
+                    ),
+                    titleSpacing: 0,
+                    title: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Code Assitant',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text(
+                          slow && w.host.isNotEmpty ? w.host : ' ',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: c.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Expanded(
+                    child: SafeArea(
+                      top: false,
+                      child: LayoutBuilder(
+                        builder: (context, room) => Column(
+                          children: [
+                            Expanded(
+                              child: Center(
+                                child: w.awaitingResume
+                                    ? const Text('暂时离线，请重试连接')
+                                    : slow
+                                    ? TextButton(
+                                        onPressed: widget.onCancel,
+                                        child: const Text('取消连接'),
+                                      )
+                                    : null,
+                              ),
+                            ),
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxHeight: room.maxHeight * .82,
+                              ),
+                              child: RestoringComposer(
+                                w,
+                                null,
+                                editor,
+                                fieldKey,
+                                null,
+                                showStatus: slow,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                    if (failed)
-                      TextButton(
-                        onPressed: w.retryReading,
-                        child: const Text('重试'),
-                      )
-                    else if (slow)
-                      TextButton(
-                        onPressed: widget.onCancel,
-                        child: const Text('取消连接'),
-                      ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
-    );
-  }
-}
-
-class _LocalMessages extends StatefulWidget {
-  const _LocalMessages(this.local, {super.key});
-  final LaunchReading local;
-  @override
-  State<_LocalMessages> createState() => _LocalMessagesState();
-}
-
-class _LocalMessagesState extends State<_LocalMessages> {
-  late final scroll = ScrollController(
-    initialScrollOffset: widget.local.mark?.offset ?? 0,
-    keepScrollOffset: false,
-  );
-  @override
-  void dispose() {
-    scroll.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final local = widget.local, c = Theme.of(context).colorScheme;
-    final size = local.prefs.fontSize.toDouble();
-    final bottom = local.mark == null && local.rows.length == 10;
-    return ListView.builder(
-      controller: scroll,
-      padding: EdgeInsets.zero,
-      reverse: bottom,
-      itemCount: local.rows.length,
-      itemBuilder: (context, i) {
-        final index = bottom ? local.rows.length - 1 - i : i;
-        final row = local.rows[index], user = row['role'] == 'user';
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-          child: Column(
-            crossAxisAlignment: user
-                ? CrossAxisAlignment.end
-                : CrossAxisAlignment.start,
-            children: [
-              if (user)
-                LayoutBuilder(
-                  builder: (_, limits) => Container(
-                    constraints: BoxConstraints(
-                      maxWidth: limits.maxWidth * .84,
-                    ),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    decoration: BoxDecoration(
-                      color: c.primaryContainer.withValues(alpha: .58),
-                      borderRadius: BorderRadius.circular(18),
-                    ),
-                    child: SelectableText(
-                      str(row['text']),
-                      style: TextStyle(fontSize: size, height: 1.55),
-                    ),
-                  ),
-                )
-              else
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: markdown(
-                    context,
-                    str(row['text']),
-                    fontSize: size,
-                    localOnly: true,
-                  ).toList(),
-                ),
-              if (str(row['summary']).isNotEmpty)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Padding(
-                    padding: const EdgeInsets.only(
-                      top: 16,
-                      bottom: 16,
-                      left: 8,
-                    ),
-                    child: Text(
-                      str(row['summary']),
-                      style: TextStyle(color: c.onSurfaceVariant, fontSize: 14),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        );
-      },
     );
   }
 }

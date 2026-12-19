@@ -25,6 +25,8 @@ var state struct {
 	sync.Mutex
 	cancel       context.CancelFunc
 	phase, login string
+	revision     int64
+	changed      chan struct{}
 	iface        netmon.Interface
 	host         string
 	wake         chan struct{} // non-nil while the app has withdrawn the proxy
@@ -52,10 +54,11 @@ func init() {
 func report(phase, login string) {
 	state.Lock()
 	defer state.Unlock()
-	if state.cancel == nil || state.phase == "closing" {
+	if state.cancel == nil || state.phase == "closing" || (state.phase == phase && state.login == login) {
 		return
 	}
 	state.phase = phase
+	notifyPhaseLocked()
 	state.login = login
 }
 
@@ -86,6 +89,7 @@ func BridgeStart(input *C.char, key *C.uchar) C.int {
 	state.cancel = stop
 	state.host = fields[1]
 	state.phase = "starting"
+	notifyPhaseLocked()
 	state.login = ""
 	secret := C.GoBytes(unsafe.Pointer(key), 32)
 	go func() {
@@ -98,6 +102,7 @@ func BridgeStart(input *C.char, key *C.uchar) C.int {
 			result = "closed"
 		}
 		state.phase = result
+		notifyPhaseLocked()
 		state.cancel = nil
 		state.host, state.wake = "", nil
 		state.login = ""
@@ -140,6 +145,38 @@ func run(ctx context.Context, root, host string, key []byte) string {
 	return serveRoutes(ctx, startup, finish, host, lc.Status, s.Dial)
 }
 
+// Startup and route serving run serially. Both withdraw their work on the
+// same suspension event, even if the app is back before cancellation settles.
+func beginInterval(ctx, budget context.Context) (context.Context, func() bool) {
+	for {
+		state.Lock()
+		if ctx.Err() != nil || budget.Err() != nil {
+			state.Unlock()
+			return nil, nil
+		}
+		if wake := state.wake; wake != nil {
+			state.Unlock()
+			select {
+			case <-wake:
+				continue
+			case <-budget.Done():
+				return nil, nil
+			}
+		}
+		active, pause := context.WithCancel(ctx)
+		state.pause = pause
+		state.Unlock()
+		return active, func() bool {
+			state.Lock()
+			paused := active.Err() != nil
+			state.pause, state.listener = nil, nil
+			state.Unlock()
+			pause()
+			return paused
+		}
+	}
+}
+
 // A foreground interval owns all application sockets. Only the tsnet server
 // spans intervals. The initial login deadline also bounds a hidden browser.
 func serveRoutes(ctx, startup context.Context, finish context.CancelFunc, host string, status statusRead,
@@ -147,32 +184,22 @@ func serveRoutes(ctx, startup context.Context, finish context.CancelFunc, host s
 	parent := startup
 	first := true
 	for {
-		state.Lock()
-		if ctx.Err() != nil {
-			state.Unlock()
-			return "closed"
-		}
-		if wake := state.wake; wake != nil {
-			state.Unlock()
-			select {
-			case <-wake:
-				continue
-			case <-parent.Done():
-				return "timeout"
+		active, end := beginInterval(ctx, parent)
+		if active == nil {
+			if ctx.Err() != nil {
+				return "closed"
 			}
+			return "timeout"
 		}
-		active, pause := context.WithCancel(ctx)
-		state.pause = pause
-		state.Unlock()
 
 		route := newRoute(host, status, dial)
 		budget := 2500 * time.Millisecond
 		if first {
-			end, _ := startup.Deadline()
-			budget = time.Until(end)
+			deadline, _ := startup.Deadline()
+			budget = time.Until(deadline)
 		}
 		probe, cancel := context.WithTimeout(active, budget)
-		result := route.prepare(probe)
+		result := route.prepareInterval(probe, !first)
 		cancel()
 		if result == "" {
 			result = serveProxy(active, route, func() {
@@ -182,11 +209,7 @@ func serveRoutes(ctx, startup context.Context, finish context.CancelFunc, host s
 				}
 			})
 		}
-		state.Lock()
-		paused := active.Err() != nil
-		state.pause, state.listener = nil, nil
-		state.Unlock()
-		pause()
+		paused := end()
 		route.close()
 		if !paused || ctx.Err() != nil {
 			return result
@@ -221,6 +244,7 @@ func serveProxy(ctx context.Context, route *privateRoute, ready func()) string {
 		}
 	}()
 	state.phase, state.login = "ready:"+strings.TrimPrefix(listener.Addr().String(), "127.0.0.1:"), ""
+	notifyPhaseLocked()
 	state.Unlock()
 	server := &http.Server{
 		Handler:           tunnel{ctx, route.host, route.connect},
@@ -245,6 +269,7 @@ func BridgeSuspend() C.int {
 	}
 	if state.wake == nil {
 		state.wake = make(chan struct{})
+		notifyPhaseLocked()
 		if state.pause != nil {
 			state.pause()
 		}
@@ -252,7 +277,7 @@ func BridgeSuspend() C.int {
 			state.listener.Close()
 		}
 		if strings.HasPrefix(state.phase, "ready:") {
-			state.phase = "dialing"
+			state.phase = "resuming"
 		}
 	}
 	return 1
@@ -273,6 +298,7 @@ func resumeNode(host string) bool {
 		return false
 	}
 	close(state.wake)
+	notifyPhaseLocked()
 	state.wake = nil
 	return true
 }
@@ -298,8 +324,12 @@ func BridgeStop() {
 	defer state.Unlock()
 	if state.cancel != nil {
 		state.phase = "closing"
+		notifyPhaseLocked()
 		state.login = ""
 		state.cancel()
+		if state.listener != nil {
+			state.listener.Close()
+		}
 	}
 }
 

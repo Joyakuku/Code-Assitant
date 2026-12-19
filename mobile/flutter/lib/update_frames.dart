@@ -2,7 +2,7 @@ import 'dart:async';
 
 /// The POST updates endpoint sends only indexes into this subscription.
 /// No text or identity from an event may be used as a chat response.
-enum UpdateFrame { heartbeat, changed, unavailable }
+typedef UpdateFrame = ({Set<int> changed, Set<int> unavailable});
 
 class UpdateFrames {
   UpdateFrames(this.count) {
@@ -23,20 +23,27 @@ class UpdateFrames {
 
   UpdateFrame _read() {
     final text = String.fromCharCodes(_line);
-    if (text == ': heartbeat') return UpdateFrame.heartbeat;
+    if (text == ': heartbeat') {
+      return (changed: const {}, unavailable: const {});
+    }
     final m = _event.firstMatch(text);
     if (m == null) _reject();
     final seen = <int>{};
-    for (final list in [m[1]!, m[2]!]) {
+    final changed = <int>{}, unavailable = <int>{};
+    for (final (list, target) in [(m[1]!, changed), (m[2]!, unavailable)]) {
       if (list.isEmpty) continue;
       for (final item in list.split(',')) {
         if (!_index.hasMatch(item)) _reject();
         final id = int.parse(item);
         if (id >= count || !seen.add(id)) _reject();
+        target.add(id);
       }
     }
     if (seen.isEmpty) _reject();
-    return m[1]!.isEmpty ? UpdateFrame.unavailable : UpdateFrame.changed;
+    return (
+      changed: Set<int>.unmodifiable(changed),
+      unavailable: Set<int>.unmodifiable(unavailable),
+    );
   }
 
   Iterable<UpdateFrame> add(List<int> bytes) sync* {
@@ -89,15 +96,16 @@ class UpdateFrames {
 
 // An async generator waiting for a heartbeat cannot release its socket until
 // another event arrives. Propagate cancellation straight to the response.
-Stream<void> watchUpdates(
+Stream<Set<int>> watchUpdates(
   UpdateFrames parser,
   Future<Stream<List<int>>> Function() open,
   bool Function() current, {
+  bool includeUnavailable = false,
   void Function()? observed,
 }) {
   StreamSubscription<UpdateFrame>? input;
   var cancelled = false;
-  late final StreamController<void> output;
+  late final StreamController<Set<int>> output;
   Future<void> start() async {
     try {
       final response = await open();
@@ -113,7 +121,12 @@ Stream<void> watchUpdates(
             (frame) {
               if (cancelled || !current()) return;
               observed?.call();
-              if (!cancelled && frame == UpdateFrame.changed) output.add(null);
+              if (cancelled) return;
+              if (includeUnavailable && frame.unavailable.isNotEmpty) {
+                output.add({...frame.changed, ...frame.unavailable});
+              } else if (frame.changed.isNotEmpty) {
+                output.add(frame.changed);
+              }
             },
             onError: (Object error, StackTrace stack) {
               if (cancelled) return;
@@ -134,7 +147,7 @@ Stream<void> watchUpdates(
     }
   }
 
-  output = StreamController<void>(
+  output = StreamController<Set<int>>(
     onListen: start,
     onPause: () => input?.pause(),
     onResume: () => input?.resume(),

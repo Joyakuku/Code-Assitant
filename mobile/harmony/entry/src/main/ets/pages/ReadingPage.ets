@@ -202,6 +202,8 @@ class ReadingSource implements IDataSource {
 
 @Component
 export struct NativeReadingPage {
+  @Prop resumeAction: string = '';
+  resumeTap: () => void = () => {};
   @Prop readingOnly: boolean = false;
   @Prop auxiliary: boolean = false;
   @Prop connectionNote: string = '';
@@ -259,6 +261,8 @@ export struct NativeReadingPage {
     clearTimeout(this.restoreTimer);
     this.restoreTimer = setTimeout(() => {
       if (revision === this.revision && route === this.route && movement === this.movement && this.canKeepEnd()) {
+        if (this.interrupted || this.readingOnly) { return; }
+        if (this.glideUntil > Date.now()) { this.followBottom(); return; }
         // Newly measured lazy rows can invalidate the previous pixel extent.
         // Target the final row directly unless a live status follows it.
         const last = this.source.totalCount() - 1;
@@ -475,7 +479,7 @@ export struct NativeReadingPage {
   }
   private async confirmReply(card: Approval, response: ArchiveObject): Promise<void> {
     const proof = this.proof, generation = this.liveGeneration;
-    const current = (): boolean => this.attached && this.presented && (this.composeReady || this.sideReady) && this.canPrepend &&
+    const current = (): boolean => !this.readingOnly && this.attached && this.presented && (this.composeReady || this.sideReady) && this.canPrepend &&
       !this.finding && !this.historyOpen && this.liveGeneration === generation &&
       this.approvals.some((row: Approval) => row.version === card.version && row.id === card.id);
     if (!proof || this.responding || this.stopping || !current() || this.submitted.has(card.version)) { return; }
@@ -530,7 +534,7 @@ export struct NativeReadingPage {
   @State webBusy: boolean = false;
   private async changeQueue(operation: string, row: ArchiveObject | null = null): Promise<void> {
     const proof = this.proof;
-    if (!this.attached || !this.composeReady || this.webBusy || !proof?.webVersion || this.historyOpen ||
+    if (this.readingOnly || this.interrupted || !this.attached || !this.composeReady || this.webBusy || !proof?.webVersion || this.historyOpen ||
         !this.presented || this.finding || !this.canPrepend || this.stopping || this.responding) { return; }
     const fields: ArchiveObject = {};
     if (row) {
@@ -548,6 +552,7 @@ export struct NativeReadingPage {
           buttons: [{ text: '取消', color: $r('app.color.accent') }, { text: '移除', color: $r('app.color.danger') }] });
         if (result.index !== 1 || this.proof?.verifiedSession !== proof.verifiedSession || !this.presented || !this.attached) { return; }
       }
+      if (this.proof !== proof || this.readingOnly || this.interrupted) { return; }
       const outcome = await this.webAction(proof, row ? 'queue-action' : 'continue', fields);
       if (!this.attached || this.proof?.verifiedSession !== proof.verifiedSession) { return; }
       if (outcome === 'submitted') { this.webEdit = ''; this.webText = ''; }
@@ -561,7 +566,7 @@ export struct NativeReadingPage {
   @State stopNotice: string = '';
   private attemptedStop: string = '';
   private async confirmStop(): Promise<void> {
-    const proof = this.proof, version = this.stopVersion;
+    const proof = this.proof, version = this.stopVersion, generation = this.liveGeneration;
     if (this.stopping || this.responding || !version || !proof || version !== proof.stopVersion || !(this.composeReady || this.sideReady) ||
         !this.attached || this.attemptedStop === version) { return; }
     this.stopping = true;
@@ -570,7 +575,7 @@ export struct NativeReadingPage {
         title: '停止当前任务？', message: this.title + (proof.webVersion ?
           '\n只停止本轮。队列中的 ' + proof.webQueue.length.toString() + ' 条消息仍会继续执行。' : ''),
         buttons: [{ text: '取消', color: $r('app.color.accent') }, { text: '停止任务', color: $r('app.color.danger') }] });
-      if (choice.index !== 1 || !this.attached || !(this.composeReady || this.sideReady) || this.historyOpen || this.stopVersion !== version ||
+      if (generation !== this.liveGeneration || this.readingOnly || choice.index !== 1 || !this.attached || !(this.composeReady || this.sideReady) || this.historyOpen || this.stopVersion !== version ||
           this.proof?.activeTurn !== proof.activeTurn || !this.canPrepend || this.finding) { return; }
       this.attemptedStop = version;
       const outcome = await this.stopTask(proof);
@@ -591,7 +596,7 @@ export struct NativeReadingPage {
   private closeQueue(): void { this.queueOpen = false; this.queueOwner = null; }
   private ownsQueue(): boolean {
     const owner = this.queueOwner;
-    return !!owner && this.queueOpen && this.attached && this.queueAvailable &&
+    return !this.readingOnly && !this.interrupted && !!owner && this.queueOpen && this.attached && this.queueAvailable &&
       this.editable(owner.sideParent || owner.verifiedSession) && this.proof?.verifiedSession === owner.verifiedSession &&
       this.proof.sideParent === owner.sideParent && this.proof.parentAccount === owner.parentAccount &&
       this.proof.temporary === owner.temporary && this.proof.queueVersion === owner.queueVersion &&
@@ -665,6 +670,11 @@ export struct NativeReadingPage {
     const answered = proof?.approvals.filter((card: Approval) =>
       card.questions.length > 0 && this.submitted.has(card.version)).length || 0;
     this.questionCount = Math.max(this.questionCount - answered, this.questionCards().length);
+    if (proof && this.returning) {
+      this.returning = false;
+      for (const card of next) { this.postponed.add(card.version); }
+      this.pendingReview = next.length > 0 && !this.questionVersion;
+    } else if (proof && !next.length) { this.pendingReview = false; }
     this.syncQuestion();
     this.stopVersion = (ready || sideReady) && proof && proof.stopVersion !== this.attemptedStop ? proof.stopVersion : '';
     if (proof && (!proof.activeTurn || this.stopVersion)) { this.stopNotice = ''; }
@@ -692,11 +702,23 @@ export struct NativeReadingPage {
     }
   }
   showDetails: (title: string) => void = () => {};
-  follow: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot, attempt: string) => () => void = () => () => {};
+  follow: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot, attempt: string,
+    latest: () => ReaderSnapshot | null) => () => void = () => () => {};
   private unfollow: () => void = () => {};
   private liveRead: OnlineReader | null = null;
   private liveGeneration: number = 0;
   @State interrupted: boolean = false;
+  private returning: boolean = false;
+  private glideUntil: number = 0;
+  private listHeight: number = 0;
+  @State pendingReview: boolean = false;
+  private reviewReturned(): void {
+    if (this.interrupted || this.readingOnly || !this.pendingReview || !this.presented) { return; }
+    this.pendingReview = false;
+    const question = this.questionCards()[0];
+    if (question) { this.showQuestion(question); }
+    else if (this.approvals.length) { this.followBottom(); }
+  }
   @State segmentEpoch: number = 0;
   private liveBusy: boolean = false;
   private readingBody: boolean = false;
@@ -801,6 +823,7 @@ export struct NativeReadingPage {
   metrics: ReadingMetrics | null = null;
   private attempt: string = '';
   transfers: HistoryTransfer | null = null;
+  registerInstall: (flush: () => Promise<boolean>) => void = () => {};
   acceptFrame: (use: (data: ArrayBuffer) => Promise<boolean>) => void = () => {};
   private addPicture: (data: ArrayBuffer) => Promise<boolean> = async () => false;
   private leaveSketch: () => void = () => {};
@@ -1098,6 +1121,8 @@ export struct NativeReadingPage {
     clearTimeout(this.restoreTimer); clearTimeout(this.settleEndTimer);
     const pinned = !this.movement || this.endRoute === this.route || (this.towardEnd && this.scroll.isAtEnd());
     if (!pinned) { this.remember(); }
+    this.returning = true;
+    if (pinned) { this.glideUntil = Date.now() + 1200; }
     this.initialPage = null; this.online = online; this.initialProof = proof;
     this.initialAttempt = this.verifiedAttempt();
     this.bindReading(true, pinned);
@@ -1143,7 +1168,9 @@ export struct NativeReadingPage {
     if (this.online) {
       this.attached = true;
       this.liveRead = this.online.projectReader();
-      this.unfollow = this.follow(page.session, (valid: boolean) => this.hint(valid), proof, this.initialAttempt);
+      this.unfollow = this.follow(page.session, (valid: boolean) => this.hint(valid), proof, this.initialAttempt,
+        () => this.attached && this.initialProof === proof && !this.interrupted && !this.historyOpen &&
+          (!this.side || this.presented) ? this.proof : null);
       if (this.streamFocused) { this.syncStreamFocus(); return; }
       const age = Date.now() - proof.liveObservedAt;
       if (!this.interrupted && age >= 0 && age < 15000) { this.setComposer(proof, true); }
@@ -1241,12 +1268,18 @@ export struct NativeReadingPage {
   private hint(valid: boolean): void {
     if (!this.attached) { return; }
     if (!valid) {
-      this.cancelBodyRecovery(); this.interrupted = true; this.closeBlock();
+      this.cancelBodyRecovery(); this.interrupted = true; this.returning = true;
+      this.glideUntil = 0; clearTimeout(this.restoreTimer); this.closeBlock();
       if (this.imageReader) { this.closePicture(); }
       this.cancelCopy();
       this.liveGeneration++; this.liveRead?.cancel(); this.dirty = false; this.retryBody = null;
       clearTimeout(this.liveTimer); this.liveTimer = -1;
-      clearTimeout(this.freshnessTimer); clearTimeout(this.renewalTimer); this.setComposer(null); this.activity = ''; this.detail = ''; this.notice = '更新已中断'; return;
+      clearTimeout(this.freshnessTimer); clearTimeout(this.renewalTimer);
+      // currentInput is revoked synchronously. Keep the mounted editor, rows
+      // and quote affordances until the verified reader can replace them.
+      this.approvals = []; this.questionVersion = ''; this.questionCount = 0;
+      this.stopVersion = ''; this.connectAvailable = false;
+      this.updateInput?.(); this.activity = ''; return;
     }
     if (this.streamPaused || this.streamFocused) { this.deferredStreamRead = true; return; }
     this.dirty = true;
@@ -1284,7 +1317,24 @@ export struct NativeReadingPage {
           !this.following() || !this.presented || this.loading || this.paging || this.checking ||
           this.turnDiff || this.imageName || this.queueOpen || this.previewBlock) { return; }
       try {
-        if (!this.compactPlan() && this.approvals.some((entry: Approval) => !entry.questions.length) && !this.questionVersion) {
+        if (this.interrupted || this.readingOnly) { return; }
+        if (this.glideUntil > Date.now()) {
+          if (this.scroll.isAtEnd()) { return; }
+          const last = this.source.totalCount() - 1;
+          if (last < 0 || reducedMotion()) { this.scroll.scrollEdge(Edge.Bottom); return; }
+          const rect = this.scroll.getItemRect(last);
+          const distance = rect.y + rect.height - this.listHeight;
+          if (this.listHeight > 0 && rect.height > 0 && distance > 0 && !this.activity && !this.responseNotice) {
+            const duration = Math.round(Math.min(360, 180 + distance * 65 / this.listHeight));
+            this.scroll.scrollTo({ xOffset: 0, yOffset: this.scroll.currentOffset().yOffset + distance,
+              animation: { duration: duration, curve: Curve.EaseOut } });
+          } else {
+            // The final lazy row has no measured offset yet.
+            this.scroll.scrollToIndex(last + Number(!!this.activity) + Number(!!this.responseNotice), true, ScrollAlign.END);
+          }
+          return;
+        }
+        if (!this.pendingReview && !this.compactPlan() && this.approvals.some((entry: Approval) => !entry.questions.length) && !this.questionVersion) {
           this.scroll.scrollToIndex(this.source.totalCount() + (this.empty ? 1 : 0), false, ScrollAlign.START);
         } else {
           this.scroll.scrollEdge(Edge.Bottom);
@@ -1340,7 +1390,8 @@ export struct NativeReadingPage {
         proof.binding === result.binding && proof.directory === result.directory && proof.sideParent === result.sideParent &&
         proof.parentAccount === result.parentAccount && proof.temporary === result.temporary &&
         proof.verifiedSession === result.verifiedSession && proof.page?.session === page.session;
-      const continuous = sameReader && !this.interrupted && !this.historyOpen;
+      const resumed = this.interrupted;
+      const continuous = sameReader && !this.historyOpen;
       const timeline = new ReadingWindow(page, route), rows = this.projectRows(timeline, result, continuous);
       let anchor = rows.findIndex((row: ReadingRow) => row.key === this.route.anchorKey);
       const pinned = this.following();
@@ -1398,7 +1449,12 @@ export struct NativeReadingPage {
         this.anchorMovement === movement ? route : null;
       const priorActivity = this.activity, priorNotice = this.responseNotice;
       const priorForm = this.approvals[0]?.version;
-      if (this.interrupted) { this.interrupted = false; this.segmentEpoch++; }
+      if (resumed) {
+        this.interrupted = false;
+        if (!sameReader) { this.segmentEpoch++; }
+        this.glideUntil = pinned && sameReader ? Date.now() + 1200 : 0;
+        this.metrics?.mark('恢复正文已合并');
+      }
       const age = Date.now() - result.liveObservedAt;
       this.setComposer(age < 0 || age >= 15000 ? null : result, true);
       this.empty = rows.length === 0;
@@ -1410,7 +1466,7 @@ export struct NativeReadingPage {
         this.source.load(rows);
       } else {
         this.source.update(rows, sameReader,
-          continuous && pinned && !jump && !explicit && this.presented && !this.questionVersion &&
+          continuous && !resumed && pinned && !jump && !explicit && this.presented && !this.questionVersion &&
           !this.imageName && !this.queueOpen && !this.previewBlock);
       }
       this.observeActivity(result);
@@ -2062,10 +2118,10 @@ export struct NativeReadingPage {
               }
             }
           }, (item: ReadingRow) => JSON.stringify([this.route.session, this.snapshot, this.route.mode, this.route.mode === 'body' ? this.route.cursor : '', item.key, item.renderId, this.mayQuote(), item.role === 'process' ? this.segmentEpoch : 0]))
-          if (this.canPrepend && !this.historyOpen && !this.finding && (this.composeReady || this.sideReady)) {
+          if (!this.pendingReview && this.canPrepend && !this.historyOpen && !this.finding && (this.composeReady || this.sideReady)) {
             ForEach(this.approvals.filter((entry: Approval) => !entry.questions.length), (card: Approval) => {
               ListItem() {
-                ApprovalPanel({ card: card, loadBase: owner => this.sketchBase(owner), targetTitle: this.headerTitle, planVisible: this.showsPlan(card), bodySize: this.bodySize, codeSize: this.codeSize, leading: this.leading, locked: !!this.responding || this.stopping,
+                ApprovalPanel({ card: card, loadBase: owner => this.sketchBase(owner), targetTitle: this.headerTitle, planVisible: this.showsPlan(card), bodySize: this.bodySize, codeSize: this.codeSize, leading: this.leading, locked: this.readingOnly || this.interrupted || !!this.responding || this.stopping,
                     submit: (item: Approval, reply: ArchiveObject) => { this.confirmReply(item, reply); } })
                     .padding({ top: PageMetrics.control, bottom: PageMetrics.control })
               }
@@ -2096,11 +2152,20 @@ export struct NativeReadingPage {
           }
         }.width('100%').layoutWeight(1).cachedCount(3)
           .onAppear(() => this.listReady())
+          .onTouch((event: TouchEvent) => {
+            if (event.type === TouchType.Down && (this.interrupted || this.glideUntil > Date.now())) {
+              this.glideUntil = 0; this.endRoute = null; this.movement++; clearTimeout(this.restoreTimer);
+            }
+          })
           .onReachEnd(() => {
             this.awayFromEnd = false;
             if (this.scrolling && this.towardEnd) { this.reachedEnd = true; }
           })
           .onAreaChange((oldArea, area) => {
+            this.listHeight = Number(area.height);
+            if (this.glideUntil > Date.now() && Number(oldArea.height) > 0 && oldArea.height !== area.height) {
+              this.metrics?.mark('恢复布局位移');
+            }
             if (Number(oldArea.height) > 0 && oldArea.height !== area.height && this.canKeepEnd()) { this.keepEnd(); }
           })
           .onScrollIndex((first: number) => {
@@ -2112,7 +2177,7 @@ export struct NativeReadingPage {
             this.scrollStarted(offset, source);
           })
           .onScrollStop(() => this.scrollFinished())
-        if (!this.readingOnly && this.reviewingQuestion()) {
+        if (!this.pendingReview && !this.readingOnly && this.reviewingQuestion()) {
           Scroll() {
             Column({ space: PageMetrics.small }) {
               if (this.composing) {
@@ -2138,23 +2203,18 @@ export struct NativeReadingPage {
           }.width('100%').constraintSize({ maxHeight: '20%' })
         }
         if (this.initialProof && this.online && this.canPrepend && !this.finding && !this.historyOpen &&
-            !this.interrupted && !this.questionCount && !this.composing && !this.approvals.length) {
+            (!this.questionCount || this.pendingReview) && !this.composing && (!this.approvals.length || this.pendingReview)) {
           TurnShelf({ revision: this.turnRevision, current: () => this.proof, online: this.online,
-            presented: this.presented, open: () => { this.turnDiff = true; } })
+            presented: this.presented, open: () => { this.turnDiff = true; } }).enabled(!this.readingOnly && !this.interrupted)
         }
-        if (this.initialPage) {
-          Row({ space: PageMetrics.control }) {
-            Text(this.connectionNote || '正在同步').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).layoutWeight(1)
-            if (this.connectionAction) {
-              ActionButton({ label: this.connectionAction, secondary: true, quiet: true, action: () => this.connectionTap() })
-            }
-          }.width('100%').constraintSize({ minHeight: PageMetrics.composerRest })
-            .padding({ left: PageMetrics.group, right: PageMetrics.pair })
-            .borderRadius(PageMetrics.bubble).backgroundColor($r('app.color.panel'))
-        }
-        if (!this.auxiliary && this.initialProof && this.online) {
-          if (this.composeReady && !this.historyOpen && !this.finding) { this.webControls(this.turnRevision) }
-          ConversationInput({ side: this.side, acceptFrame: this.acceptFrame, acceptPng: use => { this.addPicture = use; }, onlineReader: this.online, current: () => this.currentInput(),
+        if (!this.auxiliary && (this.initialPage || (this.initialProof && this.online))) {
+          if (this.composeReady && !this.historyOpen && !this.finding) { Column() { this.webControls(this.turnRevision) }.enabled(!this.readingOnly && !this.interrupted) }
+          ConversationInput({ side: this.side, registerInstall: this.registerInstall, paused: this.readingOnly || this.interrupted || !!this.initialPage,
+            previewOwner: this.initialPage?.previewOwner || '', previewNote: this.initialPage ? this.connectionNote : '',
+            resumeAction: this.initialPage ? this.connectionAction : this.resumeAction,
+            resumeTap: () => { if (this.initialPage) { this.connectionTap(); } else { this.resumeTap(); } },
+            pendingReview: this.pendingReview,
+            reviewReturned: () => { this.reviewReturned(); }, acceptFrame: this.acceptFrame, acceptPng: use => { this.addPicture = use; }, reader: () => this.online, current: () => this.currentInput(),
             workspaceCurrent: () => !this.readingOnly && this.presented && !!this.currentInput() && this.canPrepend && !this.finding,
             ready: this.composeReady || this.sideReady, connecting: this.connectingEditor,
             connectAvailable: this.connectAvailable && !this.historyOpen, recover: () => { this.recoverInput(); },
@@ -2168,8 +2228,8 @@ export struct NativeReadingPage {
               if (this.composing !== active) { this.composing = active; this.composerChanged(); }
             },
             register: (update, quote, back) => { this.updateInput = update; this.quoteInput = quote; this.inputBack = back; } })
-            .visibility(this.canPrepend && !this.finding ? Visibility.Visible : Visibility.None)
-            .enabled(!this.readingOnly && !this.stopping && !this.responding && !this.checking && !this.paging)
+            .visibility((!!this.initialPage || this.canPrepend) && !this.finding ? Visibility.Visible : Visibility.None)
+            .enabled(!this.stopping && !this.responding && !this.checking && !this.paging)
         }
         if (this.draft && !this.snapshot) {
           Scroll() {
@@ -2215,7 +2275,7 @@ export struct NativeReadingPage {
               Scroll() {
                 Column({ space: PageMetrics.pair }) {
                   ApprovalPanel({ card: card, loadBase: owner => this.sketchBase(owner), targetTitle: this.headerTitle, embeddedTitle: true, bodySize: this.bodySize, codeSize: this.codeSize,
-                    leading: this.leading, locked: !!this.responding || this.stopping,
+                    leading: this.leading, locked: this.readingOnly || this.interrupted || !!this.responding || this.stopping,
                     submit: (item: Approval, reply: ArchiveObject) => { this.confirmReply(item, reply); } })
                   if (this.responseNotice) {
                     Text(this.responseNotice).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')

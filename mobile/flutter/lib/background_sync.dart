@@ -1,0 +1,721 @@
+part of 'workbench.dart';
+
+/// The foreground subscriber only prepares the native host. Background work
+/// uses a new transport epoch, after the UI has surrendered every write grant.
+final class _BackgroundSync {
+  _BackgroundSync(this.w, this.platform) {
+    platform.listen((id, reason) {
+      if (id != _candidate) return;
+      _end(reason == 'user' ? '上次后台保持已手动停止' : '上次后台保持受系统或网络限制');
+    });
+  }
+  final Workbench w;
+  final BackgroundHost platform;
+  String _status = '', _statusScope = '';
+  String get status => _statusScope == w.scope ? _status : '';
+  set status(String value) {
+    _status = value;
+    _statusScope = w.scope;
+  }
+
+  TaskSnapshot? _prepared;
+  static int _next = 0;
+  int? _candidate;
+  String _mode = 'off';
+  int _epoch = 0;
+  bool handingOff = false;
+  StreamSubscription<void>? _subscription;
+  Timer? _retry;
+  _PassiveRun? _run;
+  void _cancelWatch() {
+    _epoch++;
+    _retry?.cancel();
+    _subscription?.cancel();
+    _subscription = null;
+  }
+
+  void _disarm() {
+    final id = _candidate;
+    _candidate = null;
+    if (id != null) unawaited(platform.stop(id));
+  }
+
+  void reset() {
+    _cancelWatch();
+    _disarm();
+    _mode = 'off';
+    _prepared = null;
+    _run?.close();
+    _run = null;
+  }
+
+  void dispose() {
+    reset();
+    platform.listen(null);
+  }
+
+  void prepare() {
+    if (w.savingPreferences ||
+        !w.connected ||
+        w.runtime.hidden ||
+        w.pickerPaused) {
+      return;
+    }
+    final mode = w.preferencesInvalid || !w.api.supportsBackground
+        ? 'off'
+        : w.preferences.background;
+    if (_mode == mode) return;
+    reset();
+    _mode = mode;
+    if (mode == 'off') return;
+    final epoch = _epoch;
+    bool current() =>
+        epoch == _epoch && !w._disposed && w.connected && !w.runtime.hidden;
+    Future<void> arm() async {
+      if (!current() || _candidate != null) return;
+      final id = _candidate = ++_next;
+      if (!await platform.arm(w.host, mode, id) &&
+          current() &&
+          _candidate == id) {
+        _candidate = null;
+        status = '系统暂不允许后台保持';
+      }
+    }
+
+    if (mode == 'always') {
+      unawaited(arm());
+      return;
+    }
+    // Turning off task notifications must not stop the activity observer.
+    bool busy = false, dirty = false;
+    int watchEpoch = 0;
+    int failures = 0;
+    Future<void> update() async {
+      if (!current()) return;
+      if (busy) {
+        dirty = true;
+        return;
+      }
+      busy = true;
+      final watcher = watchEpoch;
+      try {
+        do {
+          dirty = false;
+          final state = TaskSnapshot.parse(
+            await w.io.request('/api/mobile/tasks'),
+          );
+          if (!current() || watcher != watchEpoch) return;
+          failures = 0;
+          _prepared = state;
+          if (state.running > 0) {
+            await arm();
+          } else {
+            _disarm();
+          }
+        } while (current() && dirty);
+      } catch (error) {
+        if (!current() || watcher != watchEpoch) return;
+        _disarm();
+        if (error is GatewayHttpFailure && error.denied) {
+          w._accessDenied();
+        } else if (++failures <= 2) {
+          _retry?.cancel();
+          _retry = Timer(Duration(seconds: 2 * failures), update);
+        }
+      } finally {
+        busy = false;
+      }
+    }
+
+    void watch() {
+      if (!current()) return;
+      final watcher = ++watchEpoch;
+      void lost([Object? error]) {
+        if (!current() || watcher != watchEpoch) return;
+        watchEpoch++;
+        _disarm();
+        if (error is GatewayHttpFailure && error.denied) {
+          w._accessDenied();
+          return;
+        }
+        // Rejoin only while visible. No timer survives the standby boundary.
+        _retry?.cancel();
+        _retry = Timer(const Duration(seconds: 15), watch);
+      }
+
+      try {
+        _subscription = w.io
+            .updates([
+              {'kind': 'tasks'},
+            ])
+            .listen(
+              (_) => unawaited(update()),
+              onDone: lost,
+              onError: lost,
+              cancelOnError: true,
+            );
+      } catch (error) {
+        lost(error);
+      }
+    }
+
+    watch();
+  }
+
+  bool handoff() {
+    final id = _candidate;
+    if (id == null && _mode == 'smart') {
+      final last = _prepared;
+      status = last == null || !last.complete ? '上次任务范围未确认，已暂停' : '上次后台已待机';
+    }
+    if (id == null ||
+        !w.connected ||
+        w.preferencesInvalid ||
+        w.savingPreferences ||
+        w.pickerPaused ||
+        !w.api.supportsBackground ||
+        w.preferences.background != _mode) {
+      return false;
+    }
+    _cancelWatch();
+    final run = _run = _PassiveRun(w, _mode, id, (message) {
+      if (_candidate == id) _end(message);
+    });
+    run._previous = _prepared;
+    // Capture targets before disconnect invalidates their online owners.
+    final ready = platform.start(w.host, _mode, id);
+    handingOff = true;
+    try {
+      unawaited(w.disconnect(pause: true));
+    } finally {
+      handingOff = false;
+    }
+    try {
+      final io = w.io;
+      if (io is PrivateTransport) {
+        io.asBackgroundReader(() => unawaited(run.begin(ready)));
+      } else {
+        unawaited(run.begin(ready));
+      }
+    } catch (_) {
+      _end('连接已中断，返回时继续同步');
+    }
+    return true;
+  }
+
+  void foreground() {
+    if (_run != null) _end(_run!.received ? '上次后台已收到更新' : '上次后台未确认更新');
+  }
+
+  void _end(String message) {
+    final active = _run != null;
+    status = message;
+    reset();
+    if (active) {
+      w._closing = w._parkTransport().catchError((Object _) => w.io.close());
+    }
+  }
+}
+
+final class _PassiveRun {
+  _PassiveRun(this.w, this.mode, int generation, this.end)
+    : api = w.api,
+      owner = w.scope,
+      root = w.view?.chat,
+      binding = w.view?.binding {
+    final reader = w.openedSide;
+    if (reader != null &&
+        reader.current &&
+        !reader.invalid &&
+        reader.view != null &&
+        reader.space.root.binding == binding &&
+        w.view?.canListSides == true) {
+      side = reader;
+    }
+    if (w.preferences.alerts &&
+        w.alerts != null &&
+        api.discoveredTopics.contains('notifications')) {
+      final entries = w.visibleEntries;
+      alerts = AlertFeed(
+        api,
+        w.alerts!,
+        w.host,
+        owner,
+        () => entries,
+        (_) {},
+        backgroundGeneration: generation,
+        reject: _reject,
+      );
+    }
+  }
+  final Workbench w;
+  final Gateway api;
+  final String mode, owner;
+  final Chat? root;
+  final String? binding;
+  final void Function(String) end;
+  SideReader? side;
+  AlertFeed? alerts;
+  StreamSubscription<Set<int>>? _events;
+  Timer? _deadline, _retry;
+  bool closed = false, received = false, _busy = false;
+  final _dirty = <int>{};
+  int _attempts = 0;
+  final _verified = <bool, String>{};
+  final _limits = <bool, int>{};
+  bool _pendingFinal = false;
+  bool _incomplete = false;
+  TaskSnapshot? _previous;
+  bool get current =>
+      !closed &&
+      !w._disposed &&
+      w.suspended &&
+      w.runtime.hidden &&
+      identical(w.api, api) &&
+      w.scope == owner;
+  void _reject() {
+    if (!current) return;
+    _removeSide();
+    w._accessDenied();
+  }
+
+  void close() {
+    closed = true;
+    _deadline?.cancel();
+    _retry?.cancel();
+    _events?.cancel();
+    alerts?.close();
+  }
+
+  Json _spec(Chat chat, {String? parent}) => {
+    'kind': 'session',
+    ...chat.entry.spec,
+    'host': chat.entry.host,
+    'id': chat.id,
+    'background': true,
+    'parent': ?parent,
+  };
+  late List<Json> specs = <Json>[
+    {'kind': 'tasks'},
+    if (root != null &&
+        w.launchReading is WarmReading &&
+        validThread(root!.entry, root!.id) &&
+        !root!.entry.wsl)
+      _spec(root!),
+    if (side != null &&
+        root?.entry.wsl == false &&
+        w.launchReading is WarmReading)
+      _spec(side!.thread.chat, parent: side!.thread.parent.id),
+    if (alerts != null) {'kind': 'notifications'},
+  ];
+
+  Future<void> begin(Future<bool> ready) async {
+    try {
+      final granted = await ready.timeout(const Duration(seconds: 4));
+      if (!current) return;
+      if (!granted) {
+        end('系统限制，已暂停');
+        return;
+      }
+      _watch();
+    } catch (_) {
+      if (current) end('系统限制，已暂停');
+    }
+  }
+
+  void _watch() {
+    if (!current) return;
+    if (_events != null) return;
+    final transport = api.io;
+    final stream = transport is FrameTransport
+        ? (transport as FrameTransport).observedUpdates(specs, () {})
+        : transport.updates(specs).map((_) => specs.asMap().keys.toSet());
+    _events = stream.listen(
+      _changed,
+      onError: _failure,
+      onDone: () => _failure(null),
+      cancelOnError: true,
+    );
+  }
+
+  void _failure(Object? error) {
+    if (!current) return;
+    if (error is GatewayIdentityRejected ||
+        error is GatewayHttpFailure && error.denied) {
+      _reject();
+      return;
+    }
+    if (_retry?.isActive == true) return;
+    _events?.cancel();
+    _events = null;
+    _dirty.clear();
+    if (_deadline != null || ++_attempts > 2) {
+      end('连接中断，返回时补齐');
+      return;
+    }
+    _retry = Timer(Duration(seconds: _attempts * 2), () {
+      if (!current) return;
+      try {
+        _watch();
+      } catch (error) {
+        _failure(error);
+      }
+    });
+  }
+
+  void _changed(Set<int> changed) {
+    if (!current || changed.isEmpty) return;
+    _dirty.addAll(changed);
+    if (!_busy) unawaited(_drain());
+  }
+
+  Future<void> _drain() async {
+    _busy = true;
+    try {
+      while (current && _dirty.isNotEmpty) {
+        final batch = {..._dirty};
+        _dirty.clear();
+        await _sync(batch);
+        _attempts = 0;
+      }
+    } catch (error) {
+      _failure(error);
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<TaskSnapshot> _tasks() async {
+    final next = TaskSnapshot.parse(await api.io.request('/api/mobile/tasks'));
+    final previous = _previous;
+    if (!current ||
+        previous != null &&
+            (next.stream != previous.stream ||
+                next.revision < previous.revision)) {
+      if (current) end('任务来源已变化，返回时重新核验');
+      throw StateError('任务来源已变化');
+    }
+    return _previous = next;
+  }
+
+  Future<void> _sync(Set<int> batch) async {
+    final enabled = await api.authenticate();
+    if (!current) return;
+    if (root != null && !enabled.contains(root!.entry.id)) {
+      _reject();
+      return;
+    }
+    if (!api.supportsBackground) {
+      end('网关未提供完整任务状态');
+      return;
+    }
+    final state = batch.contains(0) || _previous == null
+        ? await _tasks()
+        : _previous!;
+    if (!current) return;
+    final decision = state.decide(mode, granted: true);
+    final unknown = decision == BackgroundDecision.restricted;
+    final finishing = decision != BackgroundDecision.observe;
+    if (!finishing) {
+      _deadline?.cancel();
+      _deadline = null;
+    }
+    if (finishing) {
+      // Deadline is a ceiling, never a sleep. An absent final revision is
+      // explicitly left to foreground reconciliation.
+      _deadline ??= Timer(const Duration(seconds: 6), () {
+        if (current) end('收尾未完成，返回时补齐');
+      });
+    }
+    final notify = alerts;
+    if (notify != null && (finishing || batch.contains(specs.length - 1))) {
+      await notify.refresh();
+      if (!current) return;
+    }
+    final verify = decision == BackgroundDecision.finish || unknown;
+    _pendingFinal = false;
+    var complete = root == null || specs.any((s) => s['kind'] == 'session');
+    if (decision != BackgroundDecision.standby) {
+      for (final (index, spec) in specs.indexed) {
+        if (spec['kind'] != 'session' || !verify && !batch.contains(index)) {
+          continue;
+        }
+        if (!await _receive(spec.containsKey('parent'), verify)) {
+          complete = false;
+        }
+        if (!current) return;
+      }
+    }
+    if (side == null && specs.any((s) => s.containsKey('parent'))) {
+      // Indexes are private to a subscription. A revoked child must leave
+      // the observer set, including when the main conversation stays active.
+      final previous = _events;
+      _events = null;
+      // cancel() detaches the consumer synchronously. Socket cleanup may
+      // complete much later and must not stall the remaining task observer.
+      unawaited(previous?.cancel().catchError((Object _) {}));
+      _dirty.clear();
+      specs = specs.where((s) => !s.containsKey('parent')).toList();
+      _watch();
+      return;
+    }
+    if (!finishing) return;
+    final confirmed = await _tasks();
+    if (!current) return;
+    if (confirmed.revision != state.revision ||
+        confirmed.running != 0 ||
+        confirmed.complete != state.complete ||
+        confirmed.waiting != state.waiting ||
+        _dirty.contains(0)) {
+      if (confirmed.running > 0) {
+        _deadline?.cancel();
+        _deadline = null;
+      }
+      _dirty.addAll(specs.asMap().keys);
+      return;
+    }
+    // A completion may lead the final history update. Keep the existing
+    // subscription until another edge or the single deadline, without polling.
+    if (_pendingFinal || _dirty.isNotEmpty) return;
+    end(
+      unknown
+          ? '任务范围未确认，已暂停'
+          : complete && !_incomplete
+          ? '上次后台任务已待机'
+          : '最后更新待前台补齐',
+    );
+  }
+
+  Future<bool> _receive(bool child, bool verify) async {
+    final local = w.launchReading;
+    final reader = child ? side : null;
+    if (child && (reader == null || reader.closed || reader.invalid)) {
+      return true;
+    }
+    final chat = reader?.thread.chat ?? root;
+    if (local is! WarmReading ||
+        local.scope != owner ||
+        local.binding != binding ||
+        chat == null ||
+        child && !identical(w.openedSide, reader)) {
+      return false;
+    }
+    final params =
+        'background=1${reader == null ? '' : '&parent=${encode(reader.thread.parent.id)}'}';
+    try {
+      Future<String> watch() async {
+        final data = await api.io.request(
+          '${chat.route('sync')}&mode=watch&$params',
+        );
+        return data['pendingFinal'] == true ? '' : str(data['version']);
+      }
+
+      final known = _verified[child];
+      if (verify && known != null && await watch() == known) return current;
+      if (!current) return false;
+      _verified.remove(child);
+      final wire = await api.page(chat, 'mode=recent&limit=50&$params');
+      if (!current ||
+          w.launchReading != local ||
+          wire['pending'] == true ||
+          wire['reset'] == true) {
+        return false;
+      }
+      final meta = obj(wire[chat.entry.deep ? 'session' : 'meta']);
+      if (meta['id'] != chat.id ||
+          !chat.entry.deep &&
+              meta['host'] != null &&
+              meta['host'] != chat.entry.host) {
+        throw ReadingRevoked();
+      }
+      final page = Snapshot(chat, wire);
+      checkReading(page, null);
+      if (page.meta['loadingHistory'] == true) return false;
+      if (page.binding != (reader?.binding ?? binding) ||
+          page.meta['available'] == false ||
+          page.meta['archived'] == true ||
+          page.meta['id'] != chat.id) {
+        throw ReadingRevoked();
+      }
+      if (reader != null) {
+        try {
+          SideView(reader.thread, page);
+        } on StateError {
+          throw ReadingRevoked();
+        }
+      } else if (page.meta['attachedParent'] != null ||
+          page.meta['sideChat'] == true ||
+          page.meta['temporary'] == true ||
+          page.meta['orphanedSideChat'] == true) {
+        throw ReadingRevoked();
+      }
+      final data = [...rows(wire['rows'])];
+      if (data.length != (wire['rows'] as List).length ||
+          data.length > 100 ||
+          data.map((r) => str(r['key'])).toSet().length != data.length ||
+          data.any((r) => str(r['key']).isEmpty)) {
+        throw const FormatException();
+      }
+      var full = true;
+      // Only finish the current public answer. Never fetch media or a tool
+      // payload in background. Existing complete text stays mounted meanwhile.
+      final last = data.lastIndexWhere(LaunchReading.publicRow);
+      if (last >= 0 && data[last]['truncated'] == true) {
+        full = false;
+        if (!page.active && wire['pendingFinal'] != true) {
+          final item = data[last];
+          final text = StringBuffer();
+          int? length;
+          var offset = 0;
+          while (current && offset < 524288) {
+            final part = await readBodyPage(
+              api,
+              page,
+              item,
+              offset,
+              length,
+              background: true,
+              backgroundParent: reader?.thread.parent.id,
+            );
+            if (!current) return false;
+            length = part['bodyLength'];
+            if (length! > 524288) break;
+            text.write(part['text']);
+            if (part['next'] == null) {
+              if (!text.toString().startsWith(str(item['text']))) break;
+              data[last] = {
+                ...item,
+                'text': text.toString(),
+                'truncated': false,
+              }..remove('textRef');
+              full = true;
+              break;
+            }
+            offset = part['next'];
+          }
+        }
+      }
+      if (reader == null) {
+        if (!page.canListSides && side != null) _removeSide();
+        local.retained = RecentDelta.retain(page, LaunchReading.publicRow);
+        local.mountedRows = _merge(local.mountedRows ?? local.rows, data);
+      } else if (reader == side && !reader.invalid && !reader.closed) {
+        final updated = _merge(reader.messages, data, slots: reader.pausedRows);
+        reader.messages = updated;
+      }
+      received = true;
+      final version = str(wire['sourceVersion']);
+      if (wire['pendingFinal'] == true || page.active) {
+        _pendingFinal = verify;
+        return false;
+      }
+      if (version.isEmpty ||
+          !full ||
+          wire['hasNewer'] == true ||
+          wire['gaps'] == true) {
+        return false;
+      }
+      _verified[child] = version;
+      if (!verify) return true;
+      if (await watch() == version) return current;
+      _pendingFinal = true;
+      return false;
+    } catch (failure) {
+      if (!current) return false;
+      if (failure is GatewayHttpFailure && failure.status == 409) {
+        _verified.remove(child);
+        return false;
+      }
+      if (failure is ReadingRevoked ||
+          failure is GatewayHttpFailure &&
+              (failure.denied || const [404, 410].contains(failure.status))) {
+        if (reader != null &&
+            !(failure is GatewayHttpFailure && failure.status == 401)) {
+          _removeSide();
+        } else if (failure is GatewayHttpFailure && failure.status == 401) {
+          _reject();
+        } else {
+          _removeSide();
+          w._forgetScreen(w.host);
+          w._resume = null;
+          w.accessRevision++;
+          end('会话权限已变化，返回时重新核验');
+        }
+        return false;
+      }
+      rethrow;
+    }
+  }
+
+  void _removeSide() {
+    final reader = side;
+    if (reader == null) return;
+    _verified.remove(true);
+    reader.invalid = true;
+    reader.pausedRows.clear();
+    reader.messages = const [];
+    side = null;
+  }
+
+  // Publish only display-safe rows, never online controls or attachment
+  // grants. A gap in the overlap is repaired by the normal foreground reader.
+  List<Json> _merge(
+    List<Json> old,
+    List<Json> fresh, {
+    Map<String, Json>? slots,
+  }) {
+    final maximum = _limits.putIfAbsent(slots != null, () => old.length + 100);
+    final result = [...old];
+    final index = {for (final (i, item) in old.indexed) str(item['key']): i};
+    var tail = old.isEmpty;
+    for (final row in fresh) {
+      final key = str(row['key']);
+      final at = index[key];
+      if (at == old.length - 1) tail = true;
+      if (!LaunchReading.publicRow(row) ||
+          row['text'] is! String ||
+          row['truncated'] == true ||
+          row['textRef'] != null) {
+        continue;
+      }
+      final item = <String, dynamic>{
+        for (final k in [
+          'key',
+          'version',
+          'role',
+          'turnId',
+          'kind',
+          'text',
+          'timestamp',
+          'order',
+          'phase',
+        ])
+          if (row[k] is String || row[k] is num) k: row[k],
+      };
+      if (at != null) {
+        final previous = slots == null ? old[at] : slots[key];
+        if (previous == null ||
+            previous['slot'] == true ||
+            previous['role'] != item['role'] ||
+            previous['turnId'] != null &&
+                previous['turnId'] != item['turnId']) {
+          _incomplete = true;
+          continue;
+        }
+        if (previous['version'] == item['version'] &&
+            previous['text'] == item['text']) {
+          continue;
+        }
+        if (previous['expanded'] == true) item['expanded'] = true;
+        result[at] = item;
+      } else if (tail && result.length < maximum) {
+        result.add(item);
+      } else {
+        _incomplete = true;
+        continue;
+      }
+      slots?[key] = item;
+    }
+    return result;
+  }
+}

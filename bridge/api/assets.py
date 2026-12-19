@@ -72,6 +72,7 @@ STATIC = {"/file-actions.js": ("file-actions.js", "text/javascript; charset=utf-
           "/icon-touch-dark.png": ("icon-touch-dark.png", "image/png"),
           "/icon-192-dark.png": ("icon-192-dark.png", "image/png"),
           "/i18n.js": ("i18n.js", "text/javascript; charset=utf-8"),
+          "/history-transfer.js": ("history-transfer.js", "text/javascript; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/bootstrap.js": ("bootstrap.js", "text/javascript; charset=utf-8"),
           "/modes.js": ("modes.js", "text/javascript; charset=utf-8"),

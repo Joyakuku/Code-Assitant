@@ -193,7 +193,7 @@ class SideSpace {
     _check(
       fresh.canListSides &&
           fresh.binding == root.binding &&
-          fresh.chat.row['readOnly'] == root.chat.row['readOnly'],
+          fresh.chat.readOnly == root.chat.readOnly,
     );
     return fresh;
   }
@@ -494,8 +494,38 @@ class SideReader {
   SideView? view;
   final questionForms = QuestionForms();
   bool closed = false;
-  String draft = '', before = '';
-  TextSelection? cursor;
+  final session = SessionStore();
+  final pausedRows = <String, Json>{};
+  String before = '';
+  String get draft => session.editor.text ?? '';
+  set draft(String value) => session.editor.text = value;
+  TextSelection? get cursor => session.editor.selection;
+  set cursor(TextSelection? value) => session.editor.selection = value;
+
+  // Called after verifying the parent, side member, account and receipt.
+  bool resumeEditor(SideReader previous, String? pending) {
+    guard();
+    _check(
+      !invalid &&
+          previous.binding == binding &&
+          previous.thread.same(thread) &&
+          previous.key == key &&
+          previous.space.root.binding == space.root.binding,
+    );
+    final held = previous.session.editor;
+    if (pending != null ||
+        !view!.editable ||
+        !w.recovery.compose ||
+        !held.dirty && draft != held.text) {
+      return false;
+    }
+    session.editor = held;
+    _setCursor(held.selection);
+    final changed = held.dirty;
+    held.dirty = false;
+    return changed;
+  }
+
   DraftQuotes quotes = const DraftQuotes.empty();
   String get messageText => quotes.message(draft);
   Future<void> _storeQuotes(DraftQuotes next) async {
@@ -521,7 +551,8 @@ class SideReader {
     );
     await _storeQuotes(quotes.remove(quote));
   });
-  List<Json> messages = [];
+  List<Json> get messages => session.rows;
+  set messages(List<Json> value) => session.rows = value;
   Map<String, Answer> answers = {};
   final bodies = BodyShelf();
   final replyFiles = ReplyFiles();

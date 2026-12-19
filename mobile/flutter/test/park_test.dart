@@ -63,6 +63,46 @@ void main() {
         expect(reports, isNot(contains('请在浏览器中授权后返回')));
       },
     );
+    test(
+      'a revision notification wakes but never authorizes the proxy',
+      () async {
+        final gate = Completer<bool>(), waiting = Completer<void>();
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call.method);
+          switch (call.method) {
+            case 'load':
+              return '1|closed';
+            case 'start':
+            case 'stop':
+              return true;
+            case 'status':
+              return waiting.isCompleted ? '3|ready:12345' : '2|dialing';
+            case 'waitNode':
+              expect(call.arguments['revision'], 2);
+              expect(call.arguments['millis'], inInclusiveRange(1, 1000));
+              waiting.complete();
+              return gate.future;
+            case 'read':
+              return null;
+            default:
+              fail(call.method);
+          }
+        });
+        final launch = io.connect(host, reports.add);
+        await waiting.future;
+        expect(calls, isNot(contains('read')));
+        gate.complete(true);
+        await launch;
+        expect(calls, [
+          'load',
+          'start',
+          'status',
+          'waitNode',
+          'status',
+          'read',
+        ]);
+      },
+    );
     test('missing saved node fails without creating an identity', () async {
       messenger.setMockMethodCallHandler(channel, (call) async {
         calls.add(call.method);
@@ -93,9 +133,9 @@ void main() {
       'probe same host, discard old proxy and read credentials again',
       () async {
         await paused();
-        phases.addAll(['dialing', 'ready:56789']);
+        phases.addAll(['parked', 'dialing', 'ready:56789']);
         await io.connect(host, reports.add);
-        expect(calls, ['wake', 'status', 'status', 'read']);
+        expect(calls, ['wake', 'status', 'status', 'status', 'read']);
         expect(reports, ['正在复核私网节点', '已复用私网节点', '正在核验电脑']);
         phases.add('ready:12345');
         await expectLater(io.request('/api/auth'), throwsStateError);
@@ -129,6 +169,55 @@ void main() {
         expect(reports, contains('正在重新建立私网'));
       });
     }
+    test('brief native pause during restore waits for the same node', () async {
+      await paused();
+      wake = false;
+      phases.addAll(['parked', 'dialing', 'ready:24567']);
+      await io.connect(host, reports.add, restoreOnly: true);
+      expect(calls, [
+        'wake',
+        'stop',
+        'load',
+        'start',
+        'status',
+        'status',
+        'status',
+        'read',
+      ]);
+    });
+    test('cancelling a paused start cannot attach a late proxy', () async {
+      final seen = Completer<void>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'load') return 'closed';
+        if (call.method == 'start' || call.method == 'stop') return true;
+        if (call.method == 'status') {
+          seen.complete();
+          return 'parked';
+        }
+        fail(call.method);
+      });
+      final cancelled = expectLater(
+        io.connect(host, reports.add, restoreOnly: true),
+        throwsStateError,
+      );
+      await seen.future;
+      await io.close();
+      await cancelled;
+      expect(calls, ['load', 'start', 'status', 'stop']);
+    });
+    test('a parked node cannot hold the foreground indefinitely', () async {
+      phases.addAll(List.filled(60, 'parked'));
+      await expectLater(
+        io.connect(host, reports.add, restoreOnly: true),
+        throwsA(
+          isA<PrivateFailure>().having((e) => e.retryable, 'retryable', isTrue),
+        ),
+      );
+      expect(calls.where((method) => method == 'start'), hasLength(1));
+      expect(calls, isNot(contains('read')));
+      expect(calls, isNot(contains('login')));
+    });
     test('second failure ends attempt', () async {
       await paused();
       phases.addAll(['offline', 'missing']);
@@ -187,6 +276,84 @@ void main() {
         'read',
       ]);
     });
+    for (final cancel in [false, true]) {
+      testWidgets('hidden browser sleeps until return or cancel=$cancel', (
+        t,
+      ) async {
+        phases.add('login');
+        final pending = io.connect(host, reports.add);
+        await t.pump();
+        expect(calls.last, 'login');
+        expect(io.suspendAuthorization(), isTrue);
+        WidgetsBindingState.foreground = false;
+        final before = calls.length;
+        await t.pump(const Duration(minutes: 1));
+        await t.pump(const Duration(seconds: 2));
+        expect(calls, hasLength(before));
+        if (cancel) {
+          final check = expectLater(pending, throwsStateError);
+          await io.close();
+          await check;
+          expect(calls.last, 'stop');
+          expect(calls, isNot(contains('read')));
+        } else {
+          WidgetsBindingState.foreground = true;
+          io.resumeAuthorization();
+          await t.pump();
+          await pending;
+          expect(calls.skip(before), ['status', 'read']);
+        }
+        expect(io.suspendAuthorization(), isFalse);
+      });
+    }
+
+    test('late native park cannot revive the detached node', () async {
+      await io.connect(host, reports.add);
+      calls.clear();
+      final reply = Completer<bool>(), parking = Completer<void>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        if (call.method == 'park') {
+          parking.complete();
+          return reply.future;
+        }
+        return switch (call.method) {
+          'load' => 'closed',
+          'start' || 'stop' => true,
+          'status' => 'ready:12345',
+          'read' => null,
+          _ => fail(call.method),
+        };
+      });
+      final pending = io.park();
+      await parking.future;
+      await io.close();
+      reply.complete(true);
+      await pending;
+      await io.connect(host, reports.add);
+      expect(calls, ['park', 'stop', 'load', 'start', 'status', 'read']);
+    });
+
+    test('a detached channel cannot retain a parked handle', () async {
+      await paused();
+      WidgetsBindingState.foreground = false;
+      messenger.setMockMethodCallHandler(channel, null);
+      await io.close();
+      await io.park();
+      WidgetsBindingState.foreground = true;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return switch (call.method) {
+          'load' => 'closed',
+          'start' || 'stop' => true,
+          'status' => 'ready:12345',
+          'read' => null,
+          _ => fail(call.method),
+        };
+      });
+      await io.connect(host, reports.add);
+      expect(calls, ['load', 'start', 'status', 'read']);
+    });
     test('invalid port fails before cookie access', () async {
       await paused();
       phases.add('ready:443');
@@ -223,6 +390,41 @@ void main() {
       w.dispose();
       await io.events.close();
     });
+    for (final alreadyHidden in [true, false]) {
+      test(
+        'detach discards node but keeps the same document hidden=$alreadyHidden',
+        () async {
+          final stops = io.stops;
+          if (alreadyHidden) w.hideWindow();
+          final previous = w.launchReading;
+          w.hideWindow(detached: true);
+          expect(w.suspended, isTrue);
+          expect(io.stops, stops + 1);
+          expect(w.canSubmit, isFalse);
+          expect(w.connected, isFalse);
+          if (alreadyHidden) expect(w.launchReading, same(previous));
+          expect(w.launchReading?.input, '未发送');
+          expect(w.showWindow(), isTrue);
+          await w.resumeSession();
+          expect(io.wakes, 0);
+          expect(w.draft, '未发送');
+          expect(w.view?.chat.id, first);
+          expect(io.writes, isEmpty);
+        },
+      );
+    }
+
+    test(
+      'display text cannot exempt an ordinary dial from suspension',
+      () async {
+        await w.disconnect();
+        w.phase = '浏览器已关闭，正在启动私网';
+        w.hideWindow();
+        expect(w.phase, isEmpty);
+        expect(io.parks, 1);
+      },
+    );
+
     test('duplicate pause and fast resume wait for withdrawal', () async {
       io.delay = Completer<void>();
       final pause = w.disconnect(pause: true);

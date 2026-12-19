@@ -12,14 +12,16 @@ import 'transport.dart';
 
 class QueuePage extends StatefulWidget {
   const QueuePage(this.w, this.snapshot, this.ticket, {super.key})
-    : reader = null,
+    : resumedSide = null,
+      reader = null,
       shown = null;
-  QueuePage.side(SideReader side, SideView view, {super.key})
+  QueuePage.side(SideReader side, SideView view, {this.resumedSide, super.key})
     : reader = side,
       shown = view,
       w = side.w,
       snapshot = side.space.root,
       ticket = side.space.ticket;
+  final ValueNotifier<SideReader?>? resumedSide;
   final SideReader? reader;
   final SideView? shown;
   final Workbench w;
@@ -32,6 +34,47 @@ class QueuePage extends StatefulWidget {
 class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   // A native queue can change without a gateway ledger revision. Observe
   // only the visible, idle page. Never run the journal/receipt path here.
+  late SideReader? activeSide = widget.reader;
+  late SideView? shownSide = widget.shown;
+  late int activeTicket = widget.ticket;
+  late Snapshot activeSnapshot = widget.snapshot;
+  late final String originalKey;
+  void resumeQueue() {
+    if (activeTicket == w.generation ||
+        !w.resumedTarget(originalKey) ||
+        (activeSide == null && w.view?.rootWriter != true) ||
+        submitting ||
+        saving) {
+      return;
+    }
+    if (activeSide != null) {
+      final child = widget.resumedSide?.value, fresh = child?.view;
+      if (child == null ||
+          !child.current ||
+          child.invalid ||
+          fresh == null ||
+          !fresh.grant('queueVersion') ||
+          fresh.account != shownSide?.account ||
+          fresh.snapshot.binding != shownSide?.snapshot.binding ||
+          child.thread.temporary != activeSide!.thread.temporary ||
+          child.key != activeSide!.key) {
+        return;
+      }
+      activeSide = child;
+      shownSide = fresh;
+    }
+    activeSnapshot = w.view!;
+    activeTicket = w.generation;
+    reviewedMarker = reviewedStatus = null;
+    foregroundRevision++;
+    missed = true;
+    if (loading || page == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && current) load();
+      });
+    }
+  }
+
   Timer? poll;
   ModalRoute<dynamic>? route;
   bool foreground = true, visible = false, moving = false, observing = false;
@@ -58,13 +101,13 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   // Returning to a visible page warrants one read for any queue. Only
   // desktop queues on persistent sessions need a periodic follow-up.
   bool get periodic =>
-      widget.reader?.thread.temporary != true && page?.tracksDesktop == true;
+      activeSide?.thread.temporary != true && page?.tracksDesktop == true;
 
-  bool get permitted => widget.reader == null
+  bool get permitted => activeSide == null
       ? w.view?.rootWriter == true
-      : widget.reader!.view?.grant('queueVersion') == true &&
-            !widget.reader!.invalid &&
-            widget.reader!.view?.proof == widget.shown?.proof;
+      : activeSide!.view?.grant('queueVersion') == true &&
+            !activeSide!.invalid &&
+            activeSide!.view?.proof == shownSide?.proof;
 
   bool accessLost(Object error) =>
       error is QueueTargetChanged ||
@@ -117,10 +160,10 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
         eligible &&
         !moving;
     try {
-      final side = widget.reader;
+      final side = activeSide;
       final next = side == null
-          ? await w.loadQueue(widget.snapshot, widget.ticket, observing: valid)
-          : await side.loadQueue(widget.shown!, observing: valid);
+          ? await w.loadQueue(activeSnapshot, activeTicket, observing: valid)
+          : await side.loadQueue(shownSide!, observing: valid);
       if (!valid()) return;
       if (interrupted || next.fingerprint != old.fingerprint) {
         setState(() {
@@ -177,12 +220,11 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   Workbench get w => widget.w;
   bool get current =>
       permitted &&
-      (widget.reader?.current ?? true) &&
-      (widget.reader == null ||
-          widget.reader?.view?.snapshot.binding ==
-              widget.shown?.snapshot.binding) &&
-      w.generation == widget.ticket &&
-      w.view?.binding == widget.snapshot.binding &&
+      (activeSide?.current ?? true) &&
+      (activeSide == null ||
+          activeSide?.view?.snapshot.binding == shownSide?.snapshot.binding) &&
+      w.generation == activeTicket &&
+      w.view?.binding == activeSnapshot.binding &&
       w.connected;
   late final QueueJournal journal;
   bool saving = false, dirty = false, submitting = false;
@@ -301,10 +343,10 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
       final token = uuid.v4();
       await journal.save(value, reserve: token);
       if (!mounted || !current) return;
-      final side = widget.reader;
+      final side = activeSide;
       if (side != null) {
         await side.changeQueue(
-          widget.shown!,
+          shownSide!,
           old,
           row,
           'edit',
@@ -313,8 +355,8 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
         );
       } else {
         await w.changeQueue(
-          widget.snapshot,
-          widget.ticket,
+          activeSnapshot,
+          activeTicket,
           old,
           row,
           'edit',
@@ -402,6 +444,8 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   void dispose() {
     stopObservation();
     WidgetsBinding.instance.removeObserver(this);
+    widget.resumedSide?.removeListener(resumeChildQueue);
+    w.removeListener(resumeQueue);
     w.removeListener(syncObservation);
     scroll.dispose();
     super.dispose();
@@ -412,7 +456,7 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   String? sideMarker;
   bool get locked => w.pending.isNotEmpty || sideMarker != null;
   String? get localMarker {
-    final side = widget.reader;
+    final side = activeSide;
     if (side == null) return w.canCheckMessage ? w.pending : null;
     final token = sideMarker;
     return token != null && side.canCheck(token) ? token : null;
@@ -458,17 +502,17 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
       note = '';
     });
     try {
-      final side = widget.reader;
+      final side = activeSide;
       final result = side == null
           ? await w.reviewLocalMessage(
-              widget.snapshot,
-              widget.ticket,
+              activeSnapshot,
+              activeTicket,
               marker,
               valid,
               ignoreStatus: ignoreStatus,
             )
           : await side.reviewLocalMessage(
-              widget.shown!,
+              shownSide!,
               marker,
               valid,
               ignoreStatus: ignoreStatus,
@@ -501,8 +545,9 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
     String? action,
     bool Function()? stillValid,
   }) async {
-    final original = page;
+    final original = page, generation = w.generation;
     bool valid() =>
+        generation == w.generation &&
         mounted &&
         current &&
         !denied &&
@@ -543,7 +588,7 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   }
 
   Widget localReceipt(String marker) {
-    final side = widget.reader;
+    final side = activeSide;
     final text = side == null ? w.messageText : side.messageText;
     final status = reviewedMarker == marker ? reviewedStatus : null;
     final disabled = loading || w.busy || w.projectBusy || editing;
@@ -597,22 +642,31 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
     );
   }
 
+  void resumeChildQueue() {
+    if (!mounted) return;
+    setState(resumeQueue);
+    syncObservation();
+  }
+
   String note = '';
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    originalKey = w.draftKey;
+    widget.resumedSide?.addListener(resumeChildQueue);
+    w.addListener(resumeQueue);
     w.addListener(syncObservation);
     final state = WidgetsBinding.instance.lifecycleState;
     foreground = state == null || state == AppLifecycleState.resumed;
-    final side = widget.reader;
+    final side = activeSide;
     journal = QueueJournal(
       w,
       side == null
           ? w.draftKey
           : side.thread.temporary
           ? side.key
-          : jsonEncode([side.key, widget.shown!.snapshot.binding]),
+          : jsonEncode([side.key, shownSide!.snapshot.binding]),
       side?.thread.temporary == true,
       () => mounted && current,
     );
@@ -620,6 +674,7 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   }
 
   Future<void> load([String notice = '']) async {
+    final generation = w.generation;
     stopObservation();
     setState(() {
       loading = true;
@@ -629,30 +684,31 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
     MessageQueue? result;
     try {
       await journal.restore();
-      if (!mounted || !current) return;
+      if (!mounted || !current || generation != w.generation) return;
       localText = journal.text;
       editEpoch++;
-      final side = widget.reader;
+      final side = activeSide;
       if (side == null) {
         result = await w.loadQueue(
-          widget.snapshot,
-          widget.ticket,
+          activeSnapshot,
+          activeTicket,
           receipt: journal.uncertain ? journal.id : '',
         );
       } else {
         result = await side.loadQueue(
-          widget.shown!,
+          shownSide!,
           receipt: journal.uncertain ? journal.id : '',
         );
         sideMarker = await side.space.pending(side.key);
       }
-      if (!mounted || !current) return;
+      if (!mounted || !current || generation != w.generation) return;
       if (journal.applied(result)) {
         await journal.discard();
         notice = '已核对原消息的修改';
       }
       denied = false;
     } catch (error) {
+      if (generation != w.generation) return;
       result = null;
       if (accessLost(error)) conceal();
       notice = denied ? '无法确认原会话的队列权限，请刷新核对' : '暂时无法核对队列，请刷新';
@@ -700,11 +756,11 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
     setState(() => loading = true);
     String notice = '';
     try {
-      final side = widget.reader;
+      final side = activeSide;
       if (side != null) {
-        await side.changeQueue(widget.shown!, old, item, op);
+        await side.changeQueue(shownSide!, old, item, op);
       } else {
-        await w.changeQueue(widget.snapshot, widget.ticket, old, item, op);
+        await w.changeQueue(activeSnapshot, activeTicket, old, item, op);
       }
     } catch (e) {
       notice = e is StateError ? e.message : '操作未确认，请核对队列';
@@ -754,6 +810,11 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
     listenable: w,
     builder: (context, _) {
       final data = page;
+      final checking =
+          w.recovering ||
+          widget.resumedSide != null &&
+              w.resumedTarget(originalKey) &&
+              widget.resumedSide!.value?.current != true;
       Widget header(String title) => Padding(
         padding: const EdgeInsets.fromLTRB(18, 16, 18, 4),
         child: Text(title, style: Theme.of(context).textTheme.titleSmall),
@@ -765,7 +826,7 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
         },
         child: Scaffold(
           appBar: AppBar(
-            title: Text(widget.reader == null ? '消息队列' : '侧聊消息队列'),
+            title: Text(activeSide == null ? '消息队列' : '侧聊消息队列'),
             actions: [
               IconButton(
                 tooltip: '刷新队列',
@@ -785,50 +846,54 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
               ),
             ],
           ),
-          body: !current
-              ? const Center(child: Text('已离开原会话'))
-              : SafeArea(
-                  child: ListView(
-                    controller: scroll,
-                    children: [
-                      if (loading) const LinearProgressIndicator(),
-                      if (note.isNotEmpty) ListTile(title: Text(note)),
-                      if (interrupted && !editing)
-                        ListTile(
-                          leading: const Icon(Icons.sync_problem_outlined),
-                          title: const Text('队列更新中断，正在显示上次结果'),
-                          subtitle: Text(
-                            periodic ? '可手动刷新，稍后也会自动重试' : '请手动刷新队列',
+          body: Visibility(
+            visible: current || !checking,
+            maintainState: true,
+            child: !current && !checking
+                ? const Center(child: Text('已离开原会话'))
+                : SafeArea(
+                    child: ListView(
+                      controller: scroll,
+                      children: [
+                        if (loading) const LinearProgressIndicator(),
+                        if (note.isNotEmpty) ListTile(title: Text(note)),
+                        if (interrupted && !editing)
+                          ListTile(
+                            leading: const Icon(Icons.sync_problem_outlined),
+                            title: const Text('队列更新中断，正在显示上次结果'),
+                            subtitle: Text(
+                              periodic ? '可手动刷新，稍后也会自动重试' : '请手动刷新队列',
+                            ),
                           ),
-                        ),
-                      if (!denied && editing) editor(),
-                      if (widget.reader?.thread.temporary == true)
-                        const ListTile(title: Text('临时队列随侧聊结束或网关重启而清除。')),
-                      if (data != null && localMarker != null)
-                        localReceipt(localMarker!)
-                      else if (!denied && locked)
-                        const ListTile(
-                          leading: Icon(Icons.info_outline),
-                          title: Text('上次操作待核对，暂时只能查看'),
-                        ),
-                      if (data != null) ...[
-                        header('等待发送 · ${data.queued.length}'),
-                        if (data.queued.isEmpty)
-                          const ListTile(title: Text('没有排队消息')),
-                        for (final (i, row) in data.queued.indexed)
-                          item(row, i),
-                        if (data.unknown.isNotEmpty) header('发送结果待确认'),
-                        for (final (i, row) in data.unknown.indexed)
-                          item(row, i),
-                        if (data.desktopUnavailable)
-                          const ListTile(title: Text('桌面队列暂时不可用')),
-                        if (data.desktop.isNotEmpty) header('桌面队列 · 只读'),
-                        for (final (i, row) in data.desktop.indexed)
-                          item(row, i),
+                        if (!denied && editing) editor(),
+                        if (activeSide?.thread.temporary == true)
+                          const ListTile(title: Text('临时队列随侧聊结束或网关重启而清除。')),
+                        if (data != null && localMarker != null)
+                          localReceipt(localMarker!)
+                        else if (!denied && locked)
+                          const ListTile(
+                            leading: Icon(Icons.info_outline),
+                            title: Text('上次操作待核对，暂时只能查看'),
+                          ),
+                        if (data != null) ...[
+                          header('等待发送 · ${data.queued.length}'),
+                          if (data.queued.isEmpty)
+                            const ListTile(title: Text('没有排队消息')),
+                          for (final (i, row) in data.queued.indexed)
+                            item(row, i),
+                          if (data.unknown.isNotEmpty) header('发送结果待确认'),
+                          for (final (i, row) in data.unknown.indexed)
+                            item(row, i),
+                          if (data.desktopUnavailable)
+                            const ListTile(title: Text('桌面队列暂时不可用')),
+                          if (data.desktop.isNotEmpty) header('桌面队列 · 只读'),
+                          for (final (i, row) in data.desktop.indexed)
+                            item(row, i),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
-                ),
+          ),
         ),
       );
     },

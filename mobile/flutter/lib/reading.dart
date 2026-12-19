@@ -9,6 +9,21 @@ import 'workbench.dart';
 bool isContextCompaction(Json row) =>
     row['role'] == 'activity' && row['kind'] == 'contextCompaction';
 
+bool isReasoning(Json row) =>
+    row['role'] == 'reasoning' || row['kind'] == 'reasoning';
+
+// Legacy unphased replies have no turn metadata. Never apply the fallback
+// to a process, plan, interaction or incomplete preview.
+bool legacyReply(Json row) =>
+    row['role'] == 'assistant' &&
+    row['turnStatus'] == null &&
+    row['phase'] == null &&
+    row['interaction'] == null &&
+    [null, '', 'agentMessage'].contains(row['kind']) &&
+    !isProcess(row) &&
+    row['truncated'] != true &&
+    str(row['text']).isNotEmpty;
+
 bool isProcess(Json row) =>
     row['role'] == 'process' ||
     row['kind'] == 'processPage' ||
@@ -52,6 +67,8 @@ class Reading {
   final Json root;
   bool get current =>
       w.connected &&
+      !w.suspended &&
+      !w.pickerPaused &&
       ticket == w.generation &&
       (auxiliary != null
           ? auxiliary!.current && auxiliary!.snapshot == snapshot
@@ -258,6 +275,8 @@ Future<Json> readBodyPage(
   int offset,
   int? length, {
   bool allowImageOnly = false,
+  String? backgroundParent,
+  bool background = false,
 }) async {
   final key = str(row['key']), version = str(row['version']);
   if (key.isEmpty ||
@@ -270,7 +289,9 @@ Future<Json> readBodyPage(
   final data = await _readPage(
     api,
     snapshot,
-    'mode=body&key=${encode(key)}&version=$version&offset=$offset&wide=1',
+    'mode=body&key=${encode(key)}&version=$version&offset=$offset&wide=1'
+    "${background ? '&background=1' : ''}"
+    "${backgroundParent == null ? '' : '&parent=${encode(backgroundParent)}'}",
   );
   final text = str(data['text']), total = data['bodyLength'];
   // Gateway offsets count Unicode code points, not UTF-16 code units.

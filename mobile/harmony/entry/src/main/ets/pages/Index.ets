@@ -1,3 +1,6 @@
+import { SessionWindow } from '../services/SessionWindow';
+import { BackgroundSession, BackgroundTarget } from '../services/BackgroundSession';
+import { SessionRuntime, SessionTargets } from '../services/SessionRuntime';
 import { WindowBackdrop } from './WindowBackdrop';
 import { ReadingRow } from '../services/ArchiveReader';
 import { LocalChat } from '../services/StartupReading';
@@ -39,14 +42,21 @@ import { TaskNotifications } from '../services/TaskNotifications';
 
 import { NativeIdentity } from '../services/NativeIdentity';
 import { TerminalOwnership } from '../services/TerminalOwnership';
-import { NativeCommands } from '../services/NativeCommands';
+import { CommandLedger, NativeCommands } from '../services/NativeCommands';
 import { NewConversation } from './NewConversation';
 
 @Entry
 @Component
 struct Index {
   private initialSession: string = '';
-  private selectedSession: string = '';
+  // ArkUI component accessors can disappear from a generated HAP. Resolve
+  // ownership through ordinary methods on every read, including callbacks.
+  private targets(): SessionTargets { return this.runtime.targets(this.windowTicket); }
+  private selectSession(key: string): void {
+    const targets = this.runtime.targets(this.windowTicket);
+    if (targets.selected && targets.selected !== key) { this.runtime.clearEditors(this.windowTicket); }
+    targets.selected = key;
+  }
   private migrationHold: boolean = false;
   private terminals: TerminalOwnership = new TerminalOwnership();
   @State creationEntry: string = '';
@@ -73,19 +83,58 @@ struct Index {
   @State launchChat: LocalChat | null = null;
   @State startingChat: boolean = true;
   @State localResume: boolean = false;
+  @State checkingLocal: boolean = false;
+  private runtime: SessionRuntime = SessionRuntime.shared;
+  private windowTicket: number = 0;
   @State launchOffline: boolean = false;
   private launchGeneration: number = 0;
+  private launchRead: Promise<void> | null = null;
   private clearLaunch(): void {
+    this.launchRead = null;
+    if (this.startingChat && !this.workspaceOpen && !this.connected) {
+      this.checkingLocal = false; this.cover = false;
+    }
     this.launchGeneration++; this.launchChat = null; this.startingChat = false; this.launchOffline = false;
+  }
+  // Keep the reader and its editor mounted while the encrypted projection is
+  // rechecked. Neither a saved route nor a retained page is an online grant.
+  private async resumeLaunch(): Promise<void> {
+    const prior = this.launchChat, base = this.target, generation = ++this.launchGeneration;
+    const current = (): boolean => generation === this.launchGeneration && this.foreground() &&
+      this.startingChat && this.target === base && this.launchChat === prior && !this.workspaceOpen &&
+      !this.connected && !this.recordsOpen && !NotificationRoute.pending;
+    if (!current()) { return; }
+    const fresh = this.archiveReady && this.prefs.enabled('preview') ?
+      await LocalChat.load(this.archive, this.archiveReady, base, current).catch(() => null) : null;
+    if (!current()) { return; }
+    if (!prior && !fresh && this.network.available && !this.cancelled) {
+      this.checkingLocal = false; this.cover = false;
+      this.continueLaunch(); return;
+    }
+    if (!fresh || !this.prefs.enabled('preview') || (prior && (!prior.matches(fresh.owner) ||
+        prior.page.session !== fresh.page.session || prior.page.synced !== fresh.page.synced ||
+        prior.page.previewOwner !== fresh.page.previewOwner))) {
+      this.showFailure('请重新连接并核对本机记录'); return;
+    }
+    if (!prior) { this.launchChat = fresh; this.applyTheme(fresh.page.display['theme'] || 'system'); }
+    this.checkingLocal = false; this.cover = false;
+    this.metrics?.mark('本机恢复可读');
+    this.continueLaunch();
+  }
+  private continueLaunch(): void {
+    if (this.foreground() && this.startingChat && this.launchOffline && !this.checkingLocal &&
+        !this.opening && !this.connected && !this.cancelled && this.network.available && !NotificationRoute.pending) {
+      this.connect(this.target, '', 'local', false, true);
+    }
   }
   private prepareChat(base: string): void {
     const generation = ++this.launchGeneration;
     this.startingChat = true;
-    const current = (): boolean => this.launchGeneration === generation && this.appForeground &&
+    const current = (): boolean => this.launchGeneration === generation && this.foreground() &&
       this.target === base && !this.failure && !this.cancelled && !NotificationRoute.pending &&
       !this.workspaceOpen && !this.recordsOpen && this.privateMessage !== 'login' && this.prefs.enabled('preview');
     if (!this.archiveReady || !current()) { return; }
-    LocalChat.load(this.archive, this.archiveReady, base, current).then(chat => {
+    this.launchRead = LocalChat.load(this.archive, this.archiveReady, base, current).then(chat => {
       if (!chat || !current() || (this.connectedAccount && !chat.matches(this.connectedAccount))) { return; }
       this.metrics?.mark('本机候选就绪');
       this.launchChat = chat;
@@ -94,21 +143,27 @@ struct Index {
   }
   private saveChat(proof: ReaderSnapshot, visible: ReadingRow[]): void {
     const account = this.connectedAccount, selected = this.workspaceCurrent, base = this.activeOrigin;
-    const current = (): boolean => selected === this.workspaceCurrent && selected() &&
-      this.connectedAccount === account && this.selectedSession === proof.verifiedSession &&
+    if (!account || !selected() || proof.denied || proof.temporary || proof.sideParent) { return; }
+    const generation = this.runtime.generation, binding = DeviceBinding.revision, target = proof.verifiedSession;
+    const valid = (): boolean => this.runtime.owns(this.windowTicket) &&
+      this.runtime.generation === generation + (this.runtime.visible ? 0 : 1) &&
+      this.workspaceCurrent === selected && this.connectedAccount === account && account.status === 'valid' &&
+      this.identity.owns(account, base) && DeviceBinding.revision === binding &&
+      !proof.denied && proof.verifiedSession === target && this.targets().selected === target &&
       this.activeOrigin === base && !NotificationRoute.pending && this.prefs.enabled('preview');
-    if (account && current()) { LocalChat.save(this.archive, account, base, proof, current, visible).catch(() => {}); }
+    this.backgroundSession.save(proof, valid, selected, (current: () => boolean) =>
+      LocalChat.save(this.archive, account, base, proof, current, visible)).catch(() => {});
   }
+  private backgroundSession: BackgroundSession = new BackgroundSession();
+  @State backgroundResult: string = '';
   private coldWorkspace: boolean = false;
   private preparing: boolean = false;
   private initialization: number = 0;
   private archiveReady: Promise<boolean> | null = null;
   private alertsReady: Promise<boolean> | null = null;
   private authorization: number = 0;
-  private resumeRevision: number = 0;
   @State cover: boolean = false;
   @State reconnectText: string = '';
-  private resumeBlocked: boolean = false;
   private cancelled: boolean = false;
   private loadingTimer: number = -1;
   private privateNet: PrivateNetwork = new PrivateNetwork();
@@ -134,9 +189,7 @@ struct Index {
   private displayOptions: WorkspacePreferences | null = null;
   @State workspaceOpen: boolean = false;
   @State connectedAccount: ArchiveAccount | null = null;
-  private followKey: string = '';
   private streams: Map<string, SessionSubscription> = new Map();
-  private sideKey: string = '';
   private sideHint: (changed: boolean) => void = () => {};
   private editableSession: string = '';
   @State private liveSideVersion: string = '';
@@ -158,8 +211,8 @@ struct Index {
   }
   private async resumeLocalReader(): Promise<void> {
     const account = this.reading, revision = this.recordRevision;
-    if (!account || !this.readerCovered || !this.appForeground) { return; }
-    const current = (): boolean => this.reading === account && this.readerCovered && this.appForeground &&
+    if (!account || !this.readerCovered || !this.foreground()) { return; }
+    const current = (): boolean => this.reading === account && this.readerCovered && this.foreground() &&
       revision === this.recordRevision && this.recordsOpen && !this.connected && !this.opening;
     try {
       const saved = await this.pendingDraft;
@@ -196,41 +249,72 @@ struct Index {
     copy.phase = state.phase; copy.name = state.name; copy.bytes = state.bytes;
     copy.total = state.total; copy.speed = state.speed; copy.error = state.error; copy.restart = state.restart; this.download = copy;
   });
-  private appForeground: boolean = true;
+  private foreground(): boolean { return this.runtime.visible && this.runtime.owns(this.windowTicket); }
   private foregroundChanged = (foreground: boolean): void => {
-    if (foreground && !this.appForeground) { this.metrics.begin('回前台'); }
-    this.appForeground = foreground;
+    if (!this.runtime.owns(this.windowTicket)) { return; }
+    this.runtime.visibility(foreground);
+    if (foreground) { this.metrics.begin('回前台'); }
 
     if (!foreground) {
-      this.clearLaunch(); this.localResume = false;
-      this.firstConnection = false; this.coldWorkspace = false;
-      if (!this.workspaceOpen) { this.recordRevision++; this.coverLocalReader(); }
-      this.resumeRevision++; this.cover = this.connected;
+      let targets: BackgroundTarget[] = [];
+      try {
+        if (this.workspaceOpen && this.connected && !this.cover) {
+          const current = this.targets();
+          targets = BackgroundTarget.capture(current.selected, current.rootView?.() || null, current.sideView?.() || null);
+        }
+      } catch { /* A disappearing view cannot block transport shutdown. */ }
+      const launch = this.startingChat && !!this.target && !this.workspaceOpen && !this.recordsOpen &&
+        (!this.connected || this.opening) && !this.failure && !NotificationRoute.pending && this.privateMessage !== 'login';
+      if (launch) {
+        this.launchGeneration++; this.launchOffline = true; this.launchRead = null;
+        if (this.connected) {
+          this.connected = false; this.authorization++; this.connectedAccount = null;
+          this.identity.detach(); this.notifications.detach();
+        }
+      }
+      else if (this.target || this.workspaceOpen) { this.clearLaunch(); }
+      this.localResume = false;
+      if (this.target) { this.firstConnection = false; }
+      this.coldWorkspace = false;
+      if (!this.workspaceOpen && !launch) { this.recordRevision++; this.coverLocalReader(); }
+      this.checkingLocal = this.workspaceOpen || launch;
+      this.cover = this.connected || launch;
       this.pauseWrites(); this.identity.cancelResume(); this.privateNet.suspend();
       this.notifications.visibility(false); this.downloads.pause(); clearTimeout(this.networkTimer); this.network.stop();
+      this.backgroundSession.hide(this.prefs.backgroundMode(), targets);
     } else {
+      this.backgroundResult = this.backgroundSession.resume();
       this.privateNet.resume(); this.updateForeground(); this.resumeLocalReader();
+      if (this.cover && this.connected && this.workspaceOpen) {
+        this.checkLocalReading(this.activeOrigin, this.guard.generation);
+      }
+      if (this.cover && this.startingChat && !this.connected) { this.resumeLaunch(); }
+      const cycle = this.runtime.generation;
       this.network.start().then(() => {
-        if (!this.appForeground) { return; }
+        if (!this.runtime.current(this.windowTicket, cycle)) { return; }
         this.startWorkspace(); this.resumePrivate(); this.notificationTap();
-      }).catch(() => { this.showFailure('无法读取网络状态'); });
+      }).catch(() => {
+        if (this.runtime.current(this.windowTicket, cycle) && !this.startingChat) { this.holdWorkspace('无法读取网络状态'); }
+      });
     }
     this.updateForeground();
   };
   private pauseWrites(): void {
-    this.resumeBlocked = true; this.coldWorkspace = false;
+    this.runtime.blocked = true; this.coldWorkspace = false;
     for (const stream of this.streams.values()) { stream.cancel(); }
     this.streams.clear();
-    if (this.followKey) { this.receiveHint(false); }
-    if (this.sideKey) { this.sideHint(false); }
+    for (const watch of this.queueWatches.values()) { watch(false); }
+    if (this.targets().root) { this.receiveHint(false); }
+    if (this.targets().side) { this.sideHint(false); }
   }
   private resumeFeeds: Map<string, () => void> = new Map();
   private resumeWorkspace(): void {
     if (!this.workspaceOpen && !this.recordsOpen) {
-      this.initialSession = this.selectedSession;
+      this.initialSession = this.targets().selected;
       this.openWorkspace();
     } else {
       for (const resume of this.resumeFeeds.values()) { resume(); }
+      for (const watch of this.queueWatches.values()) { watch(true); }
     }
   }
   private cancelConnection(): void {
@@ -245,7 +329,7 @@ struct Index {
     try {
       this.metrics.mark('开始连接');
       const connected = await this.privateNet.open(getContext(this) as common.UIAbilityContext, base,
-        () => this.appForeground, value => {
+        () => this.foreground(), value => {
           if (this.reconnecting && value !== 'login') { this.reconnectText = '正在重新连接'; }
           else if (value === 'login') {
             this.clearLaunch(); this.localResume = false; this.privateMessage = value;
@@ -259,23 +343,29 @@ struct Index {
   }
   // The local check grants reading only. Online proof is still required by
   // workspaceCurrent, all stream owners and every write.
-  private checkLocalReading(base: string, generation: number, revision: number): void {
-    this.identity.readable(base, generation).then(allowed => {
-      if (this.resumeRevision !== revision || this.guard.generation !== generation ||
-          this.activeOrigin !== base || !this.appForeground || !this.connected || !this.cover ||
-          this.privateMessage === 'login') { return; }
-      this.localResume = allowed && this.workspaceOpen && !!this.reading && !this.creationEntry &&
-        !this.choosingComputer && !NotificationRoute.pending;
-    }).catch(() => {});
+  private checkLocalReading(base: string, generation: number): void {
+    const ticket = this.runtime.local(), account = this.reading;
+    this.checkingLocal = true;
+    // The local check belongs to this foreground document, independently of
+    // dial retries. A callback from a previous background cycle is inert.
+    this.identity.readable(base, generation).catch(() => false).then(allowed => {
+      if (!this.runtime.acceptsLocal(this.windowTicket, ticket)) { return; }
+      this.checkingLocal = false;
+      if (this.guard.generation !== generation || this.activeOrigin !== base || !this.foreground() ||
+          !this.connected || !this.cover || this.privateMessage === 'login') { return; }
+      this.localResume = allowed && this.workspaceOpen && !!account && account === this.reading &&
+        this.identity.owns(account, base) && !this.creationEntry && !this.choosingComputer && !NotificationRoute.pending;
+      if (this.localResume) { this.metrics?.mark('本机恢复可读'); }
+    });
   }
   private holdWorkspace(message: string): void {
     if (!this.workspaceOpen || !this.connected) { this.showFailure(message); return; }
     this.cover = true; this.reconnectText = message; this.privateMessage = '';
-    if (!this.localResume) { this.checkLocalReading(this.activeOrigin, this.guard.generation, this.resumeRevision); }
-    if (!this.resumeBlocked) { this.pauseWrites(); }
+    if (!this.localResume && !this.checkingLocal) { this.checkLocalReading(this.activeOrigin, this.guard.generation); }
+    if (!this.runtime.blocked) { this.pauseWrites(); }
   }
   private retryWorkspace(): void {
-    if (!this.cover || this.reconnecting || this.opening || !this.connected || !this.appForeground) { return; }
+    if (!this.cover || this.reconnecting || this.opening || !this.connected || !this.foreground()) { return; }
     this.cancelled = false;
     if (!this.network.available) { this.reconnectText = '网络不可用，恢复后会自动重连'; return; }
     this.resumePrivate();
@@ -284,7 +374,7 @@ struct Index {
   private settleRoute(): void {
     if (!this.pendingRoute || this.opening || this.reconnecting) { return; }
     this.pendingRoute = false;
-    if (!this.appForeground || !this.connected) { return; }
+    if (!this.foreground() || !this.connected) { return; }
     if (!this.network.available || !this.privateNet.routeCurrent()) {
       this.downloads.pause();
       this.notifications.visibility(false); this.privateNet.stop();
@@ -298,16 +388,16 @@ struct Index {
   }
   private async resumePrivate(): Promise<void> {
     const base = this.activeOrigin;
-    if (!this.appForeground || !this.connected || this.opening || this.reconnecting || this.cancelled || this.recordsOpen ||
-        !GatewayUrl.privateRoutes.has(base) || (this.privateNet.connected(base) && !this.resumeBlocked)) { return; }
-    const generation = this.guard.generation, revision = ++this.resumeRevision;
-    const current = (): boolean => this.appForeground && this.connected && this.activeOrigin === base &&
-      this.guard.generation === generation && this.resumeRevision === revision;
+    if (!this.foreground() || !this.connected || this.opening || this.reconnecting || this.cancelled || this.recordsOpen ||
+        !GatewayUrl.privateRoutes.has(base) || (this.privateNet.connected(base) && !this.runtime.blocked)) { return; }
+    const generation = this.guard.generation, revision = this.runtime.begin();
+    const current = (): boolean => this.foreground() && this.connected && this.activeOrigin === base &&
+      this.guard.generation === generation && this.runtime.current(this.windowTicket, revision);
     this.reconnecting = true; this.cover = true; this.reconnectText = '正在重新连接'; this.errorText = ''; this.pauseWrites();
     try {
       // The optional local check never holds up dialing. A late answer cannot
       // uncover a new document or an interactive authorization screen.
-      this.checkLocalReading(base, generation, revision);
+      if (!this.localResume && !this.checkingLocal) { this.checkLocalReading(base, generation); }
       const connected = await this.startPrivate(base);
       if (!current()) { return; }
       if (connected && !this.cancelled) {
@@ -315,15 +405,16 @@ struct Index {
         const verified = await this.identity.verifyResume(base, generation);
         if (!current()) { return; }
         if (verified && !this.cancelled && this.privateNet.connected(base)) {
-          this.cover = false; this.resumeBlocked = false; this.reconnectText = '';
+          if (!this.runtime.verified(this.windowTicket, revision)) { return; }
+          this.checkingLocal = false; this.cover = false; this.reconnectText = '';
           this.errorText = ''; this.updateForeground();
           this.metrics?.mark('恢复核验通过');
           this.resumeWorkspace();
           return;
         }
         if (!this.cancelled) {
-          this.identity.detach(); this.notifications.detach();
-          this.showFailure('登录状态已变化，请重新连接'); return;
+          this.privateNet.stop(); this.identity.detach(); this.notifications.detach();
+          this.showFailure('登录状态已变化，请重新连接', true); return;
         }
       }
       this.privateNet.stop();
@@ -334,10 +425,11 @@ struct Index {
         this.holdWorkspace(this.cancelled ? '连接已暂停' : '无法核对连接，请重试');
       }
     } finally {
+      if (!this.runtime.owns(this.windowTicket)) { return; }
       if (!this.cover) { this.localResume = false; }
       this.reconnecting = false; this.settleRoute();
-      if (!this.resumeBlocked) { this.notificationTap(); }
-      if (this.appForeground && this.connected && !current() && !this.cancelled) { this.resumePrivate(); }
+      if (!this.runtime.blocked) { this.notificationTap(); }
+      if (this.foreground() && this.connected && !current() && !this.cancelled) { this.resumePrivate(); }
     }
   }
   private async forgetPrivate(reconnect: boolean = false): Promise<void> {
@@ -347,9 +439,10 @@ struct Index {
       message: '下次连接需重新授权。已保存的电脑地址将保留。如需撤销旧节点，请在 Tailscale 管理页移除它。',
       buttons: [{ text: '取消', color: $r('app.color.accent') }, { text: '清除', color: $r('app.color.danger') }]
     }).then(result => result.index === 1).catch(() => false);
-    if (!confirmed || this.opening || generation !== this.guard.generation || !this.appForeground) { return; }
+    if (!confirmed || this.opening || generation !== this.guard.generation || !this.foreground()) { return; }
     this.downloads.pause(); this.downloadIdentity = '';
     this.connected = false; this.updateForeground(); this.privatePage = false;
+    this.revokeEditors();
     this.failure = '需要重新授权私网';
     try {
       this.privateNet.forget(getContext(this) as common.UIAbilityContext);
@@ -368,13 +461,18 @@ struct Index {
   private updateForeground(): void {
     if (!this.connected && !this.opening) { this.privateNet.stop(); }
 
-    this.notifications.visibility(this.appForeground && this.connected && !this.resumeBlocked && this.privateNet.connected(this.activeOrigin));
-    this.guard.foreground = this.appForeground && this.connected && !this.recordsOpen;
+    this.notifications.visibility(this.foreground() && this.connected && !this.runtime.blocked && this.privateNet.connected(this.activeOrigin));
+    this.guard.foreground = this.foreground() && this.connected && !this.recordsOpen;
   }
 
+  private trimMemory = (): void => {
+    if (this.runtime.owns(this.windowTicket)) { this.onlineReader?.trimMemory(); }
+  };
   aboutToAppear(): void {
     const context = getContext(this) as common.UIAbilityContext;
+    this.windowTicket = this.runtime.attach(() => this.releaseWindow(context));
     context.eventHub.on('bridge-foreground', this.foregroundChanged);
+    context.eventHub.on('bridge-memory', this.trimMemory);
     context.eventHub.on('bridge-notification', this.notificationTap);
     this.initialize(context);
   }
@@ -392,9 +490,11 @@ struct Index {
     if (!this.alertsReady) { this.alertsReady = this.notifications.init(context).then(() => true).catch(() => false); }
     this.archiveReady.then(ok => { if (ok) { this.metrics?.mark('归档就绪', attempt); } });
     this.identity.authorized = (account, base, cookie, gateway) => {
-      if (this.activeOrigin !== base || !this.connected || !this.privateNet.connected(base)) { return; }
+      if (!this.foreground() || this.activeOrigin !== base || !this.connected || !this.privateNet.connected(base)) { return; }
       if (this.workspaceOpen && this.reading && !this.identity.owns(this.reading, base)) { this.closeReader(); }
-      if (this.connectedAccount && (this.connectedAccount.id !== account.id || this.connectedAccount.epoch !== account.epoch)) {
+      if (this.connectedAccount && (this.connectedAccount.id !== account.id || this.connectedAccount.epoch !== account.epoch ||
+          this.connectedAccount.revision !== account.revision)) {
+        this.revokeEditors();
         this.downloads.pause(); this.downloadIdentity = '';
       }
       if (this.launchChat && !this.launchChat.matches(account)) { this.clearLaunch(); }
@@ -414,12 +514,14 @@ struct Index {
       }).catch(() => {});
     };
     this.identity.unauthorized = () => {
+      if (!this.runtime.owns(this.windowTicket)) { return; }
+      this.revokeEditors();
       this.clearLaunch(); this.localResume = false;
 
       this.downloads.pause(); this.downloadIdentity = '';  this.connectedAccount = null;
       if (this.onlineReader) { this.closeReader(); }
        this.authorization++; this.notifications.detach(); this.alertsEnabled = false; };
-    this.network.start().catch(() => {});
+    if (this.foreground()) { this.network.start().catch(() => {}); }
     Promise.all([this.privateNet.init(context), this.store.init(context), this.prefs.init(context)]).then(() => {
       if (revision !== this.initialization) { return; }
       this.addresses = this.store.list().filter(base => GatewayUrl.privateRoutes.has(base));
@@ -430,19 +532,25 @@ struct Index {
   }
 
   aboutToDisappear(): void {
-     this.closeReader();
-    this.clearLaunch(); this.initialization++; this.authorization++; this.notificationRevision++; this.recordRevision++; this.resumeRevision++;
+    this.runtime.detach(this.windowTicket);
+  }
+  private releaseWindow(context: common.UIAbilityContext): void {
+    this.closeReader();
+    for (const stream of this.streams.values()) { stream.cancel(); }
+    this.streams.clear(); this.resumeFeeds.clear();
+    this.clearLaunch(); this.initialization++; this.authorization++; this.notificationRevision++; this.recordRevision++;
     this.preparing = false;
-    (getContext(this) as common.UIAbilityContext).eventHub.off('bridge-foreground', this.foregroundChanged);
-    (getContext(this) as common.UIAbilityContext).eventHub.off('bridge-notification', this.notificationTap);
+    context.eventHub.off('bridge-foreground', this.foregroundChanged);
+    context.eventHub.off('bridge-memory', this.trimMemory);
+    context.eventHub.off('bridge-notification', this.notificationTap);
     clearTimeout(this.loadingTimer);
-    this.appForeground = false; this.pendingRoute = false; this.privateNet.stop();
+    this.pendingRoute = false; this.privateNet.stop();
     clearTimeout(this.networkTimer);
     this.guard.foreground = false; this.downloads.pause(); this.identity.detach(); this.network.stop(); this.notifications.detach();
   }
 
   private async startWorkspace(): Promise<void> {
-    if (!this.ready || !this.appForeground || this.booting || this.connected || this.opening || this.recordsOpen) { return; }
+    if (!this.ready || this.target || !this.foreground() || this.booting || this.connected || this.opening || this.recordsOpen) { return; }
     const base = this.navigation.startup(this.addresses, this.store.last());
     if (!base) { this.clearLaunch(); return; }
     this.target = base;
@@ -457,13 +565,22 @@ struct Index {
     finally { this.booting = false; }
     if (!this.connected && !this.failure && !this.recordsOpen) {
 
-      if (this.appForeground) { await this.connect(base, '', 'local', false, cold); }
-      else { this.showFailure('连接已暂停'); }
+      if (this.foreground()) { await this.connect(base, '', 'local', false, cold); }
+      else if (!cold || !this.startingChat) { this.showFailure('连接已暂停'); }
     }
     this.notificationTap();
   }
 
-  private showFailure(message: string): void {
+  private revokeEditors(): void {
+    if (!this.runtime.owns(this.windowTicket)) { return; }
+    this.backgroundSession.cancel();
+    this.runtime.clearEditors(this.windowTicket);
+    CommandLedger.clearTemporary();
+  }
+  private showFailure(message: string, rejected: boolean = false): void {
+    if (!this.runtime.owns(this.windowTicket)) { return; }
+    this.runtime.invalidate(); this.checkingLocal = false;
+    if (rejected) { this.revokeEditors(); }
     clearTimeout(this.loadingTimer);
      this.metrics.mark('失败');
     this.clearLaunch(); this.localResume = false;
@@ -480,31 +597,29 @@ struct Index {
   private networkChanged(): void {
     const route = this.network.available ? 'up:' + this.network.route : 'down';
     if (route === this.networkRoute) { return; }
-    if (this.networkRoute && this.appForeground && this.connected) { this.metrics?.mark('网络变化'); if (!this.resumeBlocked) { this.metrics?.begin('切换网络'); } }
+    if (this.networkRoute && this.foreground() && this.connected) { this.metrics?.mark('网络变化'); if (!this.runtime.blocked) { this.metrics?.begin('切换网络'); } }
     this.networkRoute = route; clearTimeout(this.networkTimer); this.pendingRoute = false;
-    if (!this.appForeground) { return; }
+    if (!this.foreground()) { return; }
     this.networkTimer = setTimeout(() => {
-      if (!this.appForeground || this.networkRoute !== route) { return; }
-      if (this.network.available && this.launchOffline && this.launchChat && !this.cancelled && !this.connected) {
-        this.connect(this.target, '', 'local', false, true); return;
-      }
+      if (!this.foreground() || this.networkRoute !== route) { return; }
+      if (this.launchOffline && !this.connected) { this.continueLaunch(); return; }
       this.pendingRoute = true; this.settleRoute();
     }, 300);
   }
   private async openNotification(): Promise<void> {
-    if (this.creationEntry || this.controlBusy || this.choosingComputer || !this.ready || !this.appForeground || this.opening || this.booting || this.reconnecting || this.recordsOpen) { return; }
+    if (this.creationEntry || this.controlBusy || this.choosingComputer || !this.ready || !this.foreground() || this.opening || this.booting || this.reconnecting || this.recordsOpen) { return; }
     const key = NotificationRoute.take(); if (!key) { return; }
     this.clearLaunch(); this.coldWorkspace = false; this.firstConnection = false;
     const revision = ++this.notificationRevision;
     if (!await this.alertsReady || !await this.archiveReady) { this.toast('无法核实通知目标'); return; }
-    if (revision !== this.notificationRevision || !this.appForeground || this.opening) { return; }
+    if (revision !== this.notificationRevision || !this.foreground() || this.opening) { return; }
     const route = this.notifications.route(key);
     if (route?.['appUpdate'] === true) { return; }
     if (!route || typeof route['base'] !== 'string') { return; }
     const base = route['base'] as string, thread = route['thread'] as string || '', host = route['host'] as string || 'local';
     if (!this.addresses.includes(base)) { return; }
     const account = await this.archive.serial(() => this.archive.forAddress(base)) as ArchiveAccount | null;
-    if (revision !== this.notificationRevision || !this.appForeground || this.opening || !this.addresses.includes(base) || !account || account.gateway !== route['gateway'] || account.identity !== route['identity'] || account.status !== 'valid') { return; }
+    if (revision !== this.notificationRevision || !this.foreground() || this.opening || !this.addresses.includes(base) || !account || account.gateway !== route['gateway'] || account.identity !== route['identity'] || account.status !== 'valid') { return; }
     await this.connect(base, thread, host);
   }
   private toast(message: string): void {
@@ -516,7 +631,22 @@ struct Index {
     if (!this.ready || this.opening || this.reconnecting || this.controlBusy || !!this.creationEntry) { return; }
     this.firstConnection = false;
     if (!cold || thread) { this.clearLaunch(); }
-    const launch = this.resumeRevision;
+    const launch = this.runtime.generation;
+    let cycle = launch;
+    const interrupted = (): boolean => !this.runtime.owns(this.windowTicket) ||
+      (cold && cycle !== this.runtime.generation);
+    const unavailable = async (message: string): Promise<void> => {
+      // Only join the existing local read on failure. Dial and decryption
+      // remain independent on the successful path.
+      if (cold && !this.launchChat && this.launchRead) { await this.launchRead; }
+      if (interrupted()) { return; }
+      if (!cold || !this.launchChat || !this.startingChat || !this.foreground() || NotificationRoute.pending) {
+        this.showFailure(message); return;
+      }
+      if (!this.cancelled) { this.metrics.mark('失败'); }
+      this.connected = false; this.identity.detach(); this.notifications.detach();
+      this.connectedAccount = null; this.launchOffline = true; this.updateForeground();
+    };
     this.opening = true;
     try {
       this.notificationRevision++;
@@ -527,56 +657,67 @@ struct Index {
           title: '切换电脑？', message: '将暂停当前电脑的连接，保留已保存的草稿和记录。',
           buttons: [{ text: '取消', color: $r('app.color.subtle') }, { text: '切换', color: $r('app.color.accent') }]
         }).then(result => result.index === 1).catch(() => false);
-        if (!confirmed || !this.appForeground) { return; }
+        if (!confirmed || !this.foreground()) { return; }
       }
       if (origin !== this.activeOrigin) {
-        this.downloads.pause(); this.downloadIdentity = ''; this.selectedSession = '';
+        if (this.activeOrigin) { this.revokeEditors(); }
+        this.downloads.pause(); this.downloadIdentity = ''; this.selectSession('');
       }
       const desktop = host.startsWith('desktop:');
       this.initialSession = thread ? JSON.stringify([desktop ? host.slice(8) : 'codex', desktop ? 'local' : host, thread]) :
-        explicit ? this.selectedSession : '';
+        explicit ? this.targets().selected : '';
       this.closeReader(); this.identity.detach(); this.notifications.detach(); this.connectedAccount = null;
       this.alertsEnabled = false; this.connected = false;
       this.cancelled = false; this.target = origin; this.failure = ''; this.errorText = ''; this.choosingComputer = false;
       const initialRestore = cold && !this.launchOffline;
       if (this.launchOffline) { this.metrics.begin('切换连接'); }
       this.launchOffline = false;
-      if (!await this.startPrivate(origin, initialRestore)) {
-        if (cold && this.launchChat && this.startingChat && this.appForeground && !NotificationRoute.pending) {
-          if (!this.cancelled) { this.metrics.mark('失败'); }
-          this.launchOffline = true;
-        } else { this.showFailure(this.errorText || '连接已取消'); }
-        return;
+      const prepared = await this.startPrivate(origin, initialRestore);
+      if (interrupted()) { return; }
+      if (!prepared || !this.foreground() || this.cancelled || !this.privateNet.connected(origin)) {
+        await unavailable(this.errorText || '连接已暂停'); return;
       }
-      if (!this.appForeground || this.cancelled || !this.privateNet.connected(origin)) { this.showFailure('连接已暂停'); return; }
       if (!this.startingChat) { this.privateMessage = '正在核对电脑身份'; }
-      const generation = this.guard.navigate(origin);
-      this.activeOrigin = origin; this.connected = true; this.resumeBlocked = false; this.cover = false; this.reconnectText = '';
+      const generation = this.guard.navigate(origin); cycle = this.runtime.begin();
+      this.activeOrigin = origin; this.connected = true; this.cover = false; this.reconnectText = '';
       this.updateForeground();
-      const selected = (): boolean => this.appForeground && !this.cancelled && this.guard.generation === generation &&
+      const selected = (): boolean => this.runtime.current(this.windowTicket, cycle) && !this.cancelled && this.guard.generation === generation &&
         this.privateNet.connected(origin) && this.activeOrigin === origin && this.connected;
-      if (!await this.archiveReady || !selected()) { this.showFailure('无法读取本机加密记录'); return; }
+      const ready = await this.archiveReady;
+      if (interrupted()) { return; }
+      if (!ready || !selected()) { this.showFailure('无法读取本机加密记录'); return; }
       const archived = await this.archive.serial(() => this.archive.forAddress(origin));
       const prior = !!archived || !!await DeviceBinding.load(origin);
-      if (!selected()) { this.showFailure('连接已中断'); return; }
+      if (interrupted()) { return; }
+      if (!selected()) { await unavailable('连接已中断'); return; }
       this.migrationHold = await this.store.requiresHandoff(origin, prior);
-      if (!selected()) { this.showFailure('连接已中断'); return; }
-      await this.identity.connect(origin, generation, selected);
+      if (interrupted()) { return; }
+      if (!selected()) { await unavailable('连接已中断'); return; }
+      const authenticated = await this.identity.connect(origin, generation, selected);
+      if (interrupted()) { return; }
+      if (!authenticated) { await unavailable('暂时无法连接电脑'); return; }
       if (!selected() || !this.connectedAccount) { this.showFailure('无法验证连接'); return; }
       const next = this.addresses.includes(origin) ? this.addresses : [origin, ...this.addresses];
       await this.store.save(next);
       this.addresses = next;
-      if (!selected()) { this.showFailure('连接已中断'); return; }
+      if (interrupted()) { return; }
+      if (!selected()) { await unavailable('连接已中断'); return; }
       await this.store.verified(origin);
-      this.coldWorkspace = cold && this.resumeRevision === launch && !thread && !NotificationRoute.pending;
+      if (!selected() || !this.runtime.verified(this.windowTicket, cycle)) { return; }
+      this.updateForeground();
+      this.coldWorkspace = cold && cycle === launch + 1 && !thread && !NotificationRoute.pending;
       this.privatePage = false; this.privateInput = '';
       if (!selected() || !this.openWorkspace()) { this.showFailure('无法打开会话，请重新连接'); }
     } catch (error) {
-      this.showFailure(this.cancelled ? '连接已取消' : '无法核对电脑和本机身份，请检查私网连接后重试');
+      if (interrupted()) { return; }
+      if (this.cancelled) { await unavailable('连接已取消'); }
+      else { this.showFailure('无法核对电脑和本机身份，请检查私网连接后重试'); }
     } finally {
+      if (!this.runtime.owns(this.windowTicket)) { return; }
       this.privateMessage = ''; this.opening = false;
       if (!this.connected) { this.privateNet.stop(); }
       this.settleRoute(); this.notificationTap();
+      if (interrupted()) { this.continueLaunch(); }
     }
   }
 
@@ -587,7 +728,7 @@ struct Index {
       title: '移除 ' + this.store.label(origin) + '？', message: '移除本机地址并解除离线记录关联。保留聊天和草稿，若没有其他关联地址，再次查看需通过设备验证。移除当前电脑会关闭工作台。',
       buttons: [{ text: '取消', color: $r('app.color.accent') }, { text: '移除', color: $r('app.color.danger') }]
     }).then(result => result.index === 1).catch(() => false);
-    if (!confirmed || !this.appForeground || generation !== this.guard.generation || this.opening ||
+    if (!confirmed || !this.foreground() || generation !== this.guard.generation || this.opening ||
         this.reconnecting || !this.addresses.includes(origin)) { return; }
     this.opening = true;
     const selected = origin === this.activeOrigin || origin === this.target;
@@ -595,7 +736,7 @@ struct Index {
       this.notificationRevision++;
       if (selected) {
         this.downloads.pause(); this.downloadIdentity = '';
-        this.resumeRevision++; this.authorization++; this.recordRevision++;
+        this.runtime.invalidate(); this.revokeEditors(); this.authorization++; this.recordRevision++;
         this.pauseWrites(); clearTimeout(this.loadingTimer);
         this.connected = false; this.activeOrigin = ''; this.target = ''; this.failure = ''; this.choosingComputer = false;
         this.identity.detach(); this.notifications.detach(); this.privateNet.stop(); this.alertsEnabled = false;
@@ -609,7 +750,7 @@ struct Index {
       await this.store.save(next);
       this.addresses = next;
       if (selected) {
-        if (next.length && this.appForeground) { this.opening = false; await this.connect(next[0]); }
+        if (next.length && this.foreground()) { this.opening = false; await this.connect(next[0]); }
         else if (next.length) { this.target = next[0]; this.failure = '连接已暂停'; }
       }
     } catch {
@@ -643,14 +784,14 @@ struct Index {
 
   private closeRecords(): void {
     this.recordRevision++; this.recordsOpen = false; this.updateForeground();
-    if (this.connected) { this.resumePrivate(); if (!this.resumeBlocked) { this.resumeWorkspace(); } this.notificationTap(); }
+    if (this.connected) { this.resumePrivate(); if (!this.runtime.blocked) { this.resumeWorkspace(); } this.notificationTap(); }
   }
   private async records(): Promise<void> {
     if (!this.ready) { return; }
     const revision = ++this.recordRevision;
     if (!await this.archiveReady) { this.toast('本机存储不可用，无法读取离线记录'); return; }
     const accounts = await this.archive.serial(() => this.archive.available()) as ArchiveAccount[];
-    if (revision !== this.recordRevision || !this.appForeground) { return; }
+    if (revision !== this.recordRevision || !this.foreground()) { return; }
     this.offlineAccounts = accounts; this.recordsOpen = true; this.updateForeground();
   }
   private licenses(): string {
@@ -663,7 +804,7 @@ struct Index {
   private async changeAlerts(): Promise<void> {
     if (this.savingAlerts) { return; }
     const generation = this.guard.generation, account = this.connectedAccount, base = this.activeOrigin;
-    if (!account || !this.identity.owns(account, base) || this.resumeBlocked || !this.appForeground || !this.connected) {
+    if (!account || !this.identity.owns(account, base) || this.runtime.blocked || !this.foreground() || !this.connected) {
       this.toast('请先重新连接当前电脑'); return;
     }
     this.savingAlerts = true;
@@ -680,7 +821,7 @@ struct Index {
     const account = this.connectedAccount, base = this.activeOrigin, generation = this.guard.generation;
     if (!account || this.reading || this.recordsOpen) { return false; }
     const revision = ++this.recordRevision;
-    const selected = (): boolean => this.appForeground && this.connected && !this.resumeBlocked && !this.cover &&
+    const selected = (): boolean => this.foreground() && this.connected && !this.runtime.blocked && !this.cover &&
       this.network.available && revision === this.recordRevision &&
       this.activeOrigin === base && this.addresses.includes(base) && this.privateNet.connected(base) &&
       this.guard.accepts(base, this.activeOrigin, generation) && this.identity.owns(account, base);
@@ -691,7 +832,7 @@ struct Index {
       this.prefs.enabled('delta'), this.prefs.enabled('compose'), this.migrationHold);
 
     this.displayOptions = new WorkspacePreferences(base, account, () => this.workspaceCurrent === selected && selected(),
-      this.archive, (mode: string) => this.applyTheme(mode));
+      this.archive, (mode: string) => this.applyTheme(mode), this.prefs);
     this.workspaceOpen = true; this.reading = account; return true;
   }
   private async hiddenApplications(): Promise<string[]> {
@@ -710,15 +851,16 @@ struct Index {
   }
   private stopFollowing(key: string): void {
     if (!key) { return; }
-    if (key === this.sideKey) { this.sideKey = ''; this.sideHint = () => {}; }
-    else if (key === this.followKey) {
-      this.followKey = ''; this.editableSession = ''; this.liveSideVersion = ''; this.editorProof = null; this.receiveHint = () => {};
+    if (key === this.targets().side) { this.targets().side = ''; this.sideHint = () => {}; this.targets().sideView = null; }
+    else if (key === this.targets().root) {
+      this.targets().root = ''; this.targets().rootView = null; this.editableSession = ''; this.liveSideVersion = ''; this.editorProof = null; this.receiveHint = () => {};
 
     }
     else { return; }
     this.cancelStream(key);
 
     this.resumeFeeds.delete(key);
+    this.queueWatches.get(key)?.(false); this.queueWatches.delete(key);
   }
   private cancelStream(key: string): void {
 
@@ -728,11 +870,12 @@ struct Index {
   }
   private editorProof: ReaderSnapshot | null = null;
   private verifyEditor(initial: ReaderSnapshot, fresh: ReaderSnapshot): void {
-    const reader = this.onlineReader, session = this.selectedSession;
-    if (this.editorProof !== initial || !this.followKey || !this.workspaceOpen || !this.workspaceCurrent() ||
+    const reader = this.onlineReader, session = this.targets().selected;
+    if (this.editorProof !== initial || !this.targets().root || !this.workspaceOpen || !this.workspaceCurrent() ||
         !reader || !session || initial.verifiedSession !== session) { return; }
     this.editableSession = !fresh.denied && !fresh.sideParent && fresh.verifiedSession === session &&
       fresh.page?.session === session && fresh.canCompose && reader.allowsEditor() &&
+      (!initial.canCompose || initial.writerScope === fresh.writerScope) &&
       !!initial.binding && fresh.binding === initial.binding && !!fresh.draftGateway && !!fresh.draftAccount &&
       (!initial.draftGateway || initial.draftGateway === fresh.draftGateway) &&
       (!initial.draftAccount || initial.draftAccount === fresh.draftAccount) &&
@@ -744,13 +887,14 @@ struct Index {
       fresh.draftGateway === initial.draftGateway && fresh.directory === initial.directory ? fresh.sideVersion : '';
   }
   private follow(session: string, changed: (valid: boolean) => void, side: boolean = false,
-    proof?: ReaderSnapshot, attempt: string = '', child?: OnlineReader, unavailable?: () => void): () => void {
+    proof?: ReaderSnapshot, attempt: string = '', child?: OnlineReader, unavailable?: () => void,
+    latest?: () => ReaderSnapshot | null): () => void {
     if (!this.workspaceOpen || !this.workspaceCurrent()) { changed(false); return () => {}; }
-    this.stopFollowing(side ? this.sideKey : this.followKey);
+    this.stopFollowing(side ? this.targets().side : this.targets().root);
     const key = util.generateRandomUUID();
-    if (side) { this.sideKey = key; this.sideHint = changed; }
-    else { this.followKey = key; this.receiveHint = changed; }
-    const current = (): boolean => key === (side ? this.sideKey : this.followKey);
+    if (side) { this.targets().side = key; this.sideHint = changed; }
+    else { this.targets().root = key; this.receiveHint = changed; }
+    const current = (): boolean => key === (side ? this.targets().side : this.targets().root);
     const sideMark = side ? this.metrics?.sideSubscription() : undefined;
     const mark = (stage: string): void => {
       if (!current()) { return; }
@@ -760,22 +904,33 @@ struct Index {
     const reader = side ? child : this.onlineReader, selected = this.workspaceCurrent;
     const valid = (): boolean => current() && this.workspaceOpen && this.workspaceCurrent === selected && selected();
     if (!proof || !reader || proof.verifiedSession !== session || proof.denied ||
-        (side ? !proof.sideParent || proof.sideParent !== this.selectedSession : !!proof.sideParent)) {
+        (side ? !proof.sideParent || proof.sideParent !== this.targets().selected : !!proof.sideParent)) {
       this.stopFollowing(key); changed(false); return () => {};
     }
-    if (!side) {
-      this.selectedSession = session; this.editorProof = proof;
+    const view = (): ReaderSnapshot | null => {
+      const fresh = current() && latest ? latest() : null;
+      return fresh && fresh.verifiedSession === session && fresh.binding === proof.binding &&
+        fresh.draftGateway === proof.draftGateway && fresh.draftAccount === proof.draftAccount &&
+        fresh.directory === proof.directory && fresh.temporary === proof.temporary &&
+        fresh.sideParent === proof.sideParent && fresh.parentAccount === proof.parentAccount ? fresh : null;
+    };
+    if (side) { this.targets().sideView = view; }
+    else {
+      this.targets().rootView = view;
+      this.selectSession(session); this.editorProof = proof;
       // Older bindings use a separate native draft and cannot adopt web receipts.
       this.editableSession = proof.canCompose && reader.allowsEditor() &&
         (!this.migrationHold || reader.isolatedDrafts && proof.binding && proof.page?.session === session &&
           !!proof.draftAccount && !!proof.draftGateway) ? session : '';
       this.liveSideVersion = this.editableSession && proof.sideChats ? proof.sideVersion : '';
     }
+    const openedAt = this.runtime.generation;
     const listen = (): void => {
       if (!valid()) { return; }
       this.cancelStream(key);
-      changed(true);
-      if (!reader.allowsStream(proof)) { return; }
+      if (!reader.allowsStream(proof)) { changed(true); return; }
+      // A reconnect still needs a fresh action proof even if the body is unchanged.
+      if (!proof.continuity || this.runtime.generation !== openedAt) { changed(true); }
       // A reconnect can reuse the session key. Only the active stream may
       // invalidate identity, update the timeline or report its first frame.
       const live = (): boolean => valid() && this.streams.get(key) === stream;
@@ -794,24 +949,37 @@ struct Index {
     listen();
     return () => this.stopFollowing(key);
   }
+  private queueWatches: Map<string, (active: boolean) => void> = new Map();
   private watchQueue(proof: ReaderSnapshot, hint: (valid: boolean) => void): () => void {
-    const selected = this.workspaceCurrent, key = proof.sideParent ? this.sideKey : this.followKey;
+    const selected = this.workspaceCurrent, key = proof.sideParent ? this.targets().side : this.targets().root;
     if (!key || proof.temporary || !selected() || proof.denied ||
         this.editableSession !== (proof.sideParent || proof.verifiedSession)) { return () => {}; }
-    const timer = setInterval(() => {
-      if (this.workspaceCurrent === selected && selected() && key === (proof.sideParent ? this.sideKey : this.followKey)) { hint(true); }
-    }, 15000);
-    return () => clearInterval(timer);
+    this.queueWatches.get(key)?.(false);
+    let timer = -1, epoch = 0;
+    const watch = (active: boolean): void => {
+      clearInterval(timer); timer = -1;
+      const ticket = ++epoch;
+      if (!active) { return; }
+      timer = setInterval(() => {
+        if (ticket === epoch && this.workspaceCurrent === selected && selected() &&
+            key === (proof.sideParent ? this.targets().side : this.targets().root)) { hint(true); }
+      }, 15000);
+    };
+    this.queueWatches.set(key, watch); watch(true);
+    return () => {
+      watch(false);
+      if (this.queueWatches.get(key) === watch) { this.queueWatches.delete(key); }
+    };
   }
   private async queueRecord(proof: ReaderSnapshot, operation: string, attempt: string,
     previous: ArchiveObject | null, next: ArchiveObject | null): Promise<string> {
-    const target = new SessionTarget(proof.verifiedSession), key = this.followKey, selected = this.workspaceCurrent;
-    const parent = proof.sideParent ? new SessionTarget(proof.sideParent) : null, sideKey = this.sideKey;
+    const target = new SessionTarget(proof.verifiedSession), key = this.targets().root, selected = this.workspaceCurrent;
+    const parent = proof.sideParent ? new SessionTarget(proof.sideParent) : null, sideKey = this.targets().side;
     if (parent) { parent.sideQueue(target, proof.temporary, proof.queueVersion, '', false); }
     else { target.managementPath(); }
-    const current = (): boolean => !!key && key === this.followKey && this.workspaceOpen &&
+    const current = (): boolean => !!key && key === this.targets().root && this.workspaceOpen &&
       selected === this.workspaceCurrent && selected() && this.editableSession === (proof.sideParent || proof.verifiedSession) &&
-      (!parent || (!!sideKey && sideKey === this.sideKey && proof.sideEditable)) && !proof.denied;
+      (!parent || (!!sideKey && sideKey === this.targets().side && proof.sideEditable)) && !proof.denied;
     if (!current() || !['read', 'save', 'status', 'ignore-local', 'release'].includes(operation)) { return ''; }
 
     if (!this.onlineReader || !this.reading || (operation !== 'release' && !current())) { return ''; }
@@ -824,20 +992,25 @@ struct Index {
     return this.terminals.update(this.activeOrigin, route, active);
   }
   private sideTransfer(reader: OnlineReader, proof: ReaderSnapshot): SideTransfer | null {
-    const selected = this.workspaceCurrent, base = this.activeOrigin, key = this.sideKey;
-    const current = (): boolean => !!key && this.sideKey === key && selected === this.workspaceCurrent &&
+    const selected = this.workspaceCurrent, base = this.activeOrigin, key = this.targets().side;
+    const current = (): boolean => !!key && this.targets().side === key && selected === this.workspaceCurrent &&
       this.workspaceOpen && selected() && this.activeOrigin === base && this.editableSession === proof.sideParent;
 
     if (!current() || !this.reading) { return null; }
-    return new SideTransfer(base, key, reader, proof, current, this.archive, this.reading);
+    const account = this.reading;
+    const transfer = new SideTransfer(base, key, reader, proof, current, this.archive, account);
+    transfer.bindEditor = (fields, revision) => {
+      if (current()) { this.runtime.bindEditor(this.windowTicket, base, account, proof, revision, fields, reader.isolatedDrafts); }
+    };
+    return transfer;
   }
   private async sideLifecycle(proof: ReaderSnapshot, action: string, child: string, closeVersion: string,
     visible: () => boolean): Promise<string> {
-    const selected = this.workspaceCurrent, base = this.activeOrigin, key = this.followKey, epoch = this.guard.generation;
-    const current = (): boolean => !!key && this.followKey === key && this.guard.generation === epoch &&
-      this.workspaceCurrent === selected && selected() && this.workspaceOpen && this.appForeground && !this.cover &&
-      !this.resumeBlocked && this.activeOrigin === base && visible() &&
-      this.editableSession === proof.verifiedSession && !this.sideKey;
+    const selected = this.workspaceCurrent, base = this.activeOrigin, key = this.targets().root, epoch = this.guard.generation;
+    const current = (): boolean => !!key && this.targets().root === key && this.guard.generation === epoch &&
+      this.workspaceCurrent === selected && selected() && this.workspaceOpen && this.foreground() && !this.cover &&
+      !this.runtime.blocked && this.activeOrigin === base && visible() &&
+      this.editableSession === proof.verifiedSession && !this.targets().side;
     if (!current() || !proof.sideVersion || !proof.sideChats || proof.denied || !proof.canCompose) { return 'blocked'; }
 
     if (!this.onlineReader || !this.reading) { return 'blocked'; }
@@ -846,13 +1019,13 @@ struct Index {
   }
   private controlBusy: boolean = false;
   private async controlTask(proof: ReaderSnapshot, card: Approval | null = null, reply: ArchiveObject | null = null, web: string = ''): Promise<string> {
-    if (this.controlBusy || !this.onlineReader || !this.followKey || (web ? !proof.webVersion || !reply : card ? !reply : !proof.stopVersion || !proof.activeTurn) ||
+    if (this.controlBusy || !this.onlineReader || !this.targets().root || (web ? !proof.webVersion || !reply : card ? !reply : !proof.stopVersion || !proof.activeTurn) ||
         this.editableSession !== proof.verifiedSession) { return 'blocked'; }
-    const selected = this.workspaceCurrent, key = this.followKey, generation = this.guard.generation;
+    const selected = this.workspaceCurrent, key = this.targets().root, generation = this.guard.generation;
     const base = this.activeOrigin, reader = this.onlineReader.projectReader();
     const current = (): boolean => selected === this.workspaceCurrent && selected() && generation === this.guard.generation &&
-      this.followKey === key && this.editableSession === proof.verifiedSession && this.appForeground &&
-      this.activeOrigin === base && !this.resumeBlocked && !this.cover;
+      this.targets().root === key && this.editableSession === proof.verifiedSession && this.foreground() &&
+      this.activeOrigin === base && !this.runtime.blocked && !this.cover;
 
     if (!this.reading) { return 'blocked'; }
     this.controlBusy = true;
@@ -864,34 +1037,47 @@ struct Index {
     finally { this.controlBusy = false; reader.cancel(); }
   }
   private async openComposer(proof: ReaderSnapshot): Promise<DraftTransfer | null> {
-    const account = this.reading, selected = this.workspaceCurrent, listener = this.followKey;
+    const account = this.reading, selected = this.workspaceCurrent, listener = this.targets().root;
     if (!listener || !account || !this.workspaceOpen || !this.onlineReader || !selected() ||
         this.editableSession !== proof.verifiedSession || !proof.canCompose || !proof.page) { return null; }
-    const current = (): boolean => this.workspaceCurrent === selected && selected() && listener === this.followKey &&
+    const current = (): boolean => this.workspaceCurrent === selected && selected() && listener === this.targets().root &&
       this.editableSession === proof.verifiedSession && this.workspaceOpen && this.reading === account;
     const session = new DraftTransfer(this.activeOrigin, this.onlineReader, current);
-    await session.open(this.archive, account, proof, true);
-    if (current()) { return session; }
+    const model = await session.open(this.archive, account, proof, true);
+    if (current()) {
+      const isolated = this.onlineReader.isolatedDrafts;
+      model.afterEdit = () => {
+        if (current()) {
+          this.runtime.bindEditor(this.windowTicket, this.activeOrigin, account, proof,
+            model.revision(), model.fields, isolated);
+        }
+      };
+      model.afterEdit();
+      return session;
+    }
     await session.release(); return null;
   }
   private closeReader(): void {
+    this.backgroundSession.cancel();
+    if (this.runtime.owns(this.windowTicket)) { SessionWindow.current?.close(); }
     this.receiveCreated = null; this.creationEntry = '';
     this.coldWorkspace = false;
     this.openingExclusions = null;
-     this.stopFollowing(this.sideKey); this.stopFollowing(this.followKey);
+     this.stopFollowing(this.targets().side); this.stopFollowing(this.targets().root);
     this.readerCovered = false; this.pendingDraft = null;
     this.flushReading = async () => true; this.checkReading = async () => true;
     this.displayOptions = null; this.workspaceOpen = false; this.workspaceCurrent = () => false; this.readerBack = () => {};
     this.onlineReader?.cancel(); this.onlineReader = null; this.reading = null; this.archiveDisplay = {};
   }
   private rejectReader(): void {
+    if (!this.runtime.owns(this.windowTicket)) { return; }
     const account = this.reading, base = this.activeOrigin;
     this.closeReader();
     if (!account || !base || !this.identity.owns(account, base)) { return; }
     this.pauseWrites(); this.cover = true; this.recordRevision++; this.authorization++;
     this.recordsOpen = false; this.offlineAccounts = [];
     this.identity.detach(); this.notifications.detach(); this.alertsEnabled = false;
-    this.privateNet.stop(); this.showFailure('登录状态已变化，请重新连接');
+    this.privateNet.stop(); this.showFailure('登录状态已变化，请重新连接', true);
     DeviceBinding.clear(base).catch(() => {});
     this.archive.serial(async () => {
       const bound = await this.archive.forAddress(base);
@@ -913,10 +1099,10 @@ struct Index {
       }
       return verified;
     }) as ArchiveAccount;
-    if (revision !== this.recordRevision || !this.recordsOpen || !this.appForeground || current.status !== account.status) { return; }
+    if (revision !== this.recordRevision || !this.recordsOpen || !this.foreground() || current.status !== account.status) { return; }
     {
       const base = this.activeOrigin, generation = this.guard.generation, route = this.network.route;
-      const selected = (): boolean => this.appForeground && this.connected && this.recordsOpen && !this.resumeBlocked &&
+      const selected = (): boolean => this.foreground() && this.connected && this.recordsOpen && !this.runtime.blocked &&
         this.network.available && this.network.route === route && revision === this.recordRevision &&
         this.activeOrigin === base && this.guard.generation === generation && this.addresses.includes(base) &&
         this.privateNet.connected(base) && this.identity.owns(current, base);
@@ -943,7 +1129,7 @@ struct Index {
   }
   private downloadProject(proof: ReaderSnapshot, file: ProjectDownload): void {
     if (!this.workspaceOpen || !this.workspaceCurrent() || !this.downloadIdentity || this.reading?.id !== this.connectedAccount?.id ||
-        !this.appForeground || proof.denied || !proof.directory) {
+        !this.foreground() || proof.denied || !proof.directory) {
       this.toast('请重新核对当前电脑和会话'); return;
     }
     if (['running', 'paused', 'complete'].includes(this.download.phase)) { this.toast('请先处理已有下载'); return; }
@@ -958,7 +1144,7 @@ struct Index {
     const generation = this.guard.generation;
     try {
       await this.downloads.save(getContext(this) as common.UIAbilityContext,
-        () => this.downloadCurrent() && this.guard.generation === generation && this.appForeground && this.connected);
+        () => this.downloadCurrent() && this.guard.generation === generation && this.foreground() && this.connected);
     } catch { this.toast('无法保存文件，请核对连接和存储空间后重试'); }
     finally { this.savingDownload = false; }
   }
@@ -968,7 +1154,7 @@ struct Index {
       title: '删除本机下载？', message: '将放弃已下载的内容。电脑上的原文件会保留。',
       buttons: [{ text: '保留', color: $r('app.color.accent') }, { text: '删除', color: $r('app.color.danger') }]
     }).then(result => result.index === 1).catch(() => false);
-    if (confirmed && state === this.downloads.state && this.appForeground && !this.savingDownload) { this.downloads.cancel(); }
+    if (confirmed && state === this.downloads.state && this.foreground() && !this.savingDownload) { this.downloads.cancel(); }
   }
   @Builder
   private downloadPanel() {
@@ -1038,7 +1224,12 @@ struct Index {
           (this.startingChat && this.launchChat && !this.failure && !this.recordsOpen && !this.diagnostics && !this.choosingComputer)) {
         Column() {
           Column() {
-            WorkspacePage({ liveSideVersion: this.liveSideVersion, initialSession: this.initialSession, readingOnly: this.cover,
+            WorkspacePage({ nativePreferences: this.prefs,
+              releaseIdle: () => this.workspaceOpen && this.workspaceCurrent() && !this.controlBusy &&
+                !this.creationEntry && !this.targets().side && !this.terminals.hasActivity() && !this.downloads.activeTransfer(),
+              liveSideVersion: this.liveSideVersion, initialSession: this.initialSession, readingOnly: this.cover,
+              resumeAction: this.cover ? (this.reconnecting || this.opening ? '取消' : '重连') : '',
+              resumeTap: () => { if (this.reconnecting || this.opening) { this.cancelConnection(); } else { this.retryWorkspace(); } },
               awaitingConnection: !this.workspaceOpen, launchOffline: this.launchOffline,
               connectionTap: () => {
                 if (this.workspaceOpen || !this.launchChat) { return; }
@@ -1052,22 +1243,24 @@ struct Index {
               startupPreview: () => this.prefs.enabled('preview') && !NotificationRoute.pending &&
                 (this.workspaceOpen ? this.coldWorkspace && this.workspaceCurrent() &&
                   (!this.launchChat || (!!this.reading && this.launchChat.matches(this.reading))) :
-                  this.startingChat && !!this.launchChat && this.appForeground),
-              registerSelection: (key: string) => { this.selectedSession = key; }, online: this.onlineReader, openingExclusions: this.openingExclusions,
+                  this.startingChat && !!this.launchChat && (this.cover || this.foreground())),
+              registerSelection: (key: string) => { this.selectSession(key); }, online: this.onlineReader, openingExclusions: this.openingExclusions,
               watchQueue: (proof, hint) => this.watchQueue(proof, hint),
               journal: (proof, op, attempt, prior, next) => this.queueRecord(proof, op, attempt, prior, next), terminalSlot: (route) => this.terminalSlot(route), download: (proof, file) => this.downloadProject(proof, file), respond: (proof, card, reply) => this.controlTask(proof, card, reply),
               verifyEditor: (initial, fresh) => this.verifyEditor(initial, fresh),
               webAction: (proof, action, fields) => this.controlTask(proof, null, fields, action),
               stopTask: (proof: ReaderSnapshot) => this.controlTask(proof), editable: (session: string) => this.editableSession === session, openComposer: (proof) => this.openComposer(proof),
-              follow: (session, changed, proof, attempt) => this.follow(session, changed, false, proof, attempt),
+              follow: (session, changed, proof, attempt, latest) =>
+                this.follow(session, changed, false, proof, attempt, undefined, undefined, latest),
               sideLifecycle: (proof, action, child, version, visible) => this.sideLifecycle(proof, action, child, version, visible),
               sideTransfer: (reader, proof) => this.sideTransfer(reader, proof),
-              followSide: (session, changed, proof, reader, unavailable) =>
-                this.follow(session, changed, true, proof, '', reader, unavailable), computer: this.workspaceOpen && this.activeOrigin ? this.store.label(this.activeOrigin) : '', metrics: this.metrics,
+              followSide: (session, changed, proof, reader, unavailable, latest) =>
+                this.follow(session, changed, true, proof, '', reader, unavailable, latest),
+              computer: this.workspaceOpen && this.activeOrigin ? this.store.label(this.activeOrigin) : '', metrics: this.metrics,
               registerBack: (back: () => void) => { this.readerBack = back; },
               reject: () => { this.rejectReader(); },
               choose: () => { this.choosingComputer = true; },
-              alertsEnabled: this.alertsEnabled, savingAlerts: this.savingAlerts,
+              alertsEnabled: this.alertsEnabled, savingAlerts: this.savingAlerts, backgroundResult: this.backgroundResult,
               permission: () => this.notifications.permission(), toggleAlerts: () => { this.changeAlerts(); },
               licenses: () => this.licenses(), displayOptions: this.displayOptions,
               hiddenApplications: () => this.hiddenApplications(),
@@ -1077,6 +1270,7 @@ struct Index {
               .layoutWeight(1).width('100%')
             this.downloadPanel()
           }.width('100%').layoutWeight(1).backgroundColor($r('app.color.paper'))
+            .visibility(this.cover && !this.localResume ? Visibility.Hidden : Visibility.Visible)
             .enabled((!this.cover || this.localResume) && !this.choosingComputer && !this.creationEntry)
             .accessibilityLevel((this.cover && !this.localResume) || this.choosingComputer || this.creationEntry ? 'no-hide-descendants' : 'auto')
         }.width('100%').height('100%').backgroundColor($r('app.color.paper'))
@@ -1101,7 +1295,7 @@ struct Index {
 
       if ((this.creationEntry && this.onlineReader) || this.choosingComputer || this.diagnostics ||
         this.licenseText || (this.recordsOpen && !this.reading) || this.privatePage || this.privateMessage ||
-        this.renaming || (this.cover && this.connected && !this.localResume)) {
+        this.renaming || (this.cover && this.connected && !this.localResume && !this.checkingLocal)) {
         WindowBackdrop()
       }
       if (this.creationEntry && this.onlineReader) {
@@ -1120,7 +1314,7 @@ struct Index {
                   Text('当前电脑').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.accent'))
                 }
                 ActionButton({ label: this.store.label(base), secondary: true, action: () => {
-                  if (base === this.activeOrigin && this.connected && !this.resumeBlocked) { this.choosingComputer = false; }
+                  if (base === this.activeOrigin && this.connected && !this.runtime.blocked) { this.choosingComputer = false; }
                   else { this.connect(base); }
                 } })
                 Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
@@ -1241,17 +1435,10 @@ struct Index {
           }.width('100%').constraintSize({ maxWidth: PageMetrics.form }).padding(PageMetrics.inset)
         }.width('100%').height('100%').backgroundColor($r('app.color.paper'))
       }
-      if (this.cover && this.connected && !this.privateMessage && this.localResume) {
-        Row({ space: PageMetrics.small }) {
-          Text(this.reconnecting ? '正在重新连接' : this.cancelled ? '连接已暂停' : '离线 · 显示已加载内容')
-            .fontSize(TypeScale.caption).fontColor($r('app.color.subtle'))
-          ActionButton({ label: this.reconnecting ? '取消连接' : '重新连接', secondary: true, quiet: true,
-            action: () => { if (this.reconnecting) { this.cancelConnection(); } else { this.retryWorkspace(); } } })
-        }.padding({ left: PageMetrics.control, right: PageMetrics.small }).borderRadius(PageMetrics.inset)
-          .backgroundColor($r('app.color.panel')).align(Alignment.BottomEnd)
-          .position({ x: '100%', y: '100%' }).markAnchor({ x: '100%', y: '100%' })
-          .translate({ x: -PageMetrics.inset, y: -PageMetrics.pair })
-      } else if (this.cover && this.connected && !this.privateMessage) {
+      if (this.cover && this.connected && !this.localResume && this.checkingLocal && this.foreground()) {
+        ChatOpening({ status: '' })
+      }
+      if (this.cover && this.connected && !this.privateMessage && !this.localResume && !this.checkingLocal) {
         Scroll() {
           Column({ space: PageMetrics.group }) {
             SurfaceMessage({ loading: this.reconnecting || this.opening,

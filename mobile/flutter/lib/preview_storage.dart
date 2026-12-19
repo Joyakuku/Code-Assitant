@@ -116,7 +116,8 @@ class PreviewStore {
               'image/png',
               'image/webp',
             ].contains(header[1]) &&
-            header[2] == sha256.convert(body).toString() &&
+            header[2] == await imageDigest(body) &&
+            current() &&
             raw['uid'] is int &&
             raw['uid'] > 0,
       );

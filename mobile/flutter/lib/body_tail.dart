@@ -50,7 +50,7 @@ class BodyTail {
         !body.text.startsWith(row['text'])) {
       return null;
     }
-    final points = body.text.runes.length;
+    final points = body.points;
     if (points < 1 || points >= 262144) return null;
     return BodyTail._(shelf, shelf.epoch, previous, row, body, points);
   }
@@ -87,7 +87,7 @@ class BodyTail {
         length <= points ||
         length > 262144 ||
         !body.text.startsWith(next['text']) ||
-        proof['sha256'] != sha256.convert(utf8.encode(body.text)).toString()) {
+        proof['sha256'] != body.digest) {
       return;
     }
     // Never promote attachment descriptors or complete-answer metadata.

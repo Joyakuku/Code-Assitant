@@ -168,6 +168,9 @@ async function trial(rpc, lost, iteration, result) {
     await Promise.all([host.submitEditor('send'),host.submitEditor('send')]);
     assert.equal(notice,lost?'发送结果待确认，请查看会话记录':'电脑已受理');
     assert.equal(result.posts,1);
+    const routes = ['auth','list','recent','auth','post'];
+    if (process.argv.includes('--legacy-lookup')) routes.splice(3,0,'lookup');
+    assert.deepEqual(frames.filter(f=>f.phase==='submit').map(f=>f.route),routes);
     assert.equal(Boolean(marks.receipt),!lost);
     phase='reopen';
     await open();

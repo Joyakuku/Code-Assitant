@@ -391,7 +391,7 @@ class ProjectReader {
       current &&
           member != null &&
           member.row['cwd'] == cwd &&
-          member.row['readOnly'] == chat.row['readOnly'],
+          member.readOnly == chat.readOnly,
     );
     return member!;
   }

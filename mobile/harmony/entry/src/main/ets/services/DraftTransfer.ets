@@ -44,7 +44,7 @@ export class DraftTransfer {
       await model.open();
       if (!this.active()) { throw new Error('页面已切换'); }
       model.requireOwner(async (): Promise<boolean> => !this.stopped && DraftTransfer.leases.has(lease));
-      await model.bindOnline(fresh.draftGateway, fresh.draftAccount, passive);
+      await model.bindOnline(fresh.draftGateway, fresh.draftAccount, passive, fresh.writerScope);
       if (!this.active()) { throw new Error('页面已切换'); }
       this.commands = new NativeCommands(this.base, this.reader, () => this.active(), archive, account);
       this.opened = fresh;
@@ -153,7 +153,7 @@ export class DraftTransfer {
     try {
       const file = await this.reference(proof, path, directory);
       const fresh = await this.reader.recent(proof.verifiedSession, proof.listOffset);
-      if (!this.active() || !fresh?.canCompose || !fresh.page || fresh.denied || fresh.verifiedSession !== proof.verifiedSession ||
+      if (!this.active() || !fresh?.canCompose || !fresh.page || fresh.denied || !sameWriter(proof, fresh) ||
           fresh.draftAccount !== proof.draftAccount || fresh.draftGateway !== proof.draftGateway ||
           fresh.directory !== proof.directory || !await editor.unchanged() || !this.active()) {
         throw new Error('会话或项目已变化');
@@ -184,7 +184,7 @@ export class DraftTransfer {
       if (!intent || !this.active()) { return 'blocked'; }
       const fresh = await this.reader.recent(proof.verifiedSession, proof.listOffset);
       if (!this.active() || !fresh?.page || fresh.denied || !fresh.canCompose ||
-          fresh.verifiedSession !== proof.verifiedSession || fresh.directory !== proof.directory ||
+          !sameWriter(proof, fresh) || fresh.directory !== proof.directory ||
           fresh.draftAccount !== proof.draftAccount || fresh.draftGateway !== proof.draftGateway ||
           !fresh.uploadVersion || data && fresh.uploadVersion !== proof.uploadVersion ||
           !await editor.unchanged() || !this.active()) { return 'blocked'; }

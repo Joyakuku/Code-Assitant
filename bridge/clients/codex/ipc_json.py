@@ -191,10 +191,19 @@ class FrameReader:
                 # Decode a bounded run in one pass and spool it with one write.
                 # The scalar path below owns incomplete escapes at recv edges.
                 start = self.pos - 1
-                run = _ESCAPE_RUN.match(self.buffer, start, start + 64 * 1024)
-                if run:
-                    text = json.loads('"' + run[0].decode('utf-8') + '"')
-                    self.pos = run.end()
+                limit = min(len(self.buffer), start + 64 * 1024)
+                # With no quote in the span, the last isolated backslash is
+                # a safe split before the next escape (including a partial
+                # escape at a recv edge). Let the JSON decoder validate the
+                # entire run once. Quoted and ambiguous runs use the grammar.
+                end = self.buffer.rfind(b'\\', start + 1, limit)
+                if (end <= start + 1 or self.buffer[end - 1] == 92
+                        or self.buffer.find(b'"', start, end) >= 0):
+                    run = _ESCAPE_RUN.match(self.buffer, start, limit)
+                    end = run.end() if run else start
+                if end > start:
+                    text = json.loads('"' + self.buffer[start:end].decode('utf-8') + '"')
+                    self.pos = end
                     if 0xd800 <= ord(text[-1]) <= 0xdbff:
                         high_surrogate = ord(text[-1])
                         text = text[:-1]

@@ -464,6 +464,7 @@ export class ProjectLayout {
 // Retain navigation only, never repository responses, image data or file
 // contents. Every re-entry reads the current target and scope again.
 export class SidePosition {
+  writerScope: string = '';
   session: string = '';
   directory: string = '';
   temporary: boolean = false;
@@ -497,8 +498,8 @@ export class ProjectBookmark {
 
 export class ProjectBookmarks {
   private saved: Map<string, ProjectBookmark> = new Map();
-  select(session: string, directory: string, gateway: string = '', account: string = ''): ProjectBookmark {
-    const key = JSON.stringify([session, directory, gateway, account]);
+  select(session: string, directory: string, gateway: string = '', account: string = '', writerScope: string = ''): ProjectBookmark {
+    const key = JSON.stringify([session, directory, gateway, account, writerScope]);
     const bookmark = this.saved.get(key) || new ProjectBookmark();
     this.saved.delete(key); this.saved.set(key, bookmark);
     if (this.saved.size > 12) { this.saved.delete(Array.from(this.saved.keys())[0]); }

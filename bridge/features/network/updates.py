@@ -1,6 +1,9 @@
 """Share passive change probes and keep only the latest revision."""
 import json
 import threading
+import secrets
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 
@@ -68,6 +71,25 @@ class UpdateBroker:
         self.sources = {}
         self.workers = threading.BoundedSemaphore(sources)
         self.closed = False
+        self.checkpoints = OrderedDict()
+
+    def remember(self, owner, spec, stamp):
+        # Ephemeral, single-use, never part of a source key or a grant.
+        ticket = secrets.token_hex(16)
+        with self.lock:
+            if self.closed:
+                return None
+            if len(self.checkpoints) >= 256:
+                self.checkpoints.popitem(last=False)
+            self.checkpoints[ticket] = time.monotonic() + 30, owner, dict(spec), stamp
+        return ticket
+
+    def consume(self, ticket, owner, spec, stamp):
+        with self.lock:
+            saved = self.checkpoints.pop(ticket, None)
+        return bool(saved and stamp is not None and time.monotonic() < saved[0]
+                    and saved[1:] == (owner, spec, stamp))
+
 
     def acquire(self, specs, factory, listener, *, owner):
         keys = [(owner if spec['kind'] == 'terminal' else None,
@@ -112,6 +134,7 @@ class UpdateBroker:
     def close(self):
         with self.lock:
             self.closed = True
+            self.checkpoints.clear()
             for source in self.sources.values():
                 source.stop.set()
                 with source.lock:

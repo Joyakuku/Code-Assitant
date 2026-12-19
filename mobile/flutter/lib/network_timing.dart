@@ -17,6 +17,8 @@ enum TransferEnd { complete, failed, cancelled }
 /// segment (which can be a filename, account or token) is retained.
 enum RequestKind {
   auth('认证'),
+  resume('会话恢复'),
+  clients('接入列表'),
   sessions('会话目录'),
   recent('最近消息'),
   older('历史分页'),
@@ -61,6 +63,8 @@ enum RequestKind {
     }
     return switch (last) {
       'auth' => auth,
+      'resume' => resume,
+      'clients' => clients,
       'sessions' || 'list' => sessions,
       'side-chat' => side,
       'delivery' => delivery,
@@ -109,6 +113,20 @@ class NetworkTiming {
   final _requests = Queue<RequestRecord>();
   final _windows = <int, Map<String, int>>{};
   int _epoch = 0, _origin = 0;
+  int _offered = 0, _reused = 0;
+  int get offered => _offered;
+  int get reused => _reused;
+  void recordResume(int offered, int reused) {
+    if (_level == NetworkLevel.off ||
+        offered <= 0 ||
+        reused < 0 ||
+        reused > offered) {
+      return;
+    }
+    _offered += offered;
+    _reused += reused;
+  }
+
   NetworkLevel _level = NetworkLevel.off;
   NetworkLevel get level => _level;
   List<RequestRecord> get requests => List.unmodifiable(_requests);
@@ -121,6 +139,7 @@ class NetworkTiming {
 
   void clear() {
     _epoch++;
+    _offered = _reused = 0;
     _requests.clear();
     _windows.clear();
     _origin = _clock();

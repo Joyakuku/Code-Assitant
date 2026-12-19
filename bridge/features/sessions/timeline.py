@@ -68,6 +68,34 @@ def _activity_parts(message):
             'activityOutputOffset': length + (2 if message.get('output') else 0)}
 
 
+# Retain only plain scalar inputs. Mutable provider objects, IPC storage,
+# attachments and processes always go through full projection.
+_PLAIN_FIELDS = frozenset(('id', 'kind', 'role', 'text', 'phase', 'status', 'timestamp',
+                           'title', 'model', 'effort', 'forkMessageId', 'editMessageId',
+                           'revertStepIndex', 'revertMessageId', '_timelineOrdinal', '_firstUser',
+                           '_timestampSource', '_nativeOriginal', '_historyCarry', '_syntheticId', 'requestId'))
+_TURN_FIELDS = ('id', 'status', 'startedAt', 'completedAt', 'completionKnown', 'actionable', 'model', 'effort')
+_SCALARS = frozenset((str, int, bool, type(None)))
+
+
+def _plain_input(turn, message, first):
+    if (message.get('role') not in ('user', 'assistant') or not message.get('id')
+            or not _PLAIN_FIELDS.issuperset(message)
+            or not isinstance(message.get('text'), str)):
+        return None
+    # Native normalization always supplies this dict. Snapshot the values,
+    # never the mutable mapping, including explicit nulls in saved history.
+    label = turn.get('_recordedReplyLabel', turn)
+    if not isinstance(label, dict):
+        return None
+    fields = (*map(turn.get, _TURN_FIELDS), label.get('model'), label.get('effort'),
+              turn.get('actionable', True))
+    # Distinguish JSON numbers and booleans despite True == 1.
+    types = tuple(map(type, (*fields, *message.values(), first)))
+    if _SCALARS.issuperset(types):
+        return fields, tuple(message.items()), first, types
+
+
 class Timeline:
     def __init__(self, image_cache=None):
         self.image_cache = image_cache
@@ -82,6 +110,7 @@ class Timeline:
         self.detail_image_evidence = {}
         self.source_attachments = {}
         self.initial_users = set()
+        self.initial_positions = {}
         self.conversation_rows = []
         self.conversation_positions = {}
         self.process_groups = {}
@@ -93,9 +122,15 @@ class Timeline:
         self.window_anchor = None
         self.source_anchor = None
         self.window_more = False
+        self._plain = {}
+        self.preview_costs = {}
+        self._binding = None
+        self._retain_attachments = False
 
     def update(self, view, limit=None, conversation=False, *, retain_attachments=False):
-        if self.sequence == view['sequence'] and self.limit == limit and self.conversation == conversation:
+        binding = encoded([view.get(k) for k in ('id', 'host', 'owner', 'provider', 'auth', 'cwd')])
+        if (self.sequence == view['sequence'] and self.limit == limit and self.conversation == conversation
+                and self._binding == binding and self._retain_attachments == retain_attachments):
             return
         activation_ids = set(view.get('goalActivationIds') or ())
         entries = []
@@ -141,8 +176,24 @@ class Timeline:
         question_cards = set()
         file_patches = {}
         self.source_attachments = {}
+        previous = self._plain if binding == self._binding else {}
+        prior_origin = self.order_origin
+        plain, reused = {}, {}
         for identity, turn, message, first_user in entries[start:]:
             if message is not None:
+                source_input = _plain_input(turn, message, first_user)
+                old = previous.get(identity) if source_input else None
+                if old and old[0] == source_input and old[1]['order'] == self.order_origin + len(rows):
+                    # Response annotation must never mutate the template.
+                    row = old[1].copy()
+                    key = row['key']
+                    rows.append(row)
+                    details[key] = message['text']
+                    if first_user and row['role'] == 'user':
+                        initial_users.add(key)
+                    plain[identity] = (old[0], row)
+                    reused[key] = old[2]
+                    continue
                 base = hashlib.sha256(encoded(identity[:3])).hexdigest()[:24]
                 ordinal = identity[3]
                 key = base + '-' + str(ordinal)
@@ -203,6 +254,8 @@ class Timeline:
                 if retain_attachments and (source := message.get('_transferAttachments') or message.get('attachments')):
                     self.source_attachments[key] = source
                 rows.append(row)
+                if source_input:
+                    plain[identity] = (source_input, row)
                 if first_user and row['role'] == 'user' and row.get('interaction') != 'response':
                     initial_users.add(key)
                 details[key] = text
@@ -244,12 +297,18 @@ class Timeline:
         retained = [key for key in conversation_keys if key in previous_keys]
         # Prepending saved turns preserves existing row keys and cursors.
         first = new_keys.index(old_keys[0]) if old_keys and old_keys[0] in new_keys else 0
-        if old_keys != new_keys[first:first + len(old_keys)] and not (conversation and old_conversation and retained == old_conversation):
+        if (self._binding is not None and self._binding != binding or
+                old_keys != new_keys[first:first + len(old_keys)] and
+                not (conversation and old_conversation and retained == old_conversation)):
             self.epoch = uuid.uuid4().hex
             self.versions.clear()
             self.order_origin = 0
         elif old_keys:
             self.order_origin -= first
+        # A reset after a prepend can move unchanged rows back to origin 0.
+        # The digest includes order even when the content version is stable.
+        if self.order_origin != prior_origin:
+            reused.clear()
         for index, row in enumerate(rows):
             row['order'] = self.order_origin + index
         self.sequence = view['sequence']
@@ -268,11 +327,14 @@ class Timeline:
         self.detail_sources, self.initial_users = detail_sources, initial_users
         self.detail_image_evidence.clear()
         self.positions = {row['key']: i for i, row in enumerate(rows)}
+        self.initial_positions = {}
         self.conversation_rows, self.process_groups, boundary, turn_id = [], {}, 'start', None
         for row in visible:
             if row['turnId'] != turn_id:
                 boundary, turn_id = 'start', row['turnId']
             if not process_row(row):
+                if row['key'] in initial_users:
+                    self.initial_positions.setdefault(turn_id, len(self.conversation_rows))
                 self.conversation_rows.append(row)
                 boundary = row['key']
                 continue
@@ -324,7 +386,20 @@ class Timeline:
                                               if any(m['role'] == 'user'
                                                      and (not m.get('requestId') or m['requestId'] not in activation_ids)
                                                      for m in t['messages'])), None)
-        self.versions[self.sequence] = {row['key']: hashlib.sha256(encoded(row)).digest() for row in rows + self.conversation_rows}
+        versions = {}
+        for row in rows:
+            key = row['key']
+            versions[key] = (reused[key] if key in reused
+                             else hashlib.sha256(encoded(row)).digest())
+        for row in self.conversation_rows:
+            if row.get('processCursor'):
+                versions[row['key']] = hashlib.sha256(encoded(row)).digest()
+        self._plain = {identity: (source, row.copy(), versions[row['key']])
+                       for identity, (source, row) in plain.items()}
+        self._binding = binding
+        self._retain_attachments = retain_attachments
+        self.preview_costs = {k: v for k, v in self.preview_costs.items() if k in reused}
+        self.versions[self.sequence] = versions
         while len(self.versions) > 16:
             self.versions.popitem(last=False)
 
@@ -389,15 +464,24 @@ class Timeline:
             return {**self.page(projection=projection), 'reset': True}
         return {'epoch': self.epoch, 'sequence': self.sequence, 'rows': rows, 'meta': self.meta}
 
-    def prefix_proof(self, key, points):
+    def prefix_proof(self, key, points, *, deferred=None):
         # Only already materialized, ordinary messages are eligible. Never
         # normalize tool output or scan unbounded IPC data for a cache hint.
         text = self.details.get(key)
         if not isinstance(text, (str, StoredString)) or not 0 < points < _text_size(text) or points > 1048576:
             return None
-        prefix = _text_slice((text,), 0, points)
-        return {'key': key, 'points': points, 'length': _text_size(text),
-                'sha256': hashlib.sha256(prefix.encode()).hexdigest()}
+
+        def proof():
+            prefix = _text_slice((text,), 0, points)
+            return {'key': key, 'points': points, 'length': _text_size(text),
+                    'sha256': hashlib.sha256(prefix.encode()).hexdigest()}
+
+        # Capture the immutable string of this exact page. Temporary IPC
+        # storage may be released by an update and must stay under the lock.
+        if deferred is not None and type(text) is str:
+            deferred.append(proof)
+            return None
+        return proof()
 
     def detail(self, cursor, offset=0, version=None, fileIndex=None, *, wide=False):
         position = self.position(cursor)

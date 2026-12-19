@@ -150,3 +150,19 @@ test('Harmony ignores delayed notification permission after a changed login or a
   assert.equal(f.requests.length,0);f.notifications.detach();
  }
 });
+
+test('hiding during a notification read leaves the unseen event available to a verified foreground resume',async()=>{
+ const f=fixture(),gate=Promise.withResolvers();
+ await f.notifications.init({});f.configure();await f.notifications.enable(true);await f.flush();
+ const checkpoint=()=>JSON.parse([...f.saved.entries()].find(([key])=>key.startsWith('checkpoint:'))[1]).cursor;
+ assert.equal(checkpoint(),10);
+ const next={enabled:true,streamId:'fixture-stream',cursor:11,events:[{sequence:11,unread:true,title:'Waiting'}]};
+ f.reply(gate.promise);await f.change();f.notifications.visibility(false);
+ const count=f.requests.length;
+ gate.resolve(next);await f.flush();
+ assert.equal(f.requests.length,count);assert.equal(f.timers.size,0);assert.equal(f.watchdogs.size,0);
+ assert.equal(checkpoint(),10);assert.equal(f.posted.length,0);
+ f.reply(next);f.notifications.visibility(true);await f.flush();
+ assert.equal(checkpoint(),11);assert.equal(f.posted.length,1);assert.equal(f.permission(),1);
+ f.notifications.detach();
+});

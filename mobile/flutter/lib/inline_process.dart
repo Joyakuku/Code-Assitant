@@ -13,6 +13,14 @@ import 'activity_sections.dart';
 import 'activity_copy.dart';
 import 'transport.dart';
 
+part 'process_frames.dart';
+
+bool _emptySummary(TimelineSegment part) =>
+    part.items.every((r) => isReasoning(r) && str(r['text']).trim().isEmpty);
+
+String _warning(TimelineSegment part) =>
+    part.items.map(processWarning).where((s) => s.isNotEmpty).firstOrNull ?? '';
+
 String processWarning(Json r) {
   final state = r['status'], alert = r['processAlert'];
   if (alert == 'approval' ||
@@ -35,6 +43,7 @@ class InlineProcess extends StatefulWidget {
     this.reading,
     this.details, {
     required this.turnOpen,
+    this.frames,
     this.follow = false,
     this.arrival = false,
     super.key,
@@ -42,6 +51,7 @@ class InlineProcess extends StatefulWidget {
   final Reading reading;
   final VoidCallback details;
   final bool turnOpen, follow, arrival;
+  final ProcessFrames? frames;
   @override
   State<InlineProcess> createState() => _InlineProcessState();
 }
@@ -67,6 +77,32 @@ class _InlineProcessState extends State<InlineProcess> {
   bool get open => choice ?? widget.turnOpen;
   bool get wanted => open || automatic && (choice == null || steps != null);
   final expanded = <String, bool>{};
+  _ProcessFrame? frame;
+
+  void restoreFrame() {
+    frame = widget.frames?._find(reading.snapshot.binding, root);
+    final previous = frame;
+    if (previous == null || previous.turnOpen != widget.turnOpen) {
+      frame = null;
+      return;
+    }
+    choice = previous.choice;
+    for (final entry in previous.slots.entries) {
+      if (entry.value.label.isNotEmpty) {
+        expanded[entry.key] = entry.value.expanded;
+      }
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    restoreFrame();
+  }
+
+  // Complete commentary needs no paging, detail callbacks or file grants.
+  // Keep its display subtree local to this mounted process group.
+  final _comments = <String, ({ChatBody body, Arrival view})>{};
   List<TimelineSegment> segments = [];
   bool stale = false;
   String? arriving;
@@ -142,6 +178,7 @@ class _InlineProcessState extends State<InlineProcess> {
       choice = null;
       lastStart = -600;
       discard();
+      restoreFrame();
     } else if (before.root['version'] != root['version'] ||
         before.root['turnStatus'] != root['turnStatus'] ||
         old.turnOpen != widget.turnOpen ||
@@ -166,9 +203,11 @@ class _InlineProcessState extends State<InlineProcess> {
     timer = null;
     stale = true;
     arriving = null;
+    frame = null;
     if (!retain) {
       steps = null;
       segments = [];
+      _comments.clear();
       _summaries.clear();
     }
     failed = loading = false;
@@ -183,7 +222,7 @@ class _InlineProcessState extends State<InlineProcess> {
   }
 
   void schedule() {
-    if (queued || !mounted) return;
+    if (queued || !mounted || steps != null && !stale && !loading) return;
     queued = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       queued = false;
@@ -195,7 +234,9 @@ class _InlineProcessState extends State<InlineProcess> {
       if (steps != null && !stale || failed || inFlight || timer != null) {
         return;
       }
-      final delay = lastStart + 180 - clock.elapsedMilliseconds;
+      // A live main-chat group follows the session feed's steady cadence.
+      final interval = reading.mainChat && live ? 140 : 180;
+      final delay = lastStart + interval - clock.elapsedMilliseconds;
       if (delay <= 0) {
         load();
       } else {
@@ -243,8 +284,16 @@ class _InlineProcessState extends State<InlineProcess> {
         );
       }
       final kept = parts.map((p) => p.key).toSet();
+      _comments.removeWhere((k, _) => !kept.contains(k));
       _summaries.removeWhere((k, _) => !kept.contains(k));
       expanded.removeWhere((k, _) => !kept.contains(k));
+      frame = widget.frames?._save(
+        source,
+        parts,
+        choice,
+        widget.turnOpen,
+        expanded,
+      );
       stale = false;
     } catch (_) {
       if (mounted && token == revision && visible) failed = true;
@@ -265,6 +314,7 @@ class _InlineProcessState extends State<InlineProcess> {
     setState(() {
       if (part != null) {
         expanded[part.key] = !(expanded[part.key] ?? open);
+        frame?.slots[part.key]?.expanded = expanded[part.key]!;
       } else {
         choice = !open;
         if (!open) discard();
@@ -283,46 +333,13 @@ class _InlineProcessState extends State<InlineProcess> {
     VoidCallback tap, {
     String warning = '',
   }) {
-    final colors = Theme.of(context).colorScheme;
-    return Semantics(
-      expanded: shown,
-      child: InkWell(
-        onTap: segments.isEmpty ? widget.details : tap,
-        child: Row(
-          children: [
-            IconButton(
-              tooltip: shown ? '收起过程预览' : '展开过程预览',
-              onPressed: tap,
-              icon: Icon(
-                shown ? Icons.expand_more : Icons.chevron_right,
-                size: 19,
-              ),
-            ),
-            Expanded(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: colors.onSurfaceVariant,
-                ),
-              ),
-            ),
-            if (warning.isNotEmpty)
-              Flexible(
-                child: Text(
-                  warning,
-                  style: TextStyle(color: colors.error, fontSize: 12),
-                ),
-              ),
-            IconButton(
-              tooltip: '完整详情',
-              icon: const Icon(Icons.more_horiz, size: 18),
-              onPressed: () => widget.details(),
-            ),
-          ],
-        ),
-      ),
+    return _ProcessHeader(
+      label,
+      shown,
+      warning: warning,
+      tap: tap,
+      onTap: segments.isEmpty ? widget.details : tap,
+      details: () => widget.details(),
     );
   }
 
@@ -335,6 +352,16 @@ class _InlineProcessState extends State<InlineProcess> {
     bool visible,
     String warning,
   ) {
+    if (_emptySummary(part)) {
+      return _ProcessHeader(
+        label,
+        false,
+        warning: warning,
+        empty: true,
+        onTap: widget.details,
+        details: widget.details,
+      );
+    }
     final cached = _summaries[part.key];
     if (!visible &&
         cached != null &&
@@ -352,20 +379,44 @@ class _InlineProcessState extends State<InlineProcess> {
     return header;
   }
 
-  Widget step(Json row) => _Step(
-    reading,
-    row,
-    widget.details,
-    disabled: stale,
-    key: ValueKey(row['key']),
-  );
+  Widget step(Json row) =>
+      _Step(reading, row, disabled: stale, key: ValueKey(row['key']));
 
   Widget segment(TimelineSegment part) {
     final item = part.items.first;
-    final visible = expanded[part.key] ?? open;
-    final warning =
-        part.items.map(processWarning).where((s) => s.isNotEmpty).firstOrNull ??
-        '';
+    if (part.kind == TimelineKind.commentary && item['truncated'] != true) {
+      final cached = _comments[part.key];
+      final follow = widget.follow && live && part == segments.last;
+      final size = reading.w.preferences.fontSize.toDouble();
+      final animate = arriving == part.key;
+      if (cached != null &&
+          cached.view.animate == animate &&
+          cached.body.fontSize == size &&
+          cached.body.follow == follow &&
+          samePayload(cached.body.row, item)) {
+        return cached.view;
+      }
+      final body = ChatBody(
+        row: item,
+        text: str(item['text']),
+        follow: follow,
+        arrival: false,
+        fontSize: size,
+      );
+      final view = Arrival(
+        key: ValueKey(part.key),
+        animate: animate,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+          child: body,
+        ),
+      );
+      _comments[part.key] = (body: body, view: view);
+      return view;
+    }
+    _comments.remove(part.key);
+    final visible = !_emptySummary(part) && (expanded[part.key] ?? open);
+    final warning = _warning(part);
     final prose = part.kind == TimelineKind.commentary;
     final response = part.kind == TimelineKind.response;
     final group = part.kind == TimelineKind.activities;
@@ -407,13 +458,6 @@ class _InlineProcessState extends State<InlineProcess> {
                           )
                         else
                           for (final row in part.items) step(row),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: TextButton(
-                            onPressed: () => widget.details(),
-                            child: const Text('查看完整执行记录'),
-                          ),
-                        ),
                       ],
                     ),
                   ),
@@ -432,6 +476,7 @@ class _InlineProcessState extends State<InlineProcess> {
                       reading,
                       item,
                       widget.details,
+                      frame: frame,
                       active: !stale,
                       follow: widget.follow && live && part == segments.last,
                       key: ValueKey((item['turnId'], item['key'])),
@@ -467,23 +512,54 @@ class _InlineProcessState extends State<InlineProcess> {
         : title.isEmpty
         ? '查看执行过程'
         : title;
+    final size = reading.w.preferences.fontSize.toDouble();
+    final dimensions = _Slot.geometry(context, size);
+    final previous = segments.isEmpty && wanted && frame != null
+        ? widget.frames?.preview(context, reading.snapshot.binding, root, size)
+        : null;
+    final cached =
+        previous == null &&
+            segments.isEmpty &&
+            wanted &&
+            reading.mainChat &&
+            !failed
+        ? reading.w.resumedComments(
+            reading.ticket,
+            reading.snapshot.binding,
+            root,
+          )
+        : const <Json>[];
     return _PaintObserver(
       onPaint: schedule,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (segments.isEmpty)
+          if (previous != null)
+            previous
+          else if (segments.isEmpty && cached.isNotEmpty)
+            ProcessComments(cached, reading.w.preferences.fontSize.toDouble())
+          else if (segments.isEmpty)
             summary(label, open, toggle, warning: warning)
           else ...[
-            if (widget.turnOpen && title.isNotEmpty && title != '执行过程')
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 6, 18, 0),
-                child: Text(
-                  title,
-                  style: Theme.of(context).textTheme.labelMedium,
+            if (widget.turnOpen && !pure && title.isNotEmpty && title != '执行过程')
+              _MeasureSlot(
+                frame?.heading,
+                dimensions,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 6, 18, 0),
+                  child: Text(
+                    title,
+                    style: Theme.of(context).textTheme.labelMedium,
+                  ),
                 ),
               ),
-            for (final part in segments) segment(part),
+            for (final part in segments)
+              _MeasureSlot(
+                frame?.slots[part.key],
+                dimensions,
+                key: ValueKey(part.key),
+                child: segment(part),
+              ),
           ],
 
           if (failed)
@@ -498,17 +574,36 @@ class _InlineProcessState extends State<InlineProcess> {
   }
 }
 
+// These verified paragraphs contain no commands or private process results.
+// Keep them visible until the complete process digest has been checked.
+class ProcessComments extends StatelessWidget {
+  const ProcessComments(this.comments, this.fontSize, {super.key});
+  final List<Json> comments;
+  final double fontSize;
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      for (final row in comments)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+          child: ChatBody(
+            row: row,
+            text: str(row['text']),
+            fontSize: fontSize,
+            follow: false,
+            arrival: false,
+            key: ValueKey(row['key']),
+          ),
+        ),
+    ],
+  );
+}
+
 class _Step extends StatelessWidget {
-  const _Step(
-    this.reading,
-    this.row,
-    this.details, {
-    required this.disabled,
-    super.key,
-  });
+  const _Step(this.reading, this.row, {required this.disabled, super.key});
   final Reading reading;
   final Json row;
-  final VoidCallback details;
   final bool disabled;
   @override
   Widget build(BuildContext context) {
@@ -516,9 +611,19 @@ class _Step extends StatelessWidget {
     final prefs = reading.w.preferences;
     final parts = activityFragments(row);
     final activity = row['role'] == 'activity';
-    final caption = row['role'] == 'reasoning'
-        ? '思考摘要'
-        : str(row['title'] ?? row['toolName'] ?? row['kind']);
+    final caption = str(row['title'] ?? row['toolName'] ?? row['kind']);
+    if (isReasoning(row)) {
+      final text = str(row['text']);
+      if (text.trim().isEmpty) return const SizedBox.shrink();
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: SelectableText(
+          row['truncated'] == true ? '$text…' : text,
+          onSelectionChanged: (v, _) => ReadingSelection.changed(context, v),
+          style: TextStyle(fontSize: prefs.fontSize.toDouble(), height: 1.55),
+        ),
+      );
+    }
     Widget body(String text) => SelectableText(
       text,
       onSelectionChanged: (v, _) => ReadingSelection.changed(context, v),
@@ -544,7 +649,7 @@ class _Step extends StatelessWidget {
                   ),
                 ),
               ),
-              if (activity && !disabled)
+              if (!disabled && ActivityText(row).choices.isNotEmpty)
                 Flexible(flex: 2, child: ActivityCopy(reading, row)),
             ],
           ),
@@ -561,8 +666,6 @@ class _Step extends StatelessWidget {
             const Text('工具内容已收起')
           else if (str(row['text']).isNotEmpty)
             body(row['text']),
-          if (row['truncated'] == true)
-            TextButton(onPressed: details, child: const Text('查看完整步骤')),
         ],
       ),
     );
@@ -574,6 +677,7 @@ class _Comment extends StatefulWidget {
     this.source,
     this.item,
     this.details, {
+    required this.frame,
     required this.active,
     required this.follow,
     super.key,
@@ -582,6 +686,7 @@ class _Comment extends StatefulWidget {
   final Json item;
   final VoidCallback details;
   final bool active, follow;
+  final _ProcessFrame? frame;
   @override
   State<_Comment> createState() => _CommentState();
 }
@@ -600,12 +705,15 @@ class _CommentState extends State<_Comment> {
   void didUpdateWidget(_Comment old) {
     super.didUpdateWidget(old);
     if (old.item['version'] != widget.item['version'] ||
+        old.item['text'] != widget.item['text'] ||
         old.source.ticket != widget.source.ticket ||
         old.source.snapshot.binding != widget.source.snapshot.binding) {
       full = null;
       failed = false;
       revision++;
       load();
+    } else if (widget.active && full != null && old.frame != widget.frame) {
+      widget.frame?.complete(widget.item, full!);
     } else if (!old.active && widget.active && full == null) {
       load();
     }
@@ -638,6 +746,7 @@ class _CommentState extends State<_Comment> {
       }
       if (valid()) {
         setState(() => full = text.toString());
+        widget.frame?.complete(row, full!);
         if (source.mainChat) {
           source.w.completeScreenComment(
             source.ticket,
@@ -658,7 +767,10 @@ class _CommentState extends State<_Comment> {
     children: [
       ChatBody(
         row: widget.item,
-        text: full ?? str(widget.item['text']),
+        text:
+            full ??
+            widget.frame?.slots[widget.item['key']]?.comment?['text'] ??
+            str(widget.item['text']),
         follow: widget.follow,
         arrival: false,
         fontSize: widget.source.w.preferences.fontSize.toDouble(),
@@ -693,5 +805,68 @@ class _PaintProbe extends RenderProxyBox {
   void paint(PaintingContext context, Offset offset) {
     super.paint(context, offset);
     onPaint();
+  }
+}
+
+class _ProcessHeader extends StatelessWidget {
+  const _ProcessHeader(
+    this.label,
+    this.shown, {
+    required this.warning,
+    this.tap,
+    this.details,
+    this.onTap,
+    this.empty = false,
+  });
+  final bool empty;
+  final String label, warning;
+  final bool shown;
+  final VoidCallback? tap, details, onTap;
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Semantics(
+      expanded: empty ? null : shown,
+      child: InkWell(
+        onTap: onTap,
+        child: Row(
+          children: [
+            if (empty)
+              const SizedBox(width: 18)
+            else
+              IconButton(
+                tooltip: shown ? '收起过程预览' : '展开过程预览',
+                onPressed: tap,
+                icon: Icon(
+                  shown ? Icons.expand_more : Icons.chevron_right,
+                  size: 19,
+                ),
+              ),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+            ),
+            if (warning.isNotEmpty)
+              Flexible(
+                child: Text(
+                  warning,
+                  style: TextStyle(color: colors.error, fontSize: 12),
+                ),
+              ),
+            IconButton(
+              tooltip: '完整详情',
+              icon: const Icon(Icons.more_horiz, size: 18),
+              onPressed: details,
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

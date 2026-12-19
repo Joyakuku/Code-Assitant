@@ -16,13 +16,16 @@ void main() {
       for (var i = 0; i <= bytes.length; i++) {
         final parser = UpdateFrames(3);
         expect(
-          [...parser.add(bytes.sublist(0, i)), ...parser.add(bytes.sublist(i))],
           [
-            UpdateFrame.changed,
-            UpdateFrame.heartbeat,
-            UpdateFrame.unavailable,
-            UpdateFrame.changed,
-          ],
+            ...parser.add(bytes.sublist(0, i)),
+            ...parser.add(bytes.sublist(i)),
+          ].map((e) => [e.changed, e.unavailable]),
+          [
+            (changed: {0}, unavailable: <int>{}),
+            (changed: <int>{}, unavailable: <int>{}),
+            (changed: <int>{}, unavailable: {0}),
+            (changed: {0, 2}, unavailable: {1}),
+          ].map((e) => [e.changed, e.unavailable]),
         );
         parser.finish();
       }
@@ -32,9 +35,10 @@ void main() {
     final frame =
         'data: ${jsonEncode({'changed': List.generate(16, (i) => i), 'unavailable': []})}\n\n';
     final bytes = Stream.fromIterable(ascii.encode(frame).map((v) => [v]));
-    expect(await UpdateFrames(16).decode(bytes).toList(), [
-      UpdateFrame.changed,
-    ]);
+    expect(
+      (await UpdateFrames(16).decode(bytes).single).changed,
+      List.generate(16, (i) => i).toSet(),
+    );
   });
   for (final n in [0, -1, 17]) {
     test(

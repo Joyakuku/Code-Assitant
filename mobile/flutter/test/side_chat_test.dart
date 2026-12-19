@@ -33,6 +33,20 @@ void main() {
     await io.events.close();
     await io.ledger.events.close();
   });
+  for (final reset in [true, false]) {
+    test('forget clears retained temporary input reset=$reset', () async {
+      await temp.edit('临时侧聊');
+      await w.disconnect(pause: true);
+      expect(w.temporaryDrafts, isNotEmpty);
+      final done = reset
+          ? w.resetAuthorization(w.host, w.connection)
+          : w.remove(w.host);
+      expect(w.temporaryDrafts, isEmpty);
+      expect(w.displayReading, isNull);
+      await done;
+      expect(io.vault.values, isNot(contains('临时侧聊')));
+    });
+  }
   test('passive history, process and paging keep root selected', () async {
     final original = w.selected;
     await r.older();

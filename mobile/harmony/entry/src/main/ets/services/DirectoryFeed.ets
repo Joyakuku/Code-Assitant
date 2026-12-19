@@ -102,6 +102,7 @@ export class DirectoryFeed {
         for (let i = 0; i < groups.length; i++) { pending.add(i); }
       }
       received = true;
+      if (!dirty && !pending.size) { return; }
       clearTimeout(this.flush); this.flush = setTimeout(() => { drain(); }, 100);
     });
     watch();

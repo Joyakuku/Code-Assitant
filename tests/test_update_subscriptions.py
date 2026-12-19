@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -46,6 +47,44 @@ class UpdateSubscriptionTests(unittest.TestCase):
             conn, header = self.websocket(credentials, origin=origin, csrf=csrf)
             self.assertIn(f' {result} '.encode(), header.splitlines()[0])
             conn.close()
+
+    def test_observe_before_recheck_and_keep_changes_during_recheck(self):
+        auth = self.login()
+        owner = self.server.auth.key(auth['Cookie'].split('=', 1)[1])
+        spec = dict(kind='session', provider='codex', entry='', host='local',
+                    id='11111111-1111-4111-8111-111111111111')
+        revision = 1
+        checked = threading.Event()
+
+        def recheck(server, target):
+            self.assertEqual(target, spec)
+            self.assertTrue(next(iter(server.updates.sources.values())).listeners)
+            checked.set()
+            return revision
+
+        with patch('bridge.api.updates.source_for', return_value=(lambda: revision, None, .01)), \
+                patch('bridge.api.session_resume.stamp', side_effect=recheck):
+            for saved in (1, 1):
+                ticket = self.server.updates.remember(owner, spec, saved)
+                conn, _ = self.websocket(auth)
+                wire.TerminalSocketTests.send(conn, {'specs': [dict(spec, continuity=ticket)]})
+                if revision == 1:
+                    self.assertTrue(checked.wait(2))
+                    conn.settimeout(.15)
+                    with self.assertRaises(socket.timeout):
+                        self.expect_one_change(conn)
+                    revision = 2
+                conn.settimeout(3)
+                self.expect_one_change(conn)
+                conn.close()
+
+    def expect_one_change(self, conn):
+        while True:
+            opcode, frame = wire.TerminalSocketTests.receive(conn)
+            self.assertEqual(opcode, 1)
+            if not frame.get('heartbeat'):
+                self.assertEqual(frame, {'changed': [0], 'unavailable': []})
+                return
 
     def test_shared_probes_idle_changes_reconnect_and_revocation(self):
         auth = self.login()
@@ -228,6 +267,45 @@ class UpdateSubscriptionTests(unittest.TestCase):
 
 
 class BrokerTests(unittest.TestCase):
+    def test_local_directory_probes_never_enumerate_other_hosts(self):
+        from bridge.api.update_sources import source_for
+        from bridge.api.updates import parse_specs
+        spec = dict(kind='local-list', provider='codex', entry='')
+        for other in (dict(provider='deepseek'), dict(entry='desktop'), dict(entry='wsl:other')):
+            with self.assertRaises(ValueError):
+                parse_specs({'specs': [{**spec, **other}]})
+        with tempfile.TemporaryDirectory(dir='.tmp') as home:
+            root = Mock(local=True, host='local', codex_home=Path(home))
+            root.session_pins.path = Path(home) / 'pins'
+            root.for_host.return_value = root
+            manager = Mock()
+            probe, wait, interval = source_for(SimpleNamespace(bridge=root, desktop_sessions=manager), spec, 'fixture')
+            self.assertIsNone(wait)
+            self.assertEqual(interval, 5)
+            before = probe()
+            (Path(home) / 'state_1.sqlite').touch()
+            for _ in range(6):
+                self.assertNotEqual(probe(), before)
+            root.hosts.hosts.assert_not_called()
+            root.entries.hosts.assert_not_called()
+            root.list.assert_not_called()
+            self.assertEqual(manager.require_enabled.call_count, 7)
+            manager.require_enabled.side_effect = PermissionError
+            with self.assertRaises(PermissionError):
+                probe()
+
+    def test_ticket_capacity_evicts_oldest_and_close_discards_all(self):
+        broker = UpdateBroker()
+        spec = {'kind': 'session', 'id': 'fixture'}
+        tickets = [broker.remember('first', spec, n) for n in range(257)]
+        self.assertEqual(len(broker.checkpoints), 256)
+        self.assertFalse(broker.consume(tickets[0], 'first', spec, 0))
+        self.assertTrue(broker.consume(tickets[1], 'first', spec, 1))
+        self.assertFalse(broker.consume(tickets[2], 'first', dict(spec, id='other'), 2))
+        broker.close()
+        self.assertFalse(broker.checkpoints)
+        self.assertIsNone(broker.remember('first', spec, 258))
+
     def test_terminal_revisions_are_not_shared_between_logins(self):
         broker = UpdateBroker(sources=2)
         self.addCleanup(broker.close)

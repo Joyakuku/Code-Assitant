@@ -330,3 +330,88 @@ func TestTunnelHalfClose(t *testing.T) {
 		t.Fatal(string(body), err)
 	}
 }
+
+func TestResumeSlowFirstDial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+	defer cancel()
+	attempts := 0
+	route := newRoute(testHost, func(context.Context) (*ipnstate.Status, error) {
+		return routeStatus(), nil
+	}, func(c context.Context, _, _ string) (net.Conn, error) {
+		attempts++
+		if attempts == 1 {
+			<-c.Done()
+			return nil, c.Err()
+		}
+		a, b := net.Pipe()
+		b.Close()
+		return a, nil
+	})
+	defer route.close()
+	if result := route.prepareInterval(ctx, true); result != "" || attempts != 2 {
+		t.Fatalf("resume did not reserve second lookup: %q, %d", result, attempts)
+	}
+}
+
+// A user-opened browser retains the original login deadline. The application
+// must not poll the local API while hidden, even if the IPN bus is unavailable.
+func TestHiddenBrowserLogin(t *testing.T) {
+	for _, end := range []string{"resume", "cancel", "expire"} {
+		t.Run(end, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent, stop := context.WithTimeout(t.Context(), 5*time.Minute)
+				state.Lock()
+				state.cancel, state.host, state.phase = stop, testHost, "starting"
+				state.Unlock()
+				defer func() {
+					stop()
+					state.Lock()
+					state.cancel, state.host, state.phase, state.login, state.wake = nil, "", "", "", nil
+					state.Unlock()
+				}()
+				start := time.Now()
+				reads := 0
+				running := false
+				done := make(chan string, 1)
+				go func() {
+					done <- awaitRunning(parent, func(context.Context) (*ipnstate.Status, error) {
+						reads++
+						if running {
+							return routeStatus(), nil
+						}
+						return &ipnstate.Status{BackendState: "NeedsLogin", AuthURL: "https://login.tailscale.com/example"}, nil
+					}, func(context.Context) (nodeWatcher, error) { return nil, io.EOF }, report)
+				}()
+				synctest.Wait()
+				if reads != 1 || BridgeSuspend() != 1 {
+					t.Fatal("browser login not parked", reads)
+				}
+				synctest.Wait()
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				if reads != 1 {
+					t.Errorf("hidden login polled %d times", reads-1)
+				}
+				want := ""
+				switch end {
+				case "resume":
+					running = true
+					if !resumeNode(testHost) {
+						t.Fatal("could not resume")
+					}
+				case "cancel":
+					BridgeStop()
+					want = "closed"
+				case "expire":
+					want = "timeout"
+				}
+				result := <-done
+				elapsed := time.Since(start)
+				if result != want || end == "expire" && elapsed != 5*time.Minute ||
+					end != "expire" && elapsed != time.Minute {
+					t.Errorf("unexpected result %q at %s", result, elapsed)
+				}
+			})
+		})
+	}
+}

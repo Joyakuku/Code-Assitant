@@ -28,6 +28,30 @@ node --expose-gc scripts/perf/soak.cjs > "$d/soak.jsonl"
 
 overhead 使用后端测试套件的临时 Unix 套接字和合成身份，每次 GET 新建连接，不访问运行中网关。soak 使用模拟 RCP、实际 GatewayHttp 和 SessionFrames，对每帧变换分割位置，每批检查会话关闭和记录上限。测试进程的 GC、RSS、FD 和线程数据只适用该进程。
 
+## 同一基线的全链路复测
+
+比较 6bc90e5 与当前工作区时，使用上面的私有输出目录 `d` 和全新源码目录 `origin`，在解压前设置 `BASE=6bc90e5`。Web 需要 Playwright 的 Chromium，可用 `CHROMIUM_EXECUTABLE_PATH` 指向本机已有的浏览器。Flutter 使用已准备本地依赖的 SDK。以下步骤不会安装客户端，也不会连接设备。
+
+```bash
+git archive "$BASE" web tests/browser/bootstrap-fixture.py | tar -xf - -C "$origin"
+bench="$PWD/scripts/perf/gateway.py"
+(cd "$origin" && python3 -B "$bench") > "$d/gateway-before.jsonl"
+python3 -B "$bench" > "$d/gateway-after.jsonl"
+python3 -B scripts/perf/ipc.py "$origin" > "$d/ipc.jsonl"
+node scripts/perf/web-startup.cjs "$origin" > "$d/web.jsonl"
+node scripts/perf/send.cjs "$origin" 20 > "$d/send.jsonl"
+args=(--points=1048576 --delay-ms=30 --samples=20 --normal-only --check)
+(cd "$origin" && node "$driver" "${args[@]}") > "$d/million-before.jsonl"
+node "$driver" "${args[@]}" --codec-cost > "$d/million-after.jsonl"
+(cd mobile/flutter && flutter test --no-pub --reporter expanded test/performance_compute.dart) > "$d/compute.log"
+```
+
+- `gateway.py` 在 Linux 上测试规范化后的 50、500、1200 行会话，预热三轮，每次追加末行并校验近期页只返回一个变化行。目录生成一万份合成空文件，固定修改时间，分开统计首屏与连续偏移。每组至少二十次。时间线更新和近期页共享同一个进程 RSS 差值，不能相加。字节为序列化大小，未发 HTTP。
+- Flutter 微测交替比较同版的同步计算和后台计算。每组预热两次，记录二十次有效样本。`inputSize` 对图片为字节，对正文为 UTF-16 代码单元。`firstTickUs` 是先排入的零延时任务获调度的时间，`elapsedUs` 是得到校验结果的时间。二者都不代表设备渲染帧。对旧版做独立对照时使用旧版的 `messagePaths` 和 `FileIndex.bind`，图片只计算一次同步 SHA-256。
+- `web-startup.cjs` 在同一浏览器中为每次导航新建页面和上下文，每个宽度交替运行二十对。只统计启动夹具就绪时的脚本和样式，拒绝重复路径或脚本错误。不同版本均由各自源码的回环夹具提供。传入基线时 0 为旧版，1 为工作区。
+- `--codec-cost` 在正文读取计时结束后单独模拟压缩和解压，按网关 1024 字节门槛及级别 5 计算，排除认证响应。记录编码后字节和进程 CPU 微秒。正文特意使用重复模板，结果不能外推到真实聊天、系统 RCP 解压或无线网络。
+- 普通发送比较两版客户端在同一个支持合并预检的模拟服务下的请求次序。隔离 HTTP 的 `delivery.cjs` 默认校验新流程，复跑需要独立预检的旧组合时在场景参数后加 `--legacy-lookup`。回执丢失仍须按原编号单独核对，所有场景只允许一次提交。
+
 ## 隔离网络
 
 ```bash

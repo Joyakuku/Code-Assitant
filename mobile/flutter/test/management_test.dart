@@ -13,6 +13,17 @@ import 'fixture.dart';
 
 class ManagedFixture extends ArchiveFixture {
   bool loseName = false;
+  Completer<String?>? nextAlias;
+  @override
+  Future<String?> read(String name) {
+    final waiting = nextAlias;
+    if (name.startsWith('computer-name:') && waiting != null) {
+      nextAlias = null;
+      return waiting.future;
+    }
+    return super.read(name);
+  }
+
   void Function(Json)? change;
   @override
   Future<void> save(String name, String? value) async {
@@ -48,6 +59,19 @@ void main() {
   tearDown(() async {
     store.dispose();
     await io.events.close();
+  });
+
+  test('delayed aliases do not block startup or overwrite a rename', () async {
+    final pending = io.nextAlias = Completer<String?>();
+    final restored = Workbench(io);
+    await restored.initialized;
+    expect(restored.computers, contains(host));
+    expect(io.nextAlias, isNull);
+    await restored.renameComputer(host, '新的名称', restored.connection);
+    pending.complete('旧的名称');
+    await Future<void>.delayed(Duration.zero);
+    expect(restored.alias(host), '新的名称');
+    restored.dispose();
   });
 
   test('local name survives restart, never changes target or draft', () async {

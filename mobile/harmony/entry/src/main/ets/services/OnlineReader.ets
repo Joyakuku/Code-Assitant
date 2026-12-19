@@ -306,13 +306,27 @@ function transientBodyFailure(message: string): boolean {
   return /timeout|timed out|connection reset|network (?:error|unavailable)/i.test(message);
 }
 
+// Owned by one ordinary submit. Neither the ID nor a receipt is persisted
+// in the reading model or shared with a concurrent refresh.
+export interface SendLookup {
+  id: string;
+  account: string;
+  cookie: string;
+  receipt?: ArchiveObject;
+  requested?: boolean;
+}
+
 export class ReaderSnapshot {
+  recentDelivery: boolean = false;
+  continuitySupported: boolean = false;
+  continuity: string = '';
   windowStream: boolean = false;
   bodyInterrupted: boolean = false;
   bodyWindow: number = 0;
   // In-memory proof of the original archive binding, shared only by readers
   // created from this workspace. It never enters a URL or the archive.
   binding: Object | null = null;
+  writerScope: string = '';
   sourceVersion: string = '';
   listOffset: number = 0;
   verifiedSession: string = '';
@@ -637,9 +651,20 @@ interface PreviewTransfer {
   result: Promise<PreviewBytes | null>;
 }
 
+interface BodyFetch {
+  path: string;
+  data?: ArchiveObject;
+  error?: Error;
+}
+
 export class OnlineReader {
   private readingImages: Map<string, PreviewTransfer> = new Map();
   private previews: Map<string, PreviewBytes> = new Map();
+  trimMemory(): void {
+    // All child readers share this bounded cache. Mounted images and rows
+    // have their own references and never depend on a cache hit.
+    this.previews.clear();
+  }
   private http: GatewayHttp = new GatewayHttp(10000);
   private generation: number = 0;
   private archive: OfflineArchive;
@@ -712,6 +737,10 @@ export class OnlineReader {
       const family = target.provider.split(':')[0];
       const spec: ArchiveObject = { 'kind': topic, 'provider': family,
         'entry': target.entry === family ? '' : target.entry, 'host': target.host, 'id': target.id };
+      if (!sideDirectory && !this.side && identity.continuitySupported && target.entry === 'codex' &&
+          target.host === 'local' && /^[a-f0-9]{32}$/.test(proof.continuity)) {
+        spec['continuity'] = proof.continuity;
+      }
       // Release the short-lived checks before opening the independent SSE transport.
       reads.finish?.();
       ready(); operation?.mark('subscribeStart');
@@ -745,6 +774,7 @@ export class OnlineReader {
   cancel(): void {
     this.catalogStream?.cancel(); this.catalogStream = null;
     this.pendingCatalog?.();
+    this.refreshing = null; this.refreshSource = null; this.refreshCookie = ''; this.refreshKey = '';
     this.generation++; this.http.cancel(); this.checkingParent?.cancel(); this.checkingParent = null;
   }
   private async bound(): Promise<boolean> {
@@ -757,15 +787,55 @@ export class OnlineReader {
     if (!cookie || !await this.bound()) { result.deny(); return null; }
     const saved = await DeviceBinding.load(this.base);
     if (!saved || DeviceBinding.credential(cookie, saved.name)?.token !== saved.token) { result.deny(); return null; }
-    const auth = await get('/api/auth'), sync = auth['sessionSync'] as ArchiveObject;
+    // A 403 on the identity endpoint revokes the whole login. A 403 on a
+    // later membership or child read can only revoke that particular scope.
+    const generation = this.generation;
+    let auth: ArchiveObject;
+    try { auth = await get('/api/auth'); }
+    catch (error) {
+      if (!/ (401|403)$/.test((error as Error).message)) { throw error as Error; }
+      result.deny(generation === this.generation && this.selected() && DeviceBinding.cookies(this.base) === cookie);
+      return null;
+    }
+    const sync = auth['sessionSync'] as ArchiveObject, clients = auth['enabledClients'] as string[];
     if (auth['authenticated'] !== true || sync?.['version'] !== 1 || sync['gatewayId'] !== this.account.gateway ||
-        sync['identity'] !== this.account.identity) { result.deny(true); return null; }
+        sync['identity'] !== this.account.identity || !Array.isArray(clients) ||
+        clients.some((id: string) => typeof id !== 'string' || !id)) { result.deny(true); return null; }
+    result.recentDelivery = auth['recentDelivery'] === 1;
+    result.continuitySupported = auth['sessionContinuity'] === 1;
     result.windowStream = auth['windowStream'] === 1 && auth['trustedDevice'] === true;
-    if (!Array.isArray(auth['enabledClients'])) { result.deny(); return null; }
     if (auth['online'] !== false && /^[a-f0-9]{64}$/.test(value(auth, 'draftIdentity'))) {
       result.draftGateway = value(auth, 'draftIdentity');
     }
-    return auth['enabledClients'] as string[];
+    return clients;
+  }
+  releaseScope(): string {
+    if (this.side || !this.selected() || this.account.status !== 'valid') { return ''; }
+    return this.account.gateway + ':' + this.account.identity;
+  }
+  async releaseRequest(action: string, fields: ArchiveObject, permitted: () => boolean,
+    reject: () => void): Promise<ArchiveObject> {
+    const ticket = this.generation, cookie = DeviceBinding.cookies(this.base), proof = new ReaderSnapshot();
+    const current = (): boolean => ticket === this.generation && !!this.releaseScope() && !!cookie &&
+      DeviceBinding.cookies(this.base) === cookie && permitted();
+    if (!current() || !['check', 'status', 'download', 'cancel', 'install'].includes(action)) { throw new Error('expired'); }
+    let csrf = '', enabled = false;
+    const clients = await this.authenticate(cookie, async (path: string): Promise<ArchiveObject> => {
+      if (!current()) { throw new Error('expired'); }
+      const auth = await this.http.json(this.base, path, cookie) as ArchiveObject;
+      csrf = value(auth, 'csrf'); enabled = auth['releases'] === 1;
+      return auth;
+    }, proof);
+    if (!clients || !current()) {
+      if (current() && proof.identityRejected) { reject(); }
+      throw new Error('expired');
+    }
+    if (!enabled) { throw new Error('no-release-service'); }
+    if (!/^[a-zA-Z0-9_-]{32,128}$/.test(csrf) || !await this.bound() || !current()) { throw new Error('expired'); }
+    const raw = await this.http.json(this.base, '/api/releases/' + action, cookie,
+      JSON.stringify(fields), { 'X-CSRF-Token': csrf }) as ArchiveObject;
+    if (!current()) { throw new Error('expired'); }
+    return raw;
   }
   async windowLink(visible: () => boolean): Promise<WindowLink> {
     const epoch = this.generation, cookie = DeviceBinding.cookies(this.base);
@@ -1375,8 +1445,13 @@ export class OnlineReader {
   }
   async recent(session: string, offset: number = 0, preview?: StartupPreview,
     forSend: boolean = false, showBody?: (page: ReadingPage) => void, operation?: GatewayOperation,
-    checks?: GatewayReadBatch): Promise<ReaderSnapshot | null> {
-    const pending = this.readVerified(new ReadingRoute('recent', session), null, false, offset, null, preview, -1, forSend, showBody, operation, checks);
+    checks?: GatewayReadBatch, prior?: ReaderSnapshot, lookup?: SendLookup): Promise<ReaderSnapshot | null> {
+    // A send still authenticates independently. Only use the matching
+    // reader's versioned rows as delta hints, never as a writer grant.
+    const delta = forSend && !this.side && this.deltaEnabled && prior && !prior.denied &&
+      prior.binding === this.binding && prior.verifiedSession === session && prior.listOffset === offset &&
+      prior.page?.session === session && prior.originals.length ? prior : null;
+    const pending = this.readVerified(new ReadingRoute('recent', session), null, false, offset, delta, preview, -1, forSend, showBody, operation, checks, lookup);
     if (!showBody) { return pending; }
     const result = await pending;
     if (result?.denied || !this.deltaEnabled) { this.reopened.clear(); }
@@ -1470,7 +1545,7 @@ export class OnlineReader {
           fresh.temporary !== proof.temporary || fresh.queueVersion !== proof.queueVersion ||
           fresh.parentAccount !== proof.parentAccount : !fresh.canCompose || !!fresh.sideParent) ||
         fresh.verifiedSession !== session || fresh.draftAccount !== proof.draftAccount ||
-        fresh.directory !== proof.directory || fresh.draftGateway !== proof.draftGateway || fresh.binding !== proof.binding) {
+        fresh.writerScope !== proof.writerScope || fresh.directory !== proof.directory || fresh.draftGateway !== proof.draftGateway || fresh.binding !== proof.binding) {
       throw new Error('账号或会话已变化');
     }
     let csrf = '';
@@ -1561,18 +1636,36 @@ export class OnlineReader {
         (models ? !proof.modelVersion || fresh.modelVersion !== proof.modelVersion :
           !proof.canSelectSkills || !fresh.canSelectSkills) ||
         fresh.verifiedSession !== proof.verifiedSession || fresh.draftGateway !== proof.draftGateway ||
-        fresh.draftAccount !== proof.draftAccount || fresh.directory !== proof.directory) {
+        fresh.writerScope !== proof.writerScope || fresh.draftAccount !== proof.draftAccount || fresh.directory !== proof.directory) {
       throw new Error('请重新核对目录');
     }
     const data = await this.http.json(this.base, path, cookie) as ArchiveObject;
     if (!await this.bound() || !current()) { throw new Error('目录已失效'); }
     return data;
   }
+  private refreshing: Promise<ReaderSnapshot | null> | null = null;
+  private refreshSource: ReaderSnapshot | null = null;
+  private refreshCookie: string = '';
+  private refreshKey: string = '';
   async refresh(prior: ReaderSnapshot): Promise<ReaderSnapshot | null> {
     if (prior.denied || !prior.verifiedSession || prior.page?.session !== prior.verifiedSession) {
       return new ReaderSnapshot().deny();
     }
-    return this.read(new ReadingRoute('recent', prior.verifiedSession), null, false, prior.listOffset, prior);
+    const cookie = DeviceBinding.cookies(this.base);
+    const key = JSON.stringify([prior.verifiedSession, prior.sourceVersion, prior.listOffset, prior.directory,
+      prior.draftAccount, prior.draftGateway, prior.sideParent, prior.parentAccount, this.account.revision, this.account.epoch]);
+    if (this.refreshing && prior === this.refreshSource && prior.binding === this.binding &&
+        this.refreshKey === key && this.refreshCookie === cookie && this.selected() && this.account.status === 'valid') {
+      return this.refreshing;
+    }
+    const job = this.read(new ReadingRoute('recent', prior.verifiedSession), null, false, prior.listOffset, prior);
+    this.refreshing = job; this.refreshSource = prior; this.refreshCookie = cookie; this.refreshKey = key;
+    try { return await job; }
+    finally {
+      if (this.refreshing === job) {
+        this.refreshing = null; this.refreshSource = null; this.refreshCookie = ''; this.refreshKey = '';
+      }
+    }
   }
   async candidate(session: string, client: string): Promise<boolean> {
     const target = new SessionTarget(session);
@@ -1749,7 +1842,7 @@ export class OnlineReader {
     try {
       const grant = await parent.recent(root.verifiedSession, root.listOffset, undefined, forSend, undefined, operation);
       if (!grant || ticket !== this.generation || !this.permitsSide(grant) ||
-          grant.verifiedSession !== root.verifiedSession || grant.directory !== root.directory ||
+          grant.writerScope !== root.writerScope || grant.verifiedSession !== root.verifiedSession || grant.directory !== root.directory ||
           grant.draftAccount !== root.draftAccount || grant.draftGateway !== root.draftGateway) { return null; }
       return await this.recent(original.verifiedSession, original.listOffset, undefined, forSend, undefined, operation);
     } finally { if (this.checkingParent === parent) { this.checkingParent = null; } }
@@ -1761,7 +1854,7 @@ export class OnlineReader {
     const current = (): boolean => this.selected() && ticket === this.generation && DeviceBinding.cookies(this.base) === cookie;
     if (!fresh?.sideEditable || !current() || fresh.denied || !proof.modelVersion ||
         fresh.modelVersion !== proof.modelVersion || fresh.draftAccount !== proof.draftAccount ||
-        fresh.parentAccount !== proof.parentAccount || fresh.draftGateway !== proof.draftGateway ||
+        fresh.writerScope !== proof.writerScope || fresh.parentAccount !== proof.parentAccount || fresh.draftGateway !== proof.draftGateway ||
         fresh.directory !== proof.directory || fresh.verifiedSession !== proof.verifiedSession ||
         fresh.sideParent !== proof.sideParent || fresh.temporary !== proof.temporary) { throw new Error('请重新核对侧聊'); }
     const parent = new SessionTarget(proof.sideParent), child = new SessionTarget(proof.verifiedSession);
@@ -1804,8 +1897,8 @@ export class OnlineReader {
       result.items = items; result.message = ''; return result;
     } catch (error) {
       if (this.generation !== ticket) { return null; }
-      result.identityRejected = / 401$/.test((error as Error).message);
-      result.denied = result.identityRejected || !current();
+      result.identityRejected = current() && / 401$/.test((error as Error).message);
+      result.denied = result.identityRejected || !current() || / 403$/.test((error as Error).message);
       return result;
     }
   }
@@ -1842,7 +1935,7 @@ export class OnlineReader {
   referenceIssue: string = '';
   private referenceStale: boolean = false;
   private sameReferenceScope(proof: ReaderSnapshot, next: ReaderSnapshot | null): boolean {
-    return !!next && !next.denied && !proof.denied && next.binding === proof.binding &&
+    return !!next && !next.denied && !proof.denied && next.binding === proof.binding && next.writerScope === proof.writerScope &&
       next.draftGateway === proof.draftGateway && next.draftAccount === proof.draftAccount &&
       next.verifiedSession === proof.verifiedSession && next.directory === proof.directory &&
       next.sideParent === proof.sideParent && next.temporary === proof.temporary;
@@ -2223,7 +2316,7 @@ export class OnlineReader {
   private async readVerified(route: ReadingRoute, parent: ReaderSnapshot | null, startup: boolean,
     offset: number, prior: ReaderSnapshot | null, preview?: StartupPreview, fileIndex: number = -1, forSend: boolean = false,
     showBody?: (page: ReadingPage) => void, operation?: GatewayOperation,
-    checks?: GatewayReadBatch): Promise<ReaderSnapshot | null> {
+    checks?: GatewayReadBatch, lookup?: SendLookup): Promise<ReaderSnapshot | null> {
     const session = route.session;
     this.cancel();
     const ticket = this.generation, result = new ReaderSnapshot();
@@ -2238,7 +2331,8 @@ export class OnlineReader {
       return response;
     };
     try {
-      const target = new SessionTarget(session), query = queryFor(route) +
+      const target = new SessionTarget(session);
+      let query = queryFor(route) +
         (fileIndex >= 0 ? '&fileIndex=' + fileIndex : '');
       if ((parent && parent.binding !== this.binding) || (prior && prior.binding !== this.binding)) { return result.deny(); }
       result.binding = this.binding;
@@ -2273,6 +2367,15 @@ export class OnlineReader {
           preview.verified(this.archive, this.account, this.base, session, target.entry, current);
         }
       }
+      if (lookup && result.recentDelivery && forSend && !parent && !this.side && target.provider === 'codex' &&
+          target.host === 'local' && route.mode === 'recent' && !route.cursor) {
+        if (lookup.cookie !== cookie || !childId.test(lookup.id) || !queueDigest.test(lookup.account)) {
+          return result.deny();
+        }
+        lookup.requested = true;
+        query += '&deliveryId=' + lookup.id + '&account=' + lookup.account +
+          '&gatewayId=' + encodeURIComponent(this.account.gateway);
+      }
       let delta = '';
       if (prior) {
         if (prior.verifiedSession !== session || prior.page?.session !== session || prior.denied ||
@@ -2287,11 +2390,11 @@ export class OnlineReader {
       // Ask for one proof only. No plaintext or content hash in the URL.
       let tail: ReadingRow | undefined = undefined;
       let points = 0;
-      if (delta && prior && prior.bodyWindow === 65536 && prior.page) {
+      if (!forSend && delta && prior && prior.bodyWindow === 65536 && prior.page) {
         const rows = prior.page.rows, last = rows[rows.length - 1];
         if (last && last.role === 'assistant' && !last.truncated && !last.files.length && !last.attachments.length &&
             last.text.length >= 4096 && last.text.length <= 2097152 && cursorPattern.test(last.key)) {
-          points = readingPoints(last.text);
+          points = last.points();
           if (points > 0 && points <= 1048576) { tail = last; delta += '&tailFrom=' + last.key + ':' + points; }
         }
       }
@@ -2307,7 +2410,9 @@ export class OnlineReader {
         }
       }
       let wire: ArchiveObject;
-      try { wire = await get(target.sync(query + delta)); }
+      const observe = result.continuitySupported && !this.side && !prior && !parent && !forSend &&
+        !lookup && route.mode === 'recent' && !route.cursor && target.entry === 'codex' && target.host === 'local';
+      try { wire = await get(target.sync(query + delta + (observe ? '&continuity=1' : ''))); }
       catch (error) {
         // A gateway rollback can retire an advertised optional query.
         if (!tail || !current() || !/ 400$/.test((error as Error).message)) { throw error as Error; }
@@ -2337,6 +2442,8 @@ export class OnlineReader {
         wire = await get(target.sync(query + '&scan=' + scan));
       }
       const observedAt = Date.now();
+      const checkpoint = value(wire, 'continuity');
+      if (observe && /^[a-f0-9]{32}$/.test(checkpoint)) { result.continuity = checkpoint; }
       result.sourceVersion = parent ? parent.sourceVersion : value(wire, 'sourceVersion');
       if (parent && !wire['pending']) {
         // A single version probe, never a watch loop or a second subscription.
@@ -2398,7 +2505,11 @@ export class OnlineReader {
         const wide = wire['bodyWindow'] === 65536;
         snapshot.bodyWindow = wide ? 65536 : 0;
         let fetched = false;
-        for (const row of snapshot.page.rows) {
+        // The initial recent viewport follows the tail. Preserve the actual
+        // display order, and keep historical/process navigation sequential.
+        const pending = showBody && !parent && !prior && route.mode === 'recent' && !route.cursor ?
+          snapshot.page.rows.slice().reverse() : snapshot.page.rows;
+        for (const row of pending) {
           if (!row.truncated || !['assistant', 'user', 'error'].includes(row.role)) { continue; }
           const previous = prior?.page?.rows.find((old: ReadingRow) => old.key === row.key && old.version === row.version &&
             old.role === row.role && old.turn === row.turn && !old.files.length);
@@ -2422,12 +2533,36 @@ export class OnlineReader {
           }
           if (!row.truncated) { continue; }
           const descriptors: ArchiveObject[] = [];
-          await completeReadingBody(row, session, true, async (part: ReadingRoute): Promise<ReadingPage | null> => {
+          let ahead: BodyFetch | null = null;
+          const fetchPart = async (path: string): Promise<BodyFetch> => {
+            try { return { path: path, data: await get(path) }; }
+            catch (e) { return { path: path, error: e as Error }; }
+          };
+          await completeReadingBody(row, session, true, async (part: ReadingRoute, expected: number): Promise<ReadingPage | null> => {
             fetched = true;
             try {
               const path = target.sync(queryFor(part) + (wide ? '&wide=1' : ''));
               let data: ArchiveObject;
-              try { data = await get(path); }
+              try {
+                let currentPart: BodyFetch;
+                const next = Number(part.cursor) + 65536;
+                if (ahead && ahead.path === path) {
+                  currentPart = ahead;
+                  ahead = null;
+                } else if (wide && !parent && !this.side && expected > next &&
+                    expected <= 1048576 && Number(part.cursor) > 0) {
+                  // Only speculate one bounded, version-pinned GET after
+                  // the first validated chunk. Join both before cancellation
+                  // cleanup. Grants are processed in cursor order below.
+                  const following = target.sync(queryFor(part.advance(String(next))) + '&wide=1');
+                  const pair = await Promise.all([fetchPart(path), fetchPart(following)]);
+                  currentPart = pair[0]; ahead = pair[1];
+                  if (ahead.error && / (401|403)$/.test(ahead.error.message)) { throw ahead.error; }
+                } else { currentPart = await fetchPart(path); }
+                if (currentPart.error) { throw currentPart.error; }
+                if (!currentPart.data || !current()) { return null; }
+                data = currentPart.data;
+              }
               catch (error) {
                 // Retry this idempotent chunk only, never an authorization or format failure.
                 const message = (error as Error).message;
@@ -2499,6 +2634,14 @@ export class OnlineReader {
           snapshot.questionCount = pendingQuestions(meta);
           snapshot.liveLabel = activityLabel(meta, snapshot.page);
           snapshot.liveObservedAt = observedAt;
+        }
+        // Only the comparison digest may accompany an encrypted draft.
+        const scope = JSON.stringify([snapshot.directory, meta['owner'], meta['provider'], meta['auth'], meta['modelProvider'],
+          (meta['access'] as ArchiveObject)?.['runtime'], this.sideRoot?.writerScope]);
+        snapshot.writerScope = await Digest.sha256(new util.TextEncoder().encodeInto(scope));
+        if (!current()) { return null; }
+        if (prior?.canCompose || prior?.sideEditable) {
+          if (prior.writerScope !== snapshot.writerScope) { return snapshot.deny(); }
         }
         snapshot.verifiedSession = session;
         if (this.side) {
@@ -2644,6 +2787,13 @@ export class OnlineReader {
           snapshot.bindWeb(meta, this.composeEnabled, !this.isolatedDrafts);
         }
         snapshot.tasks = target.provider === 'codex' || (meta['capabilities'] as ArchiveObject)?.['tasks'] === true;
+      }
+      if (lookup?.requested && current() && snapshot.canCompose && !snapshot.denied &&
+          snapshot.draftAccount === lookup.account && snapshot.verifiedSession === session) {
+        const receipt = wire['delivery'] as ArchiveObject;
+        if (receipt && receipt['id'] === lookup.id && receipt['account'] === lookup.account) {
+          lookup.receipt = receipt;
+        }
       }
       if (answers.size && current() && !snapshot.denied && snapshot.verifiedSession === session && snapshot.page) {
         answers.forEach((key: string, row: ReadingRow) => {

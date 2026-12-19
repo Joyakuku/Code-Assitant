@@ -3,6 +3,9 @@ import 'question_button.dart';
 import 'search_controls.dart';
 import 'search_mark.dart';
 import 'message_paths.dart';
+import 'reply_badge.dart';
+import 'timing.dart';
+import 'workbench.dart' show LaunchReading, ReadingRecovery;
 import 'message_header.dart';
 import 'dart:io' show SocketException;
 import 'model_picker.dart';
@@ -185,7 +188,6 @@ class _SidePageState extends State<SidePage> with WidgetsBindingObserver {
     space.closed = true;
     space = SideSpace(w);
     changing = false;
-    directory = null;
     pending = null;
     updateVisibility();
   }
@@ -390,7 +392,9 @@ class _SidePageState extends State<SidePage> with WidgetsBindingObserver {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: space.w,
     builder: (context, _) {
-      final w = space.w, busy = loading || changing || w.busy || w.projectBusy;
+      final w = space.w,
+          busy =
+              !space.current || loading || changing || w.busy || w.projectBusy;
       final canManage =
           w.recovery.compose &&
           w.view?.canCreateSide == true &&
@@ -410,7 +414,7 @@ class _SidePageState extends State<SidePage> with WidgetsBindingObserver {
           ],
         ),
         body: SafeArea(
-          child: !space.current
+          child: !space.current && !w.readingSame(space.root.binding)
               ? const Center(child: Text('主聊已变化，请返回重新打开'))
               : RefreshIndicator(
                   onRefresh: load,
@@ -544,80 +548,247 @@ class SideConversation extends StatefulWidget {
 }
 
 class _SideConversationState extends State<SideConversation>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, ReadingViewport<SideConversation> {
   late SideReader r = widget.reader;
-  final viewport = GlobalKey();
-  final rowKeys = <String, GlobalKey>{};
-  List<Json> projected = const [];
+  final resumedSide = ValueNotifier<SideReader?>(null);
   SidePosition? saved;
-  int motion = 0;
+  SideSpace? retrySpace;
+  bool get retryRoot =>
+      localChild &&
+      !r.w.connected &&
+      r.w.error.isNotEmpty &&
+      r.w.phase.isEmpty &&
+      !r.w.suspended;
+  void retryChild() {
+    final next = retrySpace;
+    if (next == null || !next.current || !foreground || verifying != null) {
+      return;
+    }
+    retrySpace = null;
+    final candidate = SideReader(next, r.thread, expectedBinding: r.binding);
+    setState(() => verifying = candidate);
+    unawaited(verifyChild(candidate));
+  }
 
   SidePosition? capture() {
     if (following || r.view == null || r.invalid || !scroll.hasClients) {
       return null;
     }
-    final box = viewport.currentContext?.findRenderObject();
-    if (box is! RenderBox || !box.attached || !box.hasSize) return null;
-    var best = double.infinity, index = -1;
-    for (final (i, row) in projected.indexed) {
-      final child = rowKeys[row['key']]?.currentContext?.findRenderObject();
-      if (child is! RenderBox || !child.attached || !child.hasSize) continue;
-      final y = child.localToGlobal(Offset.zero, ancestor: box).dy;
-      if (y + child.size.height > 0 && y < box.size.height && y < best) {
-        best = y;
-        index = i;
-      }
-    }
-    return index < 0 ? null : SidePosition.at(r, projected, index, -best);
+    final point = visibleRow(viewport, rowKeys, projected);
+    return point == null
+        ? null
+        : SidePosition.at(r, projected, point.index, point.offset);
   }
 
-  void lifecycle() {
-    if (!r.current) stopWatching();
-    if (r.w.suspended) {
-      timer?.cancel();
-      saved ??= capture();
-      motion++;
+  final referenceTracker = ReferenceTracker();
+  void Function(Stage)? referenceMark;
+  void recordLocalFrame() {
+    if (referenceMark != null ||
+        !foreground ||
+        !localChild ||
+        route?.isCurrent != true) {
       return;
     }
-    final next = widget.resumedSpace?.call();
-    if (next == null || identical(next, r.space) || !next.current) return;
-    final previous = r;
-    previous.closed = true;
-    turns.reset();
-    tail = TailTracker();
-    following = saved == null;
-    projected = const [];
-    rowKeys.clear();
-    selectionHold = false;
-    timer?.cancel();
-    r = SideReader(next, previous.thread, expectedBinding: previous.binding);
-    marker = null;
-    error = '';
-    pivot = null;
-    searchHit = null;
-    searchOrigin = null;
-    restoringFirst = false;
-    loading = submitting = false;
+    final sample = referenceMark = r.w.timing.start(Stage.sideResume);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && identical(r.space, next) && r.current) {
-        editor.clear();
-        load();
+      if (mounted && foreground && localChild && sample == referenceMark) {
+        sample(Stage.displayed);
       }
     });
   }
 
-  final editor = TextEditingController(),
-      scroll = ScrollController(keepScrollOffset: false);
+  Map<String, Json> get pausedRows => r.pausedRows;
+  final processFrames = ProcessFrames();
+  String lastStatus = '';
+  BodyShelf? pausedBodies;
+  SideReader? verifying;
+  bool recoveringChild = false;
+  bool get localChild =>
+      !r.invalid &&
+      r.view != null &&
+      !r.current &&
+      (r.w.readingSame(r.space.root.binding) ||
+          retrySpace?.current == true ||
+          verifying != null &&
+              verifying!.current &&
+              verifying!.space.scope == r.space.scope);
+
+  void lifecycle() {
+    if (!r.current) stopWatching();
+    if (r.w.suspended || r.w.pickerPaused) {
+      retrySpace = null;
+      referenceMark = null;
+      if (pausedBodies == null &&
+          r.view != null &&
+          !r.invalid &&
+          r.w.readingSame(r.space.root.binding)) {
+        pausedBodies = r.bodies.displayCopy(r.view!.snapshot, r.replyFiles);
+        for (final item in r.messages) {
+          if (item['role'] == 'fileChanges' || LaunchReading.publicRow(item)) {
+            pausedRows[str(item['key'])] = LaunchReading.warmRow(
+              Reading.side(r, item),
+            );
+          }
+        }
+        r.replyFiles.reset();
+        r.bodies.clear();
+      }
+      timer?.cancel();
+      verifying?.closed = true;
+      verifying = null;
+      saved ??= capture();
+      motion++;
+      loadEpoch++;
+      return;
+    }
+    if (r.current && pausedBodies != null && r.view != null) {
+      // The picker verifies the original root without replacing its reader.
+      r.bodies.resumeText(pausedBodies!, r.view!.snapshot);
+      pausedBodies = null;
+      pausedRows.clear();
+      saved = null;
+      if (visible) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (visible && !loading && !submitting) unawaited(load(silent: true));
+        });
+      }
+      return;
+    }
+    final next = widget.resumedSpace?.call();
+    if (next == null ||
+        identical(next, retrySpace) ||
+        identical(next, r.space) ||
+        !next.current ||
+        identical(next, verifying?.space) ||
+        next.scope != r.space.scope ||
+        next.root.binding != r.space.root.binding) {
+      return;
+    }
+    final candidate = SideReader(next, r.thread, expectedBinding: r.binding);
+    verifying = candidate;
+    unawaited(verifyChild(candidate));
+  }
+
+  Future<void> verifyChild(SideReader candidate) async {
+    bool current() => mounted && verifying == candidate && candidate.current;
+    try {
+      await candidate.refresh();
+      if (!current()) return;
+      final position = saved;
+      final revision = motion;
+      final point = await position?.restore(
+        candidate,
+        current: () => current() && revision == motion && position == saved,
+      );
+      if (!current()) return;
+      final pending = await candidate.space.pending(candidate.key);
+      if (!current()) return;
+      if (candidate.invalid ||
+          candidate.view == null ||
+          r.view != null &&
+              (candidate.binding != r.binding ||
+                  candidate.view!.account != r.view!.account)) {
+        throw StateError('侧聊身份已变化');
+      }
+      if (point != null &&
+          saved == position &&
+          !following &&
+          !touching &&
+          !selectionHold &&
+          revision == motion) {
+        restorePoint(point);
+      }
+      if (pausedBodies case final shelf?) {
+        candidate.bodies.resumeText(shelf, candidate.view!.snapshot);
+      }
+      pausedBodies = null;
+      pausedRows.clear();
+      candidate.questionForms.hold(candidate.view!.cards);
+      final changed = r.view != null && candidate.resumeEditor(r, pending);
+      r.closed = true;
+      r = candidate;
+      r.w.openedSide = r;
+      verifying = null;
+      resumedSide.value = candidate;
+      marker = pending;
+      saved = null;
+      loading = submitting = false;
+      recoveringChild = true;
+      referenceMark?.call(Stage.sessionVerified);
+      if (changed) {
+        unawaited(
+          r.edit(r.draft, selection: r.cursor).catchError((Object _) {
+            if (mounted && r == candidate) setState(() => error = '草稿未保存');
+          }),
+        );
+      } else if (editor.text != r.draft) {
+        editor.value = DraftCursor.value(r.draft, r.cursor);
+      }
+      setState(() => error = '');
+      if (visible && r.supportsStream) watch();
+      schedule();
+      final arrivalMotion = motion;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || r != candidate || !r.current) return;
+        if (visible) referenceMark?.call(Stage.onlineFrame);
+        if (arrivalMotion == motion &&
+            following &&
+            !touching &&
+            !selectionHold) {
+          bottom();
+        }
+        recoveringChild = false;
+      });
+    } catch (failure) {
+      if (!current()) return;
+      if (transientReadFailure(failure) &&
+          !candidate.invalid &&
+          pausedBodies != null) {
+        candidate.closed = true;
+        setState(() {
+          retrySpace = candidate.space;
+          verifying = null;
+          loading = submitting = false;
+        });
+        return;
+      }
+      pausedBodies = null;
+      pausedRows.clear();
+      processFrames.clear();
+      candidate.invalid = true;
+      resumedSide.value = candidate;
+      r.closed = true;
+      r = candidate;
+      r.w.openedSide = r;
+      verifying = null;
+      editor.clear();
+      loading = submitting = false;
+      setState(() => error = '侧聊已变化，请重新核对');
+    }
+  }
+
+  final editor = TextEditingController();
+  @override
+  final scroll = ReadingScrollController();
   Timer? timer;
   String error = '';
   String? marker;
-  bool loading = false, submitting = false, following = true;
+  bool loading = false, submitting = false;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    r.w.openedSide = r;
     r.w.addListener(lifecycle);
-    editor.addListener(() => r.rememberCursor(editor.text, editor.selection));
+    editor.addListener(() {
+      if (localChild &&
+          r.draft == editor.text &&
+          DraftCursor.valid(editor.text, editor.selection)) {
+        r.cursor = DraftCursor.position(editor.text, editor.selection);
+      } else {
+        r.rememberCursor(editor.text, editor.selection);
+      }
+    });
     saved = widget.initialPosition;
     following = saved == null;
     load(checked: r.view != null && r.expectedIdentity != null && !r.invalid);
@@ -626,9 +797,12 @@ class _SideConversationState extends State<SideConversation>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    verifying?.closed = true;
+    if (identical(r.w.openedSide, r)) r.w.openedSide = null;
     r.w.removeListener(lifecycle);
     stopWatching();
     r.closed = true;
+    resumedSide.dispose();
     editor.dispose();
     scroll.dispose();
     super.dispose();
@@ -685,6 +859,7 @@ class _SideConversationState extends State<SideConversation>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     foreground = state == AppLifecycleState.resumed;
+    if (foreground) recordLocalFrame();
     updatePresentation();
   }
 
@@ -772,8 +947,7 @@ class _SideConversationState extends State<SideConversation>
   }
 
   void bottom() {
-    if (!mounted || !scroll.hasClients) return;
-    scroll.jumpTo(scroll.position.maxScrollExtent);
+    unawaited(followEnd(motion, glide: recoveringChild));
   }
 
   Future<void> load({
@@ -814,23 +988,7 @@ class _SideConversationState extends State<SideConversation>
           if (revision == motion) {
             following = point == null;
             if (point != null) {
-              restoringFirst = true;
-              pivot = point.key;
-              turns.reveal = point;
-              WidgetsBinding.instance.addPostFrameCallback((_) {
-                if (!mounted ||
-                    r != target ||
-                    !target.current ||
-                    revision != motion ||
-                    !scroll.hasClients ||
-                    following) {
-                  return;
-                }
-                final pos = scroll.position;
-                scroll.jumpTo(
-                  point.offset.clamp(pos.minScrollExtent, pos.maxScrollExtent),
-                );
-              });
+              restorePoint(point);
             }
           }
         }
@@ -998,28 +1156,33 @@ class _SideConversationState extends State<SideConversation>
     }
   }
 
-  Widget attachment(Json item, int index) {
-    final source = HistoryImage(Reading.side(r, item), index);
-    if (source.path.isEmpty) {
-      return Chip(label: Text(source.name, overflow: TextOverflow.ellipsis));
-    }
-    return ActionChip(
-      avatar: const Icon(Icons.image_outlined),
-      label: Text(source.name, overflow: TextOverflow.ellipsis),
-      tooltip: '查看图片 · ${source.name}',
-      onPressed: () => Navigator.push(
-        context,
-        MaterialPageRoute<void>(builder: (_) => HistoryImagePage(source)),
-      ),
-    );
-  }
-
   Widget row(BuildContext context, Json item, bool turnOpen, bool arrival) {
     if (isContextCompaction(item)) return const ContextCompaction();
     final user = item['role'] == 'user', body = str(item['text']);
     final reader = r;
     final answer = reader.answers[str(item['key'])];
-    final files = reader.replyFiles.files(item);
+    if (localChild) {
+      // Leave the scrollable and public text interactive. No local item
+      // may fall through to an online action, even without a saved slot.
+      final local = pausedRows[item['key']];
+      if (local != null) {
+        return LocalMessage(
+          local,
+          r.w.preferences.fontSize.toDouble(),
+          side: true,
+        );
+      }
+      if (isProcess(item)) {
+        return processFrames.preview(
+              context,
+              reader.view!.snapshot.binding,
+              item,
+              reader.w.preferences.fontSize.toDouble(),
+            ) ??
+            const SizedBox(height: 48);
+      }
+      return const SizedBox(height: 48);
+    }
     void updateDraft() {
       if (!mounted || reader != r || !reader.current) return;
       setState(() {});
@@ -1040,6 +1203,7 @@ class _SideConversationState extends State<SideConversation>
         Reading.side(reader, item),
         details,
         turnOpen: turnOpen,
+        frames: processFrames,
         follow: following && item == reader.messages.lastOrNull,
         arrival: arrival,
         key: ValueKey(item['key']),
@@ -1088,32 +1252,20 @@ class _SideConversationState extends State<SideConversation>
         children: [
           if (user) MessageHeader(item),
           if (item['kind'] == 'plan') PlanList(item),
-          for (final (index, _) in rows(item['attachments']).indexed)
-            attachment(item, index),
+          ...historyBadges(
+            context,
+            item,
+            attachmentLabels(source),
+            reading: source,
+          ),
           if (source.bodyIdentity != null)
             InlineBody(source, renderBody, key: ValueKey(item['key']))
           else if (!user || body.isNotEmpty)
             MessagePaths.online(source, body, renderBody(body)),
-          for (final file in files)
-            OutlinedButton.icon(
-              onPressed: () =>
-                  openReplyFile(context, Reading.side(reader, item), file),
-              icon: Icon(
-                file.image ? Icons.image_outlined : Icons.description_outlined,
-                size: 18,
-              ),
-              label: Text(
-                file.name,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
           if (answer != null ||
               item['truncated'] == true ||
               item['role'] != 'assistant' && !user ||
-              item['role'] == 'assistant' &&
-                  item['turnStatus'] == null &&
-                  item['phase'] == null)
+              legacyReply(item))
             Wrap(
               children: [
                 if (answer != null)
@@ -1125,24 +1277,16 @@ class _SideConversationState extends State<SideConversation>
                     locked: submitting || marker != null,
                     onQuoted: updateDraft,
                   )
-                else if (item['role'] != 'assistant' ||
-                    item['turnStatus'] == null && item['phase'] == null)
+                else if (legacyReply(item))
                   copyButton(
                     context,
                     body,
-                    resolve: () => source.current
-                        ? source.bodies.lookup(source.snapshot, item)?.text ??
-                              body
-                        : null,
+                    resolve: () => source.current ? body : null,
                   ),
                 if (item['truncated'] == true)
                   TextButton(onPressed: details, child: const Text('展开正文')),
                 if (answer == null &&
-                    item['turnStatus'] == null &&
-                    item['phase'] == null &&
-                    !user &&
-                    item['truncated'] != true &&
-                    body.isNotEmpty &&
+                    legacyReply(item) &&
                     r.view?.editable == true)
                   IconButton(
                     tooltip: '引用到侧聊草稿',
@@ -1250,17 +1394,17 @@ class _SideConversationState extends State<SideConversation>
 
   final turns = TurnChoices();
   TailTracker tail = TailTracker();
-  bool selectionHold = false;
-  String? pivot;
   ReadingPosition? searchHit;
-  bool restoringFirst = false;
   Widget history() {
     const center = ValueKey('side-history');
     final s = r.view!.snapshot;
-    final status = timelineStatus(
-      s,
-      online: r.current && !r.invalid && !r.w.suspended && error.isEmpty,
-    );
+    if (!localChild) {
+      lastStatus = timelineStatus(
+        s,
+        online: r.current && !r.invalid && !r.w.suspended && error.isEmpty,
+      );
+    }
+    final locating = turns.reveal != null || scroll.restoreOffset != null;
     final layout = turns.project(
       s,
       r.messages,
@@ -1268,33 +1412,49 @@ class _SideConversationState extends State<SideConversation>
       complete: (row) => r.bodies.lookup(s, row)?.complete == true,
     );
     final arrival = tail.update(r.view!.snapshot, r.messages, r.w.generation);
-    final items = projected = layout.items;
-    rowKeys.removeWhere((_, key) => key.currentContext == null);
-    pivot = layout.hiddenBy[pivot]?['key'] ?? pivot;
-    Widget render(Json item) => layout.decorate(
-      item,
-      SearchMark.apply(
-        searchHit,
-        item,
-        Builder(
-          builder: (context) => row(
-            context,
-            item,
-            layout.expanded.contains(item),
-            arrival && item == items.last,
-          ),
-        ),
-        reveal: reveal,
-      ),
-      (header) => setState(() {
-        turns.toggle(header);
-        following = false;
-      }),
-      key: rowKeys.putIfAbsent(item['key'], () => GlobalKey()),
+    projectWindow(
+      layout,
+      retain:
+          !locating &&
+          !reveal.moving &&
+          (recoveringChild || layout.differsFrom(projected)),
     );
-    final offset = items.indexWhere((m) => m['key'] == pivot);
-    final start = offset < 0 ? 0 : offset;
-    if (items.isNotEmpty) pivot = items[start]['key'];
+    final items = projected;
+    Widget render(Json item) => NotificationListener<ReferencePainted>(
+      onNotification: (event) => referenceTracker.observe(
+        event,
+        viewport,
+        rowKeys,
+        localChild,
+        localChild || recoveringChild ? referenceMark : null,
+      ),
+      child: layout.decorate(
+        item,
+        SearchMark.apply(
+          searchHit,
+          item,
+          Builder(
+            builder: (context) => row(
+              context,
+              item,
+              layout.expanded.contains(item),
+              arrival && item == items.last,
+            ),
+          ),
+          reveal: reveal,
+        ),
+        localChild
+            ? null
+            : (header) => setState(() {
+                interruptMotion();
+                saved = null;
+                turns.toggle(header);
+                following = false;
+              }),
+        key: rowKeys.putIfAbsent(item['key'], () => GlobalKey()),
+      ),
+    );
+    final start = originIndex;
     return Stack(
       key: viewport,
       children: [
@@ -1306,7 +1466,7 @@ class _SideConversationState extends State<SideConversation>
           child: NotificationListener<ReadingSelection>(
             onNotification: (event) {
               if (!event.active) return true;
-              motion++;
+              interruptMotion();
               saved = null;
               selectionHold = true;
               if (following) setState(() => following = false);
@@ -1317,7 +1477,7 @@ class _SideConversationState extends State<SideConversation>
                 if (n.depth == 0 &&
                     n is ScrollStartNotification &&
                     n.dragDetails != null) {
-                  motion++;
+                  interruptMotion();
                   saved = null;
                   selectionHold = false;
                 }
@@ -1331,21 +1491,38 @@ class _SideConversationState extends State<SideConversation>
                     n is ScrollEndNotification &&
                     !selectionHold &&
                     !reveal.moving &&
-                    !following &&
-                    n.metrics.extentAfter <= 8) {
-                  setState(() => following = true);
+                    !following) {
+                  if (n.metrics.extentAfter <= 8) {
+                    saved = null;
+                    setState(() => following = true);
+                  } else {
+                    final ticket = motion;
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (!mounted ||
+                          motion != ticket ||
+                          following ||
+                          touching) {
+                        return;
+                      }
+                      if (localChild) saved = capture();
+                      settleOrigin();
+                    });
+                  }
                 }
                 return false;
               },
               child: CustomScrollView(
                 controller: scroll,
                 center: center,
-                physics: FollowPhysics(() => following, glides: () => false),
+                physics: FollowPhysics(
+                  () => canFollow,
+                  glides: () => recoveringChild,
+                ),
                 slivers: [
                   if (r.before.isNotEmpty && (start > 0 || restoringFirst))
                     SliverToBoxAdapter(
                       child: TextButton(
-                        onPressed: loading || submitting
+                        onPressed: localChild || loading || submitting
                             ? null
                             : () => load(older: true),
                         child: const Text('加载更早的消息'),
@@ -1362,7 +1539,7 @@ class _SideConversationState extends State<SideConversation>
                       if (start == 0 && r.before.isNotEmpty && !restoringFirst)
                         SliverToBoxAdapter(
                           child: TextButton(
-                            onPressed: loading || submitting
+                            onPressed: localChild || loading || submitting
                                 ? null
                                 : () => load(older: true),
                             child: const Text('加载更早的消息'),
@@ -1372,8 +1549,13 @@ class _SideConversationState extends State<SideConversation>
                         itemCount: items.length - start,
                         itemBuilder: (_, i) => render(items[start + i]),
                       ),
-                      if (status.isNotEmpty)
-                        SliverToBoxAdapter(child: TimelineStatus(status)),
+                      if (lastStatus.isNotEmpty)
+                        SliverToBoxAdapter(
+                          child: TimelineStatus(
+                            lastStatus,
+                            pending: localChild,
+                          ),
+                        ),
                     ],
                   ),
                 ],
@@ -1392,9 +1574,9 @@ class _SideConversationState extends State<SideConversation>
                 motion++;
                 saved = null;
                 selectionHold = false;
-                bottom();
                 searchHit = null;
                 setState(() => following = true);
+                bottom();
               },
               icon: const Icon(Icons.arrow_downward),
             ),
@@ -1403,9 +1585,23 @@ class _SideConversationState extends State<SideConversation>
     );
   }
 
+  // While the root partition is being checked, the child may not acquire
+  // edit permission independently. Later child binding checks still apply.
+  bool get localEditing =>
+      r.w.recovery.compose &&
+      !r.w.suspended &&
+      (!r.w.readingSame(r.space.root.binding) ||
+          r.w.displayReading?.editable == true);
+
   Widget composer(SideView v) {
-    final locked = submitting || marker != null || r.w.projectBusy || r.w.busy;
-    final disabled = locked || loading;
+    final locked =
+        submitting ||
+        marker != null ||
+        r.w.projectBusy ||
+        r.w.busy ||
+        r.w.pickerPaused ||
+        localChild && !localEditing;
+    final disabled = locked || loading || !r.current;
     final input = SlashInput(editor.text);
     final commands = [
       if (v.canModel) ...['model', 'reasoning'],
@@ -1424,6 +1620,9 @@ class _SideConversationState extends State<SideConversation>
             r.files.isNotEmpty) &&
         r.ready &&
         r.quotes.fits(editor.text);
+    if (send && visible && v.modes.contains('send')) {
+      referenceMark?.call(Stage.sendReady);
+    }
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 2, 12, 10),
       child: Column(
@@ -1433,7 +1632,7 @@ class _SideConversationState extends State<SideConversation>
             TextButton.icon(
               icon: const Icon(Icons.fact_check_outlined),
               label: const Text('查询侧聊发送回执'),
-              onPressed: submitting || loading
+              onPressed: !r.current || submitting || loading
                   ? null
                   : () => run(() async {
                       final notice = await r.checkMessage(v, marker!);
@@ -1448,13 +1647,13 @@ class _SideConversationState extends State<SideConversation>
             TextButton.icon(
               icon: const Icon(Icons.warning_amber),
               label: const Text('核对未确认的侧聊操作'),
-              onPressed: submitting
+              onPressed: !r.current || submitting
                   ? null
                   : () => run(() async {
                       await _ack(context, r.space, r.key, marker!);
                     }),
             ),
-          if (v.cards.isNotEmpty)
+          if (v.cards.isNotEmpty && !v.cards.any(r.questionForms.manual))
             QuestionButton(
               r.questionForms,
               v.cards,
@@ -1521,11 +1720,17 @@ class _SideConversationState extends State<SideConversation>
                     readOnly: locked,
                     minLines: 1,
                     maxLines: 5,
-                    decoration: const InputDecoration(
-                      hintText: '发消息到侧聊',
+                    decoration: InputDecoration(
+                      hintText: localChild ? '正在恢复连接，可继续撰写' : '发消息到侧聊',
                       border: InputBorder.none,
                     ),
                     onChanged: (text) async {
+                      if (localChild) {
+                        if (!localEditing || locked) return;
+                        r.session.editor.change(text, editor.selection);
+                        return;
+                      }
+                      if (!r.current) return;
                       setState(() {});
                       try {
                         await r.edit(text, selection: editor.selection);
@@ -1536,7 +1741,17 @@ class _SideConversationState extends State<SideConversation>
                   ),
                   Row(
                     children: [
-                      if (v.canUpload)
+                      if (v.cards.any(r.questionForms.manual))
+                        QuestionButton(
+                          r.questionForms,
+                          v.cards,
+                          side: true,
+                          compact: true,
+                          disabled: disabled,
+                          following: false,
+                          open: (card) => run(() => respondTo(v, card)),
+                        )
+                      else if (v.canUpload)
                         PopupMenuButton<bool>(
                           tooltip: '添加侧聊附件',
                           enabled: !disabled,
@@ -1550,19 +1765,31 @@ class _SideConversationState extends State<SideConversation>
                       Expanded(
                         child: Align(
                           alignment: Alignment.centerLeft,
-                          child: TextButton(
-                            onPressed: disabled || !v.canModel
-                                ? null
-                                : () => run(() => selectModel(v)),
-                            child: Text(
-                              [
-                                str(v.meta['model']),
-                                str(v.meta['effort']),
-                              ].where((e) => e.isNotEmpty).join(' · '),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
+                          child: retryRoot || retrySpace?.current == true
+                              ? TextButton.icon(
+                                  onPressed: retryRoot
+                                      ? r.w.retryReading
+                                      : retryChild,
+                                  icon: const Icon(Icons.refresh, size: 18),
+                                  label: const Text(
+                                    '暂时离线，重试',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                )
+                              : TextButton(
+                                  onPressed: disabled || !v.canModel
+                                      ? null
+                                      : () => run(() => selectModel(v)),
+                                  child: Text(
+                                    [
+                                      str(v.meta['model']),
+                                      str(v.meta['effort']),
+                                    ].where((e) => e.isNotEmpty).join(' · '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
                         ),
                       ),
                       if (input.command.isNotEmpty)
@@ -1628,7 +1855,8 @@ class _SideConversationState extends State<SideConversation>
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: r.w,
     builder: (context, _) {
-      final v = !r.current || r.invalid ? null : r.view;
+      final v = !r.current && !localChild || r.invalid ? null : r.view;
+      recordLocalFrame();
       return Scaffold(
         appBar: AppBar(
           toolbarHeight: MediaQuery.textScalerOf(context).scale(16) > 23
@@ -1690,7 +1918,11 @@ class _SideConversationState extends State<SideConversation>
                         await Navigator.push(
                           context,
                           MaterialPageRoute<void>(
-                            builder: (_) => QueuePage.side(target, v!),
+                            builder: (_) => QueuePage.side(
+                              target,
+                              v!,
+                              resumedSide: resumedSide,
+                            ),
                           ),
                         );
                         if (mounted && target == r) await load();
@@ -1704,8 +1936,10 @@ class _SideConversationState extends State<SideConversation>
           ],
         ),
         body: SafeArea(
-          child: !r.current
-              ? const Center(child: Text('主聊已变化，请返回重新打开'))
+          child: !r.current && !localChild
+              ? r.w.recovering
+                    ? const SizedBox.expand()
+                    : const Center(child: Text('主聊已变化，请返回重新打开'))
               : LayoutBuilder(
                   builder: (_, box) => Column(
                     children: [
@@ -1737,7 +1971,17 @@ class _SideConversationState extends State<SideConversation>
                           onReturn: returnFromSearch,
                           onClose: () => setState(() => searchHit = null),
                         ),
-                        Expanded(child: history()),
+                        Expanded(
+                          child: Listener(
+                            onPointerDown: (_) {
+                              touching = true;
+                              interruptMotion();
+                            },
+                            onPointerUp: (_) => touching = false,
+                            onPointerCancel: (_) => touching = false,
+                            child: history(),
+                          ),
+                        ),
                         if (!r.w.recovery.compose)
                           const ListTile(
                             leading: Icon(Icons.visibility_outlined),

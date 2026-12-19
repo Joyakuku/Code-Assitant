@@ -133,6 +133,7 @@ extension QueueActions on Workbench {
   }
 
   Future<String> checkMessage() async {
+    final revision = session.editor.revision;
     if (!canCheckMessage || busy || projectBusy || view == null) {
       throw StateError('无法查询此回执');
     }
@@ -166,7 +167,7 @@ extension QueueActions on Workbench {
       }
       guard();
       if (acceptedMessage.contains(status)) {
-        await _clearSent(key, ticket);
+        await _clearSent(key, ticket, revision);
         guard();
       } else if (!rejectedMessage.contains(status)) {
         return status == 'notFound' ? '未找到回执，仍可能已送达' : '结果仍待核对';

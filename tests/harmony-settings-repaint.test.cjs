@@ -159,3 +159,14 @@ test('A14 diagnostics expose one active sheet and Back restores the exact source
     assert.equal(page.connected, connected);
   }
 });
+
+test('General shows all three native modes separately from the last restricted result and notification choice',()=>{
+  const general=workspace.slice(workspace.indexOf('this.pageIndex() === 0)'),workspace.indexOf('this.pageIndex() === 1)'));
+  const options=Array.from(general.matchAll(/this\.option\('后台保持', 'background', '([^']+)', '([^']+)'\)/g),m=>m.slice(1));
+  assert.deepEqual(options,[['off','关闭'],['smart','智能保持'],['always','持久在线']]);
+  assert.match(general,/上次退到后台：' \+ this\.backgroundResult/);
+  assert.match(workspace,/@Prop backgroundResult: string/);
+  assert.match(general,/当前系统限制后台联网/);
+  const alerts=inputs('toggleAlerts');
+  assert.match(alerts.call({permission:()=>true}).detail,/独立于后台保持/);
+});

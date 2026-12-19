@@ -6,6 +6,7 @@ import 'gateway.dart';
 import 'passive_scope.dart';
 import 'reading.dart';
 import 'reply_files.dart';
+import 'reply_layout.dart';
 import 'transport.dart';
 
 part 'body_tail.dart';
@@ -72,14 +73,50 @@ bool _matches(Snapshot s, String id, String key) {
   return row != null && _identity(s, row) == id;
 }
 
+// Never look up operations, copy text, or advance a paging cursor from a
+// display entry. A newer source can keep a versioned row while its grants change.
+String? displayBodyKey(Snapshot s, Json row) {
+  if (_identity(s, row) == null ||
+      isProcess(row) ||
+      ![null, '', 'commentary', 'final_answer'].contains(row['phase']) ||
+      row['role'] != 'assistant' && row['role'] != 'user') {
+    return null;
+  }
+  return sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            s.binding,
+            s.meta['attachedParent'],
+            s.meta['temporary'],
+            row['key'],
+            row['version'],
+            row['turnId'],
+            row['turnStatus'],
+            row['kind'],
+            row['phase'],
+            row['role'],
+            row['interaction'],
+            row['text'],
+            row['attachments'],
+          ]),
+        ),
+      )
+      .toString();
+}
+
+typedef BodyDisplay = ({String text, ReplyLayout layout});
+
 class CheckedBody {
-  const CheckedBody(
+  CheckedBody(
     this.text,
     this.complete,
     this.files, {
     this.length,
     this.textOnly = false,
   });
+  late final int points = text.runes.length;
+  late final String digest = sha256.convert(utf8.encode(text)).toString();
   final bool textOnly;
   final int? length;
   final String text;
@@ -91,11 +128,25 @@ class CheckedBody {
 // Keep them byte-for-byte intact. Only presentation and search use this index.
 class BodyShelf {
   final _saved = <String, CheckedBody>{};
+  final _display = <String, BodyDisplay>{};
+  BodyDisplay? display(Snapshot s, Json row) =>
+      _display.isEmpty ? null : _display[displayBodyKey(s, row)];
+  void rememberDisplay(Snapshot s, Json row, BodyDisplay display) {
+    final key = displayBodyKey(s, row);
+    if (key == null || !display.text.startsWith(str(row['text']))) return;
+    _display[key] = display;
+    while (_display.length > 16 ||
+        _display.values.fold<int>(0, (n, e) => n + e.text.length) > 2000000) {
+      _display.remove(_display.keys.first);
+    }
+  }
+
   int _epoch = 0;
   int get epoch => _epoch;
   void clear() {
     _epoch++;
     _saved.clear();
+    _display.clear();
   }
 
   // Only a validated recent delta can attest that a completed message is
@@ -129,7 +180,47 @@ class BodyShelf {
     }
   }
 
+  // Only a complete plain body with no attachment metadata can keep its
+  // original checked identity. Everything else is reduced to a display value.
+  BodyShelf displayCopy(Snapshot s, ReplyFiles index) {
+    final result = BodyShelf();
+    for (final row in rows(s.wire['rows'])) {
+      if (row['truncated'] != true) continue;
+      final body = lookup(s, row);
+      if (body == null || !body.complete) {
+        final retained = display(s, row);
+        if (retained != null) result.rememberDisplay(s, row, retained);
+        continue;
+      }
+      if (body.textOnly &&
+          body.files.isEmpty &&
+          _emptyList(row['attachments']) &&
+          _emptyList(row['files']) &&
+          index.files(row).isEmpty &&
+          displayBodyKey(s, row) != null) {
+        result._keep(_identity(s, row)!, body);
+      }
+      // A newer session revision invalidates the checked page even if this
+      // reply didn't change. Keep an independent, inert display fallback.
+      final layout = ReplyLinks(index, row, body.text, body.files).display(row);
+      result.rememberDisplay(s, row, (text: body.text, layout: layout));
+    }
+    return result;
+  }
+
+  void resumeText(BodyShelf previous, Snapshot fresh) {
+    previous.retain(fresh);
+    _saved.addAll(previous._saved);
+    _display.addAll(previous._display);
+  }
+
   void retain(Snapshot s) {
+    if (_display.isNotEmpty) {
+      final keys = rows(
+        s.wire['rows'],
+      ).map((row) => displayBodyKey(s, row)).toSet();
+      _display.removeWhere((key, _) => !keys.contains(key));
+    }
     if (_saved.isEmpty) return;
     final ids = rows(s.wire['rows']).map((e) => _identity(s, e)).toSet();
     _saved.removeWhere((key, _) => !ids.contains(key));
@@ -228,7 +319,7 @@ class BodyRead {
     // A re-mounted row can resume a verified prefix without carrying links.
     if (known != null && known.length != null && _pages.isEmpty) {
       total = known.length;
-      offset = known.text.runes.length;
+      offset = known.points;
       _pages.add({
         'key': source.root['key'],
         'version': source.root['version'],
@@ -316,14 +407,27 @@ class BodyRead {
         _pages.add(page);
         offset += text.runes.length;
       }
+      final completeText = _text;
+      if (_files > 0) {
+        for (final page in _pages) {
+          if (rows(page['files']).isNotEmpty) {
+            await prepareReferences(page, str(page['text']), grants: true);
+            guard();
+          }
+        }
+      }
+      await prepareReferences(source.root, completeText, grants: _files > 0);
       await checkSource();
       final result = CheckedBody(
-        _text,
+        completeText,
         true,
-        bodyFiles(source, _pages),
+        _files == 0 ? const {} : bodyFiles(source, _pages),
         textOnly:
             _files == 0 &&
             _pages.every((page) => _emptyList(page['attachments'])),
+      );
+      source.bodies._display.remove(
+        displayBodyKey(source.snapshot, source.root),
       );
       source.bodies._keep(id!, result);
       _reset();
@@ -332,7 +436,14 @@ class BodyRead {
       rethrow;
     } catch (e) {
       _reset();
-      if (current && e is! BodyCancelled) source.bodies._saved.remove(id);
+      if (current && e is! BodyCancelled) {
+        source.bodies._saved.remove(id);
+        if (!_transient(e)) {
+          source.bodies._display.remove(
+            displayBodyKey(source.snapshot, source.root),
+          );
+        }
+      }
       rethrow;
     }
   }

@@ -52,11 +52,13 @@ class GatewayControl:
         self.closed = threading.Event()
         self.worker = None
 
-    def start(self, shutdown, pairing=None, instance_id=None, auth=None, account=None, notifications=None, accounts=None, harness=None, desktop_sessions=None, cli_access=None, restart_impact=None):
+    def start(self, shutdown, pairing=None, instance_id=None, auth=None, account=None, notifications=None, accounts=None, harness=None, desktop_sessions=None, cli_access=None, restart_impact=None, upgrade=None):
         from bridge.features.accounts.account import AccountError
         self.pairing_dir = Path(tempfile.mkdtemp(prefix=".pairing-", dir=self.path.parent))
         self.record.update(restartImpact=restart_impact is not None, pairingDir=self.pairing_dir.name, instanceId=instance_id, deviceManagement=auth is not None,
                            desktopSessionsManagement=desktop_sessions is not None, harnessManagement=harness is not None, accountsManagement=accounts is not None, accountManagement=account is not None, cliAccessManagement=cli_access is not None, notificationManagement=notifications is not None)
+        if upgrade is not None:
+            self.record["managedUpgrade"] = 1
         self.request_path.unlink(missing_ok=True)
         private_json(self.path, self.record)
         def watch_requests(wait):
@@ -70,7 +72,29 @@ class GatewayControl:
                         request.unlink(missing_ok=True)
                         if not isinstance(value, dict) or value.get('control') != self.record:
                             continue
-                        if value.get('payload', {}).get('action') in ('account', 'accounts', 'harness', 'desktop-sessions', 'cli-access') and (account or harness or desktop_sessions or cli_access):
+                        payload = value.get('payload', {})
+                        if not isinstance(payload, dict):
+                            continue
+                        action = payload.get('action')
+                        if upgrade and isinstance(action, str) and action.startswith('upgrade-'):
+                            try:
+                                result = upgrade.control(payload)
+                            except Exception as exc:
+                                message = str(exc) if isinstance(exc, ValueError) else '无法确认网关状态，已取消切换'
+                                private_json(request.with_suffix('.response'), {'ok': False, 'error': message})
+                                continue
+                            private_json(request.with_suffix('.response'), {'ok': True, 'result': result})
+                            if action in ('upgrade-stop', 'upgrade-abort'):
+                                shutdown()
+                                return
+                            continue
+                        if upgrade and upgrade.trial and action != 'status':
+                            private_json(request.with_suffix('.response'), {'ok': False, 'error': '网关仍在启动自检'})
+                            continue
+                        if action in ('account', 'accounts', 'harness', 'desktop-sessions', 'cli-access') and (account or harness or desktop_sessions or cli_access):
+                            if upgrade and not upgrade.acquire():
+                                private_json(request.with_suffix('.response'), {'ok': False, 'error': '网关正在切换版本'})
+                                continue
                             def account_request(request=request, value=value):
                                 try:
                                     handler = {'accounts': accounts, 'account': account, 'harness': harness, 'desktop-sessions': desktop_sessions, 'cli-access': cli_access}[value['payload']['action']]
@@ -81,6 +105,9 @@ class GatewayControl:
                                     result = {'ok': False, 'error': str(exc)}
                                 except Exception:
                                     result = {'ok': False, 'error': '本地操作未完成，请检查运行状态后重试'}
+                                finally:
+                                    if upgrade:
+                                        upgrade.release()
                                 if not self.closed.is_set():
                                     try:
                                         private_json(request.with_suffix('.response'), result)
@@ -189,7 +216,7 @@ def request_pairing(data_dir, payload, timeout=5):
             deadline = time.monotonic() + timeout
             while (remaining := deadline - time.monotonic()) > 0:
                 if read_record(path) != record:
-                    if payload.get('action') == 'restart-for-settings' and not path.exists():
+                    if payload.get('action') in ('restart-for-settings', 'upgrade-stop', 'upgrade-abort') and not path.exists():
                         return {}
                     raise ValueError('网关已停止')
                 result = read_record(response)

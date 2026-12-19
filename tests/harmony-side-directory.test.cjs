@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/SidePanel.ets', 'utf8');
 const controller = source.split('  build() {')[0].replace(/^import .*;$/gm, '').replace('@Component', '')
-  .replace("@Watch('presentationChanged') ", '').replace('export struct SidePanel', 'class SidePanel').replace(/@(State|Prop) /g, '')
+  .replaceAll("@Watch('presentationChanged') ", '').replace('export struct SidePanel', 'class SidePanel').replace(/@(State|Prop) /g, '')
   .replaceAll("@Watch('publishAction') ", '') + '}';
 const SidePanel = vm.runInNewContext(stripTypeScriptTypes(controller) + '\nSidePanel', {
   ProjectBookmark: class {}, SidePosition: class {},
@@ -168,4 +168,24 @@ test('A11 only temporary actions rebind on identical snapshots, metadata and str
   assert.equal(source.heading(0),'');
   source.replace([...updated].reverse().concat(thread('archived','archived')));
   assert.equal(source.heading(0),'已保存');assert.deepEqual(events,['all']);
+});
+test('a visible side directory cancels its subscription on transport loss and reads once after renewal',async()=>{
+  const {panel}=directory(), streams=[];
+  let reads=0;
+  panel.bookmark.side={};
+  panel.reader={
+    allowsStream:()=>true, cancel(){},
+    subscribe:stream=>streams.push(stream),
+    async sideDirectory(){reads++;return {items:[thread('stored')],message:''};}
+  };
+  panel.aboutToAppear();await new Promise(setImmediate);
+  assert.equal(streams.length,1);
+  panel.readingOnly=true;panel.presentationChanged();
+  assert.equal(streams[0].stopped,true);
+  assert.equal(panel.threads.getData(0).session,'stored');
+  panel.chooseCreation();assert.equal(panel.options,'');
+  panel.readingOnly=false;panel.presentationChanged();await new Promise(setImmediate);
+  assert.equal(reads,2);assert.equal(streams.length,2);
+  assert.equal(streams[0].active(),false);assert.equal(streams[1].active(),true);
+  panel.aboutToDisappear();
 });

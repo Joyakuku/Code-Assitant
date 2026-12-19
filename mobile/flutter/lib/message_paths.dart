@@ -1,7 +1,8 @@
-import 'dart:convert';
+import 'reply_layout.dart';
+import 'reply_badge.dart';
+export 'reply_layout.dart' show messagePaths;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:markdown/markdown.dart' as md;
 
 import 'answer_controls.dart';
 import 'body_reader.dart';
@@ -12,92 +13,28 @@ import 'reply_thumbnail.dart';
 import 'transport.dart';
 import 'workbench.dart';
 
-// Keep raw citation escapes until the attributes have been checked. This
-// syntax is only used for display and never creates a file grant.
-class _Citation extends md.InlineSyntax {
-  _Citation() : super(r':codex-file-citation\{([^{}\r\n]{1,8192})\}');
-  static final field = RegExp(
-    r'(path|artifact_kind|purpose)="((?:[^"\\]|\\.)*)"(?=\s|$)',
-  );
-  @override
-  bool onMatch(md.InlineParser parser, Match match) {
-    final attrs = match[1]!.trim();
-    final keys = <String>{};
-    String? path;
-    int offset = 0;
-    while (offset < attrs.length) {
-      final token = field.matchAsPrefix(attrs, offset);
-      if (token == null || !keys.add(token[1]!)) return true;
-      if (token[1] == 'path') {
-        path = token[2]!.replaceAllMapped(RegExp(r'\\(["\\])'), (m) => m[1]!);
-      }
-      offset = token.end;
-      while (offset < attrs.length && attrs[offset].trim().isEmpty) {
-        offset++;
-      }
-    }
-    if (path != null && path.trim() == path) {
-      parser.addNode(md.Element.empty('citation')..attributes['path'] = path);
-    }
-    return true;
-  }
-}
-
-/// Parse complete messages, excluding examples and destinations which the
-/// Markdown renderer might otherwise silently repair or reinterpret.
-Set<String> messagePaths(String text) {
-  if (text.length > 262144 ||
-      !(text.contains('](') ||
-          text.contains(']:') ||
-          text.contains(':codex-file-citation{'))) {
-    return const {};
-  }
-  final result = <String>{};
-  void visit(md.Node node) {
-    if (node is! md.Element || node.tag == 'code' || node.tag == 'pre') return;
-    final value = switch (node.tag) {
-      'a' => node.attributes['href'],
-      'img' => node.attributes['src'],
-      'citation' => node.attributes['path'],
-      _ => null,
-    };
-    if (value != null) {
-      final path = displayReference(value);
-      if (path.isNotEmpty) result.add(path);
-    }
-    node.children?.forEach(visit);
-  }
-
-  try {
-    final doc = md.Document(
-      extensionSet: md.ExtensionSet.gitHubFlavored,
-      encodeHtml: false,
-      inlineSyntaxes: [_Citation()],
-    );
-    final blocks = doc.parseLines(
-      const LineSplitter().convert(
-        text.replaceAll(RegExp(r'%(?![0-9a-fA-F]{2})'), '%00'),
-      ),
-    );
-    final html = RegExp(r'<!--|</?[a-zA-Z][\w-]*(?:\s[^<>]*)?/?>');
-    for (final block in blocks) {
-      if (!html.hasMatch(block.textContent)) visit(block);
-    }
-  } catch (_) {
-    return const {};
-  }
-  return result;
-}
-
 class MessagePaths extends StatefulWidget {
   const MessagePaths.online(
     Reading source,
     this.text,
     this.child, {
     this.pages,
+    this.preview,
     super.key,
   }) : reading = source,
-       stored = null;
+       stored = null,
+       local = null;
+  const MessagePaths.local(
+    this.local,
+    this.text,
+    this.child,
+    this.preview, {
+    super.key,
+  }) : reading = null,
+       stored = null,
+       pages = null;
+  final Json? local;
+  final ReplyLayout? preview;
   const MessagePaths.offline(
     OfflineOrigin origin,
     this.text,
@@ -105,7 +42,9 @@ class MessagePaths extends StatefulWidget {
     super.key,
   }) : stored = origin,
        reading = null,
-       pages = null;
+       pages = null,
+       local = null,
+       preview = null;
 
   final OfflineOrigin? stored;
   final Reading? reading;
@@ -131,19 +70,13 @@ typedef OfflineOrigin = ({
 });
 
 class _PathsState extends State<MessagePaths> {
-  String? parsed;
+  ReplyLinks? links;
   Set<String> paths = const {};
-  Json get row => widget.reading?.root ?? widget.stored!.row;
-  ReplyFile? grant(String href) {
-    final pages = widget.pages;
-    return pages == null || pages.isEmpty
-        ? widget.reading?.replyFiles.lookup(row, href)
-        : pageReference(pages.keys, href);
-  }
-
+  Json get row => widget.local ?? widget.reading?.root ?? widget.stored!.row;
   void open(String href) {
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-    final file = grant(href);
+    if (widget.preview != null || widget.local != null) return;
+    final file = links?.lookup(href);
     if (file != null) {
       openReplyFile(context, widget.reading!, file, body: widget.pages?[file]);
       return;
@@ -153,7 +86,12 @@ class _PathsState extends State<MessagePaths> {
   }
 
   void show(List<String> values) {
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    if (!mounted ||
+        widget.local != null ||
+        widget.preview != null ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
     final source = widget.reading, stored = widget.stored;
     final w = source?.w ?? stored!.w;
     final original = row;
@@ -216,35 +154,73 @@ class _PathsState extends State<MessagePaths> {
   @override
   Widget build(BuildContext context) {
     final r = widget.reading;
-    final body = r == null
+    final preview = widget.preview;
+    paths = preview == null ? rowPaths(row, widget.text) : const {};
+    final online = links = r == null || preview != null
+        ? null
+        : ReplyLinks(r.replyFiles, row, widget.text, widget.pages);
+    final missing = online?.missing ?? paths.toList();
+    final layout =
+        preview ?? online?.display(row) ?? ReplyLayout([], missing.length, {});
+    final body = widget.stored != null
         ? widget.child
-        : ReplyMedia(reading: r, pages: widget.pages, child: widget.child);
-    if (!['user', 'assistant'].contains(row['role']) ||
-        row['interaction'] == 'response') {
-      paths = const {};
-      parsed = null;
-      return body;
-    }
-    if (parsed != widget.text) {
-      parsed = widget.text;
-      paths = messagePaths(widget.text);
-    }
-    final missing = paths
-        .where((p) => grant(Uri.encodeFull(p)) == null)
-        .toList();
+        : ReplyMedia(
+            reading: preview == null ? r : null,
+            layout: layout,
+            links: online,
+            pages: widget.pages,
+            child: widget.child,
+          );
+    final count = layout.missing;
+    final user = row['role'] == 'user';
+    final align = user ? CrossAxisAlignment.end : CrossAxisAlignment.start;
+    final controls = Column(
+      crossAxisAlignment: align,
+      children: [
+        if (count > 0)
+          TextButton.icon(
+            style: TextButton.styleFrom(
+              disabledForegroundColor: Theme.of(context).colorScheme.primary,
+            ),
+            onPressed: preview != null ? null : () => show(missing),
+            icon: const Icon(Icons.link_rounded, size: 19),
+            label: Text(count == 1 ? '查看引用路径' : '查看 $count 条引用路径'),
+          ),
+        for (final (i, label) in layout.buttons.indexed)
+          ReplyBadge(
+            row,
+            i,
+            label,
+            key: ValueKey(('reply', i)),
+            onTap: online == null || r == null
+                ? null
+                : () {
+                    if (!mounted ||
+                        !identical(online, links) ||
+                        !r.current ||
+                        r.w.suspended ||
+                        r.w.pickerPaused ||
+                        ModalRoute.of(context)?.isCurrent != true) {
+                      return;
+                    }
+                    final file = online.buttons[i];
+                    openReplyFile(context, r, file, body: widget.pages?[file]);
+                  },
+          ),
+      ],
+    );
     return Column(
-      crossAxisAlignment: row['role'] == 'user'
-          ? CrossAxisAlignment.end
-          : CrossAxisAlignment.start,
+      crossAxisAlignment: align,
       children: [
         body,
-        if (missing.isNotEmpty)
-          TextButton.icon(
-            onPressed: () => show(missing),
-            icon: const Icon(Icons.link_rounded, size: 19),
-            label: Text(
-              missing.length == 1 ? '查看引用路径' : '查看 ${missing.length} 条引用路径',
-            ),
+        if (MediaQuery.disableAnimationsOf(context))
+          controls
+        else
+          AnimatedSize(
+            alignment: user ? Alignment.topRight : Alignment.topLeft,
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOut,
+            child: controls,
           ),
       ],
     );

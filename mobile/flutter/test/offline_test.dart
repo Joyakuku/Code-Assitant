@@ -342,12 +342,12 @@ void main() {
         await t.pumpAndSettle();
       }
 
-      await tap(find.byTooltip('更多操作'));
+      await tap(find.byTooltip('会话详情与工作区'));
       await tap(find.text('保存离线记录'));
       await tap(find.text('包含更早消息'));
       expect(find.textContaining('加密保存 4'), findsOneWidget);
       await tap(find.text('完成'));
-      await tap(find.byTooltip('更多操作'));
+      await tap(find.byTooltip('对话列表'));
       await tap(find.text('切换电脑'));
       io.calls.clear();
       io.offline = true;

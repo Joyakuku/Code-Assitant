@@ -1,6 +1,8 @@
 """Resolve fixed subscription topics to the same scopes as their read routes."""
 import time
 
+from bridge.api import background
+
 from bridge.features.endpoints.registry import codex_list_hosts
 from bridge.features.sessions.sync import watch_file
 from bridge.features.network.updates import notification_revision
@@ -15,6 +17,10 @@ def _catalog_rows(rows):
 
 def source_for(server, spec, owner):
     kind = spec['kind']
+    if kind == 'tasks':
+        return lambda: server.mobile_tasks.snapshot(server), None, 2
+    if spec.get('background'):
+        return background.source(server, spec)
     if kind == 'display-preferences':
         store = server.display_preferences
         return store.version, store.wait, 1
@@ -60,7 +66,7 @@ def source_for(server, spec, owner):
             manager = manager.resolve_instance(provider, entry)
         manager.require_enabled(provider)
 
-    if kind == 'list':
+    if kind in ('list', 'local-list'):
         if provider != 'codex':
             def desktop_catalog():
                 manager.require_enabled(provider)
@@ -77,7 +83,9 @@ def source_for(server, spec, owner):
             entries = getattr(root, 'entries', None)
             # The combined list can still display independent entries when the
             # default runtime is disabled. Preserve that catalogue's scope.
-            if not entry and manager and not manager.enabled('codex'):
+            if kind == 'local-list':
+                target = codex('local')
+            elif not entry and manager and not manager.enabled('codex'):
                 target = None
             else:
                 target = codex('local' if entry in ('', 'desktop') else entry)
@@ -87,8 +95,10 @@ def source_for(server, spec, owner):
                                    for archived in (False, True))
                     next_remote = time.monotonic() + 15
                 return remote
-            inventory = codex_list_hosts(root.hosts.hosts(cached=True) if target else {},
-                                        entries.hosts() if entries and not entry else {}) if not entry else {}
+            inventory = {}
+            if kind == 'list' and not entry:
+                inventory = codex_list_hosts(root.hosts.hosts(cached=True) if target else {},
+                                             entries.hosts() if entries else {})
             paths = sorted(path for path in target.codex_home.glob('state_*.sqlite*')
                            if not path.name.endswith('-shm')) if target else []
             if target:

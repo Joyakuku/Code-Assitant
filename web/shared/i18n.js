@@ -4914,7 +4914,13 @@ const en={
 };
 let lang='zh';
 try{lang=localStorage.getItem('bridge-language')==='en'?'en':'zh';}catch{}
-const zh=Object.fromEntries(Object.entries(en).filter(([,value])=>value!=='').map(([key,value])=>[value,key]));
+// Most labels already use the source language. Build the reverse index
+// only for the first translated string that actually needs a reverse lookup.
+let zh;
+function original(text){
+  zh??=Object.fromEntries(Object.entries(en).filter(([,value])=>value!=='').map(([key,value])=>[value,key]));
+  return zh[text];
+}
 function translateEnglish(source){
   if(typeof source==='string')source=source.replace(/^Error invoking remote method '[^']+': (?:Error: )?/,'');
   if(Object.hasOwn(en,source))return en[source];
@@ -4938,7 +4944,12 @@ function translateEnglish(source){
   if(agyCommand)return 'The current Antigravity native environment does not provide the /'+agyCommand[1]+(agyCommand[2]==='模式'?' mode.':' command.');
   return source;
 }
-function t(source){return lang==='en'?translateEnglish(source):(zh[source]??source);}
+function t(source){
+  if(lang==='en')return translateEnglish(source);
+  // Preserve reverse translation for the bilingual language option too.
+  if(Object.hasOwn(en,source)&&source!=='Language / 语言')return source;
+  return original(source)??source;
+}
 function apply(root=document){
   document.documentElement.lang=lang==='en'?'en':'zh-CN';
   root.querySelectorAll('[data-i18n]').forEach(node=>{const value=t(node.dataset.i18n);if(node.children?.length){const text=[...node.childNodes].find(n=>n.nodeType===3);if(text)text.textContent=value;}else node.textContent=value;});
@@ -4946,7 +4957,7 @@ function apply(root=document){
   document.querySelectorAll('[data-language]').forEach(node=>node.value=lang);
 }
 function setLanguage(value){lang=value==='en'?'en':'zh';try{localStorage.setItem('bridge-language',lang);}catch{}if(typeof document!=='undefined'&&typeof CustomEvent!=='undefined')document.dispatchEvent(new CustomEvent('bridge-language',{detail:lang}));}
-function source(text){return Object.hasOwn(en,text)?text:zh[text];}
+function source(text){return Object.hasOwn(en,text)?text:original(text);}
 return {t,translateEnglish,apply,setLanguage,source,language:()=>lang,locale:()=>lang==='en'?'en-US':'zh-CN',dictionary:en};
 })();
 if(typeof module!=='undefined')module.exports=BridgeI18n;

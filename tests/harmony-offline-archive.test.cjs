@@ -1666,7 +1666,7 @@ test('A06 A07 repeated hints coalesce, disconnection cancels late activity and h
    for(let n=0;n<100;n++)page.signal(true);
    await new Promise(resolve=>setTimeout(resolve,165));assert.equal(waits.length,1);
    page.signal(true);page.signal(false);waits.shift()({...root,liveLabel:'思考中'});await new Promise(setImmediate);
-   assert.equal(page.activity,'');assert.match(page.notice,/中断/);assert.equal(page.dirty,false);
+   assert.equal(page.activity,'');assert.equal(page.notice,'');assert.equal(page.currentInput(),null);assert.equal(page.dirty,false);
    page.historyOpen=true;await page.refreshRecent(false);assert.equal(waits.length,0);
    page.historyOpen=false;
    const pending=page.refreshRecent(false);page.movement++;waits.shift()({...root,liveLabel:'思考中'});await pending;
@@ -1965,7 +1965,7 @@ function localReaderShell(f,panel,model){
  const methods=source.slice(source.indexOf('  private coverLocalReader()'),source.indexOf('  private recordRevision:'));
  vm.runInContext(stripTypeScriptTypes('class LocalReaderShell {\n'+methods+'}\nglobalThis.LocalReaderShell=LocalReaderShell'),f.context);
  const shell=new f.context.LocalReaderShell();
- return Object.assign(shell,{reading:f.account,archive:f.archive,recordRevision:1,recordsOpen:true,appForeground:false,
+ return Object.assign(shell,{reading:f.account,archive:f.archive,recordRevision:1,recordsOpen:true,appForeground:false,foreground(){return this.appForeground;},
    flushReading:()=>panel.flush(),checkReading:()=>model.unchanged(),toast(message){this.notice=message;},
    closeReader(){this.closed=true;this.reading=null;this.readerCovered=false;}});
 }
@@ -2008,9 +2008,10 @@ function nativeCommandFixture(f){
  f.context.util.generateRandomUUID=crypto.randomUUID;
 }
 
-async function transferFixture(f){
+async function transferFixture(f,directory=""){
  const draft=await nativeDraftFixture(f),{account,gateway,session,seed,snapshot}=draft;
  const {reader,auth,wire,respond}=snapshot;
+ if(directory)wire.meta.cwd=snapshot.catalog.sessions[0].cwd=directory;
  auth.draftIdentity=gateway;auth.csrf='s'.repeat(43);
  Object.assign(wire.meta,{connected:true,draftAccountIdentity:account});
  await seed({draft:{text:'A',selectionStart:0,selectionEnd:1}});
@@ -2304,7 +2305,7 @@ test('A08 native control preserves literal answers and never replays after timeo
    const methods=src.slice(src.indexOf('  private controlBusy:'),src.indexOf('  private async openComposer('));
    vm.runInContext(stripTypeScriptTypes('class Host {\n'+methods+'}\nglobalThis.Host=Host;'),f.context);
    const reply={answers:{q:['"引号"\n🧭\\路径','乙']}},writes=[];
-   const host=Object.assign(new f.context.Host(),{guard:{generation:7},followKey:'f',appForeground:true,
+   const host=Object.assign(new f.context.Host(),{guard:{generation:7},keys:{root:'f'},targets(){return this.keys;},runtime:{blocked:false},appForeground:true,foreground(){return this.appForeground;},
     editableSession:session,workspaceCurrent:()=>true,activeOrigin:reader.base,reading:f.account,archive:f.archive,onlineReader:reader});
    if(mode==='stale')wire.meta.approvalVersions=[];
    if(mode==='refused')auth.csrf='';
@@ -2312,7 +2313,7 @@ test('A08 native control preserves literal answers and never replays after timeo
     if(!args[3]){if(mode==='background')host.appForeground=false;return respond(...args);}
     assert.equal(args[1],'/api/sessions/'+wire.meta.id+'/reply-request?host=local');
     assert.equal(args[4]['X-CSRF-Token'],auth.csrf);writes.push(JSON.parse(args[3]));
-    if(mode==='navigation')host.followKey='other';
+    if(mode==='navigation')host.targets().root='other';
     if(mode==='lost')throw Error('lost reply');
     return {status:mode==='timeout'?'unknown':'submitted',version:card.version};
    };
@@ -2559,9 +2560,9 @@ test('A04 A08 changed provider, active task, old catalog, stale result and lost 
 });
 
 async function referenceFixture(f,existing=[]){
- const base=await transferFixture(f),{take,seed,snapshot,transfer,mount}=base;
+ const base=await transferFixture(f,'/workspace'),{take,seed,snapshot,transfer,mount}=base;
  const {wire,catalog,respond}=snapshot,meta=wire.meta;
- meta.requests=[];meta.status='idle';base.proof.directory=meta.cwd=catalog.sessions[0].cwd='/workspace';
+ meta.requests=[];meta.status='idle';
  await seed({draft:{text:'A',attachmentDrafts:existing}});
  const paths=[],info={name:'设计 & #.md',path:'src/设计 & #.md',absolutePath:'/workspace/src/设计 & #.md',size:4,kind:'file'};
  transfer.catalog.http.json=async(...args)=>{
@@ -2631,10 +2632,10 @@ test('A08 editor back collapses the active picker and a revoked native lease can
 });
 
 async function uploadEditorFixture(f,existing=[]){
- const base=await transferFixture(f),{snapshot,transfer,seed,take,mount,read}=base;
+ const base=await transferFixture(f,'/workspace'),{snapshot,transfer,seed,take,mount,read}=base;
  const {wire,catalog,auth}=snapshot,meta=wire.meta;
  meta.requests=[];meta.status='idle';meta.uploadVersion='e'.repeat(24);
- meta.cwd=base.proof.directory=catalog.sessions[0].cwd='/workspace';auth.csrf='s'.repeat(43);
+ auth.csrf='s'.repeat(43);
  await seed({draft:{text:'A',attachmentDrafts:existing}});
  f.context.util.TextDecoder={create:()=>({decodeToString:data=>new TextDecoder().decode(data)})};
  const editor=await take(),panel=mount(editor),calls=[],file=new Uint8Array([0,1,255,8]),name='照片 & #.png';
@@ -3588,7 +3589,7 @@ function nativeSidePanel(f,reader,root,bookmark){
  if(!f.context.SidePanel){
   const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/SidePanel.ets','utf8')
    .split('  build() {')[0].replace(/^import .*;\r?\n/gm,'').replace('@Component','')
-   .replace("@Watch('presentationChanged') ", '').replace('export struct SidePanel','class SidePanel').replace(/@(State|Prop) /g,'').replaceAll("@Watch('publishAction') ",'');
+   .replaceAll("@Watch('presentationChanged') ", '').replace('export struct SidePanel','class SidePanel').replace(/@(State|Prop) /g,'').replaceAll("@Watch('publishAction') ",'');
   vm.runInContext(stripTypeScriptTypes(source+'}')+'\nglobalThis.SidePanel=SidePanel;',f.context);
  }
  const panel=new f.context.SidePanel();panel.reader=reader;panel.root=root;panel.liveSideVersion=root.sideVersion;panel.bookmark=bookmark;
@@ -3718,9 +3719,9 @@ function followFixture(f,reader){
   start(){streams.push(this);this.observed();}
   cancel(){this.cancels++;}
  };
- vm.runInContext(stripTypeScriptTypes('class Listener {streams=new Map();'+methods+'}\nglobalThis.Listener=Listener;'),f.context);
+ vm.runInContext(stripTypeScriptTypes('class Listener {streams=new Map();runtime={blocked:false};targets(){return this.keys;}selectSession(value){this.keys.selected=value;}get resumeBlocked(){return this.runtime.blocked;}set resumeBlocked(value){this.runtime.blocked=value;}'+methods+'}\nglobalThis.Listener=Listener;'),f.context);
  const listener=Object.assign(new f.context.Listener(),{workspaceOpen:true,workspaceCurrent:()=>!listener.resumeBlocked,
-  onlineReader:reader,editableSession:'',sideKey:'',followKey:'',metrics:{mark:s=>stages.push(['root',s]),
+  onlineReader:reader,editableSession:'',keys:{root:'',side:'',selected:''},metrics:{mark:s=>stages.push(['root',s]),
    sideSubscription:()=>s=>stages.push(['side',s])},rejectReader(){this.rejected=true;this.pauseWrites();}});
  const follow=(proof,child,unavailable)=>listener.follow(proof.verifiedSession,
   valid=>changes.push([child?'side':'root',valid]),!!child,proof,'',child,unavailable);
@@ -3735,21 +3736,24 @@ test('A06 A08 native listeners route by key, never transfer main editing and ign
   reader.allowsStream=()=>false;
   const proof={verifiedSession:session,canCompose:true};
   const side={verifiedSession:target('codex','local','12345678-1234-4234-9234-123456789012'),sideParent:session};
-  const offRoot=follow(proof),offOld=follow(side,reader),old=listener.sideKey;
+  const offRoot=follow(proof),offOld=follow(side,reader),old=listener.keys.side;
   const events=[],watch=()=>listener.watchQueue(side,valid=>events.push(valid));
   const stopOld=watch(),late=[...timers.values()][0];
   const offSide=follow(side,reader);offOld();late();stopOld();stopOld();
-  assert.notEqual(listener.sideKey,old);assert.equal(listener.editableSession,session);assert.deepEqual(events,[]);
+  assert.notEqual(listener.keys.side,old);assert.equal(listener.editableSession,session);assert.deepEqual(events,[]);
   assert.deepEqual(changes,[['root',true],['side',true],['side',true]]);
   const stop=watch();assert.equal(timers.size,1);
   const [tick]=timers.values();tick();assert.deepEqual(events,[true]);
+  listener.pauseWrites();assert.equal(timers.size,0);tick();assert.deepEqual(events,[true]);
+  listener.resumeBlocked=false;listener.resumeWorkspace();assert.equal(timers.size,1);
+  tick();assert.deepEqual(events,[true]);
   listener.watchQueue({...side,temporary:true},()=>assert.fail('temporary watcher'))();assert.equal(timers.size,1);
-  offSide();tick();stop();assert.equal(timers.size,0);assert.equal(listener.sideKey,'');
+  offSide();tick();stop();assert.equal(timers.size,0);assert.equal(listener.keys.side,'');
   assert.deepEqual(events,[true]);assert.equal(listener.editableSession,session);
   offRoot();assert.equal(listener.editableSession,'');
   const offReadOnly=follow({...proof,canCompose:false});assert.equal(listener.editableSession,'');offReadOnly();
   follow({...side,sideParent:'foreign'},reader);assert.deepEqual(changes.at(-1),['side',false]);
-  assert.equal(listener.sideKey,'');
+  assert.equal(listener.keys.side,'');
  }finally{f.close();}
 });
 
@@ -4012,7 +4016,7 @@ test('A08 A11 side list confirms each create or end once, checks idle version an
     return {host:'local',parentId:parent,id,temporary,closed:ending};
    };
    const host=Object.assign(new f.context.Host(),{workspaceOpen:true,workspaceCurrent:()=>true,activeOrigin:origin,
-    appForeground:true,guard:{generation:2},followKey:'root',editableSession:root.verifiedSession,
+    foreground:()=>true,runtime:{blocked:false},guard:{generation:2},targets:()=>({root:'root',side:''}),editableSession:root.verifiedSession,
     onlineReader:panel,reading:f.account,archive:f.archive});
    side.lifecycle=(...args)=>host.sideLifecycle(...args);
    const thread=side.threads.temporary();
@@ -5213,6 +5217,17 @@ test('A06 A10 independent session stream checks each catalog and the gateway par
    const spec={kind:'session',provider:provider.split(':')[0],entry:entry.includes(':')?entry:'',host,id};
    assert.deepEqual(JSON.parse(body),{specs:[spec]});specs.push(spec);
    assert.equal(requests[0],'/api/auth');assert(!requests.some(p=>p.includes('/sync?')));
+   if(provider==='codex' && host==='local'){
+    auth.sessionContinuity=1;wire.continuity='f'.repeat(32);
+    const latest=await reader.recent(session);
+    assert(requests.some(p=>p.includes('continuity=1')));
+    assert.equal(latest.continuity,wire.continuity);
+    const watched=await monitor.watchSession(latest,{request:async(...a)=>{
+      assert.deepEqual(JSON.parse(a[5]),{specs:[{...spec,continuity:wire.continuity}]});return {status:200};
+    }},()=>{},()=>{});
+    assert.equal(watched,200);
+    delete auth.sessionContinuity;delete wire.continuity;
+   }
    assert(!proof.canCompose);assert(!proof.terminal);
    consume(new ArrayBuffer(0));assert.deepEqual(events,['ready','data']);
    auth.updateTopics=[];assert.equal(await start(),501);auth.updateTopics=['session'];
@@ -5224,7 +5239,8 @@ test('A06 A10 independent session stream checks each catalog and the gateway par
    auth.authenticated=false;assert.equal(await start(),401);auth.authenticated=true;
    for(const status of [401,403,503]){
     monitor.http.json=async()=>{throw new Error('HTTP '+status);};
-    assert.equal(await start(),status===503?0:status);
+    // /api/auth denial invalidates the login even for a side subscription.
+    assert.equal(await start(),status===503?0:401);
    }
    monitor.http.json=respond;
    f.context.DeviceBinding.load=async()=>null;assert.equal(await start(),403);
@@ -5394,7 +5410,7 @@ test('A06 A08 root and side native subscriptions cancel independently and ignore
    if(scenario==='offline'){
     side.finish(false,false);assert.deepEqual(changes.at(-1),['side',false]);assert.equal(unavailable,0);
    }else if(scenario==='denied'){
-    side.finish(true,false);assert.equal(unavailable,1);assert.equal(l.sideKey,'');assert(!l.rejected);
+    side.finish(true,false);assert.equal(unavailable,1);assert.equal(l.keys.side,'');assert(!l.rejected);
    }else{
     const next=start();side.finish(true,true);sideOff();assert(!l.rejected);assert(!side.current());
     assert.equal(streams.length,3);assert.equal(streams[2].cancels,0);assert(streams[2].current());next();
@@ -7323,5 +7339,204 @@ test('stream catalog is independent of a chat, owns back and keeps captures on t
    await page.insertFrame();assert.equal(page.frame,png);
   } finally {page.railActive(false);}
   assert.equal(page.frame,null);page.openStream();assert.equal(created,1);
+ }finally{f.close();}
+});
+
+test('launch editor comparison binds writer, session, directory, account and gateway without saving credentials',async()=>{
+ const f=await fixture();try{
+  const {proof,save,load}=await startupCacheFixture(f),Local=vm.runInContext('LocalChat',f.context);
+  Object.assign(proof,{directory:'/original/path',canCompose:true,draftAccount:'a'.repeat(64),draftGateway:'b'.repeat(64)});
+  await save();const cache=await load(),owner=cache.page.previewOwner;
+  assert.match(owner,/^[a-f0-9]{64}$/);assert.equal(owner,await Local.editorScope(proof));
+  const content=f.sql.prepare('SELECT content FROM launch_pages').get().content;
+  for(const secret of [proof.directory,proof.draftAccount,proof.draftGateway,proof.writerScope,'canCompose'])assert(!content.includes(secret));
+  for(const change of [{writerScope:'c'.repeat(64)},{draftAccount:'c'.repeat(64)},{draftGateway:'c'.repeat(64)},{verifiedSession:'different'},
+    {directory:'/other'},{canCompose:false},{sideParent:'main'},{temporary:true},{denied:true}]){
+   assert.notEqual(owner,await Local.editorScope({...proof,...change}));
+  }
+  for(const writerScope of ['',undefined,'bad'])assert.equal(await Local.editorScope({...proof,writerScope}),'');
+  const legacy=crypto.createHash('sha256').update(JSON.stringify([
+   proof.verifiedSession,proof.directory,proof.draftGateway,proof.draftAccount])).digest('hex');
+  for(const editorScope of [legacy,undefined,'v2:bad']){
+   const old={...JSON.parse(content),editorScope};
+   f.sql.prepare('UPDATE launch_pages SET content=?').run(JSON.stringify(old));
+   const page=(await load()).page;
+   assert.equal(page.previewOwner,'');assert.deepEqual(Array.from(page.rows,r=>r.text),['Q','A']);
+  }
+ }finally{f.close();}
+});
+
+test('launch editor keeps preview text separate from pending sends and conflicting drafts',async()=>{
+ const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ConversationInput.ets','utf8');
+ const commands=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/NativeCommands.ets','utf8');
+ const compare=commands.slice(commands.indexOf('function sameWriter('),commands.indexOf('// Each ledger'));
+ const methods=source.slice(source.indexOf('  private showPending('),source.indexOf('  @State error:'))+
+   source.slice(source.indexOf('  private update()'),source.indexOf('  private async measureEditor('));
+ for(const mode of ['same','other','draft','attachment','review','changed']){
+  const f=await fixture();try{
+   const {seed,open,read,account,gateway,session}=await nativeDraftFixture(f);
+   const outbox=[{id:'existing',state:'checking',body:{text:'original'},createdAt:123}];
+   const draft={text:mode==='draft'||mode==='changed'?'已保存':''};
+   if(mode==='attachment')draft.attachmentDrafts=[{id:crypto.randomUUID(),name:'photo.png',size:4,status:'checking',sha256:'a'.repeat(64)}];
+   await seed({draft,outbox});
+   const model=await open();model.requireOwner(async()=>true);model.modes=['send'];
+   await model.bindOnline(gateway,account,true,'d'.repeat(64));model.configureFiles();
+   if(mode==='review')model.uncertain=true;
+   const proof={verifiedSession:session,page:{session},draftGateway:gateway,draftAccount:account,
+    canCompose:true,writerScope:'d'.repeat(64),binding:'verified'};
+   const view=new f.context.editors.DraftPanel();view.inline=true;
+   const Host=vm.runInContext(stripTypeScriptTypes(compare+'class Host {'+methods+'} Host'),f.context);
+   f.context.LocalChat={editorScope:async()=>mode==='other'?'other':'owner'};
+   const input=Object.assign(new Host(),{generation:0,active:false,current:()=>proof,workspaceCurrent:()=>true,
+    previewOwner:'owner',following:'',openComposer:async()=>({input:()=>model})});
+   view.registerPreview=adopt=>{input.adoptPreview=adopt;};view.aboutToAppear();
+   Object.assign(view,{text:'下一条',localEdit:true,localStart:3,localEnd:1});
+   await input.prepare(proof);
+   assert.equal(input.editingDraft,model,mode);
+   assert.equal(view.text,mode==='same'?'下一条':draft.text,mode);assert.equal(view.modified,mode==='same');
+   assert.equal(input.following,['same','other'].includes(mode)?'':'下一条',mode);
+   assert.equal(model.allows('send'),false);assert.equal(model.canQueue(),false);
+   if(mode==='changed'){
+    input.current=()=>({...proof,writerScope:'c'.repeat(64)});input.update();
+    assert.equal(input.following,'');assert.equal(input.followingOwner,null);
+   }
+   assert.equal(await view.flush(),true);view.aboutToDisappear();
+   const stored=(await read()).value;
+   if(mode==='same'){
+    assert.equal(stored.draft.text,'下一条');
+    assert.deepEqual([stored.draft.selectionStart,stored.draft.selectionEnd],[3,1]);
+   }else assert.deepEqual(JSON.parse(JSON.stringify(stored.draft)),draft);
+   assert.deepEqual(JSON.parse(JSON.stringify(stored.outbox)),outbox);
+  }finally{f.close();}
+ }
+});
+
+test('interrupted reader preserves the same rows, defers new questions and revokes live controls synchronously',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,target}=snapshotFixture(f),proof=await reader.recent(target());
+  page=nativeLivePage(f,reader,proof);page.editable=()=>true;proof.canCompose=true;page.setComposer(proof);
+  const old=page.source.getData(0),epoch=page.segmentEpoch;
+  page.stopVersion='old';page.signal(false);
+  assert.equal(page.currentInput(),null);assert.equal(page.stopVersion,'');assert.equal(page.source.getData(0),old);
+  assert.equal(page.segmentEpoch,epoch);assert(page.interrupted);
+  proof.approvals=[{version:'approval',id:'question',questions:[{}]}];proof.questionCount=1;
+  page.interrupted=false;page.setComposer(proof,true);assert(page.pendingReview);
+  assert.equal(page.questionVersion,'');assert(page.postponed.has('approval'));
+  assert.equal(page.source.getData(0),old);assert.equal(page.currentInput(),proof);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('concurrent refreshes share one verified source but a cancelled reader starts over',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,wire,respond,target}=snapshotFixture(f);
+  wire.sourceVersion='c'.repeat(24);
+  const proof=await reader.recent(target());
+  assert(proof?.page);
+  let checks=0,live=0;
+  reader.http.json=async(...args)=>{
+   if(args[1]==='/api/auth')checks++;
+   if(args[1].includes('mode=recent'))live++;
+   return respond(...args);
+  };
+  const joined=await Promise.all(Array.from({length:20},()=>reader.refresh(proof)));
+  assert(joined[0]?.page);assert(joined.every(row=>row===joined[0]));
+  assert.equal(checks,1);assert.equal(live,1);
+  const stale=reader.refresh(proof);reader.cancel();
+  const next=await reader.refresh(proof);
+  assert(next?.page);assert.equal(await stale,null);assert.equal(live,2);
+ }finally{f.close();}
+});
+
+test('wide body reads join at most two pinned pages, newest first, rejecting speculative denial',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,wire,respond,target}=snapshotFixture(f);
+  wire.bodyWindow=65536;wire.sourceVersion='c'.repeat(24);
+  for(const [i,row] of wire.rows.entries()){
+   Object.assign(row,{key:(i?'b':'a').repeat(24)+'-0',version:'c'.repeat(24),text:'x',truncated:true});
+   row.detailCursor=row.key;wire.index[i]={...row};
+  }
+  let live=0,high=0,deny=false;
+  const seen=[];
+  reader.http.json=async(...args)=>{
+   if(!args[1].includes('mode=body'))return respond(...args);
+   const query=new URLSearchParams(args[1].split('?')[1]),offset=Number(query.get('offset')),key=query.get('key');
+   high=Math.max(++live,high);seen.push([key,offset]);
+   await new Promise(setImmediate);live--;
+   if(deny&&offset===131072)throw Error('gateway 403');
+   return {key,version:'c'.repeat(24),offset,text:offset===131072?'末':'x'.repeat(65536),
+     bodyLength:131073,next:offset===131072?null:offset+65536};
+  };
+  const open=()=>reader.recent(target(),0,undefined,false,()=>{});
+  const result=await open();assert(result?.page);
+  assert.equal(high,2);assert.equal(live,0);
+  assert.equal(seen[0][0],wire.rows.at(-1).key);
+  assert.deepEqual(seen.map(x=>x[1]),[0,65536,131072,0,65536,131072]);
+  assert(result.page.rows.every(row=>row.text==='x'.repeat(131072)+'末'&&!row.truncated));
+  deny=true;reader.cancel();const denied=await open();
+  assert(denied?.denied);assert.equal(live,0);
+ }finally{f.close();}
+});
+
+test('pressure releases preview bytes across sibling readers without invalidating visible rows',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,target}=snapshotFixture(f),child=reader.projectReader();
+  const proof=await reader.recent(target()),row=proof.page.rows[1];
+  reader.previews.set('warm',{data:new Uint8Array(16)});
+  assert.equal(child.previews.size,1);
+  child.trimMemory();
+  assert.equal(reader.previews.size,0);
+  assert.equal(proof.page.rows[1],row);
+  assert.equal(row.text,'A');
+ }finally{f.close();}
+});
+
+test('writer comparison tracks ownership and runtime independently of history versions', async () => {
+ const f=await fixture();
+ try {
+  const {reader,target,wire}=snapshotFixture(f);
+  Object.assign(wire.meta,{owner:'one',provider:'provider',auth:{kind:'local'}});
+  const read=async()=> (await reader.recent(target())).writerScope;
+  const first=await read();
+  assert.match(first,/^[0-9a-f]{64}$/);
+  wire.version='next'; assert.equal(await read(),first);
+  for(const field of ['owner','provider','auth','modelProvider']){
+   const saved=wire.meta[field]; wire.meta[field]='changed';
+   assert.notEqual(await read(),first); wire.meta[field]=saved;
+  }
+  wire.meta.access.runtime='other'; assert.notEqual(await read(),first);
+ } finally { f.close(); }
+});
+
+test('gateway denial on side reads revokes the identity, scope denial and late results do not',async()=>{
+ const f=await fixture();
+ try{
+  const {root,panel,read}=await sideFixture(f);
+  const [thread]=(await panel.sideDirectory(root)).items;
+  const child=panel.sideReader(root,thread);
+  for(const mode of ['gateway','malformed','scope','unavailable','stale']){
+   const gate=Promise.withResolvers();
+   const dispatch=async(...args)=>{
+    if(args[1]==='/api/auth'){
+     if(mode==='gateway')throw Error('HTTP 403');
+     if(mode==='malformed')return {...await read(...args),enabledClients:'codex'};
+     if(mode==='unavailable')throw Error('HTTP 503');
+     if(mode==='stale'){await gate.promise;throw Error('HTTP 403');}
+    }
+    if(mode==='scope'&&args[1].includes('/side-chat?'))throw Error('HTTP 403');
+    return read(...args);
+   };
+   child.http.json=panel.http.json=dispatch;
+   const results=Promise.all([child.recent(thread.session),panel.sideDirectory(root)]);
+   if(mode==='stale'){await new Promise(setImmediate);child.cancel();panel.cancel();gate.resolve();}
+   for(const proof of await results){
+    if(mode==='stale'){assert(!proof?.identityRejected);continue;}
+    assert.equal(proof.identityRejected,['gateway','malformed'].includes(mode),mode);
+    assert.equal(proof.denied,mode!=='unavailable',mode);
+   }
+  }
  }finally{f.close();}
 });

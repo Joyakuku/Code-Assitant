@@ -24,6 +24,22 @@ class WorkspaceTests(unittest.TestCase):
         (self.root / 'folder').mkdir(); (self.root / 'hello.txt').write_bytes('你好\nworkspace🙂'.encode('utf-8'))
         (self.root / '.hidden').write_text('hidden')
 
+    @unittest.skipUnless(os.open in os.supports_dir_fd, 'POSIX directory handles')
+    def test_next_page_reuses_only_order_and_rechecks_metadata_and_directory(self):
+        for i in range(400):
+            (self.root / ('x%03d' % i)).touch()
+        self.work.listing()
+        (self.root / 'x399').write_text('fresh')
+        with patch('os.scandir', side_effect=AssertionError('directory rescanned')):
+            tail = Workspace(self.root).listing(offset=400)
+        self.assertEqual(tail['entries'][-1]['size'], 5)
+        (self.root / 'x399').unlink()
+        (self.root / 'x399').symlink_to(self.root.parent)
+        self.assertEqual(self.work.listing(offset=400)['entries'][-1]['kind'], 'blocked')
+        self.assertEqual(self.work.listing(offset=200, search='x3')['total'], 100)
+        self.assertEqual(self.work.listing(offset=200, hidden=True)['total'], 403)
+        self.assertEqual(self.work.listing(offset=200, sort='name-desc')['entries'][0]['name'], 'x200')
+
     def test_references_resolve_metadata_without_copying_and_reject_changed_roots(self):
         refs = [{'path': path, 'absolutePath': self.work.info(path)['absolutePath']} for path in ['hello.txt', 'folder']]
         with patch.object(Path, 'read_bytes', side_effect=AssertionError('must not read contents')):

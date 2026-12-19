@@ -94,6 +94,7 @@ void main() {
     'duplicate',
   ]) {
     test('fails closed before creation for $mode', () async {
+      final key = w.draftKey;
       final p = io.projects.first;
       final expected = {...p};
       switch (mode) {
@@ -124,6 +125,17 @@ void main() {
       );
       expect(io.writes, isEmpty);
       expect(io.vault.keys.where((k) => k.startsWith('creation:')), isEmpty);
+      expect(io.vault['draft:$key'], '之前的草稿');
+      if (mode == 'identity' || mode == 'access') {
+        expect(w.connected, isFalse);
+        expect(w.view, isNull);
+        expect(w.draft, isEmpty);
+        io.identity = 'i';
+        io.deny = false;
+        await w.connect(machine);
+        expect(w.draftKey, key);
+        expect(io.writes, isEmpty);
+      }
       expect(w.draft, '之前的草稿');
     });
   }

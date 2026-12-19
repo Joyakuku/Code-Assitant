@@ -282,22 +282,51 @@ class _ProjectPageState extends State<ProjectPage> {
   ProjectQuery? failed;
   bool loading = false, showSource = false;
   int ticket = 0;
-  late final ledger = GitLedger(widget.reader);
+  late GitLedger ledger = GitLedger(_reader);
   String? marker;
   bool get writable =>
-      gitWritable(widget.reader.w.view) &&
-      !widget.reader.w.projectBusy &&
-      !widget.reader.w.busy &&
-      widget.reader.w.pending.isEmpty &&
+      gitWritable(_reader.w.view) &&
+      !_reader.w.projectBusy &&
+      !_reader.w.busy &&
+      _reader.w.pending.isEmpty &&
       !loading &&
       failed == null &&
       marker == null;
 
+  late ProjectReader _reader = widget.reader;
+  late final String _originalKey;
+  void _resumeRoute() {
+    final w = _reader.w;
+    if (w.suspended) {
+      ticket++;
+      _touch++;
+      return;
+    }
+    if (_reader.ticket == w.generation || !w.resumedTarget(_originalKey)) {
+      return;
+    }
+    final next = ProjectReader(w);
+    if (!next.current ||
+        next.snapshot.chat.readOnly != _reader.snapshot.chat.readOnly) {
+      return;
+    }
+    _reader = next;
+    ledger = GitLedger(next);
+    if (loading || checking) {
+      loading = checking = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && next.current && !closed) load(query);
+      });
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    _originalKey = _reader.w.draftKey;
+    _reader.w.addListener(_resumeRoute);
     showSource = widget.query.line > 0;
-    final reader = widget.reader;
+    final reader = _reader;
     if (widget.root && !widget.choosing && reader.current) {
       final w = reader.w;
       _positions.addAll(w.projectPositions.read(w.scope, w.view!));
@@ -312,7 +341,7 @@ class _ProjectPageState extends State<ProjectPage> {
   bool checking = false, verificationFailed = false, closed = false;
 
   Future<void> _reopen() async {
-    final reader = widget.reader, w = reader.w;
+    final reader = _reader, w = reader.w;
     setState(() {
       checking = true;
       verificationFailed = false;
@@ -328,7 +357,7 @@ class _ProjectPageState extends State<ProjectPage> {
       if (!mounted || closed || !reader.current) return;
       if (fresh.caps['workspace'] == false ||
           fresh.access['canReadWorkspace'] == false ||
-          fresh.chat.row['readOnly'] != reader.snapshot.chat.row['readOnly'] ||
+          fresh.chat.readOnly != reader.snapshot.chat.readOnly ||
           fresh.caps['git'] == false && query.tool != ProjectTool.files) {
         throw StateError('项目权限已变化');
       }
@@ -338,7 +367,7 @@ class _ProjectPageState extends State<ProjectPage> {
       checking = false;
       _showTab(_tab, verified: true);
     } catch (_) {
-      if (!mounted || closed) return;
+      if (!mounted || closed || reader != _reader) return;
       setState(() {
         checking = false;
         verificationFailed = true;
@@ -347,7 +376,7 @@ class _ProjectPageState extends State<ProjectPage> {
   }
 
   void _rememberOnExit(bool popped, Object? _) {
-    final reader = widget.reader;
+    final reader = _reader;
     if (!popped) {
       if (mounted && !reader.current && !closed) {
         Navigator.pop(context);
@@ -371,6 +400,7 @@ class _ProjectPageState extends State<ProjectPage> {
 
   @override
   void dispose() {
+    _reader.w.removeListener(_resumeRoute);
     search.dispose();
     scroll.dispose();
     super.dispose();
@@ -383,7 +413,7 @@ class _ProjectPageState extends State<ProjectPage> {
   }) async {
     final visit = append
         ? null
-        : widget.reader.w.timing.ui.start(
+        : _reader.w.timing.ui.start(
             request.tool == ProjectTool.files ||
                     request.tool == ProjectTool.preview
                 ? Surface.project
@@ -409,15 +439,14 @@ class _ProjectPageState extends State<ProjectPage> {
       }
     });
     try {
-      bool current() =>
-          mounted && !closed && ticket == t && widget.reader.current;
+      bool current() => mounted && !closed && ticket == t && _reader.current;
       final path = restore?.trail ?? const <ProjectHop>[];
       var next = request;
       var position = path.firstOrNull?.parent ?? restore;
       final resolved = <ProjectHop>[];
       late ProjectResult result;
       for (var i = 0; ; i++) {
-        result = await widget.reader.read(next);
+        result = await _reader.read(next);
         if (!current()) return;
         if (append && old != null && next.offset > 0) _prepend(old, result);
         // Follow only freshly issued cursors, through the former child page
@@ -429,7 +458,7 @@ class _ProjectPageState extends State<ProjectPage> {
                     result.items.length <= position.anchor!.index + 12) &&
             result.next != null &&
             result.next!.offset > result.query.offset) {
-          final more = await widget.reader.read(result.next!);
+          final more = await _reader.read(result.next!);
           if (!current()) return;
           _prepend(result, more);
           result = more;
@@ -485,11 +514,11 @@ class _ProjectPageState extends State<ProjectPage> {
   bool get active =>
       mounted &&
       !closed &&
-      widget.reader.current &&
+      _reader.current &&
       ModalRoute.of(context)?.isCurrent == true;
   bool get selectable {
-    final w = widget.reader.w;
-    return widget.reader.current &&
+    final w = _reader.w;
+    return _reader.current &&
         canReferenceProject(w.view!) &&
         !loading &&
         failed == null &&
@@ -505,8 +534,8 @@ class _ProjectPageState extends State<ProjectPage> {
     final visible = data;
     bool current() => active && data == visible && !loading && failed == null;
     try {
-      await widget.reader.w.attachReference(
-        widget.reader.snapshot,
+      await _reader.w.attachReference(
+        _reader.snapshot,
         target.path,
         target.tool == ProjectTool.files,
         active: current,
@@ -528,7 +557,7 @@ class _ProjectPageState extends State<ProjectPage> {
     final source = query;
     final path = await showDialog<String>(
       context: context,
-      builder: (_) => DirectoryDialog(source.path, widget.reader),
+      builder: (_) => DirectoryDialog(source.path, _reader),
     );
     if (path == null || !active || query != source) return;
     if (path == source.path) {
@@ -556,8 +585,7 @@ class _ProjectPageState extends State<ProjectPage> {
     final changed = await Navigator.push<bool>(
       context,
       MaterialPageRoute<bool>(
-        builder: (_) =>
-            ProjectPage(widget.reader, target, choosing: widget.choosing),
+        builder: (_) => ProjectPage(_reader, target, choosing: widget.choosing),
       ),
     );
     if (!mounted || !active || changed != true) return;
@@ -579,9 +607,9 @@ class _ProjectPageState extends State<ProjectPage> {
         '${str(info['title'])} · ${str(info['branch'])}\n请先检查变更、分支和提交历史。解除锁定不会重新执行操作。',
         '已核对',
       );
-      if (!mounted || !ok || !widget.reader.current) return;
+      if (!mounted || !ok || !_reader.current) return;
       await ledger.acknowledge(value);
-      if (mounted && widget.reader.current) reload();
+      if (mounted && _reader.current) reload();
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -592,11 +620,11 @@ class _ProjectPageState extends State<ProjectPage> {
   }
 
   Future<void> act(GitAction action, {ProjectItem? item}) async {
-    if (!writable || data == null || !widget.reader.current) return;
+    if (!writable || data == null || !_reader.current) return;
     final GitIntent intent;
     try {
       intent = GitIntent(
-        widget.reader,
+        _reader,
         action,
         data!,
         branch: item?.name ?? '',
@@ -613,7 +641,7 @@ class _ProjectPageState extends State<ProjectPage> {
       barrierDismissible: false,
       builder: (_) => GitDialog(intent),
     );
-    if (!mounted || message == null || !widget.reader.current) return;
+    if (!mounted || message == null || !_reader.current) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
@@ -698,17 +726,17 @@ class _ProjectPageState extends State<ProjectPage> {
 
   @override
   Widget build(BuildContext context) => PopScope<Object?>(
-    canPop: !_nested || !widget.reader.current,
+    canPop: !_nested || !_reader.current,
     onPopInvokedWithResult: _rememberOnExit,
     child: ListenableBuilder(
-      listenable: widget.reader.w,
+      listenable: _reader.w,
       builder: (context, _) {
         final valid =
-            widget.reader.current &&
+            _reader.current &&
             (query.tool == ProjectTool.files ||
                 query.tool == ProjectTool.preview ||
-                widget.reader.w.view!.caps['git'] != false) &&
-            (!widget.choosing || canReferenceProject(widget.reader.w.view!));
+                _reader.w.view!.caps['git'] != false) &&
+            (!widget.choosing || canReferenceProject(_reader.w.view!));
         final tool = query.tool, result = data;
         final md =
             tool == ProjectTool.preview &&
@@ -745,7 +773,7 @@ class _ProjectPageState extends State<ProjectPage> {
               if (_nested)
                 IconButton(
                   tooltip: '返回聊天',
-                  onPressed: widget.reader.w.projectBusy
+                  onPressed: _reader.w.projectBusy
                       ? null
                       : () => Navigator.pop(context),
                   icon: const Icon(Icons.close),
@@ -754,7 +782,7 @@ class _ProjectPageState extends State<ProjectPage> {
                 IconButton(
                   tooltip: '前往目录',
                   icon: const Icon(Icons.drive_file_move_outline),
-                  onPressed: widget.reader.w.projectBusy ? null : jump,
+                  onPressed: _reader.w.projectBusy ? null : jump,
                 ),
               if (valid &&
                   !widget.choosing &&
@@ -762,33 +790,22 @@ class _ProjectPageState extends State<ProjectPage> {
                   failed == null &&
                   result != null &&
                   tool == ProjectTool.files &&
-                  widget.reader.w.view?.writable == true &&
-                  widget.reader.w.view?.access['canWriteWorkspace'] != false)
+                  _reader.w.view?.writable == true &&
+                  _reader.w.view?.access['canWriteWorkspace'] != false)
                 IconButton(
                   tooltip: '上传到项目',
                   icon: const Icon(Icons.upload_file_outlined),
-                  onPressed:
-                      loading ||
-                          widget.reader.w.projectBusy ||
-                          widget.reader.w.busy
+                  onPressed: loading || _reader.w.projectBusy || _reader.w.busy
                       ? null
                       : () async {
                           final original = query;
-                          await projectUpload(
-                            context,
-                            widget.reader,
-                            query.path,
-                          );
-                          if (mounted &&
-                              widget.reader.current &&
-                              query == original) {
+                          await projectUpload(context, _reader, query.path);
+                          if (mounted && _reader.current && query == original) {
                             reload();
                           }
                         },
                 ),
-              if (valid &&
-                  result != null &&
-                  gitWritable(widget.reader.w.view)) ...[
+              if (valid && result != null && gitWritable(_reader.w.view)) ...[
                 if (tool == ProjectTool.status)
                   actionMenu(GitState.available(result.data)),
                 if (tool == ProjectTool.branches)
@@ -829,8 +846,7 @@ class _ProjectPageState extends State<ProjectPage> {
                 copyButton(
                   context,
                   result.source,
-                  resolve: () =>
-                      mounted && widget.reader.current && data == result
+                  resolve: () => mounted && _reader.current && data == result
                       ? result.source
                       : null,
                 ),
@@ -844,11 +860,14 @@ class _ProjectPageState extends State<ProjectPage> {
             ],
           ),
           bottomNavigationBar:
-              widget.root && valid && widget.reader.w.view?.caps['git'] != false
+              widget.root &&
+                  (valid && _reader.w.view?.caps['git'] != false ||
+                      _reader.w.recovering &&
+                          _reader.snapshot.caps['git'] != false)
               ? NavigationBar(
                   selectedIndex: _tools.indexOf(_tab),
                   onDestinationSelected: (index) {
-                    _switch(_tools[index]);
+                    if (valid) _switch(_tools[index]);
                   },
                   destinations: [
                     for (var i = 0; i < _tools.length; i++)
@@ -860,135 +879,139 @@ class _ProjectPageState extends State<ProjectPage> {
                 )
               : null,
           body: SafeArea(
-            child: !valid
-                ? const Center(child: Text('已离开原会话，请返回聊天'))
-                : Column(
-                    children: [
-                      if (marker != null &&
-                          [
-                            ProjectTool.status,
-                            ProjectTool.branches,
-                            ProjectTool.history,
-                          ].contains(tool))
-                        TextButton.icon(
-                          onPressed: loading || widget.reader.w.projectBusy
-                              ? null
-                              : review,
-                          icon: const Icon(Icons.info_outline),
-                          label: const Text('Git 操作结果待核对 · 不会自动重试'),
-                        ),
-                      if (tool == ProjectTool.files)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 4, 8, 8),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: TextField(
-                                  controller: search,
-                                  maxLength: 200,
-                                  textInputAction: TextInputAction.search,
-                                  onSubmitted: (_) => listFiles(),
-                                  decoration: InputDecoration(
-                                    counterText: '',
-                                    hintText: '在此目录搜索',
-                                    filled: true,
-                                    prefixIcon: IconButton(
-                                      tooltip: '搜索文件',
-                                      onPressed: listFiles,
-                                      icon: const Icon(Icons.search),
-                                    ),
-                                    suffixIcon: query.search.isEmpty
-                                        ? null
-                                        : IconButton(
-                                            tooltip: '清除筛选',
-                                            icon: const Icon(Icons.close),
-                                            onPressed: () {
-                                              search.clear();
-                                              listFiles();
-                                            },
-                                          ),
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(20),
-                                      borderSide: BorderSide.none,
+            child: Visibility(
+              visible: valid || !_reader.w.recovering,
+              maintainState: true,
+              child: !valid && !_reader.w.recovering
+                  ? const Center(child: Text('已离开原会话，请返回聊天'))
+                  : Column(
+                      children: [
+                        if (marker != null &&
+                            [
+                              ProjectTool.status,
+                              ProjectTool.branches,
+                              ProjectTool.history,
+                            ].contains(tool))
+                          TextButton.icon(
+                            onPressed: loading || _reader.w.projectBusy
+                                ? null
+                                : review,
+                            icon: const Icon(Icons.info_outline),
+                            label: const Text('Git 操作结果待核对 · 不会自动重试'),
+                          ),
+                        if (tool == ProjectTool.files)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 4, 8, 8),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: TextField(
+                                    controller: search,
+                                    maxLength: 200,
+                                    textInputAction: TextInputAction.search,
+                                    onSubmitted: (_) => listFiles(),
+                                    decoration: InputDecoration(
+                                      counterText: '',
+                                      hintText: '在此目录搜索',
+                                      filled: true,
+                                      prefixIcon: IconButton(
+                                        tooltip: '搜索文件',
+                                        onPressed: listFiles,
+                                        icon: const Icon(Icons.search),
+                                      ),
+                                      suffixIcon: query.search.isEmpty
+                                          ? null
+                                          : IconButton(
+                                              tooltip: '清除筛选',
+                                              icon: const Icon(Icons.close),
+                                              onPressed: () {
+                                                search.clear();
+                                                listFiles();
+                                              },
+                                            ),
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(20),
+                                        borderSide: BorderSide.none,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                              PopupMenuButton<String>(
-                                tooltip: '排序与隐藏文件',
-                                icon: const Icon(Icons.sort),
-                                onSelected: (key) => key == 'hidden'
-                                    ? listFiles(hidden: !query.hidden)
-                                    : listFiles(sort: key),
-                                itemBuilder: (_) => [
-                                  CheckedPopupMenuItem(
-                                    value: 'hidden',
-                                    checked: query.hidden,
-                                    child: const Text('显示隐藏文件'),
-                                  ),
-                                  const PopupMenuDivider(),
-                                  for (final item in fileOrders.entries)
+                                PopupMenuButton<String>(
+                                  tooltip: '排序与隐藏文件',
+                                  icon: const Icon(Icons.sort),
+                                  onSelected: (key) => key == 'hidden'
+                                      ? listFiles(hidden: !query.hidden)
+                                      : listFiles(sort: key),
+                                  itemBuilder: (_) => [
                                     CheckedPopupMenuItem(
-                                      value: item.key,
-                                      checked: item.key == query.sort,
-                                      child: Text(item.value),
+                                      value: 'hidden',
+                                      checked: query.hidden,
+                                      child: const Text('显示隐藏文件'),
                                     ),
-                                ],
-                              ),
-                            ],
+                                    const PopupMenuDivider(),
+                                    for (final item in fileOrders.entries)
+                                      CheckedPopupMenuItem(
+                                        value: item.key,
+                                        checked: item.key == query.sort,
+                                        child: Text(item.value),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                      if (tool == ProjectTool.history)
-                        SwitchListTile(
-                          title: const Text('仅当前分支'),
-                          value: query.current,
-                          onChanged: (v) =>
-                              load(ProjectQuery(tool, current: v)),
-                        ),
-                      if (widget.choosing &&
-                          query.path.isNotEmpty &&
-                          result != null)
-                        TextButton.icon(
-                          onPressed: selectable ? () => choose(query) : null,
-                          icon: const Icon(Icons.folder_open_outlined),
-                          label: const Text('引用此文件夹'),
-                        ),
-                      if (loading ||
-                          widget.choosing && widget.reader.w.projectBusy)
-                        const LinearProgressIndicator(),
-                      if (failed != null && _restore?.trail.isNotEmpty == true)
-                        TextButton(
-                          onPressed: () {
-                            _positions.remove(_tab);
-                            _showTab(_tab);
-                          },
-                          child: const Text('放弃恢复，返回列表'),
-                        ),
-                      if (failed != null)
-                        Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: TextButton.icon(
-                            onPressed: _restore?.trail.isNotEmpty == true
-                                ? () => _showTab(_tab)
-                                : () => load(
-                                    failed!,
-                                    append: data != null,
-                                    restore: _restore,
-                                  ),
-                            icon: const Icon(Icons.refresh),
-                            label: const Text('内容已变化或暂时无法访问，点此重试'),
+                        if (tool == ProjectTool.history)
+                          SwitchListTile(
+                            title: const Text('仅当前分支'),
+                            value: query.current,
+                            onChanged: (v) =>
+                                load(ProjectQuery(tool, current: v)),
                           ),
-                        ),
-                      if (result != null)
-                        Expanded(
-                          child: Listener(
-                            onPointerDown: (_) => _touch++,
-                            onPointerSignal: (_) => _touch++,
-                            child: content(result, md),
+                        if (widget.choosing &&
+                            query.path.isNotEmpty &&
+                            result != null)
+                          TextButton.icon(
+                            onPressed: selectable ? () => choose(query) : null,
+                            icon: const Icon(Icons.folder_open_outlined),
+                            label: const Text('引用此文件夹'),
                           ),
-                        ),
-                    ],
-                  ),
+                        if (loading || widget.choosing && _reader.w.projectBusy)
+                          const LinearProgressIndicator(),
+                        if (failed != null &&
+                            _restore?.trail.isNotEmpty == true)
+                          TextButton(
+                            onPressed: () {
+                              _positions.remove(_tab);
+                              _showTab(_tab);
+                            },
+                            child: const Text('放弃恢复，返回列表'),
+                          ),
+                        if (failed != null)
+                          Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: TextButton.icon(
+                              onPressed: _restore?.trail.isNotEmpty == true
+                                  ? () => _showTab(_tab)
+                                  : () => load(
+                                      failed!,
+                                      append: data != null,
+                                      restore: _restore,
+                                    ),
+                              icon: const Icon(Icons.refresh),
+                              label: const Text('内容已变化或暂时无法访问，点此重试'),
+                            ),
+                          ),
+                        if (result != null)
+                          Expanded(
+                            child: Listener(
+                              onPointerDown: (_) => _touch++,
+                              onPointerSignal: (_) => _touch++,
+                              child: content(result, md),
+                            ),
+                          ),
+                      ],
+                    ),
+            ),
           ),
         );
       },
@@ -1056,9 +1079,9 @@ class _ProjectPageState extends State<ProjectPage> {
         line: query.line,
         source: !md || showSource,
         diff: query.tool != ProjectTool.preview,
-        fontSize: widget.reader.w.preferences.fontSize.toDouble(),
+        fontSize: _reader.w.preferences.fontSize.toDouble(),
         onLink: (href) {
-          if (!widget.reader.current ||
+          if (!_reader.current ||
               data != result ||
               ModalRoute.of(context)?.isCurrent != true) {
             return;
@@ -1081,11 +1104,8 @@ class _ProjectPageState extends State<ProjectPage> {
           Navigator.push<void>(
             context,
             MaterialPageRoute(
-              builder: (_) => ProjectPage(
-                widget.reader,
-                next,
-                linkDepth: widget.linkDepth + 1,
-              ),
+              builder: (_) =>
+                  ProjectPage(_reader, next, linkDepth: widget.linkDepth + 1),
             ),
           );
         },
@@ -1100,9 +1120,7 @@ class _ProjectPageState extends State<ProjectPage> {
         if (index == 0) {
           final text = [
             if (query.tool == ProjectTool.files)
-              query.path.isEmpty
-                  ? widget.reader.snapshot.chat.project
-                  : query.path,
+              query.path.isEmpty ? _reader.snapshot.chat.project : query.path,
             result.note,
           ].where((s) => s.isNotEmpty).join(' · ');
           if (query.tool == ProjectTool.files &&
@@ -1120,7 +1138,7 @@ class _ProjectPageState extends State<ProjectPage> {
                   ),
                 ),
                 if (!loading && failed == null)
-                  FileActions(widget.reader, query, currentFolder: true),
+                  FileActions(_reader, query, currentFolder: true),
               ],
             );
           }
@@ -1170,9 +1188,9 @@ class _ProjectPageState extends State<ProjectPage> {
                             : Icons.add_circle_outline,
                       ))
               : toolIsFile(target)
-              ? FileActions(widget.reader, target!)
+              ? FileActions(_reader, target!)
               : query.tool == ProjectTool.branches &&
-                    gitWritable(widget.reader.w.view) &&
+                    gitWritable(_reader.w.view) &&
                     rows(result.data['branches']).any(
                       (r) => r['name'] == item.name && r['current'] == false,
                     )

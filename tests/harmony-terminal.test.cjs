@@ -79,6 +79,33 @@ test('Harmony terminal takes once, waits for render and resumes only the confirm
   link.dispose();assert.equal(f.timers.size,0);assert.equal(f.slots.at(-1).action,'release');
   assert.deepEqual(f.names().filter(a=>a!=='poll'),['info','open']);
 });
+test('Harmony terminal continuous output advances only on a matching render acknowledgement',async t=>{
+  const f=fixture(t),{link,frames,timers}=f;
+  await link.connect(true);
+  link.rendered(1);
+  let cursor=2;
+  for(let n=0;n<20;n++){
+    const output='中😀'.repeat(1024);
+    f.response=async action=>action==='input'?{accepted:true}:{...initial,output,cursor:cursor+2048};
+    await f.next(16);
+    assert.ok(f.actions.at(-1).path.includes('&after='+cursor+'&waitMs=1000'));
+    assert.equal(frames.at(-1)[2],output);
+    link.rendered(n+1);
+    assert.equal(link.cursor,cursor);
+    assert.ok(![...timers.values()].some(task=>task.ms===16));
+    assert.equal(link.enqueue(String(n)+'\n'),true);
+    await f.next(12);
+    assert.equal(f.actions.at(-1).params.data,String(n)+'\n');
+    link.rendered(n+2);
+    cursor+=2048;
+    assert.equal(link.cursor,cursor);
+    assert.equal([...timers.values()].filter(task=>task.ms===16).length,1);
+  }
+  assert.equal(f.actions.filter(row=>row.action==='poll').length,20);
+  assert.equal(new Set(f.actions.filter(row=>row.action==='input').map(row=>row.params.inputId)).size,20);
+  link.pause();
+  assert.equal(timers.size,0);
+});
 test('Harmony terminal rejects changed source, account, root, directory and unavailable owner',async t=>{
   for(const change of [{terminal:false},{denied:true},{draftGateway:'x'},{draftAccount:'x'},{sideParent:'other'},
     {directory:'/elsewhere'},{verifiedSession:'other'},{page:null},{binding:'other'}]){

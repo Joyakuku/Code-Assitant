@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'offline_page.dart' show saveOffline;
 import 'project.dart';
 import 'project_page.dart';
 import 'session_window.dart';
@@ -194,6 +195,20 @@ class _WorkspaceDrawerState extends State<WorkspaceDrawer> {
                           target.launch(context, tool);
                         },
                       ),
+                  if (w.archiveAvailable && w.messages.isNotEmpty)
+                    ListTile(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      leading: const Icon(Icons.offline_pin_outlined),
+                      title: const Text('保存离线记录'),
+                      onTap: () {
+                        if (!target.current) return;
+                        final scaffold = Scaffold.of(context);
+                        scaffold.closeEndDrawer();
+                        saveOffline(scaffold.context, w);
+                      },
+                    ),
                   const Divider(height: 24),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),

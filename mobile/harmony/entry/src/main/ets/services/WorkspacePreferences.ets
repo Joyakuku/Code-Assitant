@@ -1,6 +1,7 @@
 import { util } from '@kit.ArkTS';
 import { OfflineArchive, ArchiveObject, ArchiveAccount } from './OfflineArchive';
 import { ReadingStyle } from './ArchiveReader';
+import { NativePreferences } from './NativePreferences';
 
 export type DisplayValues = Record<string, string>;
 
@@ -16,6 +17,7 @@ export class WorkspacePreferences {
   }
   static allowed(key: string, value: string): boolean {
     if (typeof value !== 'string') { return false; }
+    if (key === 'background') { return ['off', 'smart', 'always'].includes(value); }
     if (key === 'startup') { return ['recent', 'empty'].includes(value); }
     if (key === 'theme') { return ['system', 'light', 'dark'].includes(value); }
     return key === 'fontSize' && ReadingStyle.validSize(value);
@@ -31,8 +33,10 @@ export class WorkspacePreferences {
   private current: () => boolean;
   private archive: OfflineArchive;
   private theme: (mode: string) => void;
+  private native: NativePreferences | null;
   constructor(base: string, owner: ArchiveAccount, current: () => boolean, archive: OfflineArchive,
-    theme: (mode: string) => void) {
+    theme: (mode: string) => void, native: NativePreferences | null = null) {
+    this.native = native;
     this.origin = base; this.owner = owner; this.current = current; this.archive = archive; this.theme = theme;
   }
   // Release the UI on a stalled local operation. A timed-out write is never
@@ -64,6 +68,7 @@ export class WorkspacePreferences {
     const row = rows[0];
     values['startup'] = !row || row[1] === 1 && row[2] === this.owner.id && row[3] === this.owner.epoch &&
       row[0] === 'recent' ? 'recent' : 'empty';
+    if (this.native) { values['background'] = this.native.backgroundMode(); }
     if (!this.current()) { throw new Error('连接已变化'); }
     return values;
   }
@@ -87,6 +92,16 @@ export class WorkspacePreferences {
   }
   async change(key: string, expected: string, value: string): Promise<string> {
     if (!this.current() || !WorkspacePreferences.allowed(key, value)) { return 'blocked'; }
+    if (key === 'background') {
+      // The authenticated workspace can edit this device option. Neither a
+      // server display preference nor an imported archive can supply it.
+      const native = this.native;
+      if (!native) { return 'blocked'; }
+      await this.bounded(async () => this.source());
+      if (!this.current() || native.backgroundMode() !== expected) { return 'blocked'; }
+      await native.setBackgroundMode(expected, value);
+      return this.current() ? 'applied' : 'unknown';
+    }
     return await this.bounded(async () => {
       const raw = await this.source(), values = await this.project(raw);
       if (!this.current() || values[key] !== expected) { return 'blocked'; }

@@ -46,6 +46,24 @@ class InputTime(unittest.TestCase):
         self.append('event_msg', {'type':'item_completed','thread_id':'one','item':{'type':'UserMessage'},'completed_at_ms':1795316700000})
         self.assertEqual(self.read(),1795316700000)
 
+    def test_growth_rechecks_prior_suffix_and_handles_rewritten_and_incomplete_records(self):
+        self.append('event_msg', {'type':'user_message'}, 'first')
+        self.append('response_item', {'text':'x'*90000})
+        self.assertEqual(self.read(), 'first')
+        self.append('response_item', {'text':'new'})
+        with patch('bridge.features.sessions.store.json.loads', side_effect=AssertionError('old event reparsed')):
+            self.assertEqual(self.read(), 'first')
+        self.path.write_bytes(self.path.read_bytes().replace(b'first', b'other') + b'{}\n')
+        self.assertEqual(self.read(), 'other')
+        with self.path.open('ab') as stream:
+            stream.write(b'{"type":"event_msg","payload":{"type":"user_message"}')
+        self.assertEqual(self.read(), 'other')
+        with self.path.open('ab') as stream:
+            stream.write(b',"timestamp":"done"}\n')
+        self.assertEqual(self.read(), 'done')
+        self.path.write_bytes(b'{}\n')
+        self.assertIsNone(self.read())
+
     def test_reverse_lines_keep_every_byte_and_split_crlf_across_blocks(self):
         from io import BytesIO
         from bridge.features.sessions.store import _reverse_lines

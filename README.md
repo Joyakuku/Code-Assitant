@@ -12,6 +12,10 @@
 
 [最新版本与校验文件](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [English](README_EN.md) · [更新记录](CHANGELOG.md) · [文档中心](docs/README.md) · [开发指南](CONTRIBUTING.md)
 
+[版本更新与签名授权](docs/private-releases.md) · [电脑网关迁移与回滚](docs/gateway-upgrade.md) · [下载电脑网关](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Gateway.zip)
+
+首次请安装与原应用签名一致的版本。此后在「设置 → 关于 → 版本更新」检查、下载和确认安装。默认只检查。移动端只连接自己的电脑，电脑网关升级须在电脑命令行确认。
+
 > [!IMPORTANT]
 > 仅面向个人 Tailscale 私网。策略允许访问网关 HTTPS 443 的设备可以操作工作台，包括文件和终端。请先限制设备与用户的访问范围，关闭 Funnel。网关没有额外的登录密码或配对码。
 
@@ -30,14 +34,15 @@ Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。And
 
 - **接续原会话**　先按项目找到历史，再显式继续或发送。只读浏览不会唤醒执行器。Codex 桌面、CLI、Claude 和 DeepSeek Harness 的操作范围取决于接入方式与当前权限。Linux 下 Claude Desktop 暂不支持自动连接。
 - **核对修改**　在工作台打开代码、图片和 Markdown，查看 Git 差异。需要时进入原项目终端，或开一条侧聊讨论独立问题。
-- **断线后恢复**　移动端可阅读已保存在设备上的内容。恢复连接时先核验电脑、身份与会话。发送结果不明时请核对原会话，客户端不会自动重发。
+- **[回到刚才的对话](docs/getting-started.md#7-切回应用或断线后继续工作)**　切回应用或短暂断网时，本机核验通过后可接着阅读，在允许编辑的输入框里继续写。发送和审批要等原账号、会话和权限核验通过。发送结果不明时，先查原会话，应用不会自动重发。
 - **平板上的实验功能**　鸿蒙支持[草图回答与单应用串流](docs/architecture/harmony-sketch-stream.md)。串流需要兼容的 Linux 图形环境、已登记应用和平板端明确授权。性能目标和真机待验项见[验收记录](docs/architecture/harmony-workbench-polish.md)。
 
 | 能力 | Android | HarmonyOS | 浏览器 |
 | --- | :---: | :---: | :---: |
 | 会话、审批、文件、Git、终端 | ✓ | ✓ | ✓ |
 | 内嵌 tsnet、设备端离线归档 | ✓ | ✓ | — |
-| 普通输入离线草稿与本机待发 | ✓ | 切换前请保存输入 | 依赖浏览器存储 |
+| 重连期间在原会话继续编辑 | 本机核验通过后 | 需能核对原稿归属 | 依赖页面状态 |
+| 应用重启后的草稿与待发 | 核验后恢复已保存草稿，本机待发需手动处理 | 普通输入仅在内存中，退出前请另存 | 依赖浏览器存储 |
 | 双向草图、单应用串流 | — | 实验性 | — |
 
 功能表描述源码覆盖。侧聊、审批和写操作仍以实际客户端能力为准，具体测试范围见[验证记录](VERIFICATION.md)。

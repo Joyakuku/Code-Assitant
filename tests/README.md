@@ -1,6 +1,73 @@
 # Code Assitant 验证入口
 
+## 私网版本更新验收
+
+在安装了 requirements-test.txt 的隔离环境运行下列命令。用测试公钥和模拟 GitHub 响应核对签名、序号、续传、设备撤权和持久回执。真实签名材料不进入测试夹具。
+
+```sh
+python3 -B scripts/test-backend.py -p 'test_release*.py'
+python3 -B scripts/test-backend.py -p test_managed_gateway.py
+node --test tests/harmony-release*.test.cjs
+(cd mobile/flutter && flutter test --no-pub test/release_test.dart)
+```
+
+分别验收首次安装和后续升级。用同签名的两个递增构建号验证系统安装取消、继续和覆盖，记录身份、初装时间、版本与合成数据。先断开 HDC，再连接错误目标，确认不向其他设备安装。网关试运行故障后恢复上一版并核对私网来源。回到前台执行无感恢复验收。真机、隔离服务和公开附件复下载分别记录，见[验证记录](../VERIFICATION.md)。
+
 使用 Linux、发行版 Python（本次为 3.14）、OpenSSL、Node.js 24、npm 和 Go 1.27.5。Python 需支持 `os.posix_spawn(..., setsid=True)` 才能执行 Linux ZCode 进程隔离夹具。所有业务测试使用临时数据，请勿连接个人聊天或已部署网关。
+
+## 后台保持验收
+
+先读[模式、能力与回退](../docs/architecture/mobile-background-plan.md)。双端共用[决策表](fixtures/background-session.json)，运行时测试另验目标、版本、交接和取回前台后的归属。
+
+```sh
+.venv/bin/python -B scripts/test-backend.py --source-only -p test_background_tasks.py
+node --test tests/harmony-background.test.cjs tests/harmony-session-runtime.test.cjs tests/harmony-notifications.test.cjs
+(cd mobile/flutter && flutter test --no-pub test/background_test.dart test/background_sync_test.dart test/task_alerts_test.dart test/preferences_test.dart)
+(cd mobile/flutter && tool/check_node.sh && tool/check_sync_service.sh --build-only)
+```
+
+已授权的专用 API 30 模拟器可设置 `CODE_ASSISTANT_EMULATOR` 后执行 `mobile/flutter/tool/check_sync_service.sh`。探针无网络权限，使用独立包名，退出时只移除自己的包。另跑 `check_resume.sh`、`check_alert_launch.sh` 和 `integration_test/chat_test.dart`。真机只可安装重新从正常入口构建并核对签名的包。
+
+必须分别检查系统授予执行时间、私网可收发、隐藏后产生的事件在返回前已合并，以及待机后停止请求。用不含正文的版本和计数核对。测未获授权、只剩等待、自然结束晚到、突然撤权、划掉、断线和旧网关。按[原位置与输入验收](#后台恢复无感验收)检查中间帧。真实能量、唤醒、流量及长时冻结需单列，不能由进程或服务状态推断。
+
+## 后台恢复无感验收
+
+Android 和鸿蒙先验[阅读与输入连续性](../docs/frontend-maintenance.md#后台恢复无感)。对受影响的主聊、侧聊分别测试。固定窗口、字号和键盘状态，对比退后台前、本机首帧、重连中、在线接续、回答结束、长文补齐和图片解码后的画面。检查中间帧，记录可见消息与行内位置、输入框和工具栏坐标、草稿及选区。
+
+| 场景 | 通过条件 |
+| --- | --- |
+| 私网、目录或历史页延迟，连续切换前后台 | 本机核验通过后原文即可读，重连不清屏、不换会话、不挡住输入。旧连接的迟到结果无效。 |
+| 回看旧消息时回答结束，或重连期间继续上滑、选字、编辑 | 可见的稳定消息留在原位。旧书签不拉回，输入与选区不被覆盖。贴底时才追随新增内容，触摸可中止。 |
+| 同轮选择、追加输入、最终答复，随后恢复或补齐历史 | 正常完成后默认只保留一个过程入口，已答选择和补充前后的说明不冒出。真实补充和最终答复可见，主动展开顺序正确，待处理请求仍可找到。 |
+| 长文、文件引用、图片和手动展开的过程 | 已显示的内容不退回短预览。文件框、图片占位与操作栏不因重新核验而消失或挤动正文。 |
+| 身份变化、撤权或发送回执丢失 | 旧内容按权限撤下，在线核验前不可执行受限操作，写入不重放。 |
+
+任一适用场景出现可复现的退化即判失败。分别记录本机可读、在线核验和允许发送的时间。隔离回放、授权真机结果和未验项分开列出，不能用平均耗时或最终截图代替中间帧检查。
+
+Android 从 Flutter 的[前后台切换](../mobile/flutter/test/foreground_session_test.dart)、[主聊交接](../mobile/flutter/test/resume_handoff_test.dart)、[侧聊断线与重试](../mobile/flutter/test/side_resume_test.dart)、[历史折叠](../mobile/flutter/test/folding_test.dart)、[滚动与输入](../mobile/flutter/test/comfort_test.dart)和[文件引用](../mobile/flutter/test/reference_continuity_test.dart)开始。鸿蒙从[前台阅读](harmony-live-reading.test.cjs)、[本机预览](harmony-native-startup-preview.test.cjs)和[私网恢复](harmony-private-network.test.cjs)开始。具体运行环境见下文。
+
+设备报告分列[本轮实际结果](../VERIFICATION.md)和[仍需补测的场景](../docs/architecture/mobile-session-continuity-plan.md#4-验收与测量)。覆盖安装核对原签名、包名、版本、设备身份和数据目录。仅完成安装时，不把该设备计入阅读、输入或私网验证。比较稳定画面时注明键盘状态和取样区域，逐帧检查另记。
+
+### 会话接续隔离回放
+
+从仓库根目录执行。两端读取[共享事件表](fixtures/session-continuity.json)，每步核对本机可见性、文本、发送许可和写入次数。Flutter 还驱动真实 Workbench 和控件，鸿蒙 Node 用例执行抽取的 ArkTS 逻辑。后者不渲染 ArkUI，需另做设备逐帧检查。
+
+```sh
+(cd mobile/flutter && flutter test --no-pub -r expanded test/continuity_test.dart test/session_resume_test.dart test/side_resume_test.dart test/resume_latency_test.dart)
+node --test tests/harmony-session-runtime.test.cjs tests/harmony-native-ownership.test.cjs tests/harmony-device-binding.test.cjs tests/harmony-native-commands.test.cjs tests/harmony-live-reading.test.cjs tests/harmony-native-startup-preview.test.cjs tests/harmony-private-network.test.cjs tests/harmony-offline-archive.test.cjs
+(cd mobile/harmony/tsnet && go test -mod=readonly -race -count=1 ./...)
+(cd mobile/harmony/tsnet && BRIDGE_TEST_NODE_30S=1 go test -mod=readonly -count=1 -v -run '^TestNodeIntervalCost$' .)
+(cd mobile/flutter && tool/check_node.sh)
+.venv/bin/python -B scripts/test-backend.py -p test_session_resume.py
+.venv/bin/python -B scripts/test-backend.py -p test_update_subscriptions.py
+.venv/bin/python -B scripts/test-backend.py -p test_session_subscription_lifetime.py
+```
+
+- Flutter 固定 20 毫秒 RTT，每条路径跑 30 次，止于首次已核验视图。另用虚拟时钟各回放后台 5 秒和恢复后 30 秒，统计请求、未压缩载荷、订阅和重拨。两种统计有重叠，不相加。
+- Go 长测每种策略各用后台 5 秒和静止 30 秒，计数代理代次、目标查询和拨号。测试使用合成对端及路由变化事件，不含真实 tsnet 控制流量。
+- 网关隔离监听测试覆盖首帧前后变化、登录撤销和旧协议回退。静止源用可控时钟按 200 毫秒采样 30 秒，含两端点，共 151 次探测。该夹具没有接入管理器，只对文件版本读取计数。另测本机清单，5 秒间隔共 7 次接入检查，不遍历 SSH 主机。各层独立回放，不把计数换算成电量或端到端耗时。
+- 设备验收按[计划矩阵](../docs/architecture/mobile-session-continuity-plan.md#4-验收与测量)单列。Android 仅对专用模拟器执行 `flutter test --no-pub -d "$CODE_ASSISTANT_EMULATOR" integration_test/chat_test.dart`、`tool/check_resume.sh` 和 `tool/check_alert_launch.sh`，工作目录为 `mobile/flutter`。这些入口会更换测试应用和操作合成数据。
+- 单验 Android 窗口时，在专用 API 30 x86_64 模拟器运行 `flutter run --no-pub -d "$CODE_ASSISTANT_EMULATOR" -t test/preview.dart`。用合成主聊分别测试按键输入和直接点 LatinIME 英文字母。按 Home 5 秒，经启动入口或最近任务返回，分别记录键盘是否显示、无需重新点按能否续写、重新打开键盘后原文和光标是否保留。不要发送。最近任务里点应用图标选分屏，另一窗打开系统设置。核实两窗都可见并处于分屏模式，再将分隔条拖到底部。以相同键盘状态比较分屏前后内容区，排除系统栏并区分光标闪烁。记录进程与实际画面，单凭启动命令成功无法判定分屏。
 
 ## 跨平台网关
 
@@ -32,6 +99,12 @@ python3 -B scripts/check-source.py
 `npm test` 与兼容命令 `npm run test:desktop` 自动发现 tests 目录中的 Node 测试。历史宿主交互保留少量[隔离夹具](fixtures/legacy/)，不参与移动端构建。
 
 ## 浏览器
+
+复核移动端接续协议对旧 Web 消费者的影响，使用合成网关分别检查宽窄窗口下的聊天预取、阅读、侧聊、发送反馈和离线草稿。浏览器二进制按本机环境选择，报告注明实际版本与未启动的项目。
+
+```sh
+npm run test:browser -- chat-prefetch.spec.cjs chat-reading.spec.cjs native-side-chat.spec.cjs send-feedback.spec.cjs offline-composer.spec.cjs
+```
 
 ```sh
 PLAYWRIGHT_BROWSERS_PATH="$PWD/.local/tools/playwright" npx playwright install chromium webkit

@@ -85,6 +85,10 @@ class _TimingPageState extends State<TimingPage> {
                       ),
                   ],
                   NetworkTimingView(widget.log.network, () => setState(() {})),
+                  if (widget.log.network.offered > 0)
+                    Text(
+                      '热恢复消息复用 ${widget.log.network.reused} / ${widget.log.network.offered}（${(100 * widget.log.network.reused / widget.log.network.offered).toStringAsFixed(1)}%）',
+                    ),
                 ],
               );
             }

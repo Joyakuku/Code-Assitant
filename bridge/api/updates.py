@@ -7,7 +7,7 @@ import struct
 import threading
 import time
 
-from bridge.api import websocket
+from bridge.api import websocket, session_resume
 from bridge.api.update_sources import source_for
 
 PATH = '/api/updates'
@@ -18,8 +18,8 @@ MAX_BODY = 60000
 UUID = re.compile(r'[0-9a-f-]{36}')
 PROVIDERS = {'codex', 'claude', 'deepseek', 'zcode', 'antigravity'}
 KINDS = {
-    'clients': set(), 'notifications': set(), 'quota-continuation': set(), 'display-preferences': set(), 'activity': {'hosts'},
-    'list': {'provider', 'entry'},
+    'tasks': set(), 'clients': set(), 'notifications': set(), 'quota-continuation': set(), 'display-preferences': set(), 'activity': {'hosts'},
+    'list': {'provider', 'entry'}, 'local-list': {'provider', 'entry'},
     **{kind: {'provider', 'entry', 'host', 'id'} for kind in ('session', 'queue', 'agents', 'side-directory')},
     'terminal': {'provider', 'entry', 'host', 'id', 'terminal', 'mode'},
 }
@@ -33,11 +33,29 @@ def parse_specs(body):
     values = body.get('specs') if isinstance(body, dict) and set(body) == {'specs'} else None
     if not isinstance(values, list) or not 1 <= len(values) <= 16:
         raise ValueError('Invalid update subscription count')
+    background_targets = []
     for spec in values:
         kind = spec.get('kind') if isinstance(spec, dict) else None
-        if not isinstance(kind, str) or kind not in KINDS or set(spec) != KINDS[kind] | {'kind'}:
+        fields = set(spec) if isinstance(spec, dict) else set()
+        if 'background' in fields:
+            background_targets.append(spec)
+            if (kind != 'session' or spec['background'] is not True or 'continuity' in fields or
+                    len(background_targets) > 2 or spec.get('provider') not in ('codex', 'deepseek')):
+                raise ValueError('Invalid background target')
+            fields.remove('background')
+            if 'parent' in fields:
+                if spec['provider'] != 'codex' or not isinstance(spec['parent'], str) or not UUID.fullmatch(spec['parent']):
+                    raise ValueError('Invalid background parent')
+                fields.remove('parent')
+        if 'continuity' in fields:
+            ticket = spec['continuity']
+            if (kind != 'session' or spec.get('provider') != 'codex' or spec.get('host') != 'local'
+                    or spec.get('entry') != '' or not isinstance(ticket, str) or not re.fullmatch('[a-f0-9]{32}', ticket)):
+                raise ValueError('Invalid continuity ticket')
+            fields.remove('continuity')
+        if not isinstance(kind, str) or kind not in KINDS or fields != KINDS[kind] | {'kind'}:
             raise ValueError('Invalid update subscription')
-        if kind in ('clients', 'notifications', 'quota-continuation', 'display-preferences'):
+        if kind in ('tasks', 'clients', 'notifications', 'quota-continuation', 'display-preferences'):
             continue
         if kind == 'activity':
             groups = spec['hosts']
@@ -56,7 +74,9 @@ def parse_specs(body):
                 raise ValueError('Invalid Codex entry')
         elif entry and not (provider in ('claude', 'deepseek') and re.fullmatch(provider + ':[0-9a-f]{32}', entry)):
             raise ValueError('Invalid desktop entry')
-        if kind == 'list':
+        if kind == 'local-list' and (provider != 'codex' or entry):
+            raise ValueError('Invalid local directory')
+        if kind in ('list', 'local-list'):
             continue
         host, sid = spec['host'], spec['id']
         if (not _string(host, 256) or not _string(sid, 512) or
@@ -71,6 +91,14 @@ def parse_specs(body):
         if kind == 'terminal' and (spec['mode'] not in ('pty', 'command') or
                 not isinstance(spec['terminal'], str) or not UUID.fullmatch(spec['terminal'])):
             raise ValueError('Invalid update terminal scope')
+    if background_targets and any(spec['kind'] not in ('tasks', 'notifications') and not spec.get('background')
+                                  for spec in values):
+        raise ValueError('Background subscriptions are read-only')
+    if len(background_targets) == 2:
+        root, child = sorted(background_targets, key=lambda spec: 'parent' in spec)
+        if ('parent' in root or root['id'] != child.get('parent') or root['id'] == child['id']
+                or any(root[key] != child[key] for key in ('provider', 'entry', 'host'))):
+            raise ValueError('Invalid background conversation pair')
     return values
 
 
@@ -122,6 +150,7 @@ def serve(handler, write, auth, *, specs=None):
             return _ws_close(handler, 1008) if ws else handler.output(403, {'error': '侧边聊天需要启用网关密码保护'})
         if any(spec['kind'] == 'terminal' for spec in specs) and server.auth.config.get('mode') == 'none':
             return _ws_close(handler, 1008) if ws else handler.output(403, {'error': '终端需要启用网关密码保护'})
+        checkpoints = [spec.pop('continuity', None) for spec in specs]
         token = handler.token()
         owner = server.auth.key(token)
         address = handler.client()['ip']
@@ -154,6 +183,12 @@ def serve(handler, write, auth, *, specs=None):
                 revision, failed = source.state
                 if revision != previous[index]:
                     previous[index] = revision
+                    ticket, checkpoints[index] = checkpoints[index], None
+                    # The listener is already installed. Any publication racing
+                    # the recheck will still differ from previous on the next pass.
+                    if ticket and not failed and server.updates.consume(
+                            ticket, owner, specs[index], session_resume.stamp(server, specs[index])):
+                        continue
                     (unavailable if failed else changed).append(index)
             if changed or unavailable:
                 if not ws and not write:

@@ -4,6 +4,7 @@ import 'fixture.dart';
 
 class AlertFixture extends Fixture {
   int cursor = 1, reads = 0;
+  bool failClients = false;
   bool enabled = true, otherIdentity = false;
   String stream = 'a' * 32;
   Completer<void>? paused;
@@ -30,6 +31,9 @@ class AlertFixture extends Fixture {
 
   @override
   Future<Json> request(String path, [Json? body]) async {
+    if (failClients && path == '/api/clients') {
+      throw TimeoutException('unavailable');
+    }
     if (path.startsWith('/api/mobile/events?')) {
       calls.add(path);
       reads++;

@@ -1,3 +1,4 @@
+import 'release_controller.dart';
 import 'ui_timing.dart';
 import 'question_forms.dart';
 import 'terminal_editor.dart';
@@ -5,7 +6,8 @@ import 'project_positions.dart';
 import 'return_positions.dart';
 import 'side_position.dart';
 import 'task_position.dart';
-import 'side_chat.dart' show SideAccess;
+import 'side_chat.dart' show SideAccess, SideReader, SideView;
+import 'background.dart';
 import 'draft_quotes.dart';
 import 'draft_usage.dart';
 import 'draft_cursor.dart';
@@ -18,9 +20,15 @@ import 'answers.dart';
 import 'recent_delta.dart';
 import 'task_alerts.dart';
 import 'reply_files.dart';
+import 'reply_layout.dart';
+import 'reading.dart'
+    show Reading, readBodyPage, isProcess, isReasoning, legacyReply;
+import 'turn_review.dart' show TurnChanges, TurnReview;
+import 'history_image.dart' show attachmentLabels;
 import 'offline.dart';
 import 'preferences.dart';
 import 'reading_position.dart';
+import 'turn_folding.dart';
 import 'message_queue.dart';
 import 'composer.dart';
 import 'deepseek.dart';
@@ -32,6 +40,7 @@ import 'documents.dart';
 import 'dart:typed_data';
 import 'dart:async';
 import 'dart:convert';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart' show StringCharacters, TextSelection;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -43,6 +52,10 @@ part 'draft_files.dart';
 part 'desktop_attach.dart';
 part 'recovery.dart';
 part 'startup.dart';
+part 'session_resume.dart';
+part 'session_store.dart';
+part 'session_runtime.dart';
+part 'background_sync.dart';
 part 'launch_reading.dart';
 part 'workspace_alerts.dart';
 part 'offline_sync.dart';
@@ -56,8 +69,49 @@ final workbenchProvider = ChangeNotifierProvider(
 );
 
 class Workbench extends ChangeNotifier {
-  Workbench(this.io, {AlertPort? alertPort})
-    : alerts = alertPort ?? (io is PrivateTransport ? AndroidAlerts() : null);
+  Workbench(this.io, {AlertPort? alertPort, BackgroundHost? backgroundHost})
+    : alerts = alertPort ?? (io is PrivateTransport ? AndroidAlerts() : null) {
+    final owner =
+        backgroundHost ?? (io is PrivateTransport ? AndroidBackground() : null);
+    _background = owner == null ? null : _BackgroundSync(this, owner);
+  }
+  late final _BackgroundSync? _background;
+  late final releases = ReleaseController(io);
+  void _startReleases(int owner) {
+    bool active() =>
+        owner == connection &&
+        connected &&
+        !suspended &&
+        !pickerPaused &&
+        !recovering &&
+        !_disposed &&
+        api.supportsReleases;
+    if (!active()) return;
+    releases.attach(scope, active, () async {
+      bool idle() =>
+          active() &&
+          !busy &&
+          !projectBusy &&
+          !outbox.occupied &&
+          !reading &&
+          !joiningWindow &&
+          pending.isEmpty &&
+          view?.active != true &&
+          openedSide == null &&
+          temporaryDrafts.values.every((v) => v.isEmpty) &&
+          terminalEditors.isEmpty &&
+          _editorWrites == null;
+      if (!idle()) return false;
+      final key = draftKey;
+      await sideDraftWrites;
+      if (!idle() || key != draftKey) return false;
+      final saved = await io.read('draft:$key') ?? '';
+      return idle() && key == draftKey && (view == null || saved == draft);
+    });
+  }
+
+  String get backgroundStatus => _background?.status ?? '';
+  SideReader? openedSide;
   final AlertPort? alerts;
   AlertFeed? _feed;
   int _tap = 0;
@@ -77,7 +131,11 @@ class Workbench extends ChangeNotifier {
   final taskReturns = ReturnPositions<TaskReturn>();
   final terminalEditors = <String, TerminalEditor>{};
   late final cursors = DraftCursors(io);
-  TextSelection? cursor;
+  final session = SessionStore();
+  TextSelection? get cursor => session.editor.selection;
+  set cursor(TextSelection? value) => session.editor.selection = value;
+  String get draft => session.editor.text ?? '';
+  set draft(String value) => session.editor.text = value;
   final temporaryDrafts = <String, String>{};
   // Queue drafts compare and replace their prior record under the same lock.
   Future<void>? _editorWrites;
@@ -108,13 +166,56 @@ class Workbench extends ChangeNotifier {
   bool savingRecovery = false;
   String recoveryError = '';
   String? _recoveryRaw;
-  LaunchReading? launchReading;
+  LaunchReading? get launchReading => session.local;
+  set launchReading(LaunchReading? value) {
+    session.local = value;
+    if (view == null) session.editor = value?.editor ?? SessionEditor();
+  }
+
+  WarmReading? _pickerReading;
+  _ReadySignal? _waitingHistory;
+  Future<Map<String, String?>?>? _editorBatch;
+  String? _editorOwner;
+  // While locating a previously visible older row the verified editor and
+  // subscriptions are live, but the timeline keeps the previous reading window.
+  bool _joiningWindow = false;
+  bool get joiningWindow =>
+      _joiningWindow &&
+      !pickerPaused &&
+      view != null &&
+      launchReading?.editorKey == draftKey;
+  LaunchReading? get displayReading => pickerPaused
+      ? _pickerReading
+      : view == null || joiningWindow
+      ? launchReading
+      : null;
+  void Function(Stage)? resumeTiming;
+  void beginForeground() {
+    if (suspended || pickerPaused) {
+      resumeTiming ??= timing.start(Stage.resume);
+    }
+  }
+
+  Future<void> resumeSession() async {
+    if (!suspended || !WidgetsBindingState.foreground || _disposed) return;
+    suspended = false;
+    if (launchReading is WarmReading && _resume == null) {
+      await retryReading();
+      return;
+    }
+    await connect('https://$host', resuming: true);
+  }
+
   bool _screenEnabled = false, savingScreen = false, resumingScreen = false;
   int? _screenSuppressed;
-  List<Json>? _screenItems;
-  final _screenComments = <(String, String, String), List<Json>>{};
-  Map<String, String> _headers = const {};
-  List<(String, String)> _expanded = const [], restoredTurns = const [];
+  TurnLayout? get _screenLayout => session.layout;
+  set _screenLayout(TurnLayout? value) => session.layout = value;
+  Map<(String, String, String), List<Json>> get _screenComments =>
+      session.comments;
+  Map<String, String> get _headers => session.headers;
+  List<(String, String)> get _expanded => session.expanded;
+  set _expanded(List<(String, String)> value) => session.expanded = value;
+  List<(String, String)> get restoredTurns => _expanded;
   Timer? _screenTimer;
   String? _lastScreen;
   Future<void> _screenWrites = Future.value();
@@ -128,6 +229,7 @@ class Workbench extends ChangeNotifier {
   late Gateway api;
   List<String> computers = [];
   final _aliases = <String, String>{};
+  final _loadingAliases = <String>{};
   bool namingComputer = false;
   String alias(String name) => _aliases[name] ?? '';
   String computerLabel(String name) => _aliases[name] ?? name.split('.').first;
@@ -153,6 +255,7 @@ class Workbench extends ChangeNotifier {
       final key = 'computer-name:$name';
       await io.save(key, label.isEmpty ? null : label);
       if ((await io.read(key) ?? '') != label) throw StateError('名称保存未确认');
+      _loadingAliases.remove(name);
       if (label.isEmpty) {
         _aliases.remove(name);
       } else {
@@ -168,6 +271,14 @@ class Workbench extends ChangeNotifier {
   bool preferencesInvalid = false, savingPreferences = false;
   String? _rawPreferences;
   ({String scope, String? chat, String? binding})? _resume;
+  // A failed transport can leave only a target when previews are disabled.
+  // Never use this to restore content or to grant online capabilities.
+  bool get awaitingResume =>
+      !connected &&
+      !suspended &&
+      phase.isEmpty &&
+      (_resume?.binding != null || launchReading is WarmReading);
+
   String? _expectedBinding;
   void _changedPreferences() {
     _scheduleSync();
@@ -178,6 +289,7 @@ class Workbench extends ChangeNotifier {
       _forgetScreen(host);
     }
     _syncFeed();
+    _background?.prepare();
     notifyListeners();
   }
 
@@ -250,10 +362,11 @@ class Workbench extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Android's document picker can stop our Activity. Preserve only the route
-  // and draft while the network is closed. Resume against the same identity.
+  // Keep the picker's original proof for verifyTarget, but paint only inert
+  // content while its document result is waiting for a verified connection.
   bool picking = false;
-  Completer<bool>? _resumePicker, _resuming;
+  Completer<bool>? _resumePicker;
+  Object? _pickerAttempt;
   Future<void>? _closing;
   Future<void> _parkTransport() {
     final transport = io;
@@ -264,50 +377,100 @@ class Workbench extends ChangeNotifier {
 
   bool get pickerPaused => _resumePicker != null;
   void pausePicker() {
-    if (!picking || pickerPaused) return;
+    if (!picking || pickerPaused && _pickerAttempt == null) return;
+    _pickerAttempt = null;
+    resumeTiming = null;
     _stopFeed();
+    _stopRoot();
+    _background?.reset();
+    _closing = _parkTransport();
+    if (!pickerPaused) {
+      try {
+        _pickerReading = WarmReading.fromSession(this);
+      } catch (_) {
+        _pickerReading = null;
+      }
+    }
+    _resumePicker ??= Completer<bool>();
     bodies.clear();
     previews.clear();
-    _resumePicker = Completer<bool>();
-    _stopRoot();
-    _closing = _parkTransport();
+    notifyListeners();
   }
 
   Future<void> resumePicker() async {
     final done = _resumePicker, ticket = generation;
-    if (done == null || done.isCompleted || done == _resuming) return;
-    _resuming = done;
+    if (done == null ||
+        done.isCompleted ||
+        _pickerAttempt != null ||
+        !WidgetsBindingState.foreground) {
+      return;
+    }
+    final attempt = _pickerAttempt = Object();
     bool current() =>
-        generation == ticket && done == _resumePicker && !done.isCompleted;
+        attempt == _pickerAttempt &&
+        generation == ticket &&
+        done == _resumePicker &&
+        !done.isCompleted;
+    final reading = _pickerReading;
+    final partition = reading != null && library.supported
+        ? _checkPartition(reading, connection, active: current)
+        : null;
     try {
       await _closing;
       if (!current()) return;
-      await io.connect(host, (_) {});
+      if (io is PrivateTransport) {
+        await (io as PrivateTransport).connect(host, (_) {}, restoreOnly: true);
+      } else {
+        await io.connect(host, (_) {});
+      }
+      if (partition != null) await partition;
       if (!current()) return;
       Set<String> topics = const {};
-      await verifyTarget(
+      final fresh = await verifyTarget(
         view!,
         ticket,
         writable: false,
+        active: current,
         updateSupport: (value) => topics = value,
       );
       if (!current()) return;
+      checkReading(fresh, view);
+      final local = _pickerReading;
       _resumePicker = null;
+      _pickerReading = null;
+      if (local != null &&
+          local.editorKey == draftKey &&
+          fresh.binding == view?.binding) {
+        if (local.moved) unawaited(remember(local.currentMark));
+        if (local.completed case final shelf?) bodies.resumeText(shelf, fresh);
+        _persistLocalEditor(local);
+      }
       _syncFeed();
+      _background?.prepare();
       watch(topics: topics);
+      resumeTiming?.call(Stage.sessionVerified);
+      if (canSubmit) resumeTiming?.call(Stage.sendReady);
       done.complete(true);
-    } catch (_) {
+      notifyListeners();
+    } catch (failure) {
+      if (partition != null && transientReadFailure(failure)) await partition;
       if (current()) {
         done.complete(false);
         _resumePicker = null;
-        await disconnect();
+        if (transientReadFailure(failure)) launchReading = _pickerReading;
+        if (failure is GatewayIdentityRejected ||
+            failure is GatewayHttpFailure && failure.denied) {
+          _accessDenied();
+          return;
+        }
+        await disconnect(keepReading: launchReading != null);
         if (!connected && phase.isEmpty) {
           error = '文件选择返回后未能核验原电脑，请重新连接';
           notifyListeners();
         }
       }
     } finally {
-      if (_resuming == done) _resuming = null;
+      if (_pickerAttempt == attempt) _pickerAttempt = null;
     }
   }
 
@@ -357,12 +520,7 @@ class Workbench extends ChangeNotifier {
         quotes = next;
       });
 
-  String host = '',
-      phase = '',
-      error = '',
-      draft = '',
-      pending = '',
-      before = '';
+  String host = '', phase = '', error = '', pending = '', before = '';
   bool connected = false, busy = false, reading = false, suspended = false;
   // Serializes project mutations across all routes, including a dialog being
   // dismissed while its request is still in flight.
@@ -390,11 +548,13 @@ class Workbench extends ChangeNotifier {
   Chat? selected;
   Snapshot? view;
   var questionForms = QuestionForms();
-  List<Json> messages = [];
+  List<Json> get messages => session.rows;
+  set messages(List<Json> value) => session.rows = value;
   Map<String, Answer> answers = {};
   final bodies = BodyShelf();
   final replyFiles = ReplyFiles();
   void _updateReading(Snapshot s, Json wire, List<Json> page) {
+    _screenLayout = null;
     bodies.retain(s);
     replyFiles.update(s, wire, page, messages);
     answers = collectAnswers(
@@ -405,11 +565,33 @@ class Workbench extends ChangeNotifier {
   }
 
   late final bookmarks = ReadingBookmarks(io);
-  ReadingPosition? location;
+  ReadingPosition? get location => session.anchor;
+  set location(ReadingPosition? value) => session.anchor = value;
+  ReadingPosition? _explicitTarget;
+  bool takeReveal(ReadingPosition mark) {
+    final reveal = identical(_explicitTarget, mark);
+    _explicitTarget = null;
+    return reveal;
+  }
+
   ReadingPosition? get readableLocation =>
       location?.resolve(messages, earlier: before.isNotEmpty);
   String? _lastBookmark;
   int navigation = 0;
+  // Only the first authoritative read of the original resume target can
+  // rebind an already mounted route. Old readers keep their invalid tickets.
+  int _resumedGeneration = -1;
+  int _restoredWindowGeneration = -1;
+  static const _automaticPages = 3;
+  bool resumedTarget(String originalKey) =>
+      connected &&
+      view != null &&
+      generation == _resumedGeneration &&
+      draftKey == originalKey;
+  bool get recovering =>
+      view == null && (suspended || resumingScreen || launchReading != null);
+  bool readingSame(String binding) =>
+      (recovering || pickerPaused) && displayReading?.binding == binding;
   Object? _seeking;
   bool get seeking => _seeking != null;
   void cancelSeek() {
@@ -451,13 +633,13 @@ class Workbench extends ChangeNotifier {
     try {
       while (valid() &&
           before.isNotEmpty &&
-          cursors.length < (automatic ? 3 : 10) &&
+          cursors.length < (automatic ? _automaticPages : 10) &&
           cursors.add(before)) {
         final previous = before;
         await older();
         if (!valid() || previous == before) return false;
         final point = readableLocation;
-        if (point != null) return locate(ticket, point);
+        if (point != null) return locate(ticket, point, reveal: false);
         if (messages.any((r) => r['key'] == mark.key)) return false;
       }
       return false;
@@ -480,7 +662,7 @@ class Workbench extends ChangeNotifier {
     final data = position?.encoded;
     if (data == _lastBookmark) return;
     _lastBookmark = data;
-    if (_screenItems != null) scheduleScreen();
+    if (_screenLayout != null) scheduleScreen();
     await bookmarks.save(draftKey, data);
   }
 
@@ -491,17 +673,22 @@ class Workbench extends ChangeNotifier {
     }
   }
 
-  bool locate(int ticket, ReadingPosition mark) {
+  bool locate(int ticket, ReadingPosition mark, {bool reveal = true}) {
     if (ticket != generation || view == null || !mark.unique(messages)) {
       return false;
     }
     unawaited(remember(mark));
+    _explicitTarget = reveal ? location : null;
     navigation++;
     notifyListeners();
     return true;
   }
 
-  int generation = 0, connection = 0;
+  final runtime = SessionRuntime();
+  int get generation => runtime.generation;
+  set generation(int value) => runtime.generation = value;
+  int get connection => runtime.connection;
+  set connection(int value) => runtime.connection = value;
   _RootFeed? _rootFeed;
   int accessRevision = 0;
   int _displayEpoch = 0;
@@ -517,6 +704,23 @@ class Workbench extends ChangeNotifier {
   void _readInterrupted() {
     error = '更新失败，请检查连接后刷新';
     notifyListeners();
+  }
+
+  ({String? entry, void Function() reject}) _authScope(int ticket) {
+    final target = generation, epoch = _displayEpoch;
+    bool current() =>
+        !_disposed &&
+        connected &&
+        !pickerPaused &&
+        connection == ticket &&
+        generation == target &&
+        _displayEpoch == epoch;
+    return (
+      entry: current() ? view?.chat.entry.id : null,
+      reject: () {
+        if (current()) _accessDenied();
+      },
+    );
   }
 
   void _accessDenied() {
@@ -540,12 +744,20 @@ class Workbench extends ChangeNotifier {
 
   int? refreshing, _attaching;
   bool dirty = false, _directoryDirty = false;
+  final _rails = <Object>{};
+  bool _targeted = false;
+  Future<void>? _discovering;
+  bool get _memberOnly => _targeted && _rails.isEmpty;
   String get scope => jsonEncode([host, api.identity]);
   String get draftKey => jsonEncode([scope, view?.binding]);
   bool _ready = false;
   bool _launchConsumed = false, connectOnLaunch = true, savingStartup = false;
   bool restoringComputer = false;
   String startupIssue = '';
+  void _sidebarChanged() {
+    if (!_disposed) notifyListeners();
+  }
+
   void _changedStartup() {
     if (!_disposed) notifyListeners();
   }
@@ -554,13 +766,23 @@ class Workbench extends ChangeNotifier {
   late final Future<void> initialized = _initialize().whenComplete(
     () => _ready = true,
   );
-  Future<void> init() => initialized;
+  Future<void>? _aliasesReady;
+  Future<void> init() async {
+    await initialized;
+    await _aliasesReady;
+  }
+
   Future<void> _initialize() async {
     final ticket = connection;
-    await _readRecovery();
-    if (ticket != connection) return;
-    await Future.wait([_readStartup(ticket), _readScreenOption()]);
-    if (ticket != connection) return;
+    await Future.wait([
+      _readStartup(ticket),
+      _readRecovery().then((_) => _readScreenOption()),
+      _readComputers(ticket),
+    ]);
+    if (ticket == connection) notifyListeners();
+  }
+
+  Future<void> _readComputers(int ticket) async {
     try {
       final saved = (jsonDecode(await io.read('computers') ?? '[]') as List)
           .whereType<String>()
@@ -573,24 +795,74 @@ class Workbench extends ChangeNotifier {
           })
           .toSet()
           .toList();
-      final labels = <String, String>{};
-      for (final name in saved) {
-        try {
-          final label = await io.read('computer-name:$name');
-          if (label != null && label.isNotEmpty && validAlias(label)) {
-            labels[name] = label;
-          }
-        } catch (_) {
-          /* A damaged alias must not hide a saved address. */
-        }
-      }
       if (ticket != connection) return;
       computers = saved;
-      _aliases.addAll(labels);
+      _aliasesReady = _readAliases(saved);
     } catch (_) {
       if (ticket != connection) return;
       error = '无法读取已保存的电脑';
     }
+  }
+
+  Future<void> _readAliases(List<String> saved) async {
+    // An alias is display-only. A slow keystore read must not delay dialing
+    // or overwrite a rename/removal confirmed after this read started.
+    var changed = false;
+    _loadingAliases.addAll(saved);
+    await Future.wait(
+      saved.map((name) async {
+        try {
+          final label = await io.read('computer-name:$name');
+          if (!_disposed &&
+              _loadingAliases.contains(name) &&
+              computers.contains(name) &&
+              label != null &&
+              label.isNotEmpty &&
+              validAlias(label)) {
+            _aliases[name] = label;
+            changed = true;
+          }
+        } catch (_) {
+          // A damaged alias must not hide a saved address.
+        } finally {
+          _loadingAliases.remove(name);
+        }
+      }),
+    );
+    if (changed && !_disposed) notifyListeners();
+  }
+
+  Future<void> _checkPartition(
+    LaunchReading local,
+    int ticket, {
+    bool Function()? active,
+  }) async {
+    local._partitionVerified = false;
+    bool valid;
+    try {
+      final owner = await io
+          .read('offline-owner:$host')
+          .timeout(const Duration(seconds: 4));
+      valid = owner == DraftUsage.owner(local.scope);
+    } catch (_) {
+      valid = false;
+    }
+    if (_disposed ||
+        connection != ticket ||
+        displayReading != local ||
+        active?.call() == false) {
+      return;
+    }
+    if (valid) {
+      local._partitionVerified = true;
+      if (pickerPaused) notifyListeners();
+      return;
+    }
+    _forgetScreen(host);
+    _resume = null;
+    accessRevision++;
+    unawaited(disconnect().catchError((Object _) {}));
+    error = '无法核对原账号，请重新连接';
     notifyListeners();
   }
 
@@ -598,6 +870,7 @@ class Workbench extends ChangeNotifier {
     String input, {
     bool resuming = false,
     String? startupOwner,
+    Future<LaunchReading?>? coldReading,
   }) async {
     if (!_ready) {
       final pending = connection;
@@ -619,14 +892,62 @@ class Workbench extends ChangeNotifier {
     }
     library.closeRetained();
     final restore = resuming ? _resume : null;
+    // A cold launch interrupted while dialing still has to verify its
+    // original gateway. A later foreground event cannot weaken that check.
+    if (resuming && restore == null && launchReading != null) {
+      startupOwner = DraftUsage.owner(launchReading!.scope);
+    }
     if (!resuming) _resume = null;
+    releases.pause();
     final ticket = ++connection;
+    final local = launchReading;
+    final settings = restore != null && restore.scope == local?.scope
+        ? _readPreferences(restore.scope)
+        : null;
+    // Check the encrypted partition in parallel with the private-network
+    // probe. A later bind must never overwrite the evidence of an owner change.
+    final partition =
+        (resuming || startupOwner != null) && local != null && library.supported
+        ? _checkPartition(local, ticket)
+        : null;
     error = '';
-    final mark = _connecting = timing.start(
-      resuming ? Stage.resume : Stage.connect,
-    );
+    final mark = _connecting = resuming
+        ? resumeTiming ?? timing.start(Stage.resume)
+        : timing.start(Stage.connect);
+    resumeTiming = resuming || startupOwner != null ? mark : null;
     if (!resuming && startupOwner == null) launchReading = null;
+    if (coldReading != null) {
+      unawaited(
+        coldReading.then((page) {
+          if (page == null ||
+              connection != ticket ||
+              !restoringComputer ||
+              connected ||
+              suspended ||
+              launchReading != null ||
+              !localLaunchEnabled) {
+            return;
+          }
+          launchReading = page;
+          unawaited(prepareLocalInput(page));
+          notifyListeners();
+        }),
+      );
+    }
+    if (local != null && partition != null) {
+      unawaited(
+        partition.then((_) {
+          if (connection != ticket || launchReading != local || suspended) {
+            return;
+          }
+          if (local.editable && recovery.compose) mark(Stage.localEditable);
+          if (local is WarmReading) _prefetchEditor(local);
+          notifyListeners();
+        }),
+      );
+    }
     resumingScreen = resuming;
+    if (launchReading != null) unawaited(prepareLocalInput(launchReading!));
     restoringComputer = startupOwner != null;
     phase = '准备连接';
     notifyListeners();
@@ -640,7 +961,9 @@ class Workbench extends ChangeNotifier {
       void report(String value) {
         if (ticket == connection && value != phase) {
           if (value == '请在浏览器中授权后返回') mark(Stage.authorize);
-          if (value == '正在复核私网节点') mark(Stage.probe);
+          if (value == '正在启动私网') mark(Stage.nodeStart);
+          if (value == '正在复核私网节点') mark(Stage.nodeWake);
+          if (value == '正在复核私网节点' && io is! PrivateTransport) mark(Stage.probe);
           if (value == '已复用私网节点') mark(Stage.reused);
           if (value == '正在重新建立私网') mark(Stage.rebuild);
           if (value == '正在连接电脑') mark(Stage.dial);
@@ -649,31 +972,67 @@ class Workbench extends ChangeNotifier {
         }
       }
 
-      if ((startupOwner != null || resuming && launchReading != null) &&
+      if ((startupOwner != null ||
+              resuming &&
+                  (launchReading != null || restore?.binding != null)) &&
           io is PrivateTransport) {
-        await (io as PrivateTransport).connect(host, report, restoreOnly: true);
+        await (io as PrivateTransport).connect(
+          host,
+          report,
+          restoreOnly: true,
+          onProbe: () => mark(Stage.probe),
+          onRebuild: (timeout) =>
+              mark(timeout ? Stage.probeTimeout : Stage.routeChanged),
+        );
       } else {
         await io.connect(host, report);
       }
       if (ticket != connection) return;
       mark(Stage.ready);
-      final gateway = Gateway(io);
-      await gateway.discover();
+      final gateway = Gateway(io, authScope: () => _authScope(ticket));
+      mark(Stage.firstHttps);
+      final enabled = await gateway.identify();
       if (ticket != connection) return;
+      mark(Stage.identity);
+      final nextScope = jsonEncode([host, gateway.identity]);
+      if (restore?.binding != null && restore?.scope != nextScope) {
+        throw GatewayIdentityRejected();
+      }
       if (startupOwner != null &&
           DraftUsage.owner(jsonEncode([host, gateway.identity])) !=
               startupOwner) {
         throw GatewayIdentityRejected();
       }
-      mark(Stage.authenticated);
+      if (partition != null) {
+        await partition;
+        if (ticket != connection) return;
+      }
+      final target =
+          restore?.binding == null ||
+              restore?.chat == null ||
+              !gateway.supportsResume
+          ? null
+          : _resumeTarget(restore!.chat!, enabled);
+      if (target == null) {
+        gateway.entries = await gateway.clients(
+          enabled,
+          current: () => connection == ticket,
+        );
+        if (ticket != connection) return;
+      } else {
+        gateway.entries = [target.entry];
+      }
+      if (target == null) mark(Stage.authenticated);
       api = gateway;
       if (launchReading != null && launchReading!.scope != scope) {
         _forgetScreen(host);
       }
-      if (restore?.scope != scope) terminalEditors.clear();
-      computers = [host, ...computers.where((x) => x != host)];
-      await io.save('computers', jsonEncode(computers));
-      if (ticket != connection) return;
+      if (restore?.scope != scope) _clearScopeMemory();
+      if (!resuming || computers.firstOrNull != host) {
+        computers = [host, ...computers.where((x) => x != host)];
+        await io.save('computers', jsonEncode(computers));
+        if (ticket != connection) return;
+      }
       try {
         await library.bind(host, scope);
         if (ticket != connection) return;
@@ -682,8 +1041,13 @@ class Workbench extends ChangeNotifier {
         if (ticket != connection) return;
         archiveAvailable = false;
       }
-      if (!archiveAvailable && launchReading != null) _forgetScreen(host);
-      await _loadPreferences(ticket);
+      if (library.supported && !archiveAvailable && launchReading != null) {
+        _forgetScreen(host);
+      }
+      await _loadPreferences(
+        ticket,
+        prefetched: restore?.scope == scope ? settings : null,
+      );
       if (ticket != connection) return;
       mark(Stage.preferences);
       _connecting = null;
@@ -711,22 +1075,57 @@ class Workbench extends ChangeNotifier {
               preferences.hidden.contains(savedEntry(last)))) {
         _forgetScreen(host);
       }
-      _resume = null;
+      Snapshot? resumed;
+      if (target != null &&
+          !blank &&
+          !preferencesInvalid &&
+          !preferences.hidden.contains(target.entry.id)) {
+        try {
+          resumed = await _readResume(target, restore!.binding!, ticket, mark);
+        } catch (failure) {
+          if (transientReadFailure(failure) ||
+              failure is GatewayIdentityRejected ||
+              failure is GatewayHttpFailure && failure.denied) {
+            rethrow;
+          }
+          throw ReadingRevoked();
+        }
+        if (ticket != connection) return;
+        if (resumed == null) {
+          _forgetScreen(host);
+          blank = true;
+          last = null;
+          _resume = null;
+        }
+      }
+      if (target != null && resumed == null) {
+        gateway.entries = await gateway.clients(
+          enabled,
+          current: () => connection == ticket,
+        );
+        if (ticket != connection) return;
+      }
       restoringComputer = false;
+      _targeted = resumed != null;
       connected = true;
       _syncFeed();
+      _background?.prepare();
       phase = '';
       if (api.entries.isEmpty) {
+        _resume = null;
         _forgetScreen(host);
         resumingScreen = false;
+        _startReleases(ticket);
         error = '电脑没有启用 Codex 或 DeepSeek';
         notifyListeners();
         return;
       }
       final entries = visibleEntries;
       if (entries.isEmpty) {
+        _resume = null;
         _forgetScreen(host);
         resumingScreen = false;
+        _startReleases(ticket);
         notifyListeners();
         return;
       }
@@ -737,22 +1136,46 @@ class Workbench extends ChangeNotifier {
         blank = true;
         _forgetScreen(host);
       }
-      await _choose(
-        current ?? entries.first,
-        blank ? null : last,
-        timingMark: mark,
-        blank: blank,
-        strict: restore != null || startupOwner != null && last != null,
-        expectedBinding: restore?.binding ?? launchReading?.binding,
-        preview:
-            restore == null &&
-            last != null &&
-            !blank &&
-            launchReading == null &&
-            recovery.preview &&
-            archiveAvailable,
-      );
+      if (resumed != null) {
+        entry = resumed.chat.entry;
+        chats = [resumed.chat];
+        moreChats = false;
+        directoryOffset = 0;
+        final opening = generation + 1;
+        await _open(
+          resumed.chat,
+          mark: mark,
+          expectedBinding: restore!.binding,
+          initial: resumed,
+        );
+        if (ticket != connection) return;
+        if (generation != opening) {
+          _resume = null;
+          resumingScreen = false;
+          return;
+        }
+        if (view != null && _rails.isNotEmpty) unawaited(requestDirectory());
+      } else {
+        await _choose(
+          current ?? entries.first,
+          blank ? null : last,
+          timingMark: mark,
+          blank: blank,
+          strict: restore != null || startupOwner != null && last != null,
+          expectedBinding: restore?.binding ?? launchReading?.binding,
+          preview:
+              restore == null &&
+              last != null &&
+              !blank &&
+              launchReading == null &&
+              recovery.preview &&
+              archiveAvailable,
+        );
+      }
       if (ticket == connection) {
+        _editorBatch = null;
+        _editorOwner = null;
+        _resume = null;
         final needsReveal = resumingScreen && view == null;
         resumingScreen = false;
         if (needsReveal && launchReading == null) notifyListeners();
@@ -770,6 +1193,7 @@ class Workbench extends ChangeNotifier {
           notifyListeners();
         }
       }
+      _startReleases(ticket);
     } catch (failure) {
       if (ticket != connection) return;
       mark(Stage.failed);
@@ -780,11 +1204,25 @@ class Workbench extends ChangeNotifier {
         return;
       }
       final invalid =
-          failure is PrivateFailure &&
-          (failure.reason.contains('重新授权') ||
-              failure.reason.contains('本机私网身份'));
+          failure is PrivateFailure && !failure.retryable ||
+          failure is ReadingRevoked ||
+          failure is FormatException ||
+          failure is GatewayHttpFailure && !transientReadFailure(failure);
       if (invalid) _forgetScreen(host);
-      await disconnect(keepReading: !invalid && launchReading != null);
+      if (coldReading != null && transientReadFailure(failure)) {
+        // An immediate offline error may win the race with the encrypted
+        // excerpt. Only the same cold launch can finish its local read.
+        await coldReading;
+        if (ticket != connection) return;
+      }
+      if (!invalid && partition != null) {
+        await partition;
+        if (ticket != connection) return;
+      }
+      await disconnect(
+        keepReading: !invalid && launchReading != null,
+        keepTarget: restore?.binding != null && transientReadFailure(failure),
+      );
       if (connection != ticket + 1) return;
       error = failure is PrivateFailure ? failure.reason : '连接失败，请核对私网授权和电脑地址';
       notifyListeners();
@@ -796,12 +1234,11 @@ class Workbench extends ChangeNotifier {
   }
 
   void _cancel() {
+    _joiningWindow = false;
+    _waitingHistory?.close();
     _screenTimer?.cancel();
-    _screenItems = null;
-    _screenComments.clear();
-    _headers = const {};
-    _expanded = const [];
-    restoredTurns = const [];
+    _discovering = null;
+    session.releaseOnline();
     flushEdits();
     bodies.clear();
     previewStore = null;
@@ -813,12 +1250,14 @@ class Workbench extends ChangeNotifier {
     previews.clear();
     ++generation;
     _seeking = null;
-    location = null;
+    _explicitTarget = null;
     _lastBookmark = null;
     composition = Composition();
     files = const [];
     if (_resumePicker?.isCompleted == false) _resumePicker!.complete(false);
     _resumePicker = null;
+    _pickerReading = null;
+    _pickerAttempt = null;
     ++_listing;
     loadingChats = false;
     directoryError = '';
@@ -826,13 +1265,11 @@ class Workbench extends ChangeNotifier {
     selected = null;
     view = null;
     questionForms = QuestionForms();
-    messages = [];
     answers = {};
     replyFiles.reset();
     quotes = const DraftQuotes.empty();
     outbox = const Outbox.empty();
-    cursor = null;
-    draft = pending = before = '';
+    pending = before = '';
     reading = false;
     dirty = false;
   }
@@ -854,27 +1291,70 @@ class Workbench extends ChangeNotifier {
   Future<void> disconnect({
     bool pause = false,
     bool keepReading = false,
+    bool keepTarget = false,
+    bool releaseNode = false,
   }) async {
+    releases.pause();
+    final handoff = pause && !releaseNode && _background?.handingOff == true;
+    if (!handoff) _background?.reset();
     _connecting?.call(Stage.cancelled);
     _connecting = null;
+    if (pause && suspended && !connected && phase.isEmpty) {
+      // A detached host loses its parked native node. A second projection
+      // would discard the only surviving editor and reset its reading anchor.
+      if (releaseNode) await (_closing = io.close());
+      return;
+    }
     _stopFeed();
-    if (pause && suspended && !connected && phase.isEmpty) return;
+    _stopRoot();
+    _targeted = false;
+    _discovering = null;
+    // Withdraw credentials before projecting rows. Keep the mounted target
+    // through every intermediate directory / history read, including retries.
+    _editorBatch = null;
+    _editorOwner = null;
+    _waitingHistory?.close();
+    final closing = _closing = handoff
+        ? Future<void>.value()
+        : pause && !releaseNode
+        ? _parkTransport()
+        : io.close();
+    final interrupted =
+        resumingScreen && (view == null || joiningWindow) && _resume != null;
+    if (launchReading case final WarmReading local
+        when pause && joiningWindow) {
+      local.mayEdit =
+          recovery.compose && !busy && !projectBusy && pending.isEmpty;
+    }
     resumingScreen = false;
+    resumeTiming = null;
     if (!pause) {
       if (!keepReading) launchReading = null;
-      _resume = null;
-    } else if (connected) {
-      launchReading = saveScreen();
-      _resume = (scope: scope, chat: selected?.key, binding: view?.binding);
+      if (!keepTarget) _resume = null;
+    } else if (connected &&
+        !interrupted &&
+        (view != null || launchReading == null)) {
+      if (view != null) {
+        LaunchReading? cold;
+        try {
+          cold = saveScreen();
+        } catch (_) {
+          // A bad optional excerpt must not strand a revoked transport.
+        }
+        try {
+          launchReading = WarmReading.fromSession(this, cold: cold);
+        } catch (_) {
+          launchReading = cold;
+        }
+      }
+      _resume = (
+        scope: scope,
+        chat: selected?.key,
+        binding: view?.binding ?? _expectedBinding,
+      );
     }
     connection++;
-    if (!pause) {
-      projectPositions.clear();
-      sideReturns.clear();
-      taskReturns.clear();
-      temporaryDrafts.clear();
-      terminalEditors.clear();
-    }
+    if (!pause && !keepReading) _clearScopeMemory();
     archiveAvailable = false;
     preferences = launchReading?.prefs ?? const DisplayPreferences();
     preferencesInvalid = savingPreferences = false;
@@ -886,9 +1366,16 @@ class Workbench extends ChangeNotifier {
     phase = error = '';
     entry = null;
     chats = [];
-    final closing = _closing = pause ? _parkTransport() : io.close();
     notifyListeners();
     await closing;
+  }
+
+  void _clearScopeMemory() {
+    projectPositions.clear();
+    sideReturns.clear();
+    taskReturns.clear();
+    temporaryDrafts.clear();
+    terminalEditors.clear();
   }
 
   bool removingComputer = false;
@@ -902,18 +1389,15 @@ class Workbench extends ChangeNotifier {
       throw StateError('请先断开电脑');
     }
     removingComputer = true;
-    projectPositions.clear();
-    sideReturns.clear();
-    taskReturns.clear();
-    terminalEditors.clear();
+    _clearScopeMemory();
     final reset = ++connection;
+    _forgetScreen(name);
     _resume = null;
     suspended = false;
     notifyListeners();
     try {
       await io.close();
       if (connection != reset) throw StateError('连接已变化');
-      _forgetScreen(name);
       await alerts?.clear(name);
       if (connection != reset) throw StateError('连接已变化');
       previews.clear();
@@ -941,12 +1425,13 @@ class Workbench extends ChangeNotifier {
     }
     removingComputer = true;
     ++connection;
+    _clearScopeMemory();
+    _forgetScreen(name);
     suspended = false;
     _resume = null;
     notifyListeners();
     try {
       await io.close();
-      _forgetScreen(name);
       await alerts?.clear(name);
       if (retain) {
         await library.detach(name);
@@ -955,6 +1440,7 @@ class Workbench extends ChangeNotifier {
         await library.forget(name);
       }
       await io.forget(name);
+      _loadingAliases.remove(name);
       await io.save('computer-name:$name', null);
       _aliases.remove(name);
       final next = computers.where((item) => item != name).toList();
@@ -984,6 +1470,10 @@ class Workbench extends ChangeNotifier {
     bool preview = false,
   }) async {
     if (!connected || !visibleEntries.contains(e)) return;
+    if (timingMark == null) {
+      _resume = null;
+      resumeTiming = null;
+    }
     _cancel();
     final mark = timingMark ?? timing.start(Stage.directory);
     mark(Stage.directory);
@@ -996,6 +1486,8 @@ class Workbench extends ChangeNotifier {
     notifyListeners();
     final ticket = generation;
     try {
+      // Restore from the same directory snapshot that will populate the
+      // sidebar. Ask for a single member only if it can be beyond page one.
       final result = await api.directory(e);
       if (ticket != generation) return;
       mark(Stage.listed);
@@ -1028,8 +1520,8 @@ class Workbench extends ChangeNotifier {
       }
     } catch (failure) {
       if (ticket == generation &&
-          failure is GatewayHttpFailure &&
-          failure.denied) {
+          (failure is GatewayIdentityRejected ||
+              failure is GatewayHttpFailure && failure.denied)) {
         _accessDenied();
       } else if (ticket == generation) {
         reading = false;
@@ -1076,9 +1568,14 @@ class Workbench extends ChangeNotifier {
     bool preview = false,
     void Function(Stage)? mark,
     Snapshot? attached,
+    Snapshot? initial,
     String? expectedBinding,
   }) async {
     if (!connected || chat.entry != entry) return;
+    if (mark == null) {
+      _resume = null;
+      resumeTiming = null;
+    }
     _cancel();
     _expectedBinding = expectedBinding;
     _visit = timing.ui.start(Surface.chat, waiting: true);
@@ -1090,7 +1587,7 @@ class Workbench extends ChangeNotifier {
     notifyListeners();
     final ticket = generation;
     if (preview) unawaited(_preview(chat, ticket));
-    await refresh(directory: false, attached: attached);
+    await refresh(directory: false, attached: attached, initial: initial);
     if (ticket == generation) {
       previewRows = const [];
       sample(view == null ? Stage.failed : Stage.merged);
@@ -1106,9 +1603,12 @@ class Workbench extends ChangeNotifier {
     }
     if (ticket == generation) {
       reading = false;
-      watch();
+      if (_rootFeed == null) watch();
       notifyListeners();
-      if (ticket == generation && view != null && location != null) {
+      if (ticket == generation &&
+          view != null &&
+          location != null &&
+          _restoredWindowGeneration != ticket) {
         unawaited(seekBookmark(automatic: true));
       }
     }
@@ -1162,7 +1662,17 @@ class Workbench extends ChangeNotifier {
     bool publish = false,
   }) async {
     final revision = _listing, offset = directoryOffset;
-    final result = await api.directory(e, offset: offset);
+    final compact = _memberOnly && c != null;
+    final result = compact
+        ? (
+            chats: <Chat>[
+              if (await api.member(e, c.id, offset: offset)
+                  case final Chat member)
+                member,
+            ],
+            more: false,
+          )
+        : await api.directory(e, offset: offset);
     if (!current()) return;
     Chat? match = result.chats.where((x) => x.id == c?.id).firstOrNull;
     if (match == null && c != null && result.more) {
@@ -1170,7 +1680,10 @@ class Workbench extends ChangeNotifier {
       if (!current()) return;
     }
     final previous = chats, prior = selected, previousMore = moreChats;
-    if (revision == _listing && directoryOffset == offset && !loadingChats) {
+    if (!compact &&
+        revision == _listing &&
+        directoryOffset == offset &&
+        !loadingChats) {
       final next = <Chat>[
         if (match != null && !result.chats.any((x) => x.id == match!.id)) match,
         ...result.chats,
@@ -1180,7 +1693,7 @@ class Workbench extends ChangeNotifier {
     }
     if (c != null &&
         (match == null ||
-            match.row['readOnly'] != c.row['readOnly'] ||
+            match.readOnly != c.readOnly ||
             match.row['cwd'] != c.row['cwd'])) {
       _cancel();
       _forgetScreen(host);
@@ -1198,7 +1711,11 @@ class Workbench extends ChangeNotifier {
     }
   }
 
-  Future<void> refresh({bool directory = true, Snapshot? attached}) async {
+  Future<void> refresh({
+    bool directory = true,
+    Snapshot? attached,
+    Snapshot? initial,
+  }) async {
     if (_attaching == generation) return;
     final ticket = generation, c = selected, e = entry;
     if (!connected || e == null || pickerPaused) return;
@@ -1222,13 +1739,34 @@ class Workbench extends ChangeNotifier {
         if (!current()) return;
       }
       if (c != null) {
-        final fresh = await api.refreshPage(
-          c,
-          useDelta ? view : null,
-          current,
-          bodies: bodies,
-        );
+        var fresh =
+            initial ??
+            await api.refreshPage(
+              c,
+              useDelta ? view : null,
+              current,
+              bodies: bodies,
+            );
         if (!current()) return;
+        // A gateway can acknowledge the session before its history is ready.
+        // Keep the display-only reader and its editor mounted in that gap.
+        // Only repeat the passive read, never cross a binding or generation.
+        final local = launchReading;
+        if (view == null && local != null && local.chat == c.key) {
+          if (fresh.meta['loadingHistory'] == true &&
+              fresh.binding == local.binding) {
+            fresh = await _whenReady(
+              c,
+              fresh,
+              (s) =>
+                  s.meta['loadingHistory'] != true ||
+                  s.binding != local.binding,
+              () => api.refreshPage(c, null, current),
+              () => current() && launchReading == local,
+            );
+            if (!current() || launchReading != local) return;
+          }
+        }
         projectPositions.reconcile(scope, fresh);
         sideReturns.reconcile(scope, fresh, fresh.canListSides);
         taskReturns.reconcile(scope, fresh, fresh.canReadTasks);
@@ -1281,7 +1819,8 @@ class Workbench extends ChangeNotifier {
           return;
         }
         final page = rows(fresh.wire['rows']);
-        final cursor = str(fresh.wire['before']);
+        var cursor = str(fresh.wire['before']);
+        final restoredPages = <(Json, List<Json>)>[];
         // The gateway may prepend a question from a partially visible turn.
         // Retaining that prefix would duplicate it on the next older page.
         final boundary = page.indexWhere((m) => m['key'] == cursor);
@@ -1322,7 +1861,15 @@ class Workbench extends ChangeNotifier {
             port.flushEdits();
             await Future.wait([cursors.drain(key), bookmarks.drain(key)]);
             if (!current()) return;
-            batch = await port.readEditor([
+            batch = _editorOwner == key ? await _editorBatch : null;
+            if (!current()) return;
+            _editorBatch = null;
+            _editorOwner = null;
+            if (!current()) return;
+            if (batch != null && attachKey != null) {
+              batch[attachKey] = await io.read(attachKey);
+            }
+            batch ??= await port.readEditor([
               for (final prefix in [
                 'draft',
                 'cursor',
@@ -1351,19 +1898,84 @@ class Workbench extends ChangeNotifier {
           final options = Composition.restore(await read('composition:$key'));
           final attachments = DraftAttachment.restore(await read('files:$key'));
           if (!current()) return;
-          final mark = batch == null
+          final storedMark = batch == null
               ? await bookmarks.read(key)
               : ReadingPosition.parse(batch['reading:$key']);
+          ReadingPosition? activeMark() =>
+              local != null && local.editorKey == key && local.moved
+              ? local.currentMark
+              : storedMark;
+          final mark = activeMark();
           if (!current()) return;
-          _lastBookmark = mark?.encoded;
-          location = mark?.resolve(merged, earlier: cursor.isNotEmpty) ?? mark;
+          if (expected == fresh.binding && local != null) {
+            resumeTiming?.call(Stage.sessionVerified);
+          }
           composition = options;
           files = List.unmodifiable(attachments);
           outbox = savedMail;
-          draft = saved;
-          this.cursor = savedCursor;
           quotes = savedQuotes;
           pending = attempt.isNotEmpty ? attempt : attach;
+          session.bindEditor(
+            key,
+            saved,
+            savedCursor,
+            allowChanges: pending.isEmpty && recovery.compose,
+          );
+          // Resolve the original reader's bookmark before publishing a different
+          // window. Use the same validation, cursors and budget as older().
+          if (local != null &&
+              local.editorKey == key &&
+              mark != null &&
+              (local.moved ||
+                  local.mark?.coordinates.encoded == mark.encoded) &&
+              !keys.contains(mark.key) &&
+              cursor.isNotEmpty) {
+            _restoredWindowGeneration = ticket;
+            if (initial != null &&
+                expected == fresh.binding &&
+                local is WarmReading &&
+                mark.resolve(merged, earlier: true) == null) {
+              // Publish authority only after the current response, editor and
+              // pending receipt have all passed their normal checks.
+              view = fresh;
+              _joiningWindow = true;
+              _resumedGeneration = ticket;
+              messages = List.of(merged);
+              before = cursor;
+              questionForms.sync(fresh, fresh.cards);
+              questionForms.hold(fresh.cards);
+              _persistLocalEditor(local);
+              if (canSubmit) resumeTiming?.call(Stage.sendReady);
+              watch();
+              notifyListeners();
+            }
+            final seen = <String>{};
+            while (cursor.isNotEmpty &&
+                seen.length < _automaticPages &&
+                seen.add(cursor) &&
+                activeMark() == mark &&
+                !keys.contains(mark.key) &&
+                mark.resolve(merged, earlier: true) == null) {
+              final wire = await api.page(
+                c,
+                'mode=older&limit=50&before=${encode(cursor)}',
+              );
+              if (!current() || launchReading != local) return;
+              final history = _olderRows(wire, fresh, cursor, keys);
+              restoredPages.add((wire, history));
+              merged.insertAll(0, history);
+              cursor = str(wire['before']);
+            }
+          }
+          final latest = activeMark();
+          _lastBookmark = storedMark?.encoded;
+          location =
+              latest?.resolve(merged, earlier: cursor.isNotEmpty) ?? latest;
+          if (local?.moved == true && local?.editorKey == key) {
+            _restoredWindowGeneration = ticket;
+            _lastBookmark = location?.encoded;
+            unawaited(bookmarks.save(key, _lastBookmark));
+          }
         }
         if (first) {
           _visit?.restored();
@@ -1371,20 +1983,56 @@ class Workbench extends ChangeNotifier {
           _visit = null;
         }
         previewRows = const [];
+        final resumedLocal = first ? launchReading : null;
+        _joiningWindow = false;
         if (first &&
             launchReading != null &&
             (launchReading!.binding == fresh.binding ||
                 fresh._desktopReadingTransition(launchReading!.binding))) {
-          restoredTurns = launchReading!.open;
-          launchReading = null;
+          _expanded = launchReading!.open;
+          session.local = null;
         }
         view = fresh;
+        if (first) {
+          resumeTiming?.call(Stage.sessionVerified);
+          resumeTiming?.call(Stage.historyReady);
+        }
+        if (first &&
+            expected == fresh.binding &&
+            (resumingScreen || resumedLocal?.mountedRows != null)) {
+          _resumedGeneration = generation;
+        }
+        if (resumedLocal?.editorKey == draftKey &&
+            resumedLocal?.completed != null) {
+          bodies.resumeText(resumedLocal!.completed!, fresh);
+          for (final row in merged) {
+            final key = _groupKey(row),
+                text = resumedLocal.comments[_groupKey(row)];
+            if (text != null &&
+                row['processCursor'] == row['key'] &&
+                key.$2.isNotEmpty &&
+                key.$3.isNotEmpty) {
+              _screenComments[key] = text;
+            }
+          }
+        }
+        if (resumedLocal?.editorKey == draftKey &&
+            resumedLocal?.mountedRows == null) {
+          resumedLocal!.restoreBodies(this, fresh);
+        }
         questionForms.sync(fresh, fresh.cards);
+        if (first &&
+            (resumingScreen || restoringComputer || resumedLocal != null)) {
+          questionForms.hold(fresh.cards);
+        }
+        _persistLocalEditor(resumedLocal);
         _expectedBinding = null;
         if (cut <= 0) before = cursor;
         messages = merged;
-        _screenItems = null;
         _updateReading(fresh, fresh.wire, page);
+        for (final (wire, history) in restoredPages) {
+          _updateReading(fresh, wire, history);
+        }
         if (first) {
           // Publish verified content before optional cache setup. Keep open()
           // awaitable through lease validation for readers using disk previews.
@@ -1393,6 +2041,7 @@ class Workbench extends ChangeNotifier {
               ? library.grantPreviews(computer, owner, fresh)
               : null;
           final remember = io.save('last:$owner', c.key);
+          if (canSubmit) resumeTiming?.call(Stage.sendReady);
           notifyListeners();
           try {
             await remember;
@@ -1442,8 +2091,35 @@ class Workbench extends ChangeNotifier {
         notifyListeners();
       }
     } catch (failure) {
-      if (current() && failure is GatewayHttpFailure && failure.denied) {
+      if (current() &&
+          (failure is GatewayIdentityRejected ||
+              failure is GatewayHttpFailure && failure.denied)) {
         _accessDenied();
+      } else if (current() &&
+          failure is GatewayHttpFailure &&
+          const [404, 410].contains(failure.status) &&
+          (view == null || joiningWindow) &&
+          launchReading != null) {
+        _cancel();
+        _forgetScreen(host);
+        error = '原会话已失效，请重新选择';
+        notifyListeners();
+      } else if (current() && joiningWindow) {
+        // A failed older read may not replace the user's position with the
+        // tail. Park this window with the latest editor for an explicit retry.
+        if (launchReading case final WarmReading local) {
+          local.mayEdit =
+              recovery.compose && !busy && !projectBusy && pending.isEmpty;
+        }
+        final closingTicket = connection + 1;
+        await disconnect(keepReading: true, keepTarget: true);
+        if (connection == closingTicket &&
+            !connected &&
+            !suspended &&
+            !_disposed) {
+          error = '历史暂时不可用，请重试';
+          notifyListeners();
+        }
       } else if (current()) {
         error = '更新失败，请检查连接后刷新';
       }
@@ -1463,6 +2139,47 @@ class Workbench extends ChangeNotifier {
     }
   }
 
+  List<Json> _olderRows(
+    Json wire,
+    Snapshot snapshot,
+    String cursor,
+    Set<String> known,
+  ) {
+    final meta = obj(wire['session'] ?? wire['meta']);
+    final account =
+        wire['draftAccountIdentity'] ?? meta['draftAccountIdentity'];
+    if (account != null && account != snapshot.account ||
+        meta['id'] != null && meta['id'] != snapshot.chat.id ||
+        wire['readable'] == false ||
+        meta['readable'] == false ||
+        obj(meta['access'])['readable'] == false ||
+        meta['attachedParent'] != null ||
+        meta['temporary'] == true ||
+        wire['attachedParent'] != null ||
+        wire['temporary'] == true ||
+        ['cwd', 'owner', 'provider', 'auth', 'modelProvider'].any(
+          (field) =>
+              meta.containsKey(field) && meta[field] != snapshot.meta[field],
+        )) {
+      // An explicit identity or access conflict must invalidate a restoring
+      // reader. A bad cursor alone can still be retried on the same account.
+      throw ReadingRevoked();
+    }
+    final raw = wire['rows'];
+    if (wire['reset'] == true ||
+        wire['pending'] == true ||
+        wire['before'] == cursor ||
+        raw is! List) {
+      throw StateError('分页已变化');
+    }
+    final page = rows(raw);
+    final keys = page.map((row) => str(row['key'])).toSet();
+    if (keys.contains('') || keys.length != raw.length) {
+      throw StateError('分页已变化');
+    }
+    return page.where((r) => known.add(r['key'])).toList();
+  }
+
   Future<void> older() async {
     if (reading || before.isEmpty) return;
     final mark = timing.start(Stage.older);
@@ -1475,34 +2192,12 @@ class Workbench extends ChangeNotifier {
         'mode=older&limit=50&before=${encode(cursor)}',
       );
       if (t != generation || cursor != before || epoch != _displayEpoch) return;
-      if (wire['reset'] == true ||
-          wire['pending'] == true ||
-          wire['rows'] is! List) {
-        throw StateError('分页已变化');
-      }
-      final meta = obj(wire['session'] ?? wire['meta']);
-      final account =
-          wire['draftAccountIdentity'] ?? meta['draftAccountIdentity'];
-      if (account != null && account != view?.account ||
-          meta['id'] != null && meta['id'] != selected?.id ||
-          wire['readable'] == false ||
-          wire['attachedParent'] != null ||
-          wire['temporary'] == true ||
-          wire['before'] == cursor ||
-          rows(wire['rows']).length != (wire['rows'] as List).length ||
-          rows(wire['rows']).map((r) => r['key']).toSet().length !=
-              (wire['rows'] as List).length ||
-          ['cwd', 'owner', 'provider', 'auth', 'modelProvider'].any(
-            (field) =>
-                meta.containsKey(field) && meta[field] != view?.meta[field],
-          ) ||
-          rows(wire['rows']).any((row) => str(row['key']).isEmpty)) {
-        throw StateError('消息来源或分页已变化');
-      }
-      final known = messages.map((x) => x['key']).toSet();
-      final page = rows(
-        wire['rows'],
-      ).where((r) => known.add(r['key'])).toList();
+      final page = _olderRows(
+        wire,
+        view!,
+        cursor,
+        messages.map((r) => str(r['key'])).toSet(),
+      );
       messages = [...page, ...messages];
       _updateReading(view!, wire, page);
       mark(Stage.history);
@@ -1544,6 +2239,22 @@ class Workbench extends ChangeNotifier {
     unawaited(cursors.write(key, text, next));
   }
 
+  void _persistLocalEditor(LaunchReading? held) {
+    if (held == null ||
+        held.editorKey != draftKey ||
+        held.editor != session.editor ||
+        pending.isNotEmpty ||
+        !recovery.compose) {
+      return;
+    }
+    if (held.edited) {
+      held.edited = false;
+      unawaited(edit(draft, selection: cursor));
+    } else if (held.input != null) {
+      unawaited(cursors.write(draftKey, draft, cursor));
+    }
+  }
+
   final editorRevision = ValueNotifier<int>(0);
 
   Future<void> edit(String text, {TextSelection? selection}) async {
@@ -1555,6 +2266,7 @@ class Workbench extends ChangeNotifier {
       unawaited(cursors.write(key, text, cursor));
     }
     editorRevision.value++;
+    if (canSubmit) resumeTiming?.call(Stage.sendReady);
     try {
       final port = io;
       if (port is PrivateTransport) {
@@ -1570,13 +2282,19 @@ class Workbench extends ChangeNotifier {
   }
 
   void _notifyQueue() => notifyListeners();
-  Future<void> _clearSent(String key, int ticket) async {
+  Future<void> _clearSent(String key, int ticket, int revision) async {
+    bool current() =>
+        ticket == generation &&
+        key == draftKey &&
+        revision == session.editor.revision;
+    if (!current()) return;
     await io.save('draft:$key', null);
+    if (!current()) return;
     await cursors.write(key, '', null);
     await io.save('files:$key', null);
     await io.save('composition:$key', null);
     await io.save('quotes:$key', null);
-    if (ticket == generation) {
+    if (current()) {
       composition = Composition();
       quotes = const DraftQuotes.empty();
       cursor = null;
@@ -1609,7 +2327,10 @@ class Workbench extends ChangeNotifier {
   }
 
   Future<bool> act(Snapshot s, String action, [Json args = const {}]) async {
-    if (projectBusy ||
+    if (!connected ||
+        suspended ||
+        pickerPaused ||
+        projectBusy ||
         busy ||
         pending.isNotEmpty ||
         view?.proof != s.proof ||
@@ -1621,6 +2342,7 @@ class Workbench extends ChangeNotifier {
         key = draftKey,
         id = uuid.v4(),
         original = draft,
+        revision = session.editor.revision,
         quoted = quotes;
     final options = composition;
     final sending = ['send', 'queue', 'steer'].contains(action);
@@ -1653,7 +2375,7 @@ class Workbench extends ChangeNotifier {
       );
       check(
         current != null &&
-            current.row['readOnly'] != true &&
+            !current.readOnly &&
             current.row['cwd'] == s.chat.row['cwd'],
       );
       final fresh = await api.recent(current!);
@@ -1907,7 +2629,7 @@ class Workbench extends ChangeNotifier {
                   !acceptedMessage.contains(result['status']))) {
           throw StateError('消息回执待核对');
         }
-        await _clearSent(key, ticket);
+        await _clearSent(key, ticket, revision);
       } else if (!s.deep &&
           !['permissions', 'composer-action'].contains(action)) {
         if (action == 'respond' && result['status'] != 'submitted') {
@@ -2099,13 +2821,13 @@ class Workbench extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    releases.dispose();
+    _background?.dispose();
     timing.ui.enable(false);
     editorRevision.dispose();
     library.closeRetained();
-    projectPositions.clear();
-    sideReturns.clear();
-    taskReturns.clear();
-    terminalEditors.clear();
+    _clearScopeMemory();
+    launchReading = null;
     _stopFeed();
     connection++;
     _cancel();

@@ -43,6 +43,7 @@ static bool String(napi_env env, napi_value input, std::string &value, size_t li
 static napi_value Initialize(napi_env env, napi_value exports) {
     napi_property_descriptor methods[] = {
         {"windowPlayer", nullptr, viewing::control, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"waitPhase", nullptr, WaitPhase, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"privateNet", nullptr, PrivateNet, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods); return exports;

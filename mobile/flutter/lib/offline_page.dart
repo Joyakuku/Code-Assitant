@@ -1,8 +1,9 @@
 import 'search_controls.dart';
 import 'search_mark.dart';
 import 'message_paths.dart';
+import 'reply_files.dart' show prepareReferences;
 import 'message_header.dart';
-import 'reading.dart' show isContextCompaction;
+import 'reading.dart' show isContextCompaction, isReasoning;
 import 'package:flutter/material.dart';
 import 'app_theme.dart';
 import 'activity_sections.dart';
@@ -407,6 +408,17 @@ class _OfflinePageState extends State<OfflinePage> with WidgetsBindingObserver {
       }
       final saved = await shelf!.read(entry);
       if (!current) return;
+      // Prepare only long messages with destinations, before their first
+      // layout. No archive or file descriptors cross the isolate boundary.
+      for (final row in saved.messages) {
+        final text = str(row['text']);
+        if (text.length < 32768 ||
+            !['user', 'assistant'].contains(row['role'])) {
+          continue;
+        }
+        await prepareReferences(row, text);
+        if (!current) return;
+      }
       final ticket = widget.ticket, w = widget.w;
       if (!mounted) return;
       await Navigator.push(
@@ -723,7 +735,7 @@ class _OfflinePageState extends State<OfflinePage> with WidgetsBindingObserver {
                   error.isNotEmpty
                       ? error
                       : entries.isEmpty
-                      ? '在对话的更多菜单中选择「保存离线记录」。'
+                      ? '点按对话标题，在工作区选择「保存离线记录」。'
                       : list.isEmpty
                       ? '没有匹配的记录'
                       : copies.isEmpty
@@ -1053,7 +1065,7 @@ class _OfflineReaderState extends State<_OfflineReader>
         final steps = rows(item['steps']);
         final open = expanded.contains(item['key']);
         final label = switch (item['role']) {
-          'reasoning' => '思考摘要',
+          _ when isReasoning(item) => '思考摘要',
           'activity' when rows(item['steps']).isNotEmpty =>
             '执行过程 · ${rows(item['steps']).length} 条',
           'activity' when item['kind'] == 'commandExecution' => '命令与输出',
@@ -1131,7 +1143,13 @@ class _OfflineReaderState extends State<_OfflineReader>
                             icon: const Icon(Icons.format_quote_rounded),
                             onPressed: quoting ? null : () => quote(item),
                           ),
-                        if (text.isNotEmpty) copyButton(context, text),
+                        if (text.isNotEmpty &&
+                            item['role'] == 'assistant' &&
+                            item['phase'] == 'final_answer' &&
+                            !isReasoning(item) &&
+                            item['truncated'] != true &&
+                            widget.saved.messages.contains(item))
+                          copyButton(context, text),
                       ],
                     ),
                   if (['failed', 'error', 'errored'].contains(item['status']))

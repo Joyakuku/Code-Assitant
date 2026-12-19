@@ -23,6 +23,7 @@ export class SideTransfer {
   private base: string;
   private binary: GatewayHttp = new GatewayHttp();
   modes: string[] = [];
+  bindEditor: ((fields: DraftFields, revision: number) => void) | null = null;
   private static leases: Set<string> = new Set();
   private lease: string = '';
   private ledger: CommandLedger;
@@ -60,6 +61,7 @@ export class SideTransfer {
   private async write(fields: ArchiveObject, files: DraftFile[]): Promise<boolean> {
     const revision = this.stamp;
     const next: ArchiveObject = { 'revision': revision + 1, 'fields': fields,
+      'writerScope': this.proof.writerScope,
       'files': files.map((file: DraftFile) => file.row) };
     const saved = await this.ledger.change((data: ArchiveObject): boolean => {
       const prior = data['sideDraft'] as ArchiveObject | null;
@@ -68,7 +70,10 @@ export class SideTransfer {
       }
       data['sideDraft'] = next; return true;
     });
-    if (saved) { this.stamp++; this.last = JSON.stringify(fields); }
+    if (saved) {
+      this.stamp++; this.last = JSON.stringify(fields);
+      this.bindEditor?.(this.fields, this.stamp);
+    }
     return saved;
   }
   private async verify(): Promise<ReaderSnapshot> {
@@ -114,6 +119,9 @@ export class SideTransfer {
       if (record['pending']) { throw new Error('请在侧聊的消息管理中核对上次发送结果'); }
       const draft = record['sideDraft'] as ArchiveObject | null;
       if (draft) {
+        if (draft['writerScope'] !== undefined && draft['writerScope'] !== this.proof.writerScope) {
+          throw new Error('本机侧聊草稿归属待确认');
+        }
         if (!Number.isSafeInteger(draft['revision']) || Number(draft['revision']) <= 0 ||
             !draft['fields'] || !Array.isArray(draft['files'])) { throw new Error('请核对保存的侧聊草稿'); }
         this.stamp = Number(draft['revision']);
@@ -122,6 +130,7 @@ export class SideTransfer {
       }
       this.last = JSON.stringify(this.fields.value());
       if (!this.refresh(this.proof)) { throw new Error('侧聊已切换'); }
+      this.bindEditor?.(this.fields, this.stamp);
       if (text) {
         if (!text.trim() || text.length > 100000 || this.fields.quotes.length >= 8) { throw new Error('引用过长或已达到八条上限'); }
         this.fields.quotes.push({ 'text': text, 'source': source.slice(0, 500), 'provider': 'codex' } as ArchiveObject);

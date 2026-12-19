@@ -14,6 +14,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import io.github.try2love.codexbridge.PrivateNetwork
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 import io.flutter.plugin.common.MethodCall
@@ -30,6 +31,8 @@ class MainActivity : FlutterActivity() {
         TaskAlerts(this, { read("alert-routes")?.decodeToString() }, { save("alert-routes", it.toByteArray()) })
     }
     private val archive by lazy { OfflineFiles(File(noBackupFilesDir, "offline")) { key } }
+    private val installer by lazy { ReleaseInstaller(this) }
+    private var installVisit = 0L
     private val documents by lazy { Documents(this) }
     private val prefs by lazy { getSharedPreferences("private", MODE_PRIVATE) }
     private val usage by lazy { DraftInventory(::read, ::put) }
@@ -67,6 +70,69 @@ class MainActivity : FlutterActivity() {
     }
     private var foreground = false
     private var loaded = false
+    @Volatile private var startEpoch = 0L
+    private var starting = false
+    private fun cancelStart() {
+        startEpoch++
+        if (starting && loaded) PrivateNetwork.stop()
+        starting = false
+    }
+
+    private fun phase(observe: Boolean, read: () -> String): String {
+        val revision = if (observe) try { PrivateNetwork.revision() } catch (_: UnsatisfiedLinkError) { null } else null
+        val value = read()
+        return if (revision == null) value else "$revision|$value"
+    }
+
+    private fun startNode(host: String, restore: Boolean, result: MethodChannel.Result) {
+        check(foreground && loaded && hostPattern.matches(host) && node.idle() && !starting)
+        val route = snapshot()
+        check(route.isNotEmpty())
+        val ticket = ++startEpoch
+        starting = true
+        starts.execute {
+            var ran = false
+            val accepted = try {
+                val root = File(noBackupFilesDir, digest(host))
+                val saved = read("node:$host")
+                if (restore && !NodeSession.canRestore(root, saved)) {
+                    saved?.fill(0)
+                    false
+                } else {
+                    val secret = saved ?: ByteArray(32)
+                    try {
+                        check(ticket == startEpoch)
+                        root.mkdirs()
+                        if (saved == null) {
+                            SecureRandom().nextBytes(secret)
+                            save("node:$host", secret)
+                        }
+                        val spec = root.absolutePath + "|" + host + "|" + route.substringAfter('|')
+                        check(ticket == startEpoch && PrivateNetwork.start(spec,secret) == 1)
+                        ran = true
+                        true
+                    } finally { secret.fill(0) }
+                }
+            } catch (_: Exception) { null } catch (_: LinkageError) { null }
+            if (ran && ticket != startEpoch) PrivateNetwork.stop()
+            handler.post {
+                if (detached) return@post
+                if (ticket != startEpoch) {
+                    result.error("cancelled", "启动已取消", null)
+                } else {
+                    starting = false
+                    if (accepted == false) result.success(false)
+                    else if (accepted != true || !foreground || !runCatching { snapshot() == route }.getOrDefault(false)) {
+                        if (ran) PrivateNetwork.stop()
+                        result.error("private", "私网启动失败，请重试", null)
+                    } else {
+                        node.started(host, route)
+                        result.success(true)
+                    }
+                }
+            }
+        }
+    }
     private lateinit var channel: MethodChannel
     private val hostPattern = Regex("[a-z0-9-]+[.][a-z0-9-]+[.]ts[.]net")
     private val key by lazy {
@@ -131,6 +197,11 @@ class MainActivity : FlutterActivity() {
     // Shared across Activity recreation. All data: records (including CAS and
     // inventory maintenance) use this single ordered lane.
     private companion object {
+        // Serialize starts across Activity recreation. A stale worker must
+        // close its own start before the next worker may enter the library.
+        val starts = Executors.newSingleThreadExecutor()
+        val waits = Executors.newSingleThreadExecutor()
+        val packages = Executors.newSingleThreadExecutor()
         val records = Executors.newSingleThreadExecutor()
         val operations = setOf("draftDirectory", "draftUsage", "read", "readEditor", "save", "replaceDraft")
     }
@@ -189,6 +260,58 @@ class MainActivity : FlutterActivity() {
         override fun stop() { if (loaded) PrivateNetwork.stop() }
     }, ::snapshot, SystemClock::elapsedRealtime)
 
+    private lateinit var syncChannel: MethodChannel
+    private var syncDeadline: Runnable? = null
+    private fun cancelSyncDeadline() {
+        syncDeadline?.let { handler.removeCallbacks(it) }
+        syncDeadline = null
+    }
+    private val sync: SyncHandoff = SyncHandoff(object : SyncHandoff.Host {
+        override fun ready(host: String): Boolean = !detached && loaded && !starting &&
+            runCatching { node.readyForSync(host) }.getOrDefault(false)
+
+        override fun launch(token: Long, mode: String): Boolean {
+            if (!SessionSyncService.begin(applicationContext, token, mode, sync)) return false
+            // Only bound a missing OS grant / Dart acknowledgement. A successful
+            // handoff is event-driven and does not wait for this deadline.
+            syncDeadline = Runnable { sync.expired(token) }.also { handler.postDelayed(it, 5000L) }
+            return true
+        }
+
+        override fun release(token: Long) {
+            cancelSyncDeadline()
+            SessionSyncService.end(applicationContext, token)
+        }
+
+        override fun park() {
+            try { node.park() } catch (_: LinkageError) { node.close() }
+        }
+
+        override fun stopped(generation: Long, reason: String) {
+            if (reason == "route" || (reason == "user" && !foreground)) node.close()
+            if (!detached) syncChannel.invokeMethod("stopped", mapOf("generation" to generation, "reason" to reason))
+        }
+    })
+
+    private fun handleSync(call: MethodCall, result: MethodChannel.Result) {
+        val generation = call.argument<Number>("generation")?.toLong()
+        if (generation == null || detached) {
+            result.success(false)
+            return
+        }
+        val host = call.argument<String>("host").orEmpty()
+        val mode = call.argument<String>("mode").orEmpty()
+        when (call.method) {
+            "arm" -> result.success(sync.arm(host, generation, mode))
+            "start" -> sync.start(host, generation, mode) { accepted ->
+                if (accepted) cancelSyncDeadline()
+                result.success(accepted)
+            }
+            "stop" -> result.success(sync.stop(generation))
+            else -> result.notImplemented()
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (alerts.receive(intent)) channel.invokeMethod("alertTap", null)
@@ -199,20 +322,29 @@ class MainActivity : FlutterActivity() {
         else super.onRequestPermissionsResult(code, permissions, results)
     }
 
+    override fun onStart() {
+        super.onStart()
+        sync.visible()
+    }
     override fun onResume() {
         super.onResume()
         foreground = true
+        sync.resumed()
         if (credentialAccepted) handler.post {
             if (credentialAccepted) finishCredential(foreground && !getSystemService(KeyguardManager::class.java).isDeviceLocked)
         }
     }
     override fun onPause() {
+        installVisit++
+        installer.clear()
         foreground = false
+        sync.paused()
         super.onPause()
     }
     override fun onStop() {
         foreground = false
-        try { node.park() } catch (_: LinkageError) { node.close() }
+        cancelStart()
+        sync.hidden()
         super.onStop()
     }
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -227,7 +359,23 @@ class MainActivity : FlutterActivity() {
             super.onActivityResult(requestCode, resultCode, data)
         }
     }
-    override fun onDestroy() { finishCredential(false); documents.dispose(); handler.removeCallbacksAndMessages(null); node.close(); super.onDestroy() }
+    @Volatile private var detached = false
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        detached = true
+        if (::syncChannel.isInitialized) syncChannel.setMethodCallHandler(null)
+        sync.detach()
+        if (::channel.isInitialized) channel.setMethodCallHandler(null)
+        cancelStart()
+        finishCredential(false)
+        alerts.detach()
+        installVisit++
+        installer.clear()
+        documents.dispose()
+        handler.removeCallbacksAndMessages(null)
+        node.close()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
 
     private fun record(call: MethodCall): Any? {
         val name = call.argument<String>("name").orEmpty()
@@ -268,17 +416,42 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
+        detached = false
         engine.platformViewsController.registry.registerViewFactory("code_assistant/reading", ReadingFactory())
         alerts.receive(intent)
+        syncChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "code_assistant/background")
+        syncChannel.setMethodCallHandler(::handleSync)
         channel = MethodChannel(engine.dartExecutor.binaryMessenger,"code_assistant/private")
         channel.setMethodCallHandler { call, result ->
             if (call.method in operations) {
                 records.execute {
                     try {
                         val value = record(call)
-                        handler.post { result.success(value) }
+                        handler.post { if (!detached) result.success(value) }
                     } catch (_: Exception) {
-                        handler.post { result.error("private", "请检查本机存储", null) }
+                        handler.post { if (!detached) result.error("private", "请检查本机存储", null) }
+                    }
+                }
+                return@setMethodCallHandler
+            }
+            if (call.method == "verifyRelease" || call.method == "releaseInfo") {
+                val visit = installVisit
+                val worker = installer
+                packages.execute {
+                    val answer = runCatching {
+                        if (call.method == "releaseInfo") worker.info()
+                        else worker.verify(
+                            call.argument<String>("file").orEmpty(),
+                            call.argument<String>("sha256").orEmpty(),
+                            call.argument<Number>("build")?.toLong() ?: 0L,
+                            call.argument<String>("version").orEmpty()
+                        )
+                    }.getOrNull()
+                    handler.post {
+                        if (detached) return@post
+                        if (answer == null || visit != installVisit || !foreground) {
+                            result.error("package", "无法验证安装包", null)
+                        } else result.success(if (answer is ReleaseInstaller.Verified) worker.accept(answer) else answer)
                     }
                 }
                 return@setMethodCallHandler
@@ -294,6 +467,10 @@ class MainActivity : FlutterActivity() {
             try {
                 val host = call.argument<String>("host").orEmpty()
                 val value: Any? = when (call.method) {
+                    "openRelease" -> {
+                        check(foreground && !detached)
+                        installer.open(call.argument<String>("token").orEmpty())
+                    }
                     "verifyDevice" -> {
                         verifyDevice(result)
                         return@setMethodCallHandler
@@ -306,37 +483,50 @@ class MainActivity : FlutterActivity() {
                     }
                     "alertsAvailable" -> alerts.available()
                     "clearAlerts" -> { alerts.clear(host); true }
-                    "postAlert" -> foreground && alerts.post(
-                        call.argument<String>("route").orEmpty(),
-                        call.argument<String>("title").orEmpty(),
-                        call.argument<String>("body").orEmpty()
-                    )
-                    "transferCache" -> cacheDir.canonicalPath
-                    "load" -> { System.loadLibrary("bridge_tsnet"); loaded = true; PrivateNetwork.status(0) }
-                    "start" -> {
-                        check(foreground && hostPattern.matches(host))
-                        check(node.idle())
-                        val snapshot = snapshot()
-                        check(snapshot.isNotEmpty())
-                        val root = File(noBackupFilesDir, digest(host))
-                        val saved = read("node:$host")
-                        if (call.argument<Boolean>("restoreOnly") == true && !NodeSession.canRestore(root, saved)) {
-                            saved?.fill(0)
-                            result.success(false)
-                            return@setMethodCallHandler
-                        }
-                        root.mkdirs()
-                        val secret = saved ?: ByteArray(32).also {
-                            SecureRandom().nextBytes(it); save("node:$host",it)
-                        }
-                        val spec = root.absolutePath + "|" + host + "|" + snapshot.substringAfter('|')
-                        try { check(PrivateNetwork.start(spec,secret) == 1) } finally { secret.fill(0) }
-                        node.started(host, snapshot)
-                        true
+                    "postAlert" -> {
+                        val encoded = call.argument<String>("route").orEmpty()
+                        require(encoded.length in 1..8192)
+                        val route = JSONObject(encoded)
+                        val allowed = if (route.has("backgroundGeneration")) {
+                            sync.permitsAlert(route.optString("host"), route.getLong("backgroundGeneration"))
+                        } else foreground
+                        allowed && alerts.post(route, call.argument<String>("title").orEmpty(),
+                            call.argument<String>("body").orEmpty())
                     }
-                    "park" -> node.park()
+                    "transferCache" -> cacheDir.canonicalPath
+                    "load" -> {
+                        val observe = call.argument<Boolean>("observe") == true
+                        starts.execute {
+                            val status = try {
+                                System.loadLibrary("bridge_tsnet")
+                                phase(observe) { PrivateNetwork.status(0) }
+                            } catch (_: LinkageError) { null }
+                            handler.post {
+                                if (detached) return@post
+                                if (status == null) result.error("library","无法加载私网组件",null)
+                                else { loaded = true; result.success(status) }
+                            }
+                        }
+                        return@setMethodCallHandler
+                    }
+                    "start" -> {
+                        startNode(host, call.argument<Boolean>("restoreOnly") == true, result)
+                        return@setMethodCallHandler
+                    }
+                    "waitNode" -> {
+                        val revision = requireNotNull(call.argument<Number>("revision")).toLong()
+                        val millis = requireNotNull(call.argument<Int>("millis"))
+                        check(loaded && millis in 1..1000)
+                        waits.execute {
+                            val supported = try { PrivateNetwork.waitPhase(revision, millis); true }
+                                catch (_: UnsatisfiedLinkError) { false }
+                            handler.post { if (!detached) result.success(supported) }
+                        }
+                        return@setMethodCallHandler
+                    }
+                    "park" -> { sync.reset(); cancelStart(); node.park() }
                     "wake" -> node.wake(host, foreground)
-                    "status" -> node.status(host, foreground)
+                    "status" -> phase(call.argument<Boolean>("observe") == true) { node.status(host, foreground || sync.permits(host)) }
                     "login" -> {
                         check(foreground)
                         val deadline = node.login(host)
@@ -346,7 +536,7 @@ class MainActivity : FlutterActivity() {
                         startActivity(Intent(Intent.ACTION_VIEW,url))
                         true
                     }
-                    "stop" -> { node.close(); true }
+                    "stop" -> { sync.reset(); cancelStart(); node.close(); true }
                     "forget" -> {
                         check(hostPattern.matches(host) && node.idle() && loaded)
                         check(PrivateNetwork.status(0) != "closing")

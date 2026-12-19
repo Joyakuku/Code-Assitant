@@ -1,3 +1,4 @@
+import 'release_page.dart';
 import 'ui_timing.dart';
 import 'draft_usage.dart';
 import 'offline.dart';
@@ -9,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'dialogs.dart';
 import 'delivery.dart';
 import 'preferences.dart';
+import 'background.dart';
 import 'workbench.dart';
 
 Future<void> notices(BuildContext context) async {
@@ -69,7 +71,39 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   Workbench get w => widget.w;
-  bool get valid => widget.ticket == w.connection && w.connected;
+  late int connectionTicket = widget.ticket;
+  late final String originalScope;
+  bool returning = false;
+  bool get valid =>
+      connectionTicket == w.connection && w.connected && !w.recovering;
+  @override
+  void initState() {
+    super.initState();
+    originalScope = w.scope;
+    w.addListener(resumeSettings);
+  }
+
+  void resumeSettings() {
+    if (w.suspended && !returning) {
+      returning = true;
+      revision++;
+      deliveryRevision++;
+    } else if (returning && w.connected && !w.recovering) {
+      returning = false;
+      if (w.scope != originalScope) return;
+      connectionTicket = w.connection;
+      reading = checkingArchive = checkingDrafts = deliveryBusy = false;
+    } else if (!w.connected && !w.recovering) {
+      returning = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    w.removeListener(resumeSettings);
+    super.dispose();
+  }
+
   Section? section;
   TransferUsage? totals;
   ArchiveUsage? archive;
@@ -118,7 +152,7 @@ class _SettingsPageState extends State<SettingsPage> {
       alertIssue = '';
     });
     try {
-      await w.toggleAlerts(widget.ticket, value);
+      await w.toggleAlerts(connectionTicket, value);
     } catch (e) {
       if (mounted && valid) {
         alertIssue = e is StateError ? e.message : '请重新核对本机通知设置';
@@ -145,7 +179,7 @@ class _SettingsPageState extends State<SettingsPage> {
       apps = null;
     });
     try {
-      final next = await ApplicationStatus.read(w, widget.ticket, visible);
+      final next = await ApplicationStatus.read(w, connectionTicket, visible);
       if (visible()) setState(() => apps = next);
     } catch (e) {
       if (visible()) {
@@ -197,10 +231,10 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     try {
       final next = key == null
-          ? await w.deliverySettings(widget.ticket)
+          ? await w.deliverySettings(connectionTicket)
           : await w.projectMutation(
               () => w.deliverySettings(
-                widget.ticket,
+                connectionTicket,
                 previous: previous,
                 id: key,
                 enabled: enabled,
@@ -280,7 +314,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ? alertIssue
                 : w.alertStatus.isNotEmpty
                 ? w.alertStatus
-                : '连接期间在前台接收，点按通知可打开原对话。',
+                : '连接期间按后台保持设置接收，点按通知可打开原对话。',
           ),
           value: w.preferences.alerts,
           onChanged: alertBusy || w.preferencesInvalid || w.savingPreferences
@@ -402,7 +436,7 @@ class _SettingsPageState extends State<SettingsPage> {
           checkingDrafts = false;
         }),
       read<TransferUsage>(
-        () => w.usage(widget.ticket, visible: () => current() && reading),
+        () => w.usage(connectionTicket, visible: () => current() && reading),
         (value) {
           totals = value;
           if (value == null) usageIssue = '暂时无法读取传输统计';
@@ -442,7 +476,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }) async {
     if (!valid) return;
     try {
-      await w.savePreferences(widget.ticket, p, next, reset: reset);
+      await w.savePreferences(connectionTicket, p, next, reset: reset);
     } catch (_) {
       if (mounted && valid) {
         ScaffoldMessenger.of(
@@ -506,7 +540,7 @@ class _SettingsPageState extends State<SettingsPage> {
         TextButton(
           onPressed: w.savingPreferences
               ? null
-              : () => w.reloadPreferences(widget.ticket),
+              : () => w.reloadPreferences(connectionTicket),
           child: const Text('重新读取'),
         ),
         if (w.canResetPreferences)
@@ -517,7 +551,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     if (await confirm(
                           context,
                           '重置本机偏好？',
-                          '将重置当前身份的主题、字号、启动偏好、任务提醒、离线更新、应用显示和未读标记。草稿与发送回执不会清除。',
+                          '将重置当前身份的主题、字号、启动偏好、后台保持、任务提醒、离线更新、应用显示和未读标记。草稿与发送回执不会清除。',
                           '重置',
                         ) &&
                         mounted &&
@@ -533,6 +567,29 @@ class _SettingsPageState extends State<SettingsPage> {
       case Section.general:
         return [
           StartupSwitch(w),
+          options(
+            '后台保持',
+            backgroundModes,
+            p.background,
+            (value) => save(p, p.change(background: value)),
+          ),
+          ListTile(
+            subtitle: Text(
+              [
+                switch (p.background) {
+                  'off' => '离开应用后暂停连接，回来时同步。',
+                  'always' => '空闲时也尽量保持连接，耗电可能增加。',
+                  _ => '这台电脑有任务运行时保持连接。结束或仅等待处理时进入待机。',
+                },
+                if (p.background != 'off')
+                  !w.api.supportsBackground
+                      ? '当前网关不支持后台同步。'
+                      : w.backgroundStatus.isNotEmpty
+                      ? w.backgroundStatus
+                      : '后台运行受系统限制。划掉应用即停止。',
+              ].join('\n'),
+            ),
+          ),
           SwitchListTile(
             title: const Text('启动时显示最近一屏'),
             subtitle: const Text('每台电脑加密保留一个主聊的有限文字。联网核验前只读，关闭后清除。'),
@@ -820,11 +877,22 @@ class _SettingsPageState extends State<SettingsPage> {
         ];
       case Section.about:
         return [
-          const ListTile(
-            leading: Icon(Icons.terminal_rounded),
-            title: Text('Code Assitant'),
-            subtitle: Text('Android · 0.1.0+1'),
+          ListenableBuilder(
+            listenable: w.releases,
+            builder: (context, child) {
+              final app = w.releases.app;
+              return ListTile(
+                leading: const Icon(Icons.terminal_rounded),
+                title: const Text('Code Assitant'),
+                subtitle: Text(
+                  app == null
+                      ? 'Android · 0.2.0+4'
+                      : 'Android · ${app.version}+${app.build}',
+                ),
+              );
+            },
           ),
+          ReleaseTile(w),
           const ListTile(
             title: Text('私网连接'),
             subtitle: Text('仅通过选定电脑的 Tailscale Serve 访问会话。'),
@@ -843,7 +911,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: w,
     builder: (context, _) {
-      if (!valid) {
+      if (!valid && !(returning && w.recovering)) {
         return Scaffold(
           appBar: AppBar(title: const Text('设置')),
           body: const Center(child: Text('连接已变化，请返回后重新打开')),
@@ -861,7 +929,9 @@ class _SettingsPageState extends State<SettingsPage> {
         children: [
           for (final page in Section.values)
             ListTile(
-              leading: Icon(page.icon),
+              leading: page == Section.about
+                  ? ReleaseBadge(w.releases, page.icon)
+                  : Icon(page.icon),
               title: Text(page.label),
               subtitle: switch (page) {
                 Section.general => Text(startupNames[p.startup]!),
@@ -920,16 +990,19 @@ class _SettingsPageState extends State<SettingsPage> {
                 ? BackButton(onPressed: () => selectSection(null))
                 : null,
           ),
-          body: SafeArea(
-            child: wide
-                ? Row(
-                    children: [
-                      SizedBox(width: 248, child: categories),
-                      const VerticalDivider(width: 1),
-                      Expanded(child: detail!),
-                    ],
-                  )
-                : detail ?? categories,
+          body: AbsorbPointer(
+            absorbing: !valid,
+            child: SafeArea(
+              child: wide
+                  ? Row(
+                      children: [
+                        SizedBox(width: 248, child: categories),
+                        const VerticalDivider(width: 1),
+                        Expanded(child: detail!),
+                      ],
+                    )
+                  : detail ?? categories,
+            ),
           ),
         ),
       );

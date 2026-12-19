@@ -25,7 +25,34 @@ type statusRead func(context.Context) (*ipnstate.Status, error)
 // State notifications are wakeups only. The local API remains authoritative
 // for both the login URL and the current backend state.
 func awaitRunning(parent context.Context, read statusRead, watch func(context.Context) (nodeWatcher, error), publish func(string, string)) string {
-	ctx, cancel := context.WithCancel(parent)
+	// Only an interactive login can extend the initial 30s restoration.
+	// Pausing the app never resets the original authorization deadline.
+	restore, stop := context.WithTimeout(parent, 30*time.Second)
+	defer stop()
+	budget := restore
+	for {
+		active, end := beginInterval(parent, budget)
+		if active == nil {
+			if parent.Err() == context.Canceled {
+				return "closed"
+			}
+			return "timeout"
+		}
+		running := watchRunning(active, budget, read, watch, func() {
+			budget = parent
+			stop()
+		}, publish)
+		paused := end()
+		if running && !paused {
+			return ""
+		}
+	}
+}
+
+// Limit the fallback timer and local bus watcher to a single visible interval.
+func watchRunning(active, budget context.Context, read statusRead, watch func(context.Context) (nodeWatcher, error),
+	interactive func(), publish func(string, string)) bool {
+	ctx, cancel := context.WithCancel(active)
 	wake := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
@@ -49,29 +76,27 @@ func awaitRunning(parent context.Context, read statusRead, watch func(context.Co
 		}
 	}()
 	defer func() { cancel(); <-done }()
-	// Ordinary restoration should not silently wait out a five-minute
-	// interactive login. Leave the parent deadline in force during approval.
-	restore, stop := context.WithTimeout(ctx, 30*time.Second)
-	defer stop()
-	budget := restore
+	if deadline, ok := budget.Deadline(); ok {
+		initial, stop := context.WithDeadline(ctx, deadline)
+		defer stop()
+		budget = initial
+	} else {
+		budget = ctx
+	}
 	poll := time.NewTicker(3 * time.Second)
 	defer poll.Stop()
-	for {
-		if budget.Err() != nil {
-			if parent.Err() == context.Canceled {
-				return "closed"
-			}
-			return "timeout"
-		}
+	for budget.Err() == nil {
 		st, err := read(budget)
 		if err == nil && budget.Err() == nil {
 			if st.BackendState == "Running" {
-				return ""
+				return true
 			}
 			if strings.HasPrefix(st.AuthURL, "https://login.tailscale.com/") {
+				interactive()
 				budget = ctx
 				publish("login", st.AuthURL)
 			} else if st.BackendState == "NeedsMachineAuth" {
+				interactive()
 				budget = ctx
 			}
 		}
@@ -81,6 +106,7 @@ func awaitRunning(parent context.Context, read statusRead, watch func(context.Co
 		case <-poll.C:
 		}
 	}
+	return false
 }
 
 type target struct {
@@ -156,18 +182,27 @@ func (r *privateRoute) resolve(ctx context.Context) (target, error) {
 // Only retry establishing TCP before any WebView traffic. Allow a short
 // convergence window when Running arrives just before the first peer map.
 func (r *privateRoute) prepare(parent context.Context) string {
+	return r.prepareInterval(parent, false)
+}
+
+func (r *privateRoute) prepareInterval(parent context.Context, resumed bool) string {
+	attempts, dialLimit, backoff := 3, 10*time.Second, 500*time.Millisecond
+	if resumed {
+		// Leave a second independent peer-map lookup within the 2.5s budget.
+		attempts, dialLimit, backoff = 2, 1100*time.Millisecond, 150*time.Millisecond
+	}
 	ctx, cancel := context.WithTimeout(parent, 18*time.Second)
 	defer cancel()
 	var err error
-	for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
+	for attempt := 0; attempt < attempts && ctx.Err() == nil; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
 				continue
-			case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+			case <-time.After(time.Duration(attempt) * backoff):
 			}
 		}
-		d, stop := context.WithTimeout(ctx, 10*time.Second)
+		d, stop := context.WithTimeout(ctx, dialLimit)
 		var dest target
 		dest, err = r.resolve(d)
 		if err == nil {

@@ -1,6 +1,6 @@
 # 个人私网链路与验证记录
 
-部署入口见[个人私网](../tailscale.md)。下表区分进程冷启动、同进程恢复与正文同步。测量日期为 2026 年 12 月 15 日。
+部署入口见[个人私网](../tailscale.md)。本页冷启动与节点复用实测来自 2026 年 12 月 15 日。等待条件按当前源码维护。12 月 19 日的[会话接续验收](mobile-session-continuity-plan.md#4-验收与测量)另列设备取样、隔离计数和未验场景。
 
 ## 2026 年 12 月 15 日 · MatePad Mini 冷启动分段
 
@@ -36,22 +36,26 @@
 
 | 阶段 | 行为 | 代码入口 |
 | --- | --- | --- |
-| 恢复节点 | IPN 事件唤醒状态读取，3 秒轮询兜底。普通恢复等待 30 秒，交互授权沿用 5 分钟总预算。 | [route.go](../../mobile/harmony/tsnet/route.go) |
+| 恢复节点 | 启动时前台由 IPN 事件唤醒，3 秒兜底。普通启动等待 30 秒。交互授权沿用原 5 分钟截止，隐藏时撤销监听和轮询，回前台复读。 | [route.go](../../mobile/harmony/tsnet/route.go) |
 | 首次拨号 | 18 秒内最多预拨 3 次，单次最多 10 秒。成功连接保留 3 秒，重新核对节点公钥和私网地址后只交接一次。 | [route.go](../../mobile/harmony/tsnet/route.go) |
+| 同节点复核 | 仅同主机同路由。总预算 2.5 秒，最多两次拨号，单次上限 1.1 秒，间隔 150 毫秒。再隐藏会取消探测与代理。阶段通知仅唤醒状态查询。 | [节点区间](../../mobile/harmony/tsnet/main.go) · [阶段序号](../../mobile/harmony/tsnet/phase.go) |
 | 页面建连 | 同时最多 8 个拨号，单次 CONNECT 等待上限 15 秒。页面取消或节点关闭时取消拨号。 | [tunnel.go](../../mobile/harmony/tsnet/tunnel.go) |
 | 鸿蒙原生会话 | 建连准备限 15 秒，首次等待首帧 6 秒，重连首帧与后续有效帧间隔限 18 秒。只在原目标仍有效时处理，拒绝、失效和断流按状态分别处理。 | [SessionSubscription](../../mobile/harmony/entry/src/main/ets/services/SessionSubscription.ets) |
-| Android / iOS 网页恢复 | 目标与页面一致后，通知网页重建订阅并复核身份。 | [读取生命周期](../../web/shared/page-lifecycle.js) · [离线恢复](../../web/features/chat/offline-reader/hot-offline.js) |
+| Android 原生会话 | 本机核验后恢复阅读与允许的编辑。在线核验后按当前目标恢复订阅。主聊的接续凭据只用于复核首次变化。 | [生命周期](../../mobile/flutter/lib/session_runtime.dart) · [恢复读取](../../mobile/flutter/lib/session_resume.dart) · [正文订阅](../../mobile/flutter/lib/root_feed.dart) |
+| 浏览器页面恢复 | 目标与页面一致后，通知网页重建订阅并复核身份。 | [读取生命周期](../../web/shared/page-lifecycle.js) · [离线恢复](../../web/features/chat/offline-reader/hot-offline.js) |
 | Web 更新流 | 聊天首帧前两次等待各 6 秒，连续失败后放宽到 18 秒。聊天流正常静默上限 18 秒，无聊天订阅时为 40 秒。只有完整有效的帧能续期。 | [updates.js](../../web/shared/updates.js) |
 | 网关接入 | 普通请求共 48 个名额。慢身份核验占用一个工作线程。终端升级成功后归还普通名额，保留独立的 8 条终端上限。 | [httpd.py](../../bridge/api/httpd.py) · [终端](../../bridge/api/terminal_ws.py) |
 | 远端历史 | 压缩远端执行源码。同一远端存储、同一会话只合并同时进行的版本查询，完成即清除。 | [remote.py](../../bridge/clients/codex/remote.py) |
 
-鸿蒙合并连续的网络变化，计费状态变化本身不要求重拨，通知流静默上限为 35 秒。Android 复用同一目标和路由的健康通道，代理设置最多等待 8 秒。iOS 区分短暂失焦和实际进入后台，切网时先验证现有通道。代理就绪只代表传输通道可用。被动读取不激活桌面会话，结果未知的写入不自动重放。
+鸿蒙合并连续的网络变化，计费状态变化本身不要求重拨，通知流静默上限为 35 秒。Android 原生应用区分短暂失焦和实际隐藏，复用同一目标和路由前先复核通道。代理就绪只代表传输通道可用。被动读取不激活桌面会话，结果未知的写入不自动重放。
 
 ## 本轮验证范围
 
 同一 MatePad Mini 退回桌面 3 秒、8 秒，再回前台，代理分别在 76、120 毫秒可用，在线身份分别于 117、156 毫秒通过。两次都复用了节点。另一次进程冷启动，本机候选在 230 毫秒可见，通道在 4969 毫秒可用。这里的冷启动样本与上方四次 Go 分段实验起点不同。
 
 [节点生命周期](../../.agents/notes/implemented/architecture/2026-12-15-harmony-node-resume.md)由 [PrivateNetwork](../../mobile/harmony/entry/src/main/ets/services/PrivateNetwork.ets) 管理。退后台关闭回环监听、业务连接和订阅。就绪节点可由系统保留，不申请后台常驻。回前台只复用同一电脑和路由的节点，先探测再恢复代理，失败重建。浏览器授权预算五分钟，后台不开放代理。取消、移除、撤权和销毁关闭节点。
+
+[后台保持](mobile-background-plan.md)不新增接入路径。Android 可在已有私网节点就绪、服务获准且读取代次匹配时保留该节点的只读通道。鸿蒙短时本机保存不开放代理。完全待机没有新增业务探测，进程内暂停节点的控制流量单独测量。
 
 测量时分开记录本机内容可见、节点上线、首次拨号、代理就绪、在线身份、正文更新和允许发送。只读预览与在线操作的衔接见[同机对照](harmony-visual-progress.md)。短切时电脑侧能看到直连地址，未取得强制 DERP 对照。移动数据、长时间冻结、能耗和撤权时序仍须单独验证。
 

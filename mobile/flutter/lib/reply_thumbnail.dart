@@ -9,6 +9,7 @@ import 'answer_controls.dart';
 import 'history_image.dart';
 import 'reading.dart';
 import 'reply_files.dart';
+import 'reply_layout.dart';
 import 'transport.dart';
 
 /// The current message owns its grants, including grants from completed
@@ -17,19 +18,34 @@ class ReplyMedia extends InheritedWidget {
   const ReplyMedia({
     super.key,
     required this.reading,
+    required this.links,
+    required this.layout,
     this.pages,
     required super.child,
   });
-  final Reading reading;
+  final Reading? reading;
+  final ReplyLinks? links;
+  final ReplyLayout layout;
   final Map<ReplyFile, Json>? pages;
   static ReplyMedia? of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<ReplyMedia>();
   @override
   bool updateShouldNotify(ReplyMedia oldWidget) =>
-      reading != oldWidget.reading || pages != oldWidget.pages;
+      reading != oldWidget.reading ||
+      pages != oldWidget.pages ||
+      layout != oldWidget.layout ||
+      links != oldWidget.links;
 
   Widget image(Uri uri, String? alt) {
     final fallback = Text(alt?.isNotEmpty == true ? alt! : '图片');
+    final reading = this.reading;
+    if (reading == null) {
+      return !uri.hasScheme &&
+              !uri.hasAuthority &&
+              layout.images.contains(displayReference(uri.toString()))
+          ? const ThumbnailFrame()
+          : fallback;
+    }
     if (uri.hasScheme ||
         uri.hasAuthority ||
         uri.path.isEmpty ||
@@ -43,9 +59,7 @@ class ReplyMedia extends InheritedWidget {
       return fallback;
     }
     final href = uri.toString();
-    final file = pages == null
-        ? reading.replyFiles.lookup(reading.root, href)
-        : pageReference(pages!.keys, href);
+    final file = links?.lookup(href);
     if (file == null ||
         !file.image ||
         file.localProject ||
@@ -53,7 +67,7 @@ class ReplyMedia extends InheritedWidget {
       return fallback;
     }
     final source = ReplySource(reading, file, body: pages?[file]);
-    if (!source.current) return fallback;
+    if (!source.current) return const ThumbnailFrame();
     return ReplyThumbnail(
       source,
       alt?.trim().isNotEmpty == true ? alt! : file.name,
@@ -231,9 +245,7 @@ class _ReplyThumbnailState extends State<ReplyThumbnail>
     await slots.acquire();
     try {
       if (!current()) return;
-      final info = await job.info();
-      if (!current()) return;
-      final bytes = await job.preview(info);
+      final bytes = await job.thumbnail(current);
       if (!current()) return;
       final decoded = await decodePreview(bytes, longestEdge: 800);
       if (current()) {
@@ -251,34 +263,66 @@ class _ReplyThumbnailState extends State<ReplyThumbnail>
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
     final source = widget.source;
+    return ThumbnailFrame(
+      label: widget.label,
+      picture: source.current ? picture : null,
+      failed: failed,
+      onTap: () {
+        if (visible) {
+          openReplyFile(
+            context,
+            source.reading,
+            source.file,
+            body: source.body,
+          );
+        }
+      },
+    );
+  }
+}
+
+class ThumbnailFrame extends StatelessWidget {
+  const ThumbnailFrame({
+    this.label = '图片',
+    this.picture,
+    this.failed = false,
+    this.onTap,
+    super.key,
+  });
+  final String label;
+  final ui.Image? picture;
+  final bool failed;
+  final VoidCallback? onTap;
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 384),
       child: AspectRatio(
         aspectRatio: 1.6,
         child: Semantics(
           button: true,
-          label: '预览图片 ${widget.label}',
+          enabled: onTap != null,
+          label: '预览图片 $label',
           child: Material(
             color: colors.surfaceContainerLow,
             borderRadius: BorderRadius.circular(16),
             clipBehavior: Clip.antiAlias,
             child: InkWell(
-              onTap: () {
-                if (visible) {
-                  openReplyFile(
-                    context,
-                    source.reading,
-                    source.file,
-                    body: source.body,
-                  );
-                }
-              },
+              onTap: onTap,
               child: Center(
-                child: picture != null && source.current
+                child: picture != null
                     ? SizedBox.expand(
-                        child: RawImage(image: picture, fit: BoxFit.contain),
+                        child: TweenAnimationBuilder<double>(
+                          tween: Tween(begin: 0, end: 1),
+                          duration: MediaQuery.disableAnimationsOf(context)
+                              ? Duration.zero
+                              : const Duration(milliseconds: 120),
+                          child: RawImage(image: picture, fit: BoxFit.contain),
+                          builder: (_, opacity, child) =>
+                              Opacity(opacity: opacity, child: child),
+                        ),
                       )
                     : failed
                     ? Padding(

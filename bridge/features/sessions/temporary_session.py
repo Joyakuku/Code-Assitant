@@ -52,6 +52,7 @@ class TemporarySession:
 
     def timeline_read(self, identifier, mode='page', **options):
         chat = self.session(identifier)
+        passive = options.pop('_background_session', None)
         sync_mode = options.pop('sync_mode', None)
         timeline = chat.sync_timeline if sync_mode else chat.timeline
         conversation = options.get('projection') == 'conversation' or mode == 'process' or bool(sync_mode)
@@ -71,6 +72,10 @@ class TemporarySession:
             if sync_mode:
                 timeline.meta['syncSourceComplete'] = True
                 result = history_sync.read(timeline, sync_mode, **options)
+                if passive:
+                    if sync_mode in ('recent', 'watch'):
+                        result['_backgroundTail'] = history_sync.background_tail(timeline)
+                    return result
                 if sync_mode == 'recent' and hasattr(self.bridge, 'side_controls'):
                     controls = self.bridge.side_controls(chat, view, chat.parent, temporary=True)
                     if controls:

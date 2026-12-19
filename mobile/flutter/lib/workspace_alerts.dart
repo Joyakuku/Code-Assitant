@@ -20,11 +20,22 @@ extension WorkspaceAlerts on Workbench {
     }
     if (_feed != null) return;
     late AlertFeed feed;
-    feed = AlertFeed(api, port, host, scope, () => visibleEntries, (status) {
-      if (_feed != feed || status == alertStatus) return;
-      alertStatus = status;
-      _alertChanged();
-    });
+    feed = AlertFeed(
+      api,
+      port,
+      host,
+      scope,
+      () => visibleEntries,
+      (status) {
+        if (_feed != feed || status == alertStatus) return;
+        alertStatus = status;
+        _alertChanged();
+      },
+      discover: () => requestDirectory(forAlert: true),
+      reject: () {
+        if (_feed == feed) _accessDenied();
+      },
+    );
     _feed = feed;
     feed.start();
   }

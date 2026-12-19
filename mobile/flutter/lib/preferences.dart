@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'gateway.dart';
+import 'background.dart';
 import 'transport.dart';
 
 const startupNames = {'recent': '最近活动的对话', 'empty': '空白页'};
@@ -15,6 +16,7 @@ class DisplayPreferences {
     this.expandOutput = true,
     this.expandInput = true,
     this.alerts = false,
+    this.background = 'smart',
     this.syncSaved = false,
     this.delta = true,
     this.startup = 'recent',
@@ -27,16 +29,22 @@ class DisplayPreferences {
   final bool alerts, syncSaved, delta, wrapCode, expandGroups;
   final bool expandInput;
   final bool expandOutput;
-  final String startup, theme;
+  final String startup, theme, background;
   final int fontSize;
   final Set<String> hidden, unread;
   final Json extra;
-  static const fallback = DisplayPreferences(startup: 'empty', delta: false);
+  static const fallback = DisplayPreferences(
+    startup: 'empty',
+    delta: false,
+    background: 'off',
+  );
   factory DisplayPreferences.decode(String? raw) {
     if (raw == null) return const DisplayPreferences();
     final data = jsonDecode(raw);
     if (data is! Json ||
         data['version'] != 1 ||
+        data.containsKey('background') &&
+            !backgroundModes.containsKey(data['background']) ||
         data.containsKey('expandOutput') && data['expandOutput'] is! bool ||
         data.containsKey('expandInput') && data['expandInput'] is! bool ||
         data.containsKey('wrapCode') && data['wrapCode'] is! bool ||
@@ -67,6 +75,7 @@ class DisplayPreferences {
       syncSaved: data['syncSaved'] == true,
       delta: data['delta'] != false,
       alerts: data['alerts'] == true,
+      background: data['background'] ?? 'smart',
       startup: data['startup'],
       theme: data['theme'],
       fontSize: data['fontSize'],
@@ -83,6 +92,7 @@ class DisplayPreferences {
     'wrapCode': wrapCode,
     'expandGroups': expandGroups,
     'alerts': alerts,
+    'background': background,
     'syncSaved': syncSaved,
     'delta': delta,
     'startup': startup,
@@ -97,6 +107,7 @@ class DisplayPreferences {
     bool? expandOutput,
     bool? expandInput,
     bool? alerts,
+    String? background,
     bool? syncSaved,
     bool? delta,
     String? startup,
@@ -113,6 +124,7 @@ class DisplayPreferences {
       syncSaved: syncSaved ?? this.syncSaved,
       delta: delta ?? this.delta,
       alerts: alerts ?? this.alerts,
+      background: background ?? this.background,
       startup: startup ?? this.startup,
       theme: theme ?? this.theme,
       fontSize: fontSize ?? this.fontSize,

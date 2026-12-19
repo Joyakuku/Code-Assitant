@@ -18,7 +18,7 @@ class Probe extends StartupFixture {
   int update = 0, bodiesRead = 0, processesRead = 0, deltas = 0;
   bool detached = false;
   final overrides = <String, dynamic>{};
-  Completer<void>? barrier;
+  Completer<void>? barrier, bodyGate;
   @override
   Future<Json> request(String path, [Json? body]) async {
     final q = Uri.parse(path).queryParameters;
@@ -27,6 +27,7 @@ class Probe extends StartupFixture {
     if (mode == 'body' || mode == 'process') {
       if (mode == 'body') {
         bodiesRead++;
+        await bodyGate?.future;
       } else {
         processesRead++;
       }
@@ -56,7 +57,7 @@ class Probe extends StartupFixture {
 }
 
 void main() {
-  late List long, two;
+  late List long, two, mixed, pagedProgress, changedFiles;
   setUpAll(() async {
     final result = await Process.run('python3', [
       '-B',
@@ -73,7 +74,7 @@ def turn(n,answer=None,comments=()):
     if answer:
         messages.append(dict(id='a'+n,role='assistant',kind='agentMessage',phase='final_answer',text=answer))
     return dict(id=n,status='completed' if answer else 'inProgress',messages=messages)
-for case in ['long','two']:
+for case in ['long','two','mixed','paged','files']:
     timeline = Timeline()
     previous = {}
     out=[]
@@ -81,8 +82,20 @@ for case in ['long','two']:
         turns=[turn('t',comments=['stable-comment','writing'+str(i)])]
         if case=='long':
             turns.insert(0,turn('old','中'*2000+'EXTRA_BODY'))
-        else:
+        elif case=='two':
             turns.insert(0,dict(turn('old',comments=['earlier-comment']),status='interrupted'))
+        elif case in ('mixed', 'paged'):
+            current=turns[0]
+            if case=='paged':
+                current['messages'][1]['text']='进度'*245+'EXTRA_COMMENT'+str(i)
+            current['messages'].insert(2, dict(id='cmd',role='activity',kind='commandExecution',text='PRIVATE_COMMAND'))
+            current['messages'].insert(0,dict(id='first',role='user',kind='userMessage',text='previous line\n'*22))
+        else:
+            current = turns[0]
+            current['messages'].append(dict(id='cmd', role='activity', kind='commandExecution', text='flutter test'))
+            if i:
+                current.update(status='completed',fileChanges=[dict(path='lib/main.dart',added=2,removed=1)])
+                current['messages'].append(dict(id='a',role='assistant',kind='agentMessage',phase='final_answer',text='改好了'))
         timeline.update(dict(id='11111111-1111-4111-8111-111111111111',sequence=i+1,connected=True,status='active',turns=turns),conversation=True)
         full=sync.read(timeline,'recent',limit=50)
         delta=sync.read(timeline,'recent',limit=50,known=previous)
@@ -91,6 +104,9 @@ for case in ['long','two']:
         for row in full['rows']:
             if row.get('processCursor'):
                 data['process'][row['key']]=sync.read(timeline,'process',key=row['key'],limit=50)
+                for step in data['process'][row['key']]['rows']:
+                    if step.get('truncated'):
+                        data['body'][step['key']]=sync.read(timeline,'body',key=step['key'],offset=0,version=step['version'],wide=True)
             if row.get('truncated'):
                 data['body'][row['key']]=sync.read(timeline,'body',key=row['key'],offset=0,version=row['version'],wide=True)
         out.append(data)
@@ -103,7 +119,10 @@ for case in ['long','two']:
         .map(jsonDecode)
         .toList();
     long = frames.first;
-    two = frames.last;
+    two = frames[1];
+    mixed = frames[2];
+    pagedProgress = frames[3];
+    changedFiles = frames.last;
   });
   for (final cold in [false, true]) {
     test(
@@ -249,6 +268,18 @@ for case in ['long','two']:
         DraftUsage.owner(w.scope),
       );
       expect(restored!.rows, screen.rows);
+      await w.disconnect(pause: true);
+      await t.pump();
+      expect(displayed(), containsAll(['stable-comment', 'writing0']));
+      io.barrier = Completer<void>();
+      w.suspended = false;
+      await w.connect(machine, resuming: true);
+      await t.pump();
+      expect(displayed(), containsAll(['stable-comment', 'writing0']));
+      await t.pump(const Duration(milliseconds: 220));
+      expect(displayed(), containsAll(['stable-comment', 'writing0']));
+      io.barrier!.complete();
+      await t.pumpAndSettle();
       final initial = io.processesRead;
       io.barrier = Completer<void>();
       io.update = 1;
@@ -270,6 +301,240 @@ for case in ['long','two']:
       await io.events.close();
     });
   }
+  for (final expanded in [false, true]) {
+    testWidgets(
+      'mixed progress stays in place during each resume frame expanded=$expanded',
+      (t) async {
+        t.view.physicalSize = const Size(412, 700);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        final io = Probe(mixed);
+        final w = Workbench(io);
+        await w.connect(machine);
+        addTearDown(() async {
+          w.dispose();
+          await io.events.close();
+        });
+        await t.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ListenableBuilder(
+                listenable: w,
+                builder: (_, _) => Conversation(w),
+              ),
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        final header = find.text('执行 1 条命令');
+        final first = find.text('stable-comment', findRichText: true);
+        final last = find.text('writing0', findRichText: true);
+        expect(find.text('正在输出'), findsOneWidget);
+        if (expanded) {
+          await t.tap(header);
+          await t.pumpAndSettle();
+          expect(find.text('PRIVATE_COMMAND'), findsOneWidget);
+          await t.drag(find.byType(CustomScrollView), const Offset(0, -70));
+          await t.pumpAndSettle();
+        }
+        final top = t.getTopLeft(first).dy;
+        final bottom = t.getTopLeft(last).dy;
+        final label = t.getTopLeft(header).dy;
+        final editor = t.getRect(find.byType(TextField).last);
+        void check(String stage, {bool waiting = true}) {
+          expect(t.getTopLeft(first).dy, closeTo(top, .5), reason: stage);
+          expect(t.getTopLeft(last).dy, closeTo(bottom, .5), reason: stage);
+          expect(t.getTopLeft(header).dy, closeTo(label, .5), reason: stage);
+          expect(t.getRect(find.byType(TextField).last), editor);
+          expect(
+            find.text('PRIVATE_COMMAND'),
+            !waiting && expanded ? findsOneWidget : findsNothing,
+          );
+          expect(io.writes, isEmpty);
+        }
+
+        await w.disconnect(pause: true);
+        await t.pump();
+        expect(w.launchReading!.encoded, isNot(contains('PRIVATE_COMMAND')));
+        check('local');
+        io.barrier = Completer<void>();
+        w.suspended = false;
+        await w.connect(machine, resuming: true);
+        for (final ms in [0, 16, 240, 1500]) {
+          await t.pump(Duration(milliseconds: ms));
+          check('process pending $ms');
+        }
+        io.barrier!.complete();
+        await t.pumpAndSettle();
+        check('verified', waiting: false);
+        await t.pumpWidget(const SizedBox());
+        await w.disconnect();
+      },
+    );
+  }
+
+  testWidgets(
+    'a second pause retains long progress and drops late bodies after a group change',
+    (t) async {
+      t.view.physicalSize = const Size(800, 1600);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      final io = Probe(pagedProgress), w = Workbench(io);
+      addTearDown(() async {
+        w.dispose();
+        await io.events.close();
+      });
+      await w.connect(machine);
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: w,
+              builder: (_, _) => Conversation(w),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      final complete = find.byWidgetPredicate(
+        (v) => v is ChatBody && v.text.endsWith('EXTRA_COMMENT0'),
+      );
+      expect(io.bodiesRead, 1);
+      final before = t.getRect(complete);
+      await w.disconnect(pause: true);
+      await t.pump();
+      expect(t.getRect(complete), before);
+      final delayed = io.bodyGate = Completer<void>();
+      w.suspended = false;
+      await w.connect(machine, resuming: true);
+      await t.pumpAndSettle();
+      expect(io.bodiesRead, 2);
+      expect(t.getRect(complete), before);
+      await w.disconnect(pause: true);
+      await t.pump();
+      expect(t.getRect(complete), before);
+      expect(w.launchReading!.encoded, contains('EXTRA_COMMENT0'));
+      expect(w.launchReading!.encoded, isNot(contains('PRIVATE_COMMAND')));
+      io
+        ..update = 1
+        ..bodyGate = null
+        ..barrier = Completer<void>();
+      w.suspended = false;
+      await w.connect(machine, resuming: true);
+      await t.pump();
+      expect(complete, findsNothing);
+      delayed.complete();
+      await t.pumpAndSettle();
+      expect(complete, findsNothing);
+      io.barrier!.complete();
+      await t.pumpAndSettle();
+      expect(complete, findsNothing);
+      expect(
+        find.textContaining('EXTRA_COMMENT1', findRichText: true),
+        findsOneWidget,
+      );
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await w.disconnect();
+    },
+  );
+
+  testWidgets(
+    'a newer session revision cannot flash a finished plain reply back to its prefix',
+    (t) async {
+      t.view.physicalSize = const Size(1080, 3400);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      final io = Probe(long);
+      final w = Workbench(io);
+      await w.connect(machine);
+      addTearDown(() async {
+        w.dispose();
+        await io.events.close();
+      });
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: w,
+              builder: (_, _) => Conversation(w),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      final whole = find.byWidgetPredicate(
+        (v) => v is ChatBody && v.text.endsWith('EXTRA_BODY'),
+      );
+      final rect = t.getRect(whole);
+      await w.disconnect(pause: true);
+      await t.pump();
+      expect(t.getRect(whole), rect);
+      io.update = 1;
+      io.barrier = Completer<void>();
+      w.suspended = false;
+      await w.connect(machine, resuming: true);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 220));
+      expect(whole, findsOneWidget);
+      expect(t.getRect(whole), rect);
+      expect(find.text('正在补全正文…'), findsNothing);
+      final row = w.messages.firstWhere((r) => r['truncated'] == true);
+      expect(w.bodies.lookup(w.view!, row), isNull);
+      io.barrier!.complete();
+      await t.pumpAndSettle();
+      expect(t.getRect(whole), rect);
+      expect(w.bodies.lookup(w.view!, row)?.complete, isTrue);
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await w.disconnect();
+    },
+  );
+  testWidgets('completion folds live progress before a trailing file summary', (
+    t,
+  ) async {
+    final io = Probe(changedFiles);
+    final w = Workbench(io);
+    await w.connect(machine);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: w,
+            builder: (_, _) => Conversation(w),
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    final progress = find.text('stable-comment', findRichText: true);
+    expect(progress, findsOneWidget);
+    expect(find.textContaining('展开思考与执行'), findsNothing);
+    io.update = 1;
+    io.overrides.addAll({'status': 'idle', 'liveActivity': null});
+    await w.refresh(directory: false);
+    await t.pumpAndSettle();
+    expect(io.deltas, 1);
+    expect(w.messages.last['role'], 'fileChanges');
+    expect(find.text('改好了', findRichText: true), findsOneWidget);
+    expect(find.textContaining('本轮变更'), findsOneWidget);
+    expect(progress, findsNothing);
+    expect(find.byTooltip('复制完整答复'), findsOneWidget);
+    expect(await w.answers.values.single.resolve(w, w.generation), '改好了');
+    expect(io.processesRead, 1);
+    await t.tap(find.textContaining('展开思考与执行'));
+    await t.pumpAndSettle();
+    expect(progress, findsOneWidget);
+    expect(find.text('flutter test'), findsOneWidget);
+    await t.tap(find.textContaining('收起思考与执行'));
+    await t.pumpAndSettle();
+    expect(progress, findsNothing);
+    expect(find.textContaining('本轮变更'), findsOneWidget);
+    expect(io.writes, isEmpty);
+    await t.pumpWidget(const SizedBox());
+    w.dispose();
+    await io.events.close();
+  });
   testWidgets('compaction is a status and preserves the complete answer', (
     t,
   ) async {

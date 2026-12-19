@@ -1,7 +1,7 @@
 name: code_assistant
 description: Private Android client for Code Assitant
 publish_to: none
-version: 0.1.0+1
+version: 0.2.0+4
 environment:
   sdk: ^3.10.0
 dependencies:
@@ -13,6 +13,7 @@ dependencies:
   markdown: ^7.4.0
   uuid: ^4.5.1
   crypto: ^3.0.8
+  cryptography: ^2.7.0
   xterm: 4.0.0
 dev_dependencies:
   flutter_test:

@@ -1,3 +1,4 @@
+import 'release_page.dart';
 import 'session_menu.dart';
 import 'settings_page.dart';
 import 'preferences.dart';
@@ -180,9 +181,11 @@ class _SidebarState extends State<Sidebar> {
     }
   }
 
+  final _rail = Object();
   Object? _catalogKey;
-  late List<CatalogGroup> _groups;
-  late List<String> _sources;
+  // A drawer can first mount as a wide sidebar while the reader is local.
+  List<CatalogGroup> _groups = const [];
+  List<String> _sources = const [];
   List<Chat> remote = [];
   List<String> observed = [];
   ActivityFeed? feed;
@@ -229,7 +232,23 @@ class _SidebarState extends State<Sidebar> {
   final collapsed = <String>{};
 
   @override
+  void initState() {
+    super.initState();
+    widget.w.rail(_rail, true);
+  }
+
+  @override
+  void didUpdateWidget(Sidebar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.w != widget.w) {
+      oldWidget.w.rail(_rail, false);
+      widget.w.rail(_rail, true);
+    }
+  }
+
+  @override
   void dispose() {
+    widget.w.rail(_rail, false);
     delay?.cancel();
     feed?.close();
     search.dispose();
@@ -304,7 +323,7 @@ class _SidebarState extends State<Sidebar> {
       w.generation,
       w.entry,
     );
-    if (_catalogKey != cacheKey()) {
+    if (!w.recovering && _catalogKey != cacheKey()) {
       final needle = query.toLowerCase();
       final found = <String, Chat>{
         for (final chat in remote) chat.key: chat,
@@ -383,7 +402,7 @@ class _SidebarState extends State<Sidebar> {
       subtitle: const Text('切换电脑'),
       trailing: IconButton(
         tooltip: '设置',
-        icon: const Icon(Icons.settings_outlined),
+        icon: ReleaseBadge(w.releases, Icons.settings_outlined),
         onPressed: () => settings(context, w),
       ),
       onTap: w.disconnect,

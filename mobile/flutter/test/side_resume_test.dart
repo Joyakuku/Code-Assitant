@@ -1,4 +1,5 @@
 import 'package:code_assistant/transport.dart';
+import 'package:code_assistant/timing.dart';
 import 'dart:async';
 import 'package:code_assistant/side_page.dart';
 import 'package:code_assistant/side_chat.dart';
@@ -14,8 +15,9 @@ void main() {
   late SideResumeFixture io;
   late Workbench w;
   late SideSpace space;
-  Future<void> start({bool advertised = true}) async {
-    io = SideResumeFixture()..advertised = advertised;
+  Future<void> start({bool advertised = true, bool archive = false}) async {
+    io = (archive ? ArchivedSideResumeFixture() : SideResumeFixture())
+      ..advertised = advertised;
     w = Workbench(io);
     await w.connect(machine);
     await w.edit('独立主聊输入');
@@ -65,6 +67,66 @@ void main() {
         });
       }
     }
+    for (final temporary in [true, false]) {
+      test(
+        'a gateway auth rejection revokes the whole session, temporary=$temporary',
+        () async {
+          final reader = await read(temporary: temporary);
+          await reader.edit('独立侧聊输入');
+          io.authStatus = 503;
+          await expectLater(
+            reader.refresh(),
+            throwsA(isA<GatewayHttpFailure>()),
+          );
+          expect(reader.invalid, isFalse);
+          expect(reader.draft, '独立侧聊输入');
+          expect(w.draft, '独立主聊输入');
+          io.authStatus = 403;
+          await expectLater(
+            reader.refresh(),
+            throwsA(isA<GatewayHttpFailure>()),
+          );
+          expect(reader.invalid, isTrue);
+          expect(w.view, isNull);
+          expect(w.displayReading, isNull);
+          expect(w.temporaryDrafts, isEmpty);
+          expect(w.canSubmit, isFalse);
+          expect(io.writes, isEmpty);
+        },
+      );
+    }
+    test(
+      'a malformed identity withdraws the authenticated parent too',
+      () async {
+        final reader = await read(temporary: true);
+        await reader.edit('临时输入');
+        io.missingIdentity = true;
+        await expectLater(
+          reader.refresh(),
+          throwsA(isA<GatewayIdentityRejected>()),
+        );
+        expect(w.connected, isFalse);
+        expect(w.view, isNull);
+        expect(w.temporaryDrafts, isEmpty);
+        expect(io.writes, isEmpty);
+      },
+    );
+    test('a late auth rejection cannot revoke a replacement session', () async {
+      final reader = await read();
+      final wait = io.authGate = Completer<void>();
+      io.authStatus = 403;
+      final pending = reader.refresh();
+      await Future<void>.delayed(Duration.zero);
+      io.authStatus = null;
+      await w.disconnect(pause: true);
+      await w.resumeSession();
+      final current = w.view!;
+      wait.complete();
+      await expectLater(pending, throwsA(isA<GatewayHttpFailure>()));
+      expect(w.view, same(current));
+      expect(w.draft, '独立主聊输入');
+      expect(io.writes, isEmpty);
+    });
     test('changed primary falls back to an unchanged adjacent row', () async {
       final r = await read();
       final mark = SidePosition.at(r, r.messages, 3, 27);
@@ -98,8 +160,12 @@ void main() {
     });
   });
   const debounce = Duration(milliseconds: 170);
-  Future<void> mount(WidgetTester t, {bool advertised = true}) async {
-    await start(advertised: advertised);
+  Future<void> mount(
+    WidgetTester t, {
+    bool advertised = true,
+    bool archive = false,
+  }) async {
+    await start(advertised: advertised, archive: archive);
     await t.pumpWidget(MaterialApp(home: SidePage(space)));
     await t.pumpAndSettle();
     expect(find.text(io.title), findsOneWidget);
@@ -210,6 +276,72 @@ void main() {
     await close(t);
   });
   for (final temporary in [false, true]) {
+    testWidgets(
+      'side process and paged progress stay put temporary=$temporary',
+      (t) async {
+        await mount(t, archive: true);
+        io
+          ..live = true
+          ..phase = 'output'
+          ..mixed = true;
+        await t.tap(find.text(temporary ? '临时验证方案' : io.title));
+        await t.pumpAndSettle();
+        final header = find.text('执行 1 条命令');
+        final progress = find.text(
+          SideResumeFixture.progress,
+          findRichText: true,
+        );
+        final command = find.text('PRIVATE_COMMAND');
+        final editor = find.byType(TextField).last;
+        await t.enterText(editor, '侧聊草稿');
+        await t.pumpAndSettle();
+        await t.tap(header);
+        await t.pumpAndSettle();
+        await t.drag(find.byType(CustomScrollView), const Offset(0, -160));
+        await t.pumpAndSettle();
+        expect(command, findsOneWidget);
+        expect(find.text('正在输出'), findsOneWidget);
+        final top = t.getTopLeft(header).dy;
+        final bottom = t.getTopLeft(progress).dy;
+        final rect = t.getRect(editor);
+        void check(String stage, {bool verified = false}) {
+          expect(progress, findsOneWidget, reason: stage);
+          expect(t.getTopLeft(header).dy, closeTo(top, .5), reason: stage);
+          expect(t.getTopLeft(progress).dy, closeTo(bottom, .5), reason: stage);
+          expect(t.getRect(editor), rect, reason: stage);
+          expect(t.widget<TextField>(editor).controller!.text, '侧聊草稿');
+          expect(
+            command,
+            verified ? findsOneWidget : findsNothing,
+            reason: stage,
+          );
+          expect(w.launchReading?.input ?? w.draft, '独立主聊输入');
+          expect(io.writes, isEmpty);
+        }
+
+        await w.disconnect(pause: true);
+        await t.pump();
+        expect(w.launchReading, isNotNull);
+        check('local');
+        io.processWait = Completer<void>();
+        io.bodyWait = Completer<void>();
+        w.suspended = false;
+        await w.connect(machine, resuming: true);
+        for (final ms in [0, 16, 200, 600]) {
+          await t.pump(Duration(milliseconds: ms));
+          check('process pending $ms');
+        }
+        expect(io.processes, 2);
+        io.processWait!.complete();
+        await t.pumpAndSettle();
+        expect(io.bodiesRead, 2);
+        check('body pending', verified: true);
+        io.bodyWait!.complete();
+        await t.pumpAndSettle();
+        check('verified', verified: true);
+        await close(t);
+      },
+    );
     for (final scale in [1.0, 2.0]) {
       testWidgets('resume visible child temporary=$temporary text=$scale', (
         t,
@@ -257,6 +389,91 @@ void main() {
         await close(t);
       });
     }
+  }
+
+  for (final temporary in [false, true]) {
+    testWidgets(
+      'side editor waits for owner verification temporary=$temporary',
+      (t) async {
+        await mount(t, archive: true);
+        await t.tap(find.text(temporary ? '临时验证方案' : io.title));
+        await t.pumpAndSettle();
+        final input = find.byType(TextField).last;
+        await t.enterText(input, '保持侧聊选区');
+        await t.pumpAndSettle();
+        final editor = t.widget<TextField>(input).controller!;
+        editor.selection = const TextSelection(baseOffset: 4, extentOffset: 1);
+        await w.disconnect(pause: true);
+        await t.pump();
+        final gate = (io as ArchivedSideResumeFixture).ownerCheck =
+            Completer<void>();
+        final running = w.resumeSession();
+        await t.pump();
+        expect(t.widget<TextField>(input).readOnly, isTrue);
+        expect(t.widget<TextField>(input).controller, same(editor));
+        gate.complete();
+        await running;
+        await t.pumpAndSettle();
+        expect(t.widget<TextField>(input).readOnly, isFalse);
+        expect(t.widget<TextField>(input).controller, same(editor));
+        expect(
+          editor.selection,
+          const TextSelection(baseOffset: 4, extentOffset: 1),
+        );
+        expect(io.writes, isEmpty);
+        await close(t);
+      },
+    );
+    testWidgets(
+      'side offline keeps reading and edits through retry, temporary=$temporary',
+      (t) async {
+        await mount(t, archive: true);
+        await t.tap(find.text(temporary ? '临时验证方案' : io.title));
+        await t.pumpAndSettle();
+        final input = find.byType(TextField).last;
+        final editor = t.widget<TextField>(input).controller!;
+        await t.enterText(input, '继续撰写');
+        await t.pumpAndSettle();
+        await w.disconnect(pause: true);
+        await t.pump();
+        io.interrupted = true;
+        await w.resumeSession();
+        await t.pumpAndSettle();
+        expect(find.text('暂时离线，重试'), findsOneWidget);
+        expect(t.widget<TextField>(input).controller, same(editor));
+        await t.drag(find.byType(CustomScrollView), const Offset(0, 640));
+        await t.pumpAndSettle();
+        expect(find.byTooltip('回到底部'), findsOneWidget);
+        final line = find.textContaining('检查会话恢复').hitTestable().first;
+        final text = t.widget<EditableText>(line).controller.text;
+        final y = t.getTopLeft(line).dy;
+        await t.enterText(input, '网络中断后的新文字');
+        await t.pump();
+        expect(io.writes, isEmpty);
+        io.interrupted = false;
+        await t.tap(find.text('暂时离线，重试'));
+        await t.pumpAndSettle();
+        expect(find.text('暂时离线，重试'), findsNothing);
+        expect(t.widget<TextField>(input).controller, same(editor));
+        expect(editor.text, '网络中断后的新文字');
+        final sample = w.timing.events.lastWhere(
+          (e) => e.stage == Stage.sideResume,
+        );
+        expect(
+          w.timing.events.where((e) => e.id == sample.id).map((e) => e.stage),
+          containsAllInOrder([
+            Stage.displayed,
+            Stage.sessionVerified,
+            Stage.sendReady,
+            Stage.onlineFrame,
+          ]),
+        );
+        expect(t.getTopLeft(find.text(text)).dy, closeTo(y, .5));
+        expect(w.draft, '独立主聊输入');
+        expect(io.writes, isEmpty);
+        await close(t);
+      },
+    );
   }
 
   for (final reason in [

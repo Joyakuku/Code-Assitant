@@ -79,6 +79,7 @@ class OfflineCapture {
             'interaction',
             'role',
             'kind',
+            'phase',
             'title',
             'text',
             'output',

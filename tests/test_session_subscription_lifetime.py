@@ -67,6 +67,43 @@ class SessionSubscriptionLifetimeTests(unittest.TestCase):
         self.bridge.ipc.follow.assert_called_once_with(SESSION, 'original-owner', False, host='local')
         self.assertEqual(self.bridge.store.history_revision.call_count, probes)
 
+    def test_thirty_seconds_idle_share_file_checks_without_slowing_live_changes(self):
+        self.session.state = {'threadRuntimeStatus': {'type': 'idle'}, 'requests': []}
+        probe, wait, interval = self.bridge.sync_watch_source(SESSION)
+        self.assertEqual(interval, .2)
+        read = self.bridge.store.history_revision
+        # Include both endpoints. No sleeping or real desktop data.
+        for tick in range(151):
+            self.now = 1 + tick / 5
+            previous = probe()
+        self.assertEqual(read.call_count, 31)
+        self.assertEqual(self.session.touched, self.now)
+        with self.session.condition:
+            self.session.state['threadRuntimeStatus']['type'] = 'active'
+            self.session.changed()
+        read.return_value = ('changed',)
+        wait(previous, 0)
+        self.assertEqual(probe(), (previous[0] + 1, ('changed',)))
+        probe()
+        self.assertEqual(read.call_count, 33)
+        self.bridge.session.assert_called_once_with(SESSION, background=True, attach=False)
+
+    def test_replaced_live_session_cannot_certify_or_renew_old_observer(self):
+        probe, _, _ = self.bridge.sync_watch_source(SESSION)
+        observed = self.bridge.continuity_stamp(SESSION)
+        self.assertIsNotNone(observed)
+        replacement = LiveSession(SESSION)
+
+        def switch(_):
+            self.bridge.live[SESSION] = replacement
+            return ('unchanged',)
+
+        self.bridge.store.history_revision.side_effect = switch
+        self.assertIsNone(self.bridge.continuity_stamp(SESSION))
+        with self.assertRaises(RuntimeError):
+            probe()
+        self.assertNotEqual(observed, self.bridge.continuity_stamp(SESSION))
+
     def test_unsubscribed_idle_session_still_expires(self):
         self.now = 302
         self.bridge._maintain_session(self.session)

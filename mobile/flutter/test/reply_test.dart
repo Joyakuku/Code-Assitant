@@ -78,6 +78,13 @@ void main() {
       final r = io.messages;
       expect(collectAnswers(r.skip(1).toList()), isEmpty);
       expect(collectAnswers(r, gaps: true), isEmpty);
+      expect(
+        collectAnswers([
+          r.first,
+          {...r.last, 'kind': 'reasoning', 'phase': 'final_answer'},
+        ]),
+        isEmpty,
+      );
       expect(collectAnswers(r, newer: true), isEmpty);
       for (final override in [
         {'turnStatus': 'inProgress'},

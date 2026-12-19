@@ -50,6 +50,8 @@ public final class NodeSessionTest implements NodeSession.Engine {
         assert t.node.status(HOST, true).equals("parked") && t.wakes == 0;
         assert t.node.wake(HOST, true) && t.wakes == 1;
         assert t.node.status(HOST, true).equals("dialing");
+        t.phase = "resuming";
+        assert t.node.park() && t.node.wake(HOST, true) && t.wakes == 2;
         t.phase = "ready:4567";
         assert t.node.status(HOST, true).equals(t.phase);
         t.route = "43|wifi|ip";

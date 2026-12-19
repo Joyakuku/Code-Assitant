@@ -77,6 +77,7 @@ class ActivitySections extends StatelessWidget {
       key: const PageStorageKey('activity-text'),
       style: TextStyle(height: 1.5, fontSize: prefs.fontSize.toDouble()),
     );
+    if (isReasoning(row)) return body(text);
     if (pieces == null && (reveal || prefs.expandInput && prefs.expandOutput)) {
       return body(text);
     }

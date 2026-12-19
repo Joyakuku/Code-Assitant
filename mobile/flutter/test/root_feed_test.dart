@@ -6,6 +6,19 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'fixture.dart';
 import 'root_feed_fixture.dart';
+import 'package:code_assistant/transport.dart';
+
+class _Indexed extends RootFeedFixture implements FrameTransport {
+  Set<int> indices = {1};
+  @override
+  Stream<Set<int>> observedUpdates(
+    List<Json> specs,
+    void Function() observed,
+  ) => updates(specs).map((_) {
+    observed();
+    return indices;
+  });
+}
 
 void main() {
   late RootFeedFixture io;
@@ -40,6 +53,42 @@ void main() {
       }
     });
   }
+
+  testWidgets('indexed bursts refresh only invalidated sources', (t) async {
+    final gateway = _Indexed();
+    final work = Workbench(gateway);
+    try {
+      await work.connect(machine);
+      final before = (gateway.reads, gateway.directoryReads);
+      gateway.signal(100);
+      await step(t, const Duration(seconds: 1));
+      await step(t, const Duration(seconds: 1));
+      expect(
+        (gateway.reads, gateway.directoryReads),
+        (before.$1 + 1, before.$2),
+      );
+      gateway.indices = {0};
+      gateway.signal();
+      await step(t, const Duration(seconds: 1));
+      expect(
+        (gateway.reads, gateway.directoryReads),
+        (before.$1 + 1, before.$2 + 1),
+      );
+      gateway.indices = {1};
+      gateway.signal();
+      await t.pump();
+      gateway.indices = {0};
+      gateway.signal();
+      await step(t, const Duration(seconds: 1));
+      expect(
+        (gateway.reads, gateway.directoryReads),
+        (before.$1 + 2, before.$2 + 2),
+      );
+    } finally {
+      work.dispose();
+      await gateway.shutdown();
+    }
+  });
 
   for (final index in [0, 1, 2]) {
     check('root topic scope and coalescing entry $index', (t) async {
@@ -152,6 +201,27 @@ void main() {
     delay.complete();
     await step(t, const Duration(milliseconds: 500));
     expect(io.directoryReads, initial + 2);
+  });
+  check('active chat starts promptly and bounds continuous signals', (t) async {
+    io.active = true;
+    await w.refresh(directory: false);
+    final reads = io.reads;
+    io.signal(60);
+    await step(t, const Duration(milliseconds: 32));
+    expect(io.reads, reads + 1);
+    io.signal(60);
+    await step(t, const Duration(milliseconds: 139));
+    expect(io.reads, reads + 1);
+    io.text = '最新进度';
+    io.signal(60);
+    await step(t, const Duration(milliseconds: 1));
+    expect(io.reads, reads + 2);
+    expect(w.messages.single['text'], io.text);
+    await step(t);
+    io.signal();
+    await step(t, const Duration(milliseconds: 32));
+    expect(io.reads, reads + 3);
+    expect(io.maxReads, 1);
   });
   check('slow sync leaves one dirty read for a burst', (t) async {
     final gate = io.readGate = Completer<void>();
@@ -352,9 +422,7 @@ void main() {
           ),
         );
         await t.pumpAndSettle();
-        await t.tap(find.byTooltip('更多操作'));
-        await t.pumpAndSettle();
-        await t.tap(find.text('搜索对话内容'));
+        await t.tap(find.byTooltip('搜索对话内容'));
         await t.pumpAndSettle();
         io.reject(403);
         await t.pumpAndSettle();

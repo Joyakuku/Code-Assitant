@@ -50,7 +50,7 @@ void main() {
         'text': '🤖中文\n\n 🌙\n',
         'title': 'commandExecution',
       };
-      expect(ActivityText(row).choices, {body: '完整内容'});
+      expect(ActivityText(row).choices, isEmpty);
       row.addAll({'activityInputLength': 3, 'activityOutputOffset': 5});
       final source = ActivityText(row);
       expect(source.choices, {input: '输入', output: '输出'});
@@ -74,9 +74,16 @@ void main() {
         }).choices,
         {output: '输出'},
       );
-      expect(ActivityText({...row, 'activityOutputOffset': 4}).choices, {
-        body: '完整内容',
-      });
+      for (final fields in [
+        {'activityOutputOffset': 4},
+        {'kind': 'reasoning'},
+        {'role': 'reasoning'},
+      ]) {
+        final excluded = ActivityText({...row, ...fields});
+        expect(excluded.choices, isEmpty);
+        expect(() => excluded.select(row['text'], body), throwsStateError);
+      }
+      expect(() => source.select(row['text'], body), throwsStateError);
       expect(
         () => ActivityText({'role': 'activity'}).select('x' * 524289, body),
         throwsStateError,

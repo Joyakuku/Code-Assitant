@@ -1,5 +1,12 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const i18n=require('../web/shared/i18n.js');
+test('known source labels skip the reverse index without changing bilingual or English lookups',()=>{
+ const reverse=Object.fromEntries(Object.entries(i18n.dictionary).filter(([,v])=>v!=='').map(([k,v])=>[v,k]));
+ i18n.setLanguage('zh');
+ for(const key of Object.keys(i18n.dictionary))assert.equal(i18n.t(key),reverse[key]??key);
+ assert.equal(i18n.t('Language / 语言'),'语言 / Language');
+ assert.equal(i18n.source('Customize layout'),'自定义界面');
+});
 test('all declared mobile HTML labels have English translations',()=>{
  const html=fs.readFileSync(__dirname+'/../web/index.html','utf8');
  for(const m of html.matchAll(/data-i18n(?:-[a-z-]+)?="([^"]+)"/g))assert.ok(Object.hasOwn(i18n.dictionary,m[1]),m[1]);

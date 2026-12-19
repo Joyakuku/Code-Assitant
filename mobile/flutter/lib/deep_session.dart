@@ -166,7 +166,7 @@ extension _DeepIntent on SessionIntent {
           target != null &&
               target.row['backend'] == 'deepseek' &&
               target.row['cwd'] == chat.row['cwd'] &&
-              target.row['readOnly'] != true,
+              !target.readOnly,
         );
         if (fork) {
           branch = target;

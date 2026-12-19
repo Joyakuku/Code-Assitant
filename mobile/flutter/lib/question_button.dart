@@ -15,10 +15,11 @@ class QuestionButton extends StatefulWidget {
     required this.disabled,
     required this.open,
     this.side = false,
+    this.compact = false,
   });
   final QuestionForms forms;
   final List<Json> cards;
-  final bool following, disabled, side;
+  final bool following, disabled, side, compact;
   final Future<void> Function(Json card) open;
   @override
   State<QuestionButton> createState() => _QuestionButtonState();
@@ -120,6 +121,16 @@ class _QuestionButtonState extends State<QuestionButton>
         : forms.deferred(cards.single)
         ? (side ? '继续回答侧聊问题' : '继续回答')
         : requestLabel(cards.single, side: side);
+    if (widget.compact) {
+      return IconButton(
+        tooltip: label,
+        onPressed: widget.disabled || forms.presenting ? null : () => _open(),
+        icon: Badge(
+          label: Text('${cards.length}'),
+          child: const Icon(Icons.pending_actions),
+        ),
+      );
+    }
     return TextButton.icon(
       onPressed: widget.disabled || forms.presenting ? null : () => _open(),
       icon: const Icon(Icons.pending_actions),

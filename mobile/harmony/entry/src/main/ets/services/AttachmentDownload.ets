@@ -30,6 +30,7 @@ export class AttachmentDownload {
   private etag: string = '';
   private generation: number = 0;
   private saving: boolean = false;
+  activeTransfer(): boolean { return this.saving || this.state.phase === 'running'; }
   static identityFor(gateway: string, identity: string): Promise<string> {
     return Digest.sha256(new util.TextEncoder().encodeInto(gateway + '\n' + identity));
   }

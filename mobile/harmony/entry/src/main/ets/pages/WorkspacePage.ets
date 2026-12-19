@@ -1,3 +1,6 @@
+import { ReleaseFlow, ReleaseView } from '../services/ReleaseFlow';
+import { ReleasePanel } from './ReleasePanel';
+import { NativePreferences } from '../services/NativePreferences';
 import { patchRows } from '../services/RowUpdates';
 import { Motion } from './Motion';
 import { WindowBackdrop } from './WindowBackdrop';
@@ -83,10 +86,13 @@ export struct WorkspacePage {
   terminalSlot: (route: ArchiveObject) => Promise<string> = async () => '';
   sideTransfer: (reader: OnlineReader, proof: ReaderSnapshot) => SideTransfer | null = () => null;
   followSide: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot,
-    reader: OnlineReader, unavailable: () => void) => () => void = () => () => {};
-  follow: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot, attempt: string) => () => void = () => () => {};
+    reader: OnlineReader, unavailable: () => void, latest: () => ReaderSnapshot | null) => () => void = () => () => {};
+  follow: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot, attempt: string,
+    latest: () => ReaderSnapshot | null) => () => void = () => () => {};
   @Prop computer: string = '';
-  @Prop readingOnly: boolean = false;
+  @Prop resumeAction: string = '';
+  resumeTap: () => void = () => {};
+  @Prop @Watch('syncRail') readingOnly: boolean = false;
   initialSession: string = '';
   localPage: ReadingPage | null = null;
   @Prop @Watch('connectionChanged') awaitingConnection: boolean = false;
@@ -131,6 +137,7 @@ export struct WorkspacePage {
   reject: () => void = () => {};
   registerBack: (callback: () => void) => void = () => {};
   @Prop alertsEnabled: boolean = false;
+  @Prop backgroundResult: string = '';
   @Prop savingAlerts: boolean = false;
   toggleAlerts: () => void = () => {};
   @State savingDelivery: boolean = false;
@@ -177,6 +184,52 @@ export struct WorkspacePage {
     } catch {
       if (this.settingsRevision === revision) { this.values = {}; this.preferenceMessage = '保存结果待确认，请刷新核对'; }
     } finally { if (this.settingsRevision === revision) { this.writing = false; } }
+  }
+  nativePreferences: NativePreferences | null = null;
+  releaseIdle: () => boolean = () => false;
+  private saveInput: () => Promise<boolean> = async () => true;
+  private updates: ReleaseFlow | null = null;
+  @State release: ReleaseView | null = null;
+  private newer(): boolean {
+    return !!this.release && this.release.build > MobileIdentity.buildNumber() && !this.release.skipped;
+  }
+  private syncUpdates(): void {
+    if (!this.nativePreferences) { return; }
+    if (this.readingOnly || !this.foreground || !this.online || !this.online.releaseScope()) {
+      this.updates?.close(); this.updates = null; this.release = null; return;
+    }
+    if (!this.nativePreferences || this.updates || this.directoryBusy || this.awaitingConnection) { return; }
+    try {
+      this.updates = new ReleaseFlow(this.online, this.nativePreferences,
+        (view: ReleaseView) => { this.release = view; }, () => this.reject(), () => this.installIdle());
+      this.updates.start();
+      if (this.section === '版本更新') { this.updates.open(true); }
+    } catch { this.updates = null; }
+  }
+  private installIdle(): boolean {
+    return this.settings && this.section === '版本更新' && this.releaseIdle() && !this.readingOnly && this.foreground &&
+      !this.transferring && !this.frameBusy && !this.framePending && !this.loading && !this.viewing &&
+      !this.panelOpen && !this.paneLocked() && !SessionWindow.current;
+  }
+  private async updateAction(action: string): Promise<void> {
+    const flow = this.updates, view = this.release;
+    if (!flow || !view) { this.getUIContext().getPromptAction().showToast({ message: '请重新连接电脑后再试' }); return; }
+    if (action === 'skip' || action === 'auto' || action === 'downloadOption') {
+      await flow.option(action === 'auto' ? 'check' : action === 'downloadOption' ? 'download' : 'skip'); return;
+    }
+    if (action === 'install') {
+      const result = await this.getUIContext().getPromptAction().showDialog({
+        title: '安装 ' + view.version + '（' + view.build + '）？',
+        message: '电脑将使用本机签名，通过 HDC 覆盖此应用。请确认没有未保存输入、上传、活动终端或待核对发送。安装时应用会关闭。',
+        buttons: [{ text: '取消', color: $r('app.color.subtle') }, { text: '确认安装', color: $r('app.color.accent') }]
+      }).catch(() => null);
+      if (result?.index !== 1 || this.updates !== flow || view.seq !== this.release?.seq) { return; }
+      if (!this.installIdle() || !await this.saveInput().catch(() => false) || !this.installIdle()) {
+        this.getUIContext().getPromptAction().showToast({ message: '请先保存输入，关闭侧聊、终端和传输后再试。' }); return;
+      }
+      if (this.updates !== flow || view.seq !== this.release?.seq || view.sha256 !== this.release?.sha256) { return; }
+    }
+    await flow.request(action, action === 'check');
   }
   private openPreferences(): void {
     if (!this.canNavigate()) { return; }
@@ -317,7 +370,7 @@ export struct WorkspacePage {
         buttons: [{ text: '取消', color: $r('app.color.subtle') }, { text: '加入草稿', color: $r('app.color.accent') }] });
       const current = this.verifiedReader(key);
       if (result.index !== 1 || png !== this.frame || !current?.uploadVersion || current.binding !== proof.binding ||
-          current.draftAccount !== proof.draftAccount || current.draftGateway !== proof.draftGateway) { return; }
+          current.writerScope !== proof.writerScope || current.draftAccount !== proof.draftAccount || current.draftGateway !== proof.draftGateway) { return; }
       if (await this.frameTarget(png)) { if (png === this.frame) { this.keepFrame(null); } }
       else { this.getUIContext().getPromptAction().showToast({ message: '请核对输入框和附件容量' }); }
     } catch {} finally { this.frameBusy = false; }
@@ -506,7 +559,7 @@ export struct WorkspacePage {
     this.clearMotion();
     if (!this.panelReady) {
       this.projectReader = this.online!.projectReader();
-      this.bookmark = this.bookmarks.select(this.selection, this.proof.directory, this.proof.draftGateway, this.proof.draftAccount);
+      this.bookmark = this.bookmarks.select(this.selection, this.proof.directory, this.proof.draftGateway, this.proof.draftAccount, this.proof.writerScope);
       this.panelReady = true;
     }
     if (this.drawer) { this.dockSessions = false; }
@@ -542,6 +595,7 @@ export struct WorkspacePage {
   private feed: DirectoryFeed | null = null;
   private railActive = (active: boolean): void => { if (!active) { this.keepFrame(null); } this.foreground = active; this.syncRail(); };
   private syncRail(): void {
+    if (this.nativePreferences && (!this.foreground || this.readingOnly || !this.firstLoad)) { this.syncUpdates(); }
     if (this.streamFocused || !this.foreground || !this.sessionsVisible() || this.settings || this.transferring || this.readingOnly ||
         !this.online || this.directoryBusy || !this.catalog.entry) {
       this.feed?.stop(); this.feed = null; return;
@@ -586,7 +640,7 @@ export struct WorkspacePage {
     this.railActive(false);
     this.closeStream();
     this.unbindRail();
-    this.closeMenu(); this.unreadRevision++; SessionWindow.current?.close();
+    this.closeMenu(); this.unreadRevision++;
     this.clearPreview();
     this.clearMotion(); this.directoryEpoch++; this.directoryReader?.cancel(); this.directoryReader = null;
     this.cancelUsage();
@@ -597,6 +651,7 @@ export struct WorkspacePage {
     if (this.menuItem) { this.menuBack(); return; }
     if (this.transferring) { return; }
     if (this.moving) { this.clearMotion(); return; }
+    if (this.section === '版本更新') { this.updates?.open(false); }
     if (this.section) { this.section = ''; this.content = ''; return; }
     if (this.settings) {
       if (this.writing || this.savingDelivery) { return; }
@@ -720,6 +775,7 @@ export struct WorkspacePage {
       return;
     }
     this.firstLoad = false;
+    if (revision === this.directoryEpoch && (this.sessionsVisible() || this.settings)) { this.syncUpdates(); }
     if (revision !== this.directoryEpoch || this.selection || this.settings || this.details ||
         this.sessionsVisible() || this.moving || this.transferring) { return; }
     const key = this.initialSession || (this.values['startup'] === 'recent' ? shown || this.model.mostRecent() : '');
@@ -729,6 +785,7 @@ export struct WorkspacePage {
       if (this.initialSession) { this.directoryError = '当前列表中没有这条通知对应的会话'; }
       else if (shown && key) { this.directoryError = '原对话暂不可用，请从会话列表选择'; }
     }
+    this.syncUpdates();
   }
   private async read(key: string, opening: boolean = false): Promise<void> {
     if (!this.canNavigate() || this.directoryBusy || !this.model.contains(key)) { return; }
@@ -1047,7 +1104,7 @@ export struct WorkspacePage {
       }.layoutWeight(1).width('100%').cachedCount(4)
       Divider().color($r('app.color.separator'))
       Row() {
-        ActionButton({ label: '设置', symbol: $r('sys.symbol.gearshape'), focusKey: 'sessions-settings',
+        ActionButton({ label: this.newer() ? '设置 · 有更新' : '设置', symbol: $r('sys.symbol.gearshape'), focusKey: 'sessions-settings',
           secondary: true, quiet: true, action: () => this.openPreferences() }).layoutWeight(1)
         ActionButton({ label: '应用串流', symbol: $r('sys.symbol.square_grid_2x2'), focusKey: 'sessions-stream',
           secondary: true, quiet: true, available: !!this.online && !this.awaitingConnection && !this.frameBusy,
@@ -1110,6 +1167,21 @@ export struct WorkspacePage {
         if (!this.values['startup']) {
           Text('没有可用的启动偏好，将显示空白页').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
         }
+        this.subheading('后台保持')
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(PageMetrics.pair) } }) {
+          this.option('后台保持', 'background', 'off', '关闭')
+          this.option('后台保持', 'background', 'smart', '智能保持')
+          this.option('后台保持', 'background', 'always', '持久在线')
+        }.width('100%')
+        Text(!this.values['background'] ? '无法核对选择，已暂停后台保持。请重新选择。' :
+          this.values['background'] === 'off' ? '转入后台即断开，回到前台再同步。' :
+          this.values['background'] === 'smart' ? '有任务运行时尝试保持连接。当前系统限制后台联网，回到前台再同步。' :
+          '空闲时也尝试保持连接，更耗电。当前系统限制后台联网，回到前台再同步。')
+          .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
+        if (this.backgroundResult) {
+          Text('上次退到后台：' + this.backgroundResult)
+            .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
+        }
       }
     } else if (this.pageIndex() === 1) {
       if (this.values['theme']) {
@@ -1144,7 +1216,7 @@ export struct WorkspacePage {
       this.subheading('本机通知')
       PreferenceRow({ label: this.savingAlerts ? '正在保存' : (this.alertsEnabled ? '关闭任务提醒' : '开启任务提醒'),
         detail: this.savingAlerts ? '正在更新本机提醒设置' :
-          this.permission() === false ? '系统通知权限已关闭' : '仅在应用位于前台时接收当前电脑的任务提醒',
+          this.permission() === false ? '系统通知权限已关闭' : '任务提醒独立于后台保持。后台联网暂停时，回到前台再核对。',
         available: !this.savingAlerts && !this.savingDelivery, action: () => this.toggleAlerts() })
       DeliveryPanel({ online: this.online, preferences: this.displayOptions, saving: $savingDelivery,
         localBusy: this.savingAlerts, reject: this.reject })
@@ -1164,6 +1236,8 @@ export struct WorkspacePage {
           Text(MobileIdentity.version()).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       }.width('100%').padding({ top: PageMetrics.pair, bottom: PageMetrics.control })
+      PreferenceRow({ label: '版本更新', detail: this.newer() ? '发现新版本 ' + this.release?.version : '检查更新与下载设置',
+        action: () => { this.section = '版本更新'; this.syncUpdates(); this.updates?.open(true); } })
       PreferenceRow({ label: '本次运行耗时', detail: '本次运行最近 96 个节点',
         action: () => this.showInfo(false) })
       PreferenceRow({ label: '开源许可', detail: '',
@@ -1225,7 +1299,13 @@ export struct WorkspacePage {
         .width('100%').constraintSize({ maxWidth: PageMetrics.column + 208 })
         .padding({ left: PageMetrics.inset, right: PageMetrics.control })
       Divider().color($r('app.color.separator'))
-      if (this.section) {
+      if (this.section === '版本更新') {
+        if (this.release) {
+          ReleasePanel({ view: this.release, perform: (action: string) => { this.updateAction(action); } })
+        } else {
+          SurfaceMessage({ message: '请重新连接当前电脑后检查更新。' })
+        }
+      } else if (this.section) {
         if (this.section === '本次运行耗时') {
           Text('本次保留最近 96 条记录。详细档另列最近 30 个完整秒的接收字节。切档清空。')
             .fontSize(TypeScale.note).fontColor($r('app.color.ink')).width('100%').padding(PageMetrics.inset)
@@ -1310,9 +1390,11 @@ export struct WorkspacePage {
             }
             if (this.readerKey()) {
               ForEach([this.readerKey()], (key: string) => {
-                NativeReadingPage({ acceptFrame: use => {
+                NativeReadingPage({ registerInstall: flush => {
+                  if (this.selection === key) { this.saveInput = async () => this.selection !== key || await flush(); }
+                }, acceptFrame: use => {
                   if (this.selection === key) { this.frameTarget = async png => this.selection === key && await use(png); }
-                }, initialPage: this.bodyPreview || this.startupPage, readingOnly: this.readingOnly,
+                }, initialPage: this.bodyPreview || this.startupPage, readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap,
                   verified: !!this.proof?.page, verifiedProof: () => this.verifiedReader(key),
                   verifiedOnline: () => this.verifiedReader(key) ? this.online : null,
                   verifiedAttempt: () => this.attempt, canCreate: () => this.mayCreate(),
@@ -1425,7 +1507,7 @@ export struct WorkspacePage {
           }
           Column() {
             ForEach([this.selection], (key: string) => {
-              ProjectPanel({ webAction: this.webAction, liveSideVersion: this.liveSideVersion, landscape: this.widthVp > this.heightVp, display: this.values, watchQueue: this.watchQueue, journal: this.journal, reader: this.projectReader, terminalSlot: this.terminalSlot,
+              ProjectPanel({ readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap, webAction: this.webAction, liveSideVersion: this.liveSideVersion, landscape: this.widthVp > this.heightVp, display: this.values, watchQueue: this.watchQueue, journal: this.journal, reader: this.projectReader, terminalSlot: this.terminalSlot,
                 streamFocused: this.streamFocused, presented: !this.viewing && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring, proof: this.proof, bookmark: this.bookmark, download: this.download,
                 sideLifecycle: this.sideLifecycle, followSide: this.followSide, sideTransfer: this.sideTransfer, editableRoot: this.editable,
                 visible: () => !this.viewing && this.selection === key && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring,
@@ -1441,7 +1523,7 @@ export struct WorkspacePage {
           .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
           .translate({ x: (1 - this.exposure(-1)) * (this.panelSize() + (this.docked() ? 12 : 0)) })
           .visibility(this.panelOpen || this.moving < 0 ? Visibility.Visible : Visibility.Hidden)
-          .enabled(!this.readingOnly && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring)
+          .enabled(this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring)
           .hitTestBehavior(this.moving ? HitTestMode.Block : HitTestMode.Default)
           .accessibilityLevel(!this.panelOpen || this.settings || this.menuItem || this.details ? 'no-hide-descendants' : 'auto')
       }

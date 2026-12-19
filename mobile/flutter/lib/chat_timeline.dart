@@ -17,6 +17,7 @@ enum TimelineKind {
 }
 
 TimelineKind classify(Json row) {
+  if (isReasoning(row)) return TimelineKind.activities;
   if (row['role'] == 'user') {
     return row['interaction'] == 'response'
         ? TimelineKind.response
@@ -33,7 +34,7 @@ TimelineKind classify(Json row) {
       _ => TimelineKind.other,
     };
   }
-  if (isProcess(row) || ['activity', 'reasoning'].contains(row['role'])) {
+  if (isProcess(row) || row['role'] == 'activity') {
     return TimelineKind.activities;
   }
   return TimelineKind.other;
@@ -65,7 +66,7 @@ class TimelineSegment {
     void add(String key) => counts.update(key, (n) => n + 1, ifAbsent: () => 1);
     for (final row in items) {
       final actions = rows(row['commandActions']);
-      if (row['role'] == 'reasoning' || row['kind'] == 'reasoning') {
+      if (isReasoning(row)) {
         add('思考摘要');
       } else if (row['activityType'] == 'web-read') {
         add('浏览网页');
@@ -205,7 +206,7 @@ String timelineStatus(Snapshot s, {required bool online}) {
   if (!s.active ||
       meta['readOnly'] == true ||
       s.access['readOnly'] == true ||
-      s.chat.row['readOnly'] == true ||
+      s.chat.readOnly ||
       s.wire['readOnly'] == true ||
       ![null, 'inProgress'].contains(meta['turnStatus'])) {
     return '';
@@ -236,30 +237,37 @@ String timelineStatus(Snapshot s, {required bool online}) {
 }
 
 class TimelineStatus extends StatelessWidget {
-  const TimelineStatus(this.label, {super.key});
+  const TimelineStatus(this.label, {this.pending = false, super.key});
   final String label;
+  final bool pending;
   @override
-  Widget build(BuildContext context) => Semantics(
-    liveRegion: true,
-    child: Padding(
-      padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
-      child: Row(
-        children: [
-          Icon(
-            switch (label) {
-              '正在执行工具' => Icons.terminal,
-              '正在输出' => Icons.edit_outlined,
-              '等待你的确认' => Icons.pending_actions_outlined,
-              _ => Icons.timelapse_rounded,
-            },
-            size: 17,
-            color: Theme.of(context).colorScheme.primary,
-          ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(label, style: Theme.of(context).textTheme.labelLarge),
-          ),
-        ],
+  Widget build(BuildContext context) => Visibility(
+    visible: !pending,
+    maintainState: true,
+    maintainAnimation: true,
+    maintainSize: true,
+    child: Semantics(
+      liveRegion: true,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 16),
+        child: Row(
+          children: [
+            Icon(
+              switch (label) {
+                '正在执行工具' => Icons.terminal,
+                '正在输出' => Icons.edit_outlined,
+                '等待你的确认' => Icons.pending_actions_outlined,
+                _ => Icons.timelapse_rounded,
+              },
+              size: 17,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(label, style: Theme.of(context).textTheme.labelLarge),
+            ),
+          ],
+        ),
       ),
     ),
   );

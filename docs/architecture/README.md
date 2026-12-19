@@ -6,6 +6,11 @@
 
 | 需求 | 代码入口 | 配套资料 |
 | --- | --- | --- |
+| 版本更新 | [签名清单](../../bridge/features/releases/manifest.py) · [私网接口](../../bridge/api/releases.py) · [电脑管理](../../manage.py) · [发布工作流](../../.github/workflows/release.yml) | [设备授权](../private-releases.md) · [迁移和回退](../gateway-upgrade.md) · [发布](../mobile-release.md) |
+| 移动端首要体验要求 | Android 与鸿蒙的前后台切换、历史阅读和输入 | [后台恢复无感](../frontend-maintenance.md#后台恢复无感) · [验收场景](../../tests/README.md#后台恢复无感验收) |
+| 移动端后台保持 | [整机任务](../../bridge/features/sessions/task_status.py) · [只读正文](../../bridge/api/background.py) · [Android 交接](../../mobile/flutter/lib/background_sync.dart) · [鸿蒙短时收尾](../../mobile/harmony/entry/src/main/ets/services/BackgroundSession.ets) | [模式、限制与验收](mobile-background-plan.md) |
+| 移动端会话所有权 | [Android 状态库](../../mobile/flutter/lib/session_store.dart)和[生命周期](../../mobile/flutter/lib/session_runtime.dart) · [鸿蒙窗口与编辑归属](../../mobile/harmony/entry/src/main/ets/services/SessionRuntime.ets) | [恢复流程](../../ARCHITECTURE.md#移动端会话如何恢复) · [实施计划与验收进度](mobile-session-continuity-plan.md) |
+| 恢复读取与订阅 | [目标核验](../../bridge/api/session_resume.py) · [订阅接续](../../bridge/api/updates.py) · [共享观察源](../../bridge/features/network/updates.py) | [行为回放和成本对照](../../tests/README.md#会话接续隔离回放) |
 | 启动、停止、Serve、设备身份 | `run.py`、`bridge/api/tailnet.py`、`bridge/api/httpd.py` | [部署](../tailscale.md) |
 | 后端组装、会话归属、审批和回执 | `bridge/app/`、`bridge/features/sessions/` | [历史与实时控制](history-control-separation.md) |
 | Codex、Claude、DeepSeek 等客户端协议 | `bridge/clients/` | [CLI](../codex-cli.md) · [DSH](../deepseek-harness.md) |
