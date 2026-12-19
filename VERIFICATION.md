@@ -1,4 +1,12 @@
-# v0.9 验证记录
+# 验证记录
+
+## v0.9.2 电脑网关
+
+2026 年 12 月 19 日，[GitHub Actions](https://github.com/Joyakuku/Code-Assitant/actions/workflows/source.yml) 使用 Python 3.13 在 Windows、macOS、Linux 上运行[网关隔离测试](tests/README.md#跨平台网关)。各平台均通过网关进程启动、健康检查、访问拒绝、合成代理认证、CSRF 和正常退出检查。Windows 核对命名管道、独占端口与真实跨进程 TCP 表，macOS 核对 Unix 套接字两端的进程及用户身份。
+
+未连接真实 Tailscale 账号、桌面客户端或移动设备。请在目标电脑按[操作说明](docs/getting-started.md)验证证书、私网访问和历史会话读取。APK、HAP 与 v0.9.1 相同，本轮未重建或安装。
+
+## v0.9 验证记录
 
 2026 年 12 月 18 日，Linux x86_64。验证对象为 Code Assitant 的独立源码快照。复现命令见[测试说明](tests/README.md)。
 
@@ -12,7 +20,7 @@
 
 仅验证本地构建与隔离场景。未安装到设备，未切换已运行的网关，未在真实客户端发送、审批或启动串流。移动数据切换、直连与 DERP、设备身份恢复、签名覆盖与串流画质仍需实机核验。历史记录见[鸿蒙验收矩阵](docs/architecture/harmony-native-coverage.md)。
 
-## 本轮结果
+### v0.9 回归结果
 
 | 检查 | 结果 |
 | --- | --- |

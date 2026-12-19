@@ -99,7 +99,10 @@ class GatewayServer(ThreadingHTTPServer):
     def local_access(self, value):
         self.access_policy['localAccess'] = value
 
-    def __init__(self, address, bridge, config, web_dir, data_dir=None, shared=None, *, transfer_usage=None, updates=None, display_preferences=None, listener=None):
+    def __init__(self, address, bridge, config, web_dir, data_dir=None, shared=None, *, transfer_usage=None, updates=None, display_preferences=None, listener=None, serve_tcp=False):
+        if serve_tcp and (os.name != 'nt' or isinstance(address, str) or address[0] != '127.0.0.1'):
+            raise ValueError('TCP Serve 仅支持 Windows IPv4 回环')
+        self.serve_listener = isinstance(address, str) or serve_tcp
         self.display_preferences = (shared.display_preferences if shared is not None else
                                     display_preferences if display_preferences is not None else DisplayPreferences(data_dir))
         self.address_family = socket.AF_UNIX if isinstance(address, str) else socket.AF_INET6 if ':' in address[0] else socket.AF_INET
@@ -189,6 +192,9 @@ class GatewayServer(ThreadingHTTPServer):
             super().server_close()
 
     def server_bind(self):
+        if os.name == 'nt':
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         if self.address_family == socket.AF_INET6:
             # Explicit IPv6 listeners stay IPv6-only on every OS; do not silently
             # expand a configured bind to IPv4-mapped clients.
@@ -217,7 +223,7 @@ class GatewayServer(ThreadingHTTPServer):
         try:
             # Verify before creating a handler or reading HTTP. A slow daemon
             # socket may occupy one bounded worker, never the accept loop.
-            if isinstance(self.server_address, str):
+            if self.serve_listener:
                 try:
                     tailnet.verify_proxy(request)
                 except OSError:
@@ -623,7 +629,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_method(self, write):
         try:
-            if not isinstance(self.server.server_address, str) and not write and self.path == '/api/health':
+            if not self.server.serve_listener and not write and self.path == '/api/health':
                 expected = {'127.0.0.1:' + str(self.server.server_port), 'localhost:' + str(self.server.server_port)}
                 if (self.client_address[0] != '127.0.0.1' or self.connection.getsockname()[0] != '127.0.0.1'
                         or self.headers.get_all('Host', []) not in [[host] for host in expected]
@@ -631,7 +637,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise PermissionError('仅允许本机状态检查')
                 return self.output(200, {'service': 'codex-mobile-bridge', 'instanceId': self.server.instance_id,
                                          'notifications': self.server.notifications is not None})
-            if not isinstance(self.server.server_address, str):
+            if not self.server.serve_listener:
                 raise PermissionError('仅允许 Tailscale Serve')
             self._device = tailnet.source(self.headers, self.server.secure_hosts)
             if urlsplit(self.path).path == '/harness' or urlsplit(self.path).path.startswith('/harness/'):

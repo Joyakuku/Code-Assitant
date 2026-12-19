@@ -1,6 +1,6 @@
 # 开发架构与修改导航
 
-从[运行架构](../../ARCHITECTURE.md)了解执行边界，从[使用文档](../README.md)了解部署。网关宿主仅支持 Linux，跨平台适配代码也用于原客户端、SSH 目标与隔离测试。
+从[运行架构](../../ARCHITECTURE.md)了解执行边界，从[使用文档](../README.md)了解部署。网关宿主支持 Windows、macOS 和 Linux。[平台入口](../../.agents/notes/implemented/architecture/2026-12-19-serve-hosts.md)负责本机 Serve 守护进程核验，原客户端与业务 SSH 的权限各自独立。
 
 ## 先定位功能
 

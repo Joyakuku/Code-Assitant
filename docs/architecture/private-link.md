@@ -26,7 +26,7 @@
 
 ## 一次连接经过哪里
 
-手机页面或原生请求 → 本机 CONNECT 代理 → 内嵌 tsnet → 所选电脑的 Tailscale Serve（HTTPS 443）→ 私有 Unix 套接字 → Linux 网关 → 本机客户端或业务 SSH 目标。
+手机页面或原生请求 → 本机 CONNECT 代理 → 内嵌 tsnet → 所选电脑的 Tailscale Serve（HTTPS 443）→ 经核验的本机转发（Windows 回环 TCP，macOS 和 Linux 私有 Unix 套接字）→ 电脑网关 → 本机客户端或业务 SSH 目标。
 
 代理只接受选定主机的 443 端口，TLS 证书由请求端验证。网关在解析 HTTP 前逐连接核验 tailscaled 身份，再逐请求检查来源和主机。写入继续校验 Origin 与 CSRF。SSH 只用于已有业务会话。
 

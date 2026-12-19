@@ -1,6 +1,6 @@
 # Codex、Claude Desktop 与 DeepSeek Harness 接入
 
-本页说明各客户端的原生能力与桌面、Web 管理入口。手机通过[个人私网](tailscale.md)访问 Linux 网关。下文的 macOS 和 Windows 结果仅说明该平台客户端的兼容性。既有账号、工作目录和任务归原客户端，具体操作以当前接入提供的能力为准。
+本页说明各客户端的原生能力与桌面、Web 管理入口。手机通过[个人私网](tailscale.md)访问 Windows、macOS 或 Linux 上的网关。各客户端的兼容性和网关连通性分别验收。既有账号、工作目录和任务归原客户端，具体操作以当前接入提供的能力为准。
 
 ## 鸿蒙原生工作台连接 DSH Web
 

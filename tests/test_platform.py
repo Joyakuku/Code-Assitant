@@ -212,29 +212,36 @@ class LifecycleTests(unittest.TestCase):
                 control.close()
             self.assertFalse(control.path.exists())
 
-    @unittest.skipUnless(sys.platform == 'linux', 'SO_PEERCRED is required for Serve')
     def test_gateway_process_start_auth_and_graceful_stop(self):
-        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp', prefix='gateway \u4e2d\u6587 ') as folder:
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp', prefix='中 ') as folder:
             root = Path(folder)
-            config = root / 'config.json'
-            with socket.socket() as sock:
+            config = (root / 'data' if os.name == 'nt' else root) / 'config.json'
+            extra = []
+            with socket.socket() as sock, socket.socket() as backend:
                 sock.bind(('127.0.0.1', 0))
                 port = sock.getsockname()[1]
+                if os.name == 'nt':
+                    backend.bind(('127.0.0.1', 0))
+                    extra = ['--serve-port', str(backend.getsockname()[1])]
             with (root / 'output.log').open('wb') as log:
-                # Synthetic node name, a temporary Unix socket and no real IPC.
+                # Synthetic node name, isolated listeners and no real desktop IPC.
                 launcher = "import run; run.local_origin=lambda:'https://desktop.example.ts.net'; run.main()"
                 process = subprocess.Popen([sys.executable, '-B', '-c', launcher, '--port', str(port),
                     '--config', str(config), '--codex-home', str(root), '--ipc-path', str(root/'missing.sock'),
-                    '--codex-bin', str(root/'missing-codex')], cwd=ROOT,
+                    '--codex-bin', str(root/'missing-codex'), *extra], cwd=ROOT,
                     env=dict(os.environ, PYTHONIOENCODING='cp1252'),
                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
                 try:
                     deadline = time.monotonic() + 15
-                    while not (root / 'gateway-control.json').exists():
+                    while not (config.parent / 'gateway-control.json').exists():
                         if process.poll() is not None or time.monotonic() >= deadline:
                             self.fail('Gateway failed to start: ' + (root / 'output.log').read_text(encoding='utf-8', errors='replace'))
                         time.sleep(.05)
-                    self.assertTrue((root/'serve.sock').is_socket())
+                    if os.name == 'nt':
+                        with socket.create_connection(('127.0.0.1', int(extra[1])), timeout=3):
+                            pass
+                    else:
+                        self.assertTrue((config.parent/'serve.sock').is_socket())
                     for route, expected in [('/api/health', 200), ('/api/auth', 403), ('/api/sessions', 403)]:
                         conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
                         conn.request('GET', route)
@@ -243,13 +250,13 @@ class LifecycleTests(unittest.TestCase):
                         response.read()
                         conn.close()
                     self.assertFalse(config.exists())
-                    self.assertFalse((root/'首次登录.txt').exists())
+                    self.assertFalse((config.parent/'首次登录.txt').exists())
                     result = subprocess.run([sys.executable, '-B', str(ROOT / 'stop.py'), '--config', str(config)],
                                             capture_output=True, timeout=20)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(process.wait(timeout=5), 0)
-                    for name in ('gateway.pid', 'gateway-control.json', 'gateway.stop'):
-                        self.assertFalse((root / name).exists())
+                    for name in ('gateway.pid', 'gateway-control.json', 'gateway.stop', 'serve.sock'):
+                        self.assertFalse((config.parent / name).exists())
                 finally:
                     if process.poll() is None:
                         process.kill()

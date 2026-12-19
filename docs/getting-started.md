@@ -1,58 +1,113 @@
 # Code Assitant 操作说明
 
-在 Linux 电脑上运行网关，用手机、平板或另一台电脑继续原来的编程会话。首次使用按下列顺序操作。**已经部署好网关？** 直接[复制电脑网址](#4-获取电脑设备网址)，再[下载应用](#5-下载和安装应用)或[用浏览器连接](#6-连接设备并核对会话)。
+把网关装在平时运行开发工具的 **Windows、macOS 或 Linux 电脑**上，手机、平板和浏览器都用同一个私网网址接续工作。已经部署好网关的用户可以直接[复制电脑网址](#4-获取电脑设备网址)，再[下载应用](#5-下载和安装应用)或[用浏览器连接](#6-连接设备并核对会话)。
 
-[准备网关](#1-在-linux-电脑上准备网关) · [注册 Tailscale](#2-注册-tailscale-并添加电脑) · [启动服务](#3-启动网关并配置-serve) · [获取网址](#4-获取电脑设备网址) · [下载应用](#5-下载和安装应用) · [连接设备](#6-连接设备并核对会话) · [排查问题](#连接不上时)
+[准备网关](#1-在电脑上准备网关) · [注册 Tailscale](#2-注册-tailscale-并添加电脑) · [启动服务](#3-启动网关并配置-serve) · [获取网址](#4-获取电脑设备网址) · [下载应用](#5-下载和安装应用) · [连接设备](#6-连接设备并核对会话) · [排查问题](#连接不上时)
 
 > [!IMPORTANT]
 > 网关只供个人 Tailscale 私网使用，没有额外的登录密码或配对码。获准访问电脑 TCP 443 的设备可以操作文件和终端。配置 Serve 前先核对访问范围，保持 Funnel 关闭。不要把登录链接、私网网址或设备信息发到公开页面。
 
-## 1. 在 Linux 电脑上准备网关
+## 1. 在电脑上准备网关
 
-在平时运行开发工具的 Linux 用户下操作。准备 Git、curl 和 Python 3，建议使用发行版的 Python 3.12 或更新版本。先在原客户端确认能找到要接续的项目和会话。基础网关使用 Python 标准库，其他接入的依赖见[部署手册](tailscale.md)。
+在原开发工具里确认能找到要接续的项目和会话。用同一个普通用户打开终端，准备 [Git](https://git-scm.com/downloads) 和 [Python](https://www.python.org/downloads/)，建议使用 Python 3.13。基础网关只需要 Python 标准库。下面的命令从仓库根目录运行，两个终端都要进入同一目录。
+
+| 网关电脑 | 使用的 Tailscale | 跳到启动步骤 |
+| --- | --- | --- |
+| Windows 10 / 11 | Windows 系统服务，使用 PowerShell，在 Windows 本机运行 Python | [Windows](#windows-启动) |
+| macOS | Homebrew 开源命令行版，系统级 `tailscaled` | [macOS](#macos-和-linux-启动) |
+| Linux | 支持 Unix 套接字目标的系统 `tailscaled` | [Linux](#macos-和-linux-启动) |
+
+首次下载时，在个人用户目录下执行以下两行。也可在 [GitHub Releases](https://github.com/Joyakuku/Code-Assitant/releases/latest) 下载 **Source code (zip)**，完整解压后进入含 `run.py` 的文件夹。使用已有仓库时先核对运行中的任务和转发目标，避免覆盖现有服务。
 
 ```sh
 git clone https://github.com/Joyakuku/Code-Assitant.git
 cd Code-Assitant
-python3 --version
-pwd
 ```
 
-记下 `pwd` 输出的仓库目录，稍后第二个终端也要进入这里。已有仓库可直接进入原目录。如果电脑上已有服务，先核对运行中的任务和转发目标，避免重复启动或覆盖已有配置。
+Windows 运行 `py -3 --version`，若只安装了 `python`，确认版本后用它替换下文的 `py -3`。macOS 和 Linux 运行 `python3 --version`。网关会在仓库中创建私有的 `.local`，请勿预先创建共享目录、放在同步盘或上传其中的数据。
 
 ## 2. 注册 Tailscale 并添加电脑
 
-1. 在浏览器打开 [Tailscale 注册页](https://login.tailscale.com/start)，选择登录方式，按提示创建个人私网（tailnet）。已有账号就登录原来的私网。手机稍后也要选这个私网。
-2. 按 [Linux 官方安装指南](https://tailscale.com/docs/install/linux)安装系统 Tailscale。若使用官方安装脚本，可先下载并查看内容，确认后再运行。
+打开 [Tailscale 注册页](https://login.tailscale.com/start)，选择登录方式，按提示创建个人私网（tailnet）。已有账号就登录原来的私网。手机稍后也要选这个私网。按电脑系统完成以下一项。
 
-   ```sh
-   mkdir -p .tmp
-   curl -fsSL https://tailscale.com/install.sh -o .tmp/tailscale-install.sh
-   less .tmp/tailscale-install.sh
-   ```
+### Windows 安装
 
-   按 `q` 退出查看。确认脚本后执行以下命令，已安装的电脑跳过第一行，已登录正确私网的电脑也可跳过第二行。
+从 [Tailscale 官网](https://tailscale.com/download/windows)安装 Windows 版，打开系统托盘中的 Tailscale，选择登录并在浏览器中确认。重新打开 PowerShell，运行 `Get-Service Tailscale` 和 `tailscale status`。服务应为 `Running`。如找不到命令，检查安装目录是否已加入 PATH。
 
-   ```sh
-   sh .tmp/tailscale-install.sh
-   sudo tailscale up
-   ```
+### macOS 安装
 
-3. 打开 `tailscale up` 给出的临时登录链接，确认添加这台电脑。登录后运行 `tailscale status`，并在 [Machines 设备页](https://login.tailscale.com/admin/machines)找到它，确认在线。若显示 **Needs approval**，请私网管理员核对设备后批准。
-4. 打开 [DNS 设置](https://login.tailscale.com/admin/dns)，确认 **MagicDNS** 已开启，在 **HTTPS Certificates** 下启用 HTTPS。签发证书会将完整设备域名写入公开证书透明度日志，取名时避免包含敏感信息。参见[官方 HTTPS 说明](https://tailscale.com/docs/how-to/set-up-https-certificates)。
-5. 在 [Access controls](https://login.tailscale.com/admin/acls) 核对谁能访问这台电脑的 TCP 443。多人共用私网时，先限制到可信用户和设备，再继续。只用 Code Assitant 原生应用时，手机和平板无需另装系统 Tailscale。
+网关使用 [Homebrew 的 tailscale 公式](https://formulae.brew.sh/formula/tailscale)，由 root 运行开源守护进程。**App Store 版和独立图形版的沙盒不支持这里使用的 Unix 套接字转发。** 电脑已经使用图形版时，先了解[各版本差异](https://tailscale.com/kb/1065/macos-variants)，安排好现有连接的迁移。不要同时运行两套 Tailscale，也不要在仅靠当前私网远程操作时停掉原连接。
+
+在已安装 [Homebrew](https://brew.sh/) 的 Mac 上执行。第二行会注册系统服务并随系统启动。已在运行开源系统服务的电脑可跳过前两行。
+
+```sh
+brew install tailscale
+sudo "$(command -v brew)" services start tailscale
+sudo "$(brew --prefix tailscale)/bin/tailscale" up
+ls -l /var/run/tailscaled.socket
+```
+
+按终端提示登录。确认 `command -v tailscale` 指向 Homebrew 版本，且最后一行能找到控制套接字。日常启动网关用普通用户。
+
+### Linux 安装
+
+按 [Linux 官方指南](https://tailscale.com/docs/install/linux)安装系统 Tailscale。使用官方安装脚本时可先下载并查看内容。
+
+```sh
+mkdir -p .tmp
+curl -fsSL https://tailscale.com/install.sh -o .tmp/tailscale-install.sh
+less .tmp/tailscale-install.sh
+```
+
+按 `q` 退出查看。确认后执行以下命令，已经安装的电脑跳过第一行，已登录正确私网的电脑也可跳过第二行。打开终端给出的临时登录链接，确认添加电脑。
+
+```sh
+sh .tmp/tailscale-install.sh
+sudo tailscale up
+```
+
+### 三个系统都要检查
+
+1. 运行 `tailscale status`，并在 [Machines 设备页](https://login.tailscale.com/admin/machines)确认这台电脑在线。若显示 **Needs approval**，请私网管理员核对设备后批准。
+2. 打开 [DNS 设置](https://login.tailscale.com/admin/dns)，确认 **MagicDNS** 已开启，在 **HTTPS Certificates** 下启用 HTTPS。签发证书会将完整设备域名写入公开证书透明度日志，取名时避免包含敏感信息。参见[官方 HTTPS 说明](https://tailscale.com/docs/how-to/set-up-https-certificates)。
+3. 在 [Access controls](https://login.tailscale.com/admin/acls) 核对谁能访问这台电脑的 TCP 443。多人共用私网时，先限制到可信用户和设备，再继续。只用 Code Assitant 原生应用时，手机和平板无需另装系统 Tailscale。
 
 ## 3. 启动网关并配置 Serve
 
-**终端一** 留在仓库根目录，启动网关并保持运行。
+终端一运行网关，看到类似 `Code Assitant Serve https://workpc.example.ts.net` 的输出后保持运行。终端二检查本机健康状态和已有转发。健康检查应返回含 `instanceId` 的 JSON。**仅在 HTTPS 443 根路径空闲时新增转发**。如果已经指向当前实例，直接进入第 4 步。如果指向其他服务，先核对用途，避免覆盖。首次启用时若提示访问设置页，按提示完成授权。
+
+### Windows 启动
+
+在终端一使用普通 PowerShell。
+
+```powershell
+py -3 -B run.py --port 8787 --serve-port 8788
+```
+
+在终端二检查状态。
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8787/api/health
+tailscale serve status
+```
+
+确认可以新增转发后，在终端二运行并保持窗口打开。
+
+```powershell
+tailscale serve --https=443 http://127.0.0.1:8788
+```
+
+可在第三个窗口执行 `tailscale serve status`。网关只接受系统 Tailscale 工作进程发起的回环连接。直接用浏览器打开 `8788` 会被拒绝。端口占用时，可将两条命令里的 `8788` 同时换成另一个空闲端口。不要为这两个端口添加防火墙入站规则。停止时先在终端二按 Ctrl+C 结束转发，确认规则已撤销，再停止网关，避免其他进程占用后端端口。
+
+### macOS 和 Linux 启动
+
+在终端一运行网关。
 
 ```sh
 python3 -B run.py --port 8787
 ```
 
-看到类似 `Code Assitant Serve https://workpc.example.ts.net` 的输出，说明网关已启动。还需要配置 Serve 才能从其他设备访问。
-
-**终端二** 用 `cd` 进入第 1 步记下的目录，先检查网关和现有转发。
+在终端二进入同一仓库，检查现有转发和 `unix:` 目标支持。
 
 ```sh
 curl --fail http://127.0.0.1:8787/api/health
@@ -60,28 +115,28 @@ tailscale serve status
 tailscale serve --help
 ```
 
-健康检查应返回含 `instanceId` 的 JSON。确认帮助里有 `unix:` 目标，且 HTTPS 443 根路径空闲。如果已经指向当前仓库的 `.local/serve.sock`，直接进入第 4 步。如果指向其他服务，先核对用途，避免覆盖。
+确认可以新增转发后，在终端二运行以下命令。
 
 ```sh
-sudo tailscale serve --bg --https=443 "unix:$PWD/.local/serve.sock"
+sudo "$(command -v tailscale)" serve --bg --https=443 "unix:$(pwd -P)/.local/serve.sock"
 tailscale serve status
 ```
 
-首次启用时若终端提示访问设置页，按提示完成授权后再检查状态。Serve 通过 Unix 套接字接入网关。`8787` 只接受本机健康检查，不能作为转发目标。`--bg` 只让 Serve 在后台运行，关闭终端一会中断前台网关。长期运行见[开机自启](tailscale.md#linux-开机自启)。
+`--bg` 只让 Serve 在后台运行，关闭终端一会中断前台网关。长期运行见 [Linux 开机自启](tailscale.md#linux-开机自启)。三套系统的 `8787` 都只用于本机健康检查，不能作为转发目标。
 
 ## 4. 获取电脑设备网址
 
-在网关电脑运行 `tailscale serve status`。找到指向本仓库 `.local/serve.sock` 的那一组。以下用虚构名称演示。
+在网关电脑运行 `tailscale serve status`。找到根路径指向当前网关的那一组。Windows 应指向 `http://127.0.0.1:8788`（或自选端口），macOS 和 Linux 应指向本仓库的 `.local/serve.sock`。以下是 Windows 示例。
 
 ```text
 https://workpc.example.ts.net (tailnet only)
-|-- / proxy unix:/home/user/Code-Assitant/.local/serve.sock
+|-- / proxy http://127.0.0.1:8788
 ```
 
 **只复制第一行从 `https://` 到 `.ts.net` 的部分**，本例为 `https://workpc.example.ts.net`。它应与终端一打印的地址一致。换成你电脑的实际网址，保留完整域名。
 
 - `login.tailscale.com` 的链接只用于登录授权。Tailscale 管理页、设备 IP、局域网地址和电脑短名称都不能填进应用。
-- 不要带上 `(tailnet only)`、`:8787`、`/api/health`、聊天路径或查询参数。找不到这两行时，回到第 3 步核对转发。
+- 不要带上 `(tailnet only)`、`:8787`、`:8788`、`/api/health`、聊天路径或查询参数。找不到这两行时，回到第 3 步核对转发。
 
 ## 5. 下载和安装应用
 
@@ -93,7 +148,7 @@ https://workpc.example.ts.net (tailnet only)
 | HarmonyOS ARM64，兼容 API 21 | [下载未签名 HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap)。需在电脑上用自己的证书和适用于目标设备的描述文件[签名并安装](../mobile/harmony/INSTALL.md)。未签名文件不能直接点开安装。 |
 | 浏览器 | 无需安装 Code Assitant。在支持的设备上[下载 Tailscale](https://tailscale.com/download)，登录同一私网并连接。已接入私网的设备可以直接打开电脑网址。 |
 
-如需校验，请将安装包和同一版本的 [SHA256SUMS](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/SHA256SUMS) 保存到同一目录，在 Linux 上运行 `sha256sum --check --ignore-missing SHA256SUMS`，确认所下载的文件显示 `OK`。鸿蒙请在自行签名前校验。
+如需校验，将安装包和同一版本的 [SHA256SUMS](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/SHA256SUMS) 保存到同一目录。Windows PowerShell 运行 `Get-FileHash .\Code-Assitant-Android.apk -Algorithm SHA256`，macOS 运行 `shasum -a 256 Code-Assitant-Android.apk`，Linux 运行 `sha256sum --check --ignore-missing SHA256SUMS`。按所下载的文件替换文件名，对照校验文件中的同名行。鸿蒙请在自行签名前校验。
 
 ## 6. 连接设备并核对会话
 
@@ -111,11 +166,14 @@ https://workpc.example.ts.net (tailnet only)
 
 | 现象 | 下一步 |
 | --- | --- |
-| 启动时报 MagicDNS 错误或 Serve 不认识 `unix:` | 确认电脑已登录、DNS 设置已生效，按 Linux 安装指南更新系统 Tailscale。 |
+| 启动时报 MagicDNS 错误 | 确认电脑已登录、DNS 设置已生效，检查 `tailscale status` 能否运行。 |
+| Windows 出现私有目录权限错误 | 使用原 Windows 用户。新部署请在个人目录解压，让网关首次运行时自行创建 `.local`。保留已有数据，不要放宽目录权限。 |
+| Windows 网关健康但浏览器显示 502 | 确认 PowerShell 转发仍在运行、端口与 `--serve-port` 一致且系统 Tailscale 为当前正式版。检查 `Get-Service Tailscale`，不要改用代理软件中转。 |
+| macOS 或 Linux 不认识 `unix:`、找不到套接字 | 核对系统 Tailscale 版本和转发路径。Mac 确认使用 Homebrew 的开源守护进程并能看到 `/var/run/tailscaled.socket`。路径过长时改用较短的仓库目录。 |
 | 健康检查成功，打开网址却失败 | 检查终端一是否还在运行、电脑是否休眠，以及 Serve 根路径是否指向同一仓库。保留证书校验，保持 Funnel 关闭。 |
 | 浏览器能打开，应用找不到电脑 | 检查授权时选中的私网和应用自己的节点，确认它已获准访问电脑的 443 端口。授权超时后回应用重试。 |
 | 应用能打开，手机浏览器打不开 | 内嵌节点仅供应用访问所选电脑。浏览器需要所在设备自己的私网连接。 |
-| 能进工作台却找不到会话 | 核对运行网关的 Linux 用户、原客户端账号和项目目录，参见 [Codex CLI](codex-cli.md) 或 [DeepSeek Harness](deepseek-harness.md)。 |
+| 能进工作台却找不到会话 | 核对运行网关的系统用户、原客户端账号和项目目录，参见 [Codex CLI](codex-cli.md) 或 [DeepSeek Harness](deepseek-harness.md)。 |
 | 更新时提示签名冲突 | 先保留原应用和未发内容，核对包名与签名。Android 本地调试包与公开 APK 使用不同签名。鸿蒙覆盖升级需沿用原签名。 |
 
 需要撤销访问时，在 Tailscale 管理页移除对应节点或收紧访问策略。更多信息见[网关维护与连接排查](tailscale.md)及[文档中心](README.md)。
