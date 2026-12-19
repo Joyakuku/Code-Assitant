@@ -8,7 +8,9 @@
 
 在电脑上交给 Codex 的任务还在运行？用手机看进度、回答问题、审批下一步，或者在平板上打开项目文件、检查 Git 差异。任务仍由电脑上的原客户端执行，切回电脑时可以继续同一段对话。
 
-**v0.9 源码里程碑** · [English](README_EN.md) · [更新记录](CHANGELOG.md) · [文档中心](docs/README.md) · [开发指南](CONTRIBUTING.md)
+**[首次使用操作说明](docs/getting-started.md)** · **[下载 Android APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk)** · **[下载鸿蒙 HAP（需自行签名）](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap)**
+
+[最新版本与校验文件](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [English](README_EN.md) · [更新记录](CHANGELOG.md) · [文档中心](docs/README.md) · [开发指南](CONTRIBUTING.md)
 
 > [!IMPORTANT]
 > 仅面向个人 Tailscale 私网。策略允许访问网关 HTTPS 443 的设备可以操作工作台，包括文件和终端。请先限制设备与用户的访问范围，关闭 Funnel。网关没有额外的登录密码或配对码。
@@ -22,7 +24,7 @@
 | [HarmonyOS](mobile/harmony/README.md) | 平板上连续阅读、管理主侧聊、审阅代码，按需用草图回答 | ArkTS / ArkUI，ARM64，主要适配 8.8 英寸 MatePad Mini |
 | [浏览器](web/README.md) | 在获准设备上直接打开工作台，浏览项目、对照文件和会话 | 浏览器所在设备已能访问同一私网 |
 
-Android 与鸿蒙均内嵌 Tailscale 节点。v0.9 提供源码与构建说明，安装包需自行构建。应用内的版本号沿用各端现有构建配置。
+Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。Android 提供已签名安装包。鸿蒙需[自行签名并安装](mobile/harmony/INSTALL.md)。浏览器使用所在设备的私网连接。
 
 ## 从一段对话开始
 
@@ -42,34 +44,14 @@ Android 与鸿蒙均内嵌 Tailscale 节点。v0.9 提供源码与构建说明�
 
 ## 快速开始
 
-### 1. 准备电脑
+第一次使用请按[完整操作说明](docs/getting-started.md)逐步操作。已部署网关的用户可以从第 3 项开始。
 
-在 Linux 上登录系统 Tailscale，确认 MagicDNS、HTTPS 和支持 Unix 套接字目标的 Serve 可用。准备要接续的开发客户端和已有账号。以下命令适用于首次部署，已有网关时先核对进程、任务与转发目标。
+1. [准备 Linux 网关](docs/getting-started.md#1-在-linux-电脑上准备网关)，[注册 Tailscale 并添加电脑](docs/getting-started.md#2-注册-tailscale-并添加电脑)，开启 MagicDNS 和 HTTPS，限制私网访问权限。
+2. [启动网关并配置 Serve](docs/getting-started.md#3-启动网关并配置-serve)，让 HTTPS 443 转发到仓库内的 `.local/serve.sock`。端口 `8787` 仅用于本机健康检查。
+3. 在电脑运行 `tailscale serve status`，[复制电脑设备网址](docs/getting-started.md#4-获取电脑设备网址)，格式如 `https://workpc.example.ts.net`。
+4. [下载应用](docs/getting-started.md#5-下载和安装应用)，填入网址并[完成设备授权](docs/getting-started.md#6-连接设备并核对会话)。也可以直接在已获准的私网浏览器中打开该网址。
 
-```sh
-git clone https://github.com/Joyakuku/Code-Assitant.git
-cd Code-Assitant
-python3 -B run.py --port 8787
-```
-
-### 2. 在私网开放工作台
-
-保持网关运行，在同一仓库目录另开终端。首次配置前先检查现有 Serve 规则，避免覆盖其他服务。
-
-```sh
-tailscale serve status
-curl --fail http://127.0.0.1:8787/api/health
-sudo tailscale serve --bg --https=443 "unix:$PWD/.local/serve.sock"
-tailscale serve status
-```
-
-8787 只用于本机健康检查。业务请求由 Serve 转发到 Unix 套接字。长期运行、更新和排错见 [Linux 部署手册](docs/tailscale.md)。
-
-### 3. 打开工作台
-
-- **最快体验**　在已获准的设备上，用浏览器打开 Serve 显示的 HTTPS 根地址。
-- **移动端**　按 [Android 构建指南](mobile/flutter/README.md#构建) 或 [鸿蒙构建指南](mobile/harmony/README.md#构建与验证) 准备应用。输入同一地址，在浏览器批准内嵌节点加入私网。回到应用，先打开已有会话核对来源。
-- **配置接入**　查看 [Codex CLI](docs/codex-cli.md) 和 [DeepSeek Harness](docs/deepseek-harness.md)。需要执行原桌面任务时，对应电脑客户端必须可用。
+[网关自启与排查](docs/tailscale.md) · [Codex CLI](docs/codex-cli.md) · [DeepSeek Harness](docs/deepseek-harness.md) · [移动端发布流程](docs/mobile-release.md)
 
 ## 连接方式
 
