@@ -26,3 +26,22 @@ jobs:
           python3 -B scripts/build-mobile-harmony.py --source-only --output-dir .tmp/harmony
       - name: Web and HarmonyOS source checks
         run: node --test tests/frontend-assets.test.cjs tests/layouts.test.cjs tests/harmony-resources.test.cjs tests/harmony-private-network.test.cjs
+
+  gateway:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Native Serve identity and access policy
+        run: python -B scripts/test-backend.py -p test_gateway_platforms.py
+      - name: Isolated gateway startup and shutdown
+        run: python -B -m unittest discover -s tests -p test_platform.py -k test_gateway_process_start_auth_and_graceful_stop -v

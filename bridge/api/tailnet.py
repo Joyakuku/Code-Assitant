@@ -1,10 +1,11 @@
-"""Only accept requests from the local Linux Tailscale Serve daemon."""
+"""Only accept requests from the local system Tailscale Serve daemon."""
 import ipaddress
 import json
 import re
 import socket
 import struct
 import subprocess
+import sys
 
 
 def local_origin():
@@ -15,16 +16,25 @@ def local_origin():
     return 'https://' + name
 
 
-def credentials(sock):
+def _linux_credentials(sock):
     return struct.unpack('3i', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
 
 
 def verify_proxy(connection):
+    if sys.platform == 'win32':
+        from bridge.platforms.windows.serve import verify_proxy as verify_windows
+        return verify_windows(connection)
+    if sys.platform == 'darwin':
+        from bridge.platforms.macos.serve import CONTROL_SOCKET as path, credentials
+    elif sys.platform == 'linux':
+        path, credentials = '/run/tailscale/tailscaled.sock', _linux_credentials
+    else:
+        raise PermissionError('不支持当前网关平台')
     if connection.family != socket.AF_UNIX:
         raise PermissionError('仅允许 Tailscale Serve')
     with socket.socket(socket.AF_UNIX) as daemon:
         daemon.settimeout(2)
-        daemon.connect('/run/tailscale/tailscaled.sock')
+        daemon.connect(path)
         peer = credentials(connection)
         if peer[1] != 0 or peer != credentials(daemon):
             raise PermissionError('无法确认 Tailscale Serve 进程')

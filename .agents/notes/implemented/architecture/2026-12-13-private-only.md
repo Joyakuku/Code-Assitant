@@ -12,7 +12,7 @@ Status: implemented
 
 ## Alternatives considered
 
-回环 TCP 上的身份头可以由本机程序填写。另起电脑 tsnet 节点需要独立授权和新域名。两者均已放弃。Linux 以外的网关在具备等价验证前拒绝启动。
+回环 TCP 上的身份头可以由本机程序填写。另起电脑 tsnet 节点需要独立授权和新域名。两者均已放弃。当时缺少等价核验，启动范围限于 Linux。现由[跨平台 Serve 核验](2026-12-19-serve-hosts.md)扩展到 Windows 和 macOS。
 
 ## Existing notes
 

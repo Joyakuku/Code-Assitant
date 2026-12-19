@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent
 
 def inherited_listener():
     """Take the single systemd descriptor before opening other resources."""
-    if os.environ.get('LISTEN_PID') != str(os.getpid()):
+    if sys.platform != 'linux' or os.environ.get('LISTEN_PID') != str(os.getpid()):
         return None
     if os.environ.get('LISTEN_FDS') != '1':
         raise RuntimeError('私网网关只接受一个监听套接字')
@@ -41,9 +41,13 @@ def main():
     parser.add_argument("--codex-bin", type=Path)
     parser.add_argument("--codex-home", type=Path, default=Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))))
     parser.add_argument('--origin', help='必须与本机 Tailscale HTTPS 源一致')
+    if sys.platform == 'win32':
+        parser.add_argument('--serve-port', type=int, default=8788, help='Windows 本机 Tailscale Serve 转发端口')
+    elif sys.platform not in ('linux', 'darwin'):
+        parser.error('私网网关支持 Linux、macOS 与 Windows')
     args = parser.parse_args()
-    if sys.platform != 'linux':
-        parser.error('私网网关需要 Linux SO_PEERCRED')
+    if sys.platform == 'win32' and (not 1 <= args.serve_port <= 65535 or args.serve_port == args.port):
+        parser.error('Serve 端口须为 1–65535 且与健康检查端口不同')
     with inherited_listener() or nullcontext() as listener:
         start_gateway(args, parser, listener)
 
@@ -56,14 +60,22 @@ def start_gateway(args, parser, listener):
         parser.error('端口无效')
     os.umask(0o077)
     directory = args.config.resolve().parent
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if sys.platform != 'win32' and len(os.fsencode(directory / 'serve.sock')) >= (104 if sys.platform == 'darwin' else 108):
+        parser.error('Unix 套接字路径过长，请将仓库移到较短路径或用 --config 指定较短的私有目录下的 config.json')
+    if sys.platform == 'win32':
+        from bridge.platforms.windows.local_service import directory as private_directory
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        private_directory(directory, create=True)
+    else:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     config = {'auth': {'mode': 'tailscale'}, 'origins': [origin]}
     bridge = Bridge(args.codex_home, directory, ipc_path=args.ipc_path, codex_bin=args.codex_bin,
                     desktop_account_events=True)
     server = GatewayServer(('127.0.0.1', args.port), bridge, config, ROOT / 'web', directory)
     try:
-        path = directory / 'serve.sock'
-        if listener is None and path.is_socket():
+        windows = sys.platform == 'win32'
+        path = None if windows else directory / 'serve.sock'
+        if path is not None and listener is None and path.is_socket():
             with socket.socket(socket.AF_UNIX) as probe:
                 probe.settimeout(2)
                 try:
@@ -72,13 +84,14 @@ def start_gateway(args, parser, listener):
                     path.unlink()
                 else:
                     raise RuntimeError('已有私网网关运行')
-        private = GatewayServer(str(path), bridge, config, ROOT / 'web', directory,
-                                shared=server, listener=listener)
+        address = ('127.0.0.1', args.serve_port) if windows else str(path)
+        private = GatewayServer(address, bridge, config, ROOT / 'web', directory,
+                                shared=server, listener=listener, serve_tcp=windows)
         try:
             serve(directory, origin, bridge, server, private)
         finally:
             private.server_close()
-            if listener is None:
+            if path is not None and listener is None:
                 path.unlink(missing_ok=True)
     finally:
         server.harness.close()

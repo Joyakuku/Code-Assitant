@@ -1,5 +1,9 @@
 # 更新记录
 
+## 未发布
+
+- **电脑网关**　支持 Windows 系统服务与 macOS 开源版 tailscaled。新增逐连接进程核验及三平台隔离测试。Linux 保留 Unix 套接字和可选的 systemd 接管。
+
 ## v0.9.1 · 2026-12-19
 
 - **安装与连接**　[操作说明](docs/getting-started.md)串起 Linux 部署、Tailscale 注册、电脑网址、应用下载和首次授权。README 提供最新版本的直达下载入口。
