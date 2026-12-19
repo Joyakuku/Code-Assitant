@@ -1,5 +1,10 @@
 # 更新记录
 
+## v0.9.1 · 2026-12-19
+
+- **安装与连接**　[操作说明](docs/getting-started.md)串起 Linux 部署、Tailscale 注册、电脑网址、应用下载和首次授权。README 提供最新版本的直达下载入口。
+- **移动端发行**　[GitHub Releases](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.9.1) 提供 Android 0.1.0（2）双架构签名 APK、HarmonyOS 2.2.3（144）ARM64 未签名 HAP 和 SHA256SUMS。鸿蒙原生库移除构建机的 SDK 搜索路径。已检查发布构建、APK 签名、包内资源和本机路径，未进行本次真机安装或升级验证。
+
 ## v0.9 · 2026-12-18
 
 首次以 **Code Assitant** 独立整理源码。版本标记用于描述本次工程范围，Android 与鸿蒙沿用原有应用标识和构建号。

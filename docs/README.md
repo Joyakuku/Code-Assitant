@@ -4,7 +4,8 @@
 
 | 目标 | 入口 |
 | --- | --- |
-| 第一次部署、配置访问范围、开机自启或排查连接 | [Linux 与 Tailscale Serve](tailscale.md) |
+| 第一次使用，从注册 Tailscale、部署网关到手机连接 | [操作说明](getting-started.md) · [获取电脑网址](getting-started.md#4-获取电脑设备网址) · [下载应用](getting-started.md#5-下载和安装应用) |
+| 配置访问范围、开机自启或排查连接 | [Linux 与 Tailscale Serve](tailscale.md) |
 | 在手机继续工作，使用草稿和待发 | [Android](../mobile/flutter/README.md) |
 | 平板阅读、侧聊、草图和串流 | [HarmonyOS](../mobile/harmony/README.md) · [安装与升级](../mobile/harmony/INSTALL.md) |
 | 从电脑浏览器打开工作台 | [浏览器工作台](../web/README.md) |
@@ -15,7 +16,7 @@
 
 ## 维护与验收
 
-[架构导航](architecture/README.md) · [私网链路](architecture/private-link.md) · [测试入口](../tests/README.md) · [v0.9 验证范围](../VERIFICATION.md)
+[架构导航](architecture/README.md) · [私网链路](architecture/private-link.md) · [测试入口](../tests/README.md) · [发布 APK 和 HAP](mobile-release.md) · [v0.9 验证范围](../VERIFICATION.md)
 
 [鸿蒙界面规范](frontend-maintenance.md) · [ArkUI 实现](architecture/harmony-arkts-visual-handoff.md) · [功能矩阵](architecture/harmony-native-coverage.md) · [草图与串流](architecture/harmony-sketch-stream.md) · [工作台验收](architecture/harmony-workbench-polish.md)
 

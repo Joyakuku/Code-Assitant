@@ -1,4 +1,6 @@
-# 个人私网接入
+# Linux 网关部署与维护
+
+首次部署请按[操作说明](getting-started.md)注册 Tailscale、启动网关、获取电脑网址并连接设备。已有部署可直接查看[开机自启](#linux-开机自启)、[更新与重启](#更新工作台与重启网关)或[连接排查](#连接恢复与排查)。
 
 ## 私有访问
 
@@ -8,17 +10,11 @@
 
 Linux 复用已登录的系统 Tailscale 和 Serve。无需桌面应用或额外电脑节点。仅使用支持 Unix 套接字目标的 Serve。关闭 Funnel。能被 Tailscale 策略放行到这台电脑 HTTPS 443 的设备都可以控制工作台，包括文件与终端。共享私网须先收紧授权范围。撤销访问请移除节点或调整策略。
 
-在仓库根目录运行以下命令。第一条适合前台测试，已有后台服务时跳过。
-
-    python3 -B run.py --port 8787
-    sudo tailscale serve --bg --https=443 "unix:$PWD/.local/serve.sock"
-    tailscale serve status
-
-手机填写 Serve 显示的 HTTPS 根地址。首次在浏览器批准内嵌 tsnet 节点。之后选择电脑直接进入工作台。连接失败时检查手机节点、私网策略、电脑休眠状态和转发目标。不要把 Serve 转回 8787，该端口只允许本机健康检查。
+[前台启动与 Serve 配置](getting-started.md#3-启动网关并配置-serve)使用两个终端。切换为后台服务前，请核对任务并确认可以中断前台实例。保留相同的仓库目录、Linux 用户和 Serve 目标。
 
 ## Linux 开机自启
 
-在用户服务目录创建 bridge-private.service，替换项目绝对路径。Tailscale 由系统服务维护。Serve 的后台转发独立持久化。
+在用户服务目录创建 `~/.config/systemd/user/bridge-private.service`，替换项目绝对路径。Tailscale 由系统服务维护。Serve 的后台转发独立持久化。
 
     [Unit]
     Description=Bridge private gateway

@@ -2,6 +2,8 @@
 
 Android 8.0（API 26）及以上，支持 ARM64 和 x86_64。Flutter 工程使用独立包名 `io.github.try2love.code_assistant`，可与早期 WebView 应用并存。旧应用数据不会自动迁移。
 
+[下载已签名 APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk) · [首次使用操作说明](../../docs/getting-started.md) · [发布流程](../../docs/mobile-release.md)
+
 ## 连接与使用
 
 1. 在 Linux 电脑上[配置 Serve](../../docs/tailscale.md)。在应用中填写电脑的 HTTPS 根地址，按浏览器提示授权内嵌 Tailscale 节点。

@@ -1,10 +1,12 @@
 # Code Assitant
 
-[中文](README.md) · [Source milestone v0.9](CHANGELOG.md) · [Verification](VERIFICATION.md)
+[中文](README.md) · [Setup guide (中文)](docs/getting-started.md) · [Releases](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [Changelog](CHANGELOG.md) · [Verification](VERIFICATION.md)
 
 Follow a coding task from your phone or tablet while the original client keeps running on your computer. Read replies, answer questions, approve actions, inspect changes and open a project terminal. Available actions depend on the connected client and its permissions.
 
-The Linux gateway serves a browser workspace and two native clients. [Android](mobile/flutter/README.md) uses Flutter and supports Android 8 or later on ARM64 and x86_64. [HarmonyOS](mobile/harmony/README.md) uses ArkUI on ARM64, with a focus on the 8.8-inch MatePad Mini. Sketch replies and single-window streaming are experimental HarmonyOS features. This milestone distributes source only.
+The Linux gateway serves a browser workspace and two native clients. [Android](mobile/flutter/README.md) uses Flutter and supports Android 8 or later on ARM64 and x86_64. [HarmonyOS](mobile/harmony/README.md) uses ArkUI on ARM64, with a focus on the 8.8-inch MatePad Mini. Sketch replies and single-window streaming are experimental HarmonyOS features.
+
+Download the [signed Android APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk) or the [unsigned HarmonyOS HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap). The HAP requires [signing for your device](mobile/harmony/INSTALL.md) before installation. Both apps include their own Tailscale node.
 
 ## Start on Linux
 
@@ -27,7 +29,7 @@ sudo tailscale serve --bg --https=443 "unix:$PWD/.local/serve.sock"
 tailscale serve status
 ```
 
-Open the HTTPS root URL in an authorized browser, or build a mobile client and enter that URL. Approve the embedded tsnet node in your browser. Port 8787 is only for local health checks. See the [deployment guide](docs/tailscale.md) for service management.
+Open the HTTPS root URL in an authorized browser, or enter the same URL in the mobile app. Approve the embedded tsnet node in your browser. Port 8787 is only for local health checks. See the [deployment guide](docs/tailscale.md) for service management.
 
 Reading history does not activate a session. If a write loses its acknowledgement, check the original conversation before acting again. The gateway preserves the original provider, credentials and working directory. Your coding tools may still contact their configured model providers.
 
