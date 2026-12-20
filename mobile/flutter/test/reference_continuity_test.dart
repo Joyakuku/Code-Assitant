@@ -261,7 +261,8 @@ void main() {
         await mount(t, w);
         await t.pumpAndSettle();
         await paint(t);
-        final bounds = t.getRect(badge), action = t.getRect(find.text('展开正文'));
+        expect(find.text('展开正文'), findsNothing);
+        final bounds = t.getRect(badge), action = t.getRect(field);
         Future<void> resume() async {
           w.suspended = false;
           await w.connect(machine, resuming: true);
@@ -277,7 +278,7 @@ void main() {
         await resume();
         expect(io.offsets, [0, 0]);
         expect(t.getRect(badge), bounds);
-        expect(t.getRect(find.text('展开正文')), action);
+        expect(t.getRect(field), action);
         expect(find.text('正文未读完'), findsNothing);
         final old = io.page = Completer();
         await t.pump(const Duration(milliseconds: 610));
@@ -357,10 +358,10 @@ void main() {
         await t.pumpAndSettle();
         await paint(t);
         await t.pumpAndSettle();
-        final expand = find.text('展开正文');
+        expect(find.text('展开正文'), findsNothing);
         final title = find.textContaining('点按图片可以查看原图', findRichText: true);
         List<Rect> frame() => [
-          for (final f in [title, image, badge, expand, field]) t.getRect(f),
+          for (final f in [title, image, badge, field]) t.getRect(f),
         ];
         final initial = frame();
         Color? labelColor() =>

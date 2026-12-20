@@ -41,7 +41,7 @@ from bridge.clients.codex.native_queue import read_native_queue
 from bridge.features.sessions.model import apply_patches, attachment_prompt, computer_use_approval, context_usage, items_array, normalize_state, normalize_request, ordered_turns, pending_requests, async_requests, async_question_answers, request_id, resumable_turn, user_display_text, merge_saved_message_times, prepend_saved_process
 from bridge.features.sessions.store import SessionStore, StoreUnavailable, persisted_submission_ids
 from bridge.features.sessions.model import condensed_completion, proposal_text, restore_indexed_process
-from bridge.features.workspace.files import artifact_descriptors, artifact_paths, referenced_model_images, host_file_links, visualization_files, visualization_paths
+from bridge.features.workspace.files import artifact_descriptors, artifact_paths, message_file_items, referenced_model_images, host_file_links, visualization_files, visualization_paths
 from bridge.features.workspace.visualize import identifier as visualization_id, read_source as read_visualization
 from bridge.features.workspace.visualize_payload import read_request as visualization_read_request
 from bridge.features.workspace.workspace import operate as workspace_operation
@@ -5016,6 +5016,18 @@ class Bridge:
         with session.condition:
             source = session.state if session.connected else session.history_state or session.state
             files = artifact_paths(source or {}, self.store.home) if self.local else {}
+            # A paginated live snapshot can omit the saved prefix displayed by sync.
+            # Rebuild only from the current merged view. A superseded saved turn,
+            # an old directory or the mere presence of a file is never a grant.
+            if (self.local and artifact_id not in files and session.connected and session.history_state
+                    and source and source.get('cwd') and session.history_state.get('cwd') == source['cwd']
+                    and session.history_state.get('id') == thread_id == source.get('id')):
+                view = session.timeline_view(True, sync_history=True)
+                messages = (message for turn in view['turns'] for message in turn['messages'])
+                visible = {'cwd': source['cwd'], 'turns': [{'items': message_file_items(messages)}]}
+                image = artifact_paths(visible, self.store.home).get(artifact_id)
+                if image and image['image']:
+                    return image
         if artifact_id not in files:
             raise KeyError("文件不属于此聊天的工作目录")
         return files[artifact_id]
@@ -5303,7 +5315,7 @@ class Bridge:
             item_limit = max(session.timeline_limit, session.sync_history_item_limit)
             revision = session.sync_history_revision
             verify_process = session.connected and session.sync_process_evidence is not None and mode != 'watch'
-        if mode in ('watch', 'recent') or refresh or verify_process:
+        if mode in ('watch', 'recent') or refresh or verify_process or (mode == 'range' and session.connected):
             try:
                 revision = self._recent_revision(session) if mode == 'recent' else self.store.history_revision(session.id)
             except FileNotFoundError:
@@ -5494,9 +5506,7 @@ class Bridge:
                         if session.connected:
                             result['meta']['permissionMode'] = linux_permissions.current_mode(session.state)
                 file_rows = history_sync.reference_rows(projection, result) if sync_mode else result['rows']
-                file_items = [{'type': 'userMessage' if row['role'] == 'user' else 'agentMessage',
-                               'text': row.get('text', ''), 'content': row.get('attachments', [])}
-                              for row in file_rows if row['role'] in ('user', 'assistant')]
+                file_items = message_file_items(file_rows)
             cwd = authoritative_view.get('cwd')
             # Resolve only evidence in the displayed window, not the entire
             # native snapshot on every poll.

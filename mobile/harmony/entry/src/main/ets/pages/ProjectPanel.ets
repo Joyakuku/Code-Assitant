@@ -517,6 +517,13 @@ export struct ProjectPanel {
         if (response?.identityRejected) { this.reject(); } else { this.expired(); }
         return;
       }
+      if (response.image) {
+        const current = (): boolean => ticket === this.generation && this.pending === request;
+        const picture = await PicturePreview.decode(response.image.data, current, response.image.mime);
+        if (!current()) { picture?.release().catch(() => {}); return; }
+        if (!picture) { this.error = '图片格式或尺寸不支持预览。'; return; }
+        this.picture = picture; return;
+      }
       if (!response.data) { this.error = response.message; return; }
       const result = response.tasks || new ProjectView(request, response.data);
       if (result.imageMime) {

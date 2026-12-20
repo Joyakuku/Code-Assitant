@@ -5,6 +5,7 @@ import 'package:code_assistant/answer_controls.dart';
 import 'package:code_assistant/conversation.dart';
 import 'package:code_assistant/history_image.dart';
 import 'package:code_assistant/passive_scope.dart';
+import 'package:code_assistant/project.dart';
 import 'package:code_assistant/reading.dart';
 import 'package:code_assistant/reply_files.dart';
 import 'package:code_assistant/reply_thumbnail.dart';
@@ -93,6 +94,114 @@ void main() {
     }
     expect(visibleImage, findsOneWidget);
   }
+
+  Future<void> openPicture(WidgetTester t) async {
+    await t.tap(slot);
+    await t.pump();
+    for (
+      var i = 0;
+      i < 30 && find.byType(InteractiveViewer).evaluate().isEmpty;
+      i++
+    ) {
+      await t.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await t.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+    await t.pumpAndSettle();
+    expect(find.byType(ReplyFilePage), findsOneWidget);
+  }
+
+  test(
+    'automatic thumbnails stop at 5 MiB and explicit opens at 20 MiB',
+    () async {
+      final row = w.messages.last;
+      final source = ReplySource(
+        Reading(w, row),
+        w.replyFiles.files(row).single,
+      );
+      const mib = 1 << 20;
+      io.content = Uint8List(5 * mib);
+      expect((await source.thumbnail(() => true)).length, 5 * mib);
+      io.content = Uint8List(5 * mib + 1);
+      await expectLater(source.thumbnail(() => true), throwsStateError);
+      expect(io.reads, hasLength(1));
+      final open = ReplySource(Reading(w, row), source.file);
+      io.content = Uint8List(20 * mib);
+      expect((await open.preview(await open.info())).length, 20 * mib);
+      io.advertised = 20 * mib + 1;
+      await expectLater(open.preview(await open.info()), throwsStateError);
+      expect(io.reads, hasLength(2));
+    },
+  );
+
+  test(
+    'unrelated new activity preserves a verified image but not a replaced grant',
+    () async {
+      final row = w.messages.last;
+      final source = ReplySource(
+        Reading(w, row),
+        w.replyFiles.files(row).single,
+      );
+      final info = await source.info();
+      io.version = '7' * 24;
+      await w.refresh();
+      expect(source.current, isTrue);
+      expect(await source.preview(info), io.content);
+      io.changed = true;
+      await expectLater(source.preview(info), throwsStateError);
+      expect(io.reads, hasLength(1));
+    },
+  );
+
+  test(
+    'project image uses a verified binary preview above the JSON ceiling',
+    () async {
+      final reader = ProjectReader(w);
+      const query = ProjectQuery(ProjectTool.preview, path: 'assets/图.png');
+      io.content = Uint8List(2 * 1024 * 1024);
+      final image = await reader.read(query);
+      expect(image.image?.length, io.content.length);
+      final route = Uri.parse(io.calls.last);
+      expect(route.path, endsWith('/workspace/download'));
+      expect(route.queryParameters['path'], query.path);
+      expect(route.queryParameters['preview'], '1');
+      expect(route.queryParameters.containsKey('scope'), isFalse);
+      io.badDigest = true;
+      await expectLater(reader.read(query), throwsStateError);
+    },
+  );
+
+  testWidgets('large image keeps a tappable slot without fetching pixels', (
+    t,
+  ) async {
+    // Insert an ancillary PNG chunk before IEND. Both requests see the
+    // same valid image and length, including during native decoding.
+    const size = 5 << 20;
+    final original = io.content, start = original.length - 12;
+    final padded = Uint8List(original.length + size + 12)
+      ..setRange(0, start, original)
+      ..setAll(start + 4, 'paDd'.codeUnits)
+      ..setRange(
+        start + size + 12,
+        original.length + size + 12,
+        original,
+        start,
+      );
+    ByteData.sublistView(padded)
+      ..setUint32(start, size)
+      ..setUint32(
+        start + size + 8,
+        0xee566faa,
+      ); // CRC32 of paDd and 5 MiB of zeros.
+    io.content = padded;
+    await mount(t);
+    expect(find.text('图片超过 5 MiB，点按查看原图'), findsOneWidget);
+    expect(io.reads, isEmpty);
+    await openPicture(t);
+    expect(io.reads, hasLength(1));
+  });
 
   test(
     'thumbnail decoding limits the longest edge and preserves aspect',
@@ -243,21 +352,7 @@ void main() {
     await mount(t);
     await paint(t);
     expect(io.statuses, [200]);
-    await t.tap(slot);
-    await t.pump();
-    for (
-      var i = 0;
-      i < 30 && find.byType(InteractiveViewer).evaluate().isEmpty;
-      i++
-    ) {
-      await t.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 10)),
-      );
-      await t.pump(const Duration(milliseconds: 50));
-    }
-    expect(find.byType(InteractiveViewer), findsOneWidget);
-    await t.pumpAndSettle();
-    expect(find.byType(ReplyFilePage), findsOneWidget);
+    await openPicture(t);
     expect(io.statuses, [200, 304]);
     await t.pageBack();
     await t.pumpAndSettle();

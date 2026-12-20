@@ -154,7 +154,7 @@ export struct ReadingMessage {
       .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { event.stopPropagation(); } })
   }
   item: ReadingRow = new ReadingRow({});
-  previewOnly: boolean = false;
+  @Prop previewOnly: boolean = false;
   @Prop imagesActive: boolean = false;
   access: () => ReaderSnapshot | null = () => null;
   reader: () => OnlineReader | null = () => null;
@@ -162,7 +162,7 @@ export struct ReadingMessage {
   showBlock: ((row: ReadingRow, block: ReadingBlock) => void) | null = null;
   preview: (row: ReadingRow, index: number) => void = () => {};
   open: (row: ReadingRow) => void = () => {};
-  allowQuote: boolean = false;
+  @Prop allowQuote: boolean = false;
   quote: (item: ReadingRow, text: string) => void = () => {};
   @State selected: string = '';
   @State selecting: boolean = false;
@@ -450,9 +450,9 @@ export struct ReadingMessage {
           ReadingAction({ label: '引用所选文字', caption: '引用所选文字', icon: $r('sys.symbol.arrowshape_turn_up_left'),
             action: () => { this.quote(this.item, this.selected); this.selected = ''; } })
         }
-        if (this.item.truncated && this.previewOnly) {
-          Text('部分正文 · 正在核对完整内容').fontSize(TypeScale.note).fontColor($r('app.color.subtle'))
-        } else if (this.item.truncated && !this.item.prefixContinues && !this.inlineStep) {
+        if (!this.previewOnly && this.item.chunkFailure) {
+          ActionButton({ label: '重新读取', secondary: true, quiet: true, action: () => this.open(this.item) })
+        } else if (this.item.truncated && !this.previewOnly && !this.item.prefixContinues && !this.inlineStep) {
           if (this.item.role === 'activity' || this.item.role === 'event') {
             ActionButton({ label: '查看执行详情', secondary: true, quiet: true, action: () => this.open(this.item) })
           } else {

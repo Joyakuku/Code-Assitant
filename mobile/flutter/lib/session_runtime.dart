@@ -55,14 +55,4 @@ extension SessionLifecycle on Workbench {
     unawaited(resumePicker());
     return false;
   }
-
-  void trimMemory() {
-    previews.clear();
-    previewRows = const [];
-    // Keep the mounted rows, anchor and complete visible text. The next sync
-    // can always request a full bounded page instead of these delta hints.
-    if (displayReading case final WarmReading local) {
-      local.retained = const {};
-    }
-  }
 }

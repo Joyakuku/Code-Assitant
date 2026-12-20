@@ -559,6 +559,24 @@ export class OfflineArchive {
     return { 'recordPage': 1, 'id': session, 'title': saved[0][0] as string, 'syncedAt': saved[0][1] as number, 'gaps': saved[0][2] !== 1 || await this.hasGaps(current, session),
       'rows': rows, 'index': rows, 'turns': Object.values(turns), 'before': mode === 'process' ? null : next, 'next': mode === 'process' ? next : null, 'hasMore': next !== null, 'readRecords': selected.length };
   }
+  // Only a chain already proved complete at import may be traversed out
+  // of order. Local offsets can count UTF-16 units or Unicode scalars.
+  async savedChunk(account: ArchiveAccount, session: string, key: string, version: string, offset: number): Promise<ArchiveObject | null> {
+    const rows = await this.db.rows('SELECT p.content,p.characters,p.code_points,p.next_offset,' +
+      '(SELECT b.offset FROM parts b WHERE b.account=p.account AND b.session=p.session AND b.key=p.key ' +
+      'AND b.version=p.version AND b.offset<p.offset AND b.next_offset=p.offset ORDER BY b.offset DESC LIMIT 1) AS prior ' +
+      'FROM parts p JOIN finished_records f ON f.account=p.account AND f.session=p.session AND f.key=p.key AND f.version=p.version ' +
+      'JOIN records r ON r.account=p.account AND r.session=p.session AND r.key=p.key AND r.version=p.version ' +
+      'WHERE p.account=? AND p.session=? AND p.key=? AND p.version=? AND p.offset=? AND f.length>1048576',
+      [account.id, session, key, version, offset]);
+    if (!rows.length) { return null; }
+    const record = rows[0], part = JSON.parse(record[0] as string) as ArchiveObject, text = part['text'];
+    if (typeof text !== 'string' || !text || text.length > 65536 || text.length !== record[1] ||
+        this.pointCount(text) !== record[2] || part['offset'] !== offset || part['next'] !== record[3] ||
+        (offset && record[4] === null)) { throw new Error('离线正文已变化'); }
+    part['key'] = key; part['version'] = version; part['prior'] = record[4] === null ? -1 : Number(record[4]);
+    return part;
+  }
   async body(account: ArchiveAccount, session: string, event: ArchiveObject): Promise<ArchiveObject | null> {
     const rows = await this.db.rows('SELECT p.content FROM parts p JOIN records r ON r.account=p.account AND r.session=p.session AND r.key=p.key AND r.version=p.version WHERE p.account=? AND p.session=? AND p.key=? AND p.version=? AND p.offset=?',
       [account.id, session, event['key'] as string, event['version'] as string, Number(event['offset'] || 0)]);

@@ -4,8 +4,10 @@ import { util } from '@kit.ArkTS';
 // Decode only validated gateway or archive bytes. Never give a filename, URL or data URI
 // to ImageKit. The caller owns the returned map until dismissal.
 export class PicturePreview {
+  static readonly thumbnailLimit: number = 5 * 1024 * 1024;
+  static readonly openLimit: number = 20 * 1024 * 1024;
   static async decode(data: Uint8Array, current: () => boolean, mime: string = '', longest: number = 1920): Promise<image.PixelMap | null> {
-    if (!current() || !data.byteLength || data.byteLength > 8 * 1024 * 1024) { return null; }
+    if (!current() || !data.byteLength || data.byteLength > PicturePreview.openLimit) { return null; }
     const buffer = data.byteOffset === 0 && data.byteLength === data.buffer.byteLength ? data.buffer :
       data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
     const source = image.createImageSource(buffer);

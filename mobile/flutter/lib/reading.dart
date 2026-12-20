@@ -112,7 +112,7 @@ class Reading {
     snapshot.wire['sourceVersion'],
   );
 
-  Future<Snapshot> verifySource() async {
+  Future<Snapshot> verifyBinding() async {
     if (!current) throw StateError('会话已切换');
     final fresh = auxiliary != null
         ? await auxiliary!.verify(snapshot.chat)
@@ -121,9 +121,16 @@ class Reading {
         : await side!.verifyReading();
     if (!current ||
         fresh.binding != snapshot.binding ||
-        fresh.wire['sourceVersion'] != snapshot.wire['sourceVersion'] ||
         fresh.meta['readable'] == false ||
         fresh.wire['readable'] == false) {
+      throw StateError('答复来源已变化，请刷新后重试');
+    }
+    return fresh;
+  }
+
+  Future<Snapshot> verifySource() async {
+    final fresh = await verifyBinding();
+    if (fresh.wire['sourceVersion'] != snapshot.wire['sourceVersion']) {
       throw StateError('答复来源已变化，请刷新后重试');
     }
     return fresh;

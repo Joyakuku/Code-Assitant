@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import threading
@@ -166,8 +167,42 @@ class HistoryControlTests(unittest.TestCase):
                 self.assertLessEqual(normalize.call_count, 40)
                 self.assertEqual(session.timeline_limit, 40)
 
+    def test_visible_saved_image_survives_partial_live_tail_but_not_removal(self):
+        saved, replaced = self.root / 'saved.png', self.root / 'replaced.png'
+        saved.write_bytes(b'saved')
+        replaced.write_bytes(b'replaced')
+
+        def turn(name, path):
+            return {'turnId': name, 'status': 'completed', 'items': [
+                {'id': name, 'type': 'agentMessage', 'text': '![image](' + str(path) + ')'}]}
+
+        session = self.bridge.session(THREAD, attach=False)
+        with session.condition:
+            session.connected = True
+            session.state = {'id': THREAD, 'cwd': str(self.root), 'turnsPagination': {'hasLoadedOldest': False},
+                             'turns': [turn('tail', 'new.png')]}
+            session.set_history({'id': THREAD, 'cwd': str(self.root),
+                                 'turns': [turn('prefix', saved), turn('tail', replaced)]})
+        with patch.object(self.bridge, '_sync_history_source', return_value='unchanged'):
+            page = self.bridge.timeline_read(THREAD, sync_mode='recent')
+            anchor = page['index'][0]['key']
+            single = self.bridge.timeline_read(THREAD, sync_mode='range', start=anchor, end=anchor,
+                                               limit=1, indexOnly=True)
+            self.assertEqual(single['rows'], [])
+            self.assertEqual(single['range'], {'start': anchor, 'end': anchor, 'complete': True})
+            self.assertEqual(single['files'], [f for f in page['files'] if f['image']])
+        self.assertEqual([f['name'] for f in page['files'] if f['image']], ['saved.png'])
+        key = next(f['id'] for f in page['files'] if f['image'])
+        self.assertEqual(self.bridge.artifact(THREAD, key)['path'], saved)
+        with self.assertRaises(KeyError):
+            self.bridge.artifact(THREAD, hashlib.sha256(str(path_identity(replaced)).encode()).hexdigest())
+        with session.condition:
+            session.state['turnsPagination']['hasLoadedOldest'] = True
+            session.changed()
+        with self.assertRaises(KeyError):
+            self.bridge.artifact(THREAD, key)
+
     def test_disconnected_media_uses_current_saved_history_not_old_runtime(self):
-        import hashlib
         old, current = self.root / 'old.png', self.root / 'current.png'
         old.write_bytes(b'old');current.write_bytes(b'current')
         def state(path):

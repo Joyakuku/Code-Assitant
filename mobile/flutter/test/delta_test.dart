@@ -53,6 +53,29 @@ void main() {
       },
     );
   }
+  test(
+    'null assistant labels preserve the row but real updates replace them',
+    () async {
+      final original = w.messages.last;
+      io.alter = (p) {
+        p['index'].last['model'] = null;
+        p['index'].last['effort'] = null;
+      };
+      await w.refresh(directory: false);
+      expect(w.messages.last, same(original));
+      io.alter = (p) {
+        p['index'].last['model'] = 'Updated';
+        p['index'].last['effort'] = 'high';
+      };
+      await w.refresh(directory: false);
+      expect(w.messages.last['model'], 'Updated');
+      expect(w.messages.last['effort'], 'high');
+      io.alter = null;
+      await w.refresh(directory: false);
+      expect(w.messages.last['model'], isNull);
+      expect(w.messages.last['effort'], isNull);
+    },
+  );
   test('reuse requires unchanged metadata including absent vs null', () async {
     final original = w.messages.first;
     io.changed = true;

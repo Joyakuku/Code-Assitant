@@ -16,6 +16,7 @@ export struct ReadingThumbnail {
   open: () => void = () => {};
   @State picture: image.PixelMap | null = null;
   @State failed: boolean = false;
+  @State tapToLoad: boolean = false;
   private pending: OnlineReader | null = null;
   private visible: boolean = false;
   private revision: number = 0;
@@ -31,7 +32,7 @@ export struct ReadingThumbnail {
     this.revision++;
     this.pending?.cancel(); this.pending = null;
     const picture = this.picture;
-    this.picture = null; this.failed = false;
+    this.picture = null; this.failed = false; this.tapToLoad = false;
     picture?.release().catch(() => {});
   }
   aboutToDisappear(): void { this.visible = false; this.discard(); }
@@ -60,9 +61,11 @@ export struct ReadingThumbnail {
     const current = (): boolean => ticket === this.revision && this.active && this.visible &&
       !!this.access() && !proof.denied;
     try {
-      const result = await reader.currentReference(proof, this.item, file, () => current() ? this.access() : null);
+      const result = await reader.currentReference(proof, this.item, file, () => current() ? this.access() : null, true);
       if (!current()) { return; }
-      if (!result?.bytes) { this.releaseParked(); this.failed = true; return; }
+      if (!result?.bytes) {
+        this.releaseParked(); this.tapToLoad = reader.referenceIssue === '点按查看原图'; this.failed = true; return;
+      }
       if (this.parked && this.identity && this.identity === result.imageIdentity) {
         clearTimeout(this.expiry); this.expiry = -1;
         this.picture = this.parked; this.parked = null;
@@ -82,7 +85,7 @@ export struct ReadingThumbnail {
           Image(this.picture).width('100%').height('100%').objectFit(ImageFit.Contain)
             .draggable(false).accessibilityLevel('no')
         } else if (this.failed) {
-          Text('未能载入缩略图，点按查看').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
+          Text(this.tapToLoad ? '图片超过 5 MiB，点按查看原图' : '未能载入缩略图，点按查看').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
             .textAlign(TextAlign.Center).padding(PageMetrics.control)
         } else {
           LoadingProgress().width(28).height(28).color($r('app.color.accent'))

@@ -26,7 +26,31 @@ final class SessionEditor {
 final class SessionStore {
   SessionEditor editor = SessionEditor();
   LaunchReading? local;
-  List<Json> rows = const [];
+  TimelineWindow timeline = const TimelineWindow([]);
+  List<Json> get rows => timeline.items;
+  set rows(List<Json> value) => timeline = TimelineWindow(value);
+  String? viewportAnchor;
+  String? get protectedKey => viewportAnchor ?? anchor?.key;
+  String commit(
+    TimelineWindow next,
+    String cursor, {
+    String? incoming,
+    bool pressure = false,
+    int sourceRows = 0,
+  }) {
+    final retained = next.bounded(
+      protectedKey,
+      incoming: incoming,
+      pressure: pressure,
+      sourceRows: sourceRows,
+    );
+    timeline = retained;
+    if (retained.items.isNotEmpty && next.items.first != retained.items.first) {
+      return str(retained.items.first['key']);
+    }
+    return cursor;
+  }
+
   ReadingPosition? anchor;
   TurnLayout? layout;
   List<(String, String)> expanded = const [];
@@ -35,6 +59,7 @@ final class SessionStore {
 
   void releaseOnline() {
     rows = const [];
+    viewportAnchor = null;
     anchor = null;
     layout = null;
     comments.clear();

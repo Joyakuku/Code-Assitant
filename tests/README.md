@@ -1,5 +1,22 @@
 # Code Assitant 验证入口
 
+## 正文窗口与段落滚动
+
+从仓库根目录运行以下隔离检查。共享输入见[窗口事件表](fixtures/mobile-timeline.json)，完整行为和负例见[验收矩阵](../docs/architecture/mobile-timeline-plan.md#9-怎样证明改造有效)。
+
+```sh
+.venv/bin/python -B scripts/test-backend.py --source-only -p test_mobile_timeline.py
+.venv/bin/python -B scripts/test-backend.py --source-only -p test_session_sync.py
+node --test tests/harmony-live-reading.test.cjs tests/harmony-offline-archive.test.cjs
+(cd mobile/flutter && flutter test --no-pub test/timeline_window_test.dart \
+  test/reading_continuity_test.dart test/background_sync_test.dart test/comfort_test.dart \
+  test/body_reader_test.dart test/live_text_test.dart test/side_reply_test.dart)
+```
+
+专用 Android 模拟器获准后，在 `mobile/flutter` 分别执行 `flutter test --no-pub -d "$CODE_ASSISTANT_EMULATOR" integration_test/timeline_test.dart` 和 `integration_test/chat_test.dart`。首项以合成数据在真实 Flutter 视口逐帧记录旧文字和输入框的位置。正常追底至少有两个中间位置，方向不反转。回看时位置不动。旧网关大单页、命令百次变更、末块丢失、确认删除、保留选区和写入零重放分别核对。
+
+鸿蒙 Node 用例只执行阅读逻辑与虚拟帧。真机只覆盖已核验的正常入口包，安装前确认空闲，保留原应用身份和数据。将设备帧、能耗、网络与[隔离回放](../VERIFICATION.md#移动端正文连续性)分列。
+
 ## 私网版本更新验收
 
 在安装了 requirements-test.txt 的隔离环境运行下列命令。用测试公钥和模拟 GitHub 响应核对签名、序号、续传、设备撤权和持久回执。真实签名材料不进入测试夹具。

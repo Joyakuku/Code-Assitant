@@ -37,6 +37,52 @@ void main() {
   });
   Future<CheckedBody> load() => job.load(() => true);
   CheckedBody? saved() => w.bodies.lookup(source.snapshot, source.root);
+  for (final scenario in [
+    'match',
+    'changed',
+    'gap',
+    'denied',
+    'stale',
+    'duplicate',
+  ]) {
+    test(
+      'historical long body verifies its range with a short recent page: $scenario',
+      () async {
+        void short(Json wire) {
+          wire.remove('bodyWindow');
+          wire['rows'] = [io.questionRow];
+        }
+
+        short(w.view!.wire);
+        io.alterRecent = short;
+        var proofs = 0;
+        io.alterRange = (page) {
+          if (++proofs == 1) return;
+          switch (scenario) {
+            case 'changed':
+              rows(page['rows']).single['version'] = 'b' * 24;
+            case 'gap':
+              obj(page['range'])['complete'] = false;
+            case 'denied':
+              obj(page['meta'])['readable'] = false;
+            case 'stale':
+              page['sourceVersion'] = 'c' * 24;
+            case 'duplicate':
+              page['rows'] = [io.answer, io.answer];
+          }
+        };
+        job = BodyRead(source);
+        if (scenario == 'match') {
+          expect((await load()).text, io.full);
+        } else {
+          await expectLater(load(), throwsStateError);
+          expect(saved(), isNull);
+        }
+        expect(proofs, 2);
+        expect(io.offsets, hasLength(io.chunks.length));
+      },
+    );
+  }
   test(
     'round trip baseline wide Unicode pages and exact recent cursors',
     () async {
@@ -203,12 +249,15 @@ print(json.dumps([p,*chunks],ensure_ascii=False))
     await expectLater(load(), throwsStateError);
     expect(io.offsets, [0]);
   });
-  test('over limit preserves the manual paging path', () async {
-    io.alterPiece = (p, i) => p['bodyLength'] = 262145;
-    await expectLater(load(), throwsA(isA<BodyLimit>()));
-    expect(io.offsets, [0]);
-    expect(saved(), isNull);
-  });
+  test(
+    'aggregate reads stop at the limit without publishing a partial result',
+    () async {
+      io.alterPiece = (p, i) => p['bodyLength'] = 262145;
+      await expectLater(load(), throwsA(isA<BodyLimit>()));
+      expect(io.offsets, [0]);
+      expect(saved(), isNull);
+    },
+  );
   test(
     'retry never carries file permissions across incomplete pages',
     () async {
@@ -286,9 +335,88 @@ print(json.dumps([p,*chunks],ensure_ascii=False))
     expect(find.byType(InlineBody), findsOneWidget);
     expect(find.textContaining('最后一段', findRichText: true), findsOneWidget);
     expect(saved()!.complete, isTrue);
-    expect(find.text('展开正文'), findsOneWidget);
+    expect(find.text('展开正文'), findsNothing);
+    expect(find.textContaining('继续加载正文'), findsNothing);
+    expect(find.byTooltip('复制完整答复'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
+  testWidgets('unrelated refresh releases old job but keeps visible body', (
+    t,
+  ) async {
+    await t.pumpWidget(page());
+    await t.pumpAndSettle();
+    final line = find.textContaining('最后一段', findRichText: true);
+    final prior = t.getRect(line);
+    final state = t.state(find.byType(InlineBody));
+    io.source = 'f' * 24;
+    io.gate = Completer();
+    await w.refresh(directory: false);
+    await t.pumpWidget(page());
+    expect(job.current, isFalse);
+    expect(saved(), isNull);
+    expect(t.state(find.byType(InlineBody)), same(state));
+    expect(line, findsOneWidget);
+    expect(t.getRect(line), prior);
+    expect(find.text('正在补全正文…'), findsNothing);
+    io.gate!.complete();
+    await t.pumpAndSettle();
+    await t.pumpWidget(const SizedBox());
+  });
+  testWidgets(
+    'a result exceeding 256 Ki code points pages at the viewport, including the final file',
+    (t) async {
+      io.chunks = [
+        for (int i = 0; i < 5; i++)
+          '${i == 0 ? io.preview : ''}第$i块${'读' * 60000}',
+        '上页的下半段。\n\n跨页的最后一句。 [报告](/demo/Atlas/report.md)',
+      ];
+      io.alterPiece = (data, i) {
+        if (i == io.chunks.length - 1) {
+          data['files'] = [
+            <String, dynamic>{
+              'id': 'e' * 64,
+              'image': false,
+              'reference': '/demo/Atlas/report.md',
+              'name': 'report.md',
+              'projectPath': 'report.md',
+            },
+          ];
+        }
+      };
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListView(
+              controller: controller,
+              children: [Message(w, w.messages.last)],
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(io.offsets, [0]);
+      expect(find.text('展开正文'), findsNothing);
+      expect(find.text('正文较长，请分段查看'), findsNothing);
+      expect(find.byTooltip('复制完整答复'), findsNothing);
+      for (int i = 1; i < io.chunks.length; i++) {
+        controller.jumpTo(controller.position.maxScrollExtent);
+        await t.pumpAndSettle();
+        expect(io.offsets.length, i + 1);
+        expect(io.offsets.last, io.chunks.take(i).join().runes.length);
+      }
+      expect(find.textContaining('跨页的最后一句', findRichText: true), findsWidgets);
+      expect(find.text('report.md'), findsOneWidget);
+      expect(saved(), isNull);
+      controller.jumpTo(0);
+      await t.pumpAndSettle();
+      expect(io.offsets.last, 0);
+      expect(find.textContaining('第0块', findRichText: true), findsWidgets);
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox());
+    },
+  );
   testWidgets('one delayed retry then manual retry and no timer storm', (
     t,
   ) async {
@@ -430,9 +558,15 @@ print(json.dumps([p,*chunks],ensure_ascii=False))
     await t.pumpAndSettle();
     expect(io.offsets, [0]);
     expect(saved(), isNull);
+    io.source = 'e' * 24;
+    await w.refresh(directory: false);
+    await t.pumpWidget(page());
+    await t.pumpAndSettle();
+    expect(io.offsets, [0]);
+    expect(child.mounted, isTrue);
     ReadingSelection(false).dispatch(child);
     await t.pumpAndSettle();
-    expect(saved()!.text, io.full);
+    expect(w.bodies.lookup(w.view!, w.messages.last)!.text, io.full);
     await t.pumpWidget(const SizedBox());
   });
   testWidgets('visible at double text size with recoverable failure', (

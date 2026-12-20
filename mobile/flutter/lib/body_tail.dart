@@ -4,6 +4,7 @@ bool _emptyList(Object? value) =>
     value == null || value is List && value.isEmpty;
 
 bool _plainTail(Snapshot s, Json row) =>
+    s.wire['bodyWindow'] == 65536 &&
     _identity(s, row) != null &&
     row['role'] == 'assistant' &&
     row['kind'] == 'agentMessage' &&

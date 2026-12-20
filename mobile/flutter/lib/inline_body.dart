@@ -5,7 +5,11 @@ import 'package:flutter/rendering.dart';
 
 import 'body_reader.dart';
 import 'reading.dart';
+import 'transport.dart';
+import 'reply_files.dart';
 import 'live_text.dart';
+
+part 'body_window.dart';
 
 class BodyComplete extends Notification {}
 
@@ -26,6 +30,7 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
   bool queued = false, busy = false, requested = false, selected = false;
   String? issue;
   CheckedBody? shown;
+  _BodyWindow? window;
   bool get visible {
     final state = WidgetsBinding.instance.lifecycleState;
     if (state != null && state != AppLifecycleState.resumed) return false;
@@ -48,7 +53,17 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
     busy = requested = selected = false;
     issue = null;
     final r = widget.source;
-    job = BodyRead(r);
+    final next = BodyRead(r);
+    if (window?.identity != displayBodyKey(r.snapshot, r.root) ||
+        window?.identity == null ||
+        next.id == null ||
+        window?.ticket != r.ticket ||
+        window?.epoch != next.epoch) {
+      window = null;
+    } else {
+      window!.rebind(next);
+    }
+    job = next;
     shown = r.bodies.lookup(r.snapshot, r.root);
   }
 
@@ -87,7 +102,17 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
         job.epoch != r.bodies.epoch ||
         old.source.side != r.side ||
         old.source.ticket != r.ticket) {
+      final identity = displayBodyKey(r.snapshot, r.root);
+      final keepSelection =
+          selected &&
+          identity != null &&
+          old.source.ticket == r.ticket &&
+          old.source.side == r.side &&
+          old.source.auxiliary == r.auxiliary &&
+          job.epoch == r.bodies.epoch &&
+          identity == displayBodyKey(old.source.snapshot, old.source.root);
       reset();
+      selected = keepSelection;
     }
     schedule();
   }
@@ -124,8 +149,37 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
         if (busy || timer != null) setState(reset);
         return;
       }
-      if (!requested && !busy && !selected && shown?.complete != true) load();
+      if (busy || selected) return;
+      if (window != null) {
+        if (issue == null) unawaited(extendWindow());
+      } else if (!requested && shown?.complete != true) {
+        load();
+      }
     });
+  }
+
+  Future<void> extendWindow() async {
+    final slices = window;
+    if (slices == null || !visible || busy || selected) return;
+    final target = slices.prepare();
+    if (slices.released) setState(() {});
+    if (target == null) return;
+    final token = ++serial;
+    bool active() => mounted && serial == token && visible && !selected;
+    busy = true;
+    issue = null;
+    try {
+      await slices.fetch(job, target, active);
+      if (!active()) return;
+      if (mounted && slices.complete) BodyComplete().dispatch(context);
+      schedule();
+    } on BodyCancelled {
+      // The pending read belongs to an older view.
+    } catch (_) {
+      if (active()) issue = '无法核对正文';
+    } finally {
+      if (mounted && token == serial) setState(() => busy = false);
+    }
   }
 
   Future<void> load({bool retry = true}) async {
@@ -158,8 +212,12 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
           if (active()) load(retry: false);
         });
       }
+    } on WindowedBody catch (value) {
+      if (!active()) return;
+      window = _BodyWindow(reader, value.initial);
+      schedule();
     } on BodyLimit {
-      if (active()) issue = '正文较长，请分段查看';
+      if (active()) issue = '正文资源超过安全上限';
     } on BodyCancelled {
       if (mounted && serial == token) requested = false;
     } catch (_) {
@@ -205,28 +263,25 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
             ? CrossAxisAlignment.end
             : CrossAxisAlignment.start,
         children: [
-          MessagePaths.online(
-            source,
-            text,
-            widget.render(text),
-            pages: files,
-            preview: retained?.layout,
-          ),
-          if (busy && retained == null)
-            const Padding(
-              padding: EdgeInsets.only(top: 8),
-              child: Text('正在补全正文…'),
-            )
-          // A transient failure can leave a complete, inert presentation.
-          // Keep its original action row (including the detail entry).
-          else if (problem != null && retained == null)
+          if (window case final slices?)
+            ...slices.render(widget)
+          else
+            MessagePaths.online(
+              source,
+              text,
+              widget.render(text),
+              pages: files,
+              preview: retained?.layout,
+            ),
+          if (problem != null && retained == null && !busy)
             Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Text(problem, style: Theme.of(context).textTheme.bodySmall),
-                if (problem != '正文较长，请分段查看')
+                if (problem != '正文资源超过安全上限')
                   TextButton(
-                    onPressed: () => load(retry: false),
+                    onPressed: () =>
+                        window == null ? load(retry: false) : extendWindow(),
                     child: const Text('重新读取'),
                   ),
               ],

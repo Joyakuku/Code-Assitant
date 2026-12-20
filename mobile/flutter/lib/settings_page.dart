@@ -886,7 +886,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 title: const Text('Code Assitant'),
                 subtitle: Text(
                   app == null
-                      ? 'Android · 0.2.0+4'
+                      ? 'Android · 0.3.0+5'
                       : 'Android · ${app.version}+${app.build}',
                 ),
               );

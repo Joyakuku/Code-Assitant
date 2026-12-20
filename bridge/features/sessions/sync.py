@@ -396,7 +396,9 @@ def read(timeline, mode, **options):
     if mode == 'watch':
         return watch(timeline, **options)
     result = page(timeline, mode, **options)
-    if mode == 'recent':
+    if mode in ('recent', 'range'):
+        # A range may arrive after a later recent page. Bind both reads to
+        # the same source revision without issuing a second history scan.
         result['sourceVersion'] = watch(timeline)['version']
     return result
 

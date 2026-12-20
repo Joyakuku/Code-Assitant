@@ -195,7 +195,7 @@ test('A07 user movement coalesces a pending refresh and ignores programmatic pos
   const Page = vm.runInNewContext(stripTypeScriptTypes('class Page {\n' + methods + '}') + '\nPage', { ScrollSource, clearTimeout, setTimeout });
   const instance = new Page();
   let requests = 0, holds = 0;
-  Object.assign(instance, { holdPosition: () => { holds++; }, attached: true, dirty: true, trackEnd: () => {}, following: () => false, hint: () => { requests++; } });
+  Object.assign(instance, { motion: { stop() {} }, holdPosition: () => { holds++; }, attached: true, dirty: true, trackEnd: () => {}, following: () => false, hint: () => { requests++; } });
   for (const source of [1, 2, 3]) instance.scrollStarted(100, source);
   assert.equal(instance.movement, 0);
   instance.scrollStarted(10, ScrollSource.DRAG);

@@ -1,5 +1,6 @@
 import { patchRows } from '../services/RowUpdates';
 import { Motion } from './Motion';
+import { ReadingMotion } from './ReadingMotion';
 import { MessageArrival, ActivityPulse, reducedMotion } from './MessageArrival';
 import { DocumentLines, ReadingDocument } from './ReadingDocument';
 import { SurfaceMessage } from './VisualFrame';
@@ -188,7 +189,7 @@ class ReadingSource implements IDataSource {
   load(items: ReadingRow[]): void {
     this.layoutChanged = true;
     this.arrivals.clear();
-    // Reload can change pagination edges and quote permissions in place.
+    // New targets and explicit navigation replace the whole projection.
     const last = items.length - 1;
     if (last >= 0) {
       const tail = items[last].displayTail();
@@ -228,7 +229,7 @@ export struct NativeReadingPage {
     this.startAtEnd = false;
     if (!this.attached || this.movement || this.finding || this.historyOpen || !this.canPrepend) { return; }
     this.endRoute = this.route;
-    this.syncQuestion(); this.followBottom();
+    this.syncQuestion(); this.followBottom(true);
   }
   private endRoute: ReadingRoute | null = null;
   private trackEnd(): void {
@@ -262,7 +263,7 @@ export struct NativeReadingPage {
     this.restoreTimer = setTimeout(() => {
       if (revision === this.revision && route === this.route && movement === this.movement && this.canKeepEnd()) {
         if (this.interrupted || this.readingOnly) { return; }
-        if (this.glideUntil > Date.now()) { this.followBottom(); return; }
+        if (this.motion.active()) { this.followBottom(); return; }
         // Newly measured lazy rows can invalidate the previous pixel extent.
         // Target the final row directly unless a live status follows it.
         const last = this.source.totalCount() - 1;
@@ -350,7 +351,6 @@ export struct NativeReadingPage {
       await editor.open();
       if (revision === this.revision && !this.snapshot && !this.checking) {
         this.draft = editor;
-        if (editor.quotable() && this.timeline) { this.source.load(this.projectRows(this.timeline)); }
       }
     } catch { if (revision === this.revision) { this.draftFailure = true; } }
   }
@@ -376,7 +376,7 @@ export struct NativeReadingPage {
     const proof = this.proof, generation = this.liveGeneration;
     if (this.connectingEditor || !this.online || !proof || !this.attached || !this.presented ||
         !this.canPrepend || this.finding || this.composeReady || this.sideReady) { return; }
-    if (this.historyOpen || !this.connectAvailable || this.interrupted) { await this.refreshRecent(true); return; }
+    if (this.historyOpen || !this.connectAvailable || this.interrupted) { await this.refreshRecent('control'); return; }
     const current = (): boolean => this.attached && this.presented && !this.side && this.canPrepend &&
       !this.finding && !this.historyOpen && !this.interrupted && this.liveGeneration === generation &&
       this.proof === proof && this.route.session === proof.verifiedSession;
@@ -387,7 +387,7 @@ export struct NativeReadingPage {
     } catch { /* A connection attempt is never replayed. Re-read its actual state. */ }
     finally {
       reader.cancel(); this.connectingEditor = false;
-      if (current()) { this.hint(true); }
+      if (current()) { this.hint(true, 'control'); }
     }
   }
   private updateInput: () => void = () => {};
@@ -523,9 +523,9 @@ export struct NativeReadingPage {
             q.title + '\n' + (card.sketch ? '草图请求，请核对原会话' : q.answer().join('、'))).join('\n');
         }
       }
-      this.hint(true);
+      this.hint(true, 'control');
     } catch { /* A dismissed dialog cannot authorize an action. */ }
-    finally { this.responding = ''; if (this.dirty) { this.hint(true); } }
+    finally { this.responding = ''; if (this.dirty) { this.hint(true, 'control'); } }
   }
   webAction: (proof: ReaderSnapshot, action: string, fields: ArchiveObject) => Promise<string> = async () => 'blocked';
   stopTask: (proof: ReaderSnapshot) => Promise<string> = async () => 'blocked';
@@ -558,7 +558,7 @@ export struct NativeReadingPage {
       if (outcome === 'submitted') { this.webEdit = ''; this.webText = ''; }
       this.getUIContext().getPromptAction().showToast({ message: outcome === 'submitted' ? '已提交' :
         outcome === 'blocked' ? '会话或队列已变化，请重新核对' : '结果待核对，请在电脑端查看' });
-      this.hint(true);
+      this.hint(true, 'control');
     } finally { this.webBusy = false; }
   }
   @State stopping: boolean = false;
@@ -583,7 +583,7 @@ export struct NativeReadingPage {
       this.stopVersion = '';
       this.stopNotice = outcome === 'requested' ? '已请求停止，等待任务状态更新' :
         outcome === 'blocked' ? '任务或连接已变化，请刷新核对' : '停止结果待确认，请核对最新任务';
-      this.hint(true);
+      this.hint(true, 'control');
     } catch { /* Dismissing the system dialog never dispatches a command. */ }
     finally { this.stopping = false; }
   }
@@ -603,14 +603,13 @@ export struct NativeReadingPage {
       this.proof.draftGateway === owner.draftGateway && this.proof.draftAccount === owner.draftAccount &&
       this.proof.directory === owner.directory && this.proof.binding === owner.binding && !this.proof.denied;
   }
-  private setComposer(proof: ReaderSnapshot | null, bindingPage: boolean = false): void {
+  private setComposer(proof: ReaderSnapshot | null): void {
     if (!this.side && this.attached && this.initialProof && proof && proof === this.proof) {
       this.verifyEditor(this.initialProof, proof);
     }
     const sideReady = this.side && !!proof?.sideEditable && !!this.initialProof?.sideParent &&
       this.editable(proof.sideParent) &&
       this.initialProof.sideParent === proof.sideParent && proof.verifiedSession === this.route.session && !proof.denied;
-    const sideChanged = this.sideReady !== sideReady;
     this.sideReady = sideReady;
     const ready = !!this.initialProof && this.editable(this.route.session) && !!proof?.canCompose && !!proof.page && !proof.denied &&
       proof.verifiedSession === this.route.session && proof.page.session === this.route.session;
@@ -678,16 +677,13 @@ export struct NativeReadingPage {
     this.syncQuestion();
     this.stopVersion = (ready || sideReady) && proof && proof.stopVersion !== this.attemptedStop ? proof.stopVersion : '';
     if (proof && (!proof.activeTurn || this.stopVersion)) { this.stopNotice = ''; }
-    const changed = this.composeReady !== ready;
     this.composeReady = ready;
     this.connectAvailable = !!proof?.canConnectDesktop && !proof.denied && !this.side &&
       proof.verifiedSession === this.route.session && proof.binding === this.initialProof?.binding;
     this.updateInput();
-    if ((!changed && !sideChanged) || bindingPage) { return; }
-    if (this.timeline && this.canPrepend) { this.source.load(this.projectRows(this.timeline)); }
   }
   private mayQuote(): boolean {
-    if (this.finding) { return false; }
+    if (this.finding || this.interrupted || this.readingOnly || this.initialPage || (this.snapshot && !this.attached)) { return false; }
     if (this.side) { return this.sideReady && this.canPrepend && !!this.proof?.sideEditable; }
     if (!this.snapshot) { return !!this.draft?.quotable(); }
     if (!this.composeReady || !this.canPrepend || !this.proof?.canCompose) { return false; }
@@ -705,11 +701,12 @@ export struct NativeReadingPage {
   follow: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot, attempt: string,
     latest: () => ReaderSnapshot | null) => () => void = () => () => {};
   private unfollow: () => void = () => {};
+  private releasePressure: () => void = () => {};
   private liveRead: OnlineReader | null = null;
   private liveGeneration: number = 0;
   @State interrupted: boolean = false;
   private returning: boolean = false;
-  private glideUntil: number = 0;
+  private motion: ReadingMotion = new ReadingMotion();
   private listHeight: number = 0;
   @State pendingReview: boolean = false;
   private reviewReturned(): void {
@@ -719,7 +716,10 @@ export struct NativeReadingPage {
     if (question) { this.showQuestion(question); }
     else if (this.approvals.length) { this.followBottom(); }
   }
-  @State segmentEpoch: number = 0;
+  // Only a separated reading window has a second segment. It is a
+  // conditional-read base, never a source of control or file permissions.
+  private detachedTail: ReaderSnapshot | null = null;
+  private latestMovement: number = -1;
   private liveBusy: boolean = false;
   private readingBody: boolean = false;
   private retryBody: ReadingRow | null = null;
@@ -745,8 +745,8 @@ export struct NativeReadingPage {
     const origin = this.route.advance(this.route.cursor);
     origin.newer = this.route.newer.slice();
     this.source.remember(origin, this.first, this.route.offset);
-    this.endRoute = null; this.searchOrigin = origin; this.finding = true; this.movement++;
-    if (this.timeline) { this.source.load(this.projectRows(this.timeline)); }
+    this.motion.stop(); this.endRoute = null; this.searchOrigin = origin; this.finding = true; this.movement++;
+    if (this.timeline) { this.source.update(this.projectRows(this.timeline, this.proof, true)); }
     clearTimeout(this.restoreTimer);
     this.queryFocusPending = true;
   }
@@ -809,7 +809,7 @@ export struct NativeReadingPage {
     clearTimeout(this.findTimer); clearTimeout(this.restoreTimer);
     this.waitingForQuery = false; this.activeResult = '';
     this.finding = false; this.phrase = ''; this.matchPosition = 0; this.matches = 0; this.hits = [];
-    if (this.timeline) { this.source.load(this.projectRows(this.timeline)); }
+    if (this.timeline) { this.source.update(this.projectRows(this.timeline, this.proof, true)); }
     if (!keep && this.searchOrigin) { this.route = this.searchOrigin; this.restore(this.revision); }
     this.searchOrigin = null;
     if (this.attached && !this.historyOpen) { this.hint(true); }
@@ -872,6 +872,7 @@ export struct NativeReadingPage {
     return items;
   }
   private protectSelection(): void {
+    this.motion.stop();
     this.towardEnd = false; this.reachedEnd = false;
     this.anchorRoute = null; clearTimeout(this.reflowTimer); this.reflowTimer = -1;
     this.endRoute = null; this.movement++; clearTimeout(this.restoreTimer);
@@ -903,7 +904,6 @@ export struct NativeReadingPage {
     let cancelled = false;
     const current = (): boolean => !cancelled && revision === this.revision && generation === this.liveGeneration &&
       this.route.mode === 'recent' && this.route.session === session && this.source.contains(item);
-    // Pausing removes quote actions and can remount a visible process row.
     // A suspended reader cannot distinguish that lookup from lost ownership.
     if ((this.snapshot && (this.interrupted || (this.attached && this.readingOnly))) || !current() || this.initialPage || item.role !== 'process') { return []; }
     let proof = this.proof;
@@ -935,7 +935,7 @@ export struct NativeReadingPage {
           if (!current() || !result) { return []; }
         }
         if (result.denied) {
-          this.timeline = null; this.source.load([]); this.setComposer(null); this.activity = '';
+          this.timeline = null; this.detachedTail = null; this.source.load([]); this.setComposer(null); this.activity = '';
           if (result.identityRejected) { this.reject(); } else { this.unavailable(); }
           return [];
         }
@@ -985,7 +985,7 @@ export struct NativeReadingPage {
   @State private awayFromEnd: boolean = false;
   private returnToEnd(): void {
     if (!this.presented || this.checking || this.paging || this.finding || this.scrolling) { return; }
-    if (this.historyOpen || this.notice) { this.refreshRecent(true); return; }
+    if (this.historyOpen || this.notice) { this.refreshRecent('latest'); return; }
     this.endRoute = this.route; this.awayFromEnd = false;
     const last = this.source.totalCount() - 1;
     if (last < 0 || this.approvals.length || reducedMotion()) { this.followBottom(); return; }
@@ -1002,7 +1002,7 @@ export struct NativeReadingPage {
     if (!offset || source === ScrollSource.SCROLLER || source === ScrollSource.SCROLLER_ANIMATION ||
         source === ScrollSource.EDGE_EFFECT) { return; }
     clearTimeout(this.settleEndTimer);
-    this.towardEnd = offset > 0;
+    this.motion.stop(); this.towardEnd = offset > 0;
     if (!this.scrolling || !this.towardEnd) { this.reachedEnd = false; }
     this.anchorRoute = null; clearTimeout(this.reflowTimer); this.reflowTimer = -1;
     this.endRoute = null; this.scrolling = true; this.movement++; clearTimeout(this.restoreTimer);
@@ -1031,7 +1031,7 @@ export struct NativeReadingPage {
       }, 32);
     }
     if (manual && this.endRoute && this.endRoute === this.route && this.attached) {
-      if (this.historyOpen && !this.newer || (this.notice === '有新消息' || this.notice === '有待回答的问题')) { this.refreshRecent(true); return; }
+      if (this.historyOpen && !this.newer || (this.notice === '有新消息' || this.notice === '有待回答的问题')) { this.refreshRecent('latest'); return; }
       this.syncQuestion();
       if (this.reachedEnd && this.canKeepEnd()) { this.followBottom(); }
     }
@@ -1122,7 +1122,6 @@ export struct NativeReadingPage {
     const pinned = !this.movement || this.endRoute === this.route || (this.towardEnd && this.scroll.isAtEnd());
     if (!pinned) { this.remember(); }
     this.returning = true;
-    if (pinned) { this.glideUntil = Date.now() + 1200; }
     this.initialPage = null; this.online = online; this.initialProof = proof;
     this.initialAttempt = this.verifiedAttempt();
     this.bindReading(true, pinned);
@@ -1168,14 +1167,19 @@ export struct NativeReadingPage {
     if (this.online) {
       this.attached = true;
       this.liveRead = this.online.projectReader();
+      this.releasePressure();
+      this.releasePressure = this.online.onPressure(() => {
+        this.detachedTail = null;
+        this.cancelChunk();
+      });
       this.unfollow = this.follow(page.session, (valid: boolean) => this.hint(valid), proof, this.initialAttempt,
-        () => this.attached && this.initialProof === proof && !this.interrupted && !this.historyOpen &&
-          (!this.side || this.presented) ? this.proof : null);
+        () => this.attached && this.initialProof === proof && !this.interrupted &&
+          (!this.side || this.presented) ? this.detachedTail || (!this.historyOpen ? this.proof : null) : null);
       if (this.streamFocused) { this.syncStreamFocus(); return; }
       const age = Date.now() - proof.liveObservedAt;
-      if (!this.interrupted && age >= 0 && age < 15000) { this.setComposer(proof, true); }
+      if (!this.interrupted && age >= 0 && age < 15000) { this.setComposer(proof); }
       this.observeActivity(proof);
-      if (continuing && pinned) { this.syncQuestion(); this.followBottom(); }
+      if (continuing && pinned) { this.syncQuestion(); this.followBottom(true); }
     }
   }
   private localRows(initial: ReadingPage): ReadingRow[] {
@@ -1239,7 +1243,7 @@ export struct NativeReadingPage {
         if (!this.attached || !this.presented || this.proof !== proof || this.liveGeneration !== stamp ||
             this.interrupted || proof.denied || !this.canPrepend || this.finding || this.historyOpen ||
             this.paging || this.checking || this.liveBusy || this.dirty || this.liveTimer !== -1) { return; }
-        this.refreshRecent(false, true);
+        this.refreshRecent('repair');
       }, 600);
     }
     if (age < 0 || age >= 15000) {
@@ -1265,18 +1269,18 @@ export struct NativeReadingPage {
       }
     }, 15000 - age);
   }
-  private hint(valid: boolean): void {
+  private hint(valid: boolean, intent: string = 'tail'): void {
     if (!this.attached) { return; }
     if (!valid) {
       this.cancelBodyRecovery(); this.interrupted = true; this.returning = true;
-      this.glideUntil = 0; clearTimeout(this.restoreTimer); this.closeBlock();
+      this.motion.stop(); clearTimeout(this.restoreTimer); this.closeBlock();
       if (this.imageReader) { this.closePicture(); }
       this.cancelCopy();
       this.liveGeneration++; this.liveRead?.cancel(); this.dirty = false; this.retryBody = null;
+      this.detachedTail = null; this.latestMovement = -1; this.cancelChunk();
       clearTimeout(this.liveTimer); this.liveTimer = -1;
       clearTimeout(this.freshnessTimer); clearTimeout(this.renewalTimer);
-      // currentInput is revoked synchronously. Keep the mounted editor, rows
-      // and quote affordances until the verified reader can replace them.
+      // Revoke actions synchronously without unmounting text or its selection.
       this.approvals = []; this.questionVersion = ''; this.questionCount = 0;
       this.stopVersion = ''; this.connectAvailable = false;
       this.updateInput?.(); this.activity = ''; return;
@@ -1284,99 +1288,102 @@ export struct NativeReadingPage {
     if (this.streamPaused || this.streamFocused) { this.deferredStreamRead = true; return; }
     this.dirty = true;
     if (this.scrolling || this.liveBusy || this.liveTimer !== -1) { return; }
-    this.liveTimer = setTimeout(() => { this.liveTimer = -1; this.refreshRecent(false); }, 80);
+    this.liveTimer = setTimeout(() => { this.liveTimer = -1; this.refreshRecent(intent); }, 80);
   }
   // Process details, wrapped Markdown and images can finish measuring long
   // after the initial edge correction. Coalesce their callbacks per layout.
   private reflowTimer: number = -1;
   private rowResized(item: ReadingRow, before: number, after: number): void {
-    if (!this.attached || this.reflowTimer !== -1 || before <= 0 || after <= 0 ||
-        Math.abs(after - before) < 0.5 || !this.source.contains(item)) { return; }
+    if (!this.attached || after <= 0 || Math.abs(after - before) < 0.5 || !this.source.contains(item)) { return; }
     if (!this.following()) {
-      if (this.anchorRoute === this.route && this.source.beforeAnchor(item, this.route)) { this.correctPosition(); }
+      if (before > 0 && this.anchorRoute === this.route && this.source.beforeAnchor(item, this.route)) { this.correctPosition(); }
       return;
     }
-    if (!this.canKeepEnd()) { return; }
-    const route = this.route, movement = this.movement;
-    this.reflowTimer = setTimeout(() => {
-      this.reflowTimer = -1;
-      if (!this.attached || route !== this.route || movement !== this.movement ||
-          !this.canKeepEnd() || !this.following()) { return; }
-      try { if (!this.scroll.isAtEnd()) { this.followBottom(); } } catch { /* Detached list. */ }
-    }, 16);
+    if (this.canKeepEnd()) { this.followBottom(); }
   }
   private offBottom(): boolean {
     try { return !this.scroll.isAtEnd(); }
-    catch { return false; } // A detached list cannot invalidate a successful read.
+    catch { return false; }
   }
-  private followBottom(checks: number = 2): void {
-    const route = this.route, revision = this.revision, movement = this.movement;
+  private followBottom(immediate: boolean = false): void {
+    const revision = this.revision, movement = this.movement, generation = this.liveGeneration;
     clearTimeout(this.restoreTimer);
-    this.restoreTimer = setTimeout(() => {
-      if (!this.attached || this.route !== route || this.revision !== revision || movement !== this.movement ||
-          !this.following() || !this.presented || this.loading || this.paging || this.checking ||
-          this.turnDiff || this.imageName || this.queueOpen || this.previewBlock) { return; }
-      try {
-        if (this.interrupted || this.readingOnly) { return; }
-        if (this.glideUntil > Date.now()) {
-          if (this.scroll.isAtEnd()) { return; }
-          const last = this.source.totalCount() - 1;
-          if (last < 0 || reducedMotion()) { this.scroll.scrollEdge(Edge.Bottom); return; }
-          const rect = this.scroll.getItemRect(last);
-          const distance = rect.y + rect.height - this.listHeight;
-          if (this.listHeight > 0 && rect.height > 0 && distance > 0 && !this.activity && !this.responseNotice) {
-            const duration = Math.round(Math.min(360, 180 + distance * 65 / this.listHeight));
-            this.scroll.scrollTo({ xOffset: 0, yOffset: this.scroll.currentOffset().yOffset + distance,
-              animation: { duration: duration, curve: Curve.EaseOut } });
-          } else {
-            // The final lazy row has no measured offset yet.
-            this.scroll.scrollToIndex(last + Number(!!this.activity) + Number(!!this.responseNotice), true, ScrollAlign.END);
-          }
-          return;
-        }
-        if (!this.pendingReview && !this.compactPlan() && this.approvals.some((entry: Approval) => !entry.questions.length) && !this.questionVersion) {
-          this.scroll.scrollToIndex(this.source.totalCount() + (this.empty ? 1 : 0), false, ScrollAlign.START);
-        } else {
-          this.scroll.scrollEdge(Edge.Bottom);
-          if (checks > 0) {
-            // Lazy rows can gain height after their first layout. Never resume
-            // scrolling after a drag, a replacement projection or a route change.
-            this.restoreTimer = setTimeout(() => {
-              if (!this.attached || route !== this.route || revision !== this.revision ||
-                  movement !== this.movement || !this.following() || !this.presented) { return; }
-              try { if (!this.scroll.isAtEnd()) { this.followBottom(checks - 1); } }
-              catch { /* The list is no longer mounted. */ }
-            }, 80);
-          }
-        }
-      } catch { /* The page has detached. */ }
-    }, 0);
+    this.motion.request(this.getUIContext(), (): number => {
+      if (!this.attached || this.revision !== revision || movement !== this.movement ||
+          generation !== this.liveGeneration || !this.following() || !this.presented ||
+          this.loading || this.paging || this.checking || this.turnDiff || this.imageName ||
+          this.queueOpen || this.previewBlock || this.interrupted || this.readingOnly) { return 0; }
+      const actions = !this.pendingReview && (this.composeReady || this.sideReady);
+      const cards = actions ? this.approvals.filter((entry: Approval) => !entry.questions.length).length : 0;
+      if (cards && !this.compactPlan() && !this.questionVersion) {
+        this.scroll.scrollToIndex(this.source.totalCount() + Number(this.empty), false, ScrollAlign.START);
+        return 0;
+      }
+      if (this.scroll.isAtEnd()) { return 0; }
+      if (immediate || reducedMotion()) { this.scroll.scrollEdge(Edge.Bottom); return 0; }
+      const status = !!this.activity && !((this.approvals.length || this.questionCount) && this.activity === '等待你的确认');
+      const last = this.source.totalCount() - 1 + Number(this.empty) + cards +
+        Number(actions && !!this.responseNotice) + Number(status);
+      if (last < 0 || !(this.listHeight > 0)) { return 0; }
+      const rect = this.scroll.getItemRect(last);
+      if (!(rect.height > 0)) {
+        // A large burst can put the target outside the lazy layout entirely.
+        // Ask the native list to approach the item smoothly, never jump to an
+        // estimated edge. Subsequent measurements refine the final target.
+        this.scroll.scrollToIndex(last, true, ScrollAlign.END);
+        return 0;
+      }
+      return rect.y + rect.height - this.listHeight;
+    }, (dy: number) => { this.scroll.scrollBy(0, dy); });
   }
-  private async refreshRecent(explicit: boolean, body: boolean = false): Promise<void> {
+  private rejectReading(identity: boolean): void {
+    this.retryBody = null; this.dirty = false; this.cancelChunk(); this.motion.stop();
+    this.closePicture(); this.closeBlock();
+    this.activity = ''; this.source.load([]); this.timeline = null; this.detachedTail = null;
+    this.proof = null; this.setComposer(null);
+    if (identity) { this.reject(); } else { this.unavailable(); }
+  }
+  private repairVisible(timeline: ReadingWindow, probe: ReadingRoute, checked: ReaderSnapshot): void {
+    const replacement = checked.page?.rows[0] || null;
+    if ((!replacement && checked.removedKey !== probe.key) || !timeline.repair(probe, replacement)) { return; }
+    const rows = this.projectRows(timeline, this.proof, true);
+    this.source.update(rows);
+    const at = this.source.locate(this.route);
+    if (at >= 0) {
+      const offset = rows[at].key === this.route.anchorKey ? this.route.offset : 0;
+      this.route.remember(rows, at, offset);
+      this.first = at; this.restore(this.revision);
+    }
+    if (this.previewRow && !this.source.contains(this.previewRow)) { this.closeBlock(); }
+    if (this.imageRow && !this.source.contains(this.imageRow)) { this.closePicture(); }
+  }
+  private async refreshRecent(intent: string): Promise<void> {
+    const explicit = intent === 'latest', body = intent === 'repair';
     if (this.streamPaused || this.streamFocused) { this.deferredStreamRead = true; return; }
-    if (!this.attached || !this.liveRead || !this.proof || !this.proof.page || this.liveBusy) { return; }
+    if (!this.attached || !this.liveRead || !this.proof || !this.proof.page) { return; }
+    if (this.liveBusy) {
+      if (explicit) { this.latestMovement = this.movement; }
+      return;
+    }
     if (this.responding || (this.scrolling && !explicit)) { this.dirty = true; return; }
     this.cancelBodyRecovery();
+    const tail = this.detachedTail;
+    const ageAtTap = tail ? Date.now() - tail.liveObservedAt : -1;
+    const useTail = explicit && !!tail && !this.dirty && !this.interrupted && ageAtTap >= 0 && ageAtTap < 15000;
     // This read already includes changes signalled before it started.
     clearTimeout(this.liveTimer); this.liveTimer = -1;
     this.dirty = false;
-    if (this.finding || !this.canPrepend || this.paging || this.checking || (!explicit && this.historyOpen)) {
+    if (this.finding || !this.canPrepend || this.paging || this.checking) {
       this.activity = ''; this.notice = '最近页可能有更新'; return;
     }
     const generation = this.liveGeneration, movement = this.movement, proof = this.proof;
     this.liveBusy = true; this.refreshing = explicit; this.readingBody = body;
     try {
-      const result = await this.liveRead.refresh(proof);
+      const result = useTail ? tail : await this.liveRead.refresh(tail || proof);
       if (generation !== this.liveGeneration || !this.attached || this.proof !== proof) { this.retryBody = null; return; }
-      if (result?.denied) {
-        this.retryBody = null; this.dirty = false;
-        this.closePicture(); this.closeBlock();
-        this.activity = ''; this.source.load([]); this.timeline = null;
-        if (result.identityRejected) { this.reject(); } else { this.unavailable(); }
-        return;
-      }
-      if (!result?.page) { this.setComposer(null); this.activity = ''; this.detail = ''; this.notice = result?.message || '更新已中断'; return; }
-      if (this.finding || !this.canPrepend || this.paging || this.checking || (!explicit && this.historyOpen)) {
+      if (result?.denied) { this.rejectReading(result.identityRejected); return; }
+      if (!result?.page) { this.detachedTail = null; this.setComposer(null); this.activity = ''; this.detail = ''; this.notice = result?.message || '更新已中断'; return; }
+      if (this.finding || !this.canPrepend || this.paging || this.checking) {
         this.activity = ''; this.notice = '最近页可能有更新'; return;
       }
       if (movement !== this.movement || this.scrolling) {
@@ -1390,9 +1397,30 @@ export struct NativeReadingPage {
         proof.binding === result.binding && proof.directory === result.directory && proof.sideParent === result.sideParent &&
         proof.parentAccount === result.parentAccount && proof.temporary === result.temporary &&
         proof.verifiedSession === result.verifiedSession && proof.page?.session === page.session;
+      if (!sameReader || (proof.writerScope && result.writerScope && proof.writerScope !== result.writerScope)) {
+        this.rejectReading(false); return;
+      }
       const resumed = this.interrupted;
-      const continuous = sameReader && !this.historyOpen;
-      const timeline = new ReadingWindow(page, route), rows = this.projectRows(timeline, result, continuous);
+      const visible = this.source.getData(this.first), held = this.timeline;
+      const origin = visible?.original || visible;
+      if (!explicit && !this.following() && held && origin && /^[a-f0-9]{24}$/.test(result.sourceVersion) &&
+          (resumed || (tail || proof).sourceVersion !== result.sourceVersion) &&
+          !page.rows.some((row: ReadingRow) => row.key === origin.key)) {
+        const probe = held.anchorProbe(origin);
+        if (probe) {
+          const checked = await this.liveRead.read(probe, result);
+          if (generation !== this.liveGeneration || !this.attached || this.proof !== proof || this.timeline !== held) { return; }
+          if (checked?.denied) { this.rejectReading(checked.identityRejected); return; }
+          if (movement !== this.movement || this.scrolling || this.paging || this.checking || this.finding) {
+            this.dirty = true; return;
+          }
+          if (checked) { this.repairVisible(held, probe, checked); }
+        }
+      }
+      const continuous = !this.historyOpen;
+      const timeline = new ReadingWindow(page, route);
+      if (continuous && !explicit && this.timeline) { timeline.retainBefore(this.timeline); }
+      const rows = this.projectRows(timeline, result, continuous);
       let anchor = rows.findIndex((row: ReadingRow) => row.key === this.route.anchorKey);
       const pinned = this.following();
       // Completing a turn can replace the exact row under the reader with
@@ -1430,45 +1458,43 @@ export struct NativeReadingPage {
           row.turn === previous.turn && rows.some((q: ReadingRow) => q.originalQuestion && q.turn === row.turn &&
             row.key === 'turn-summary:' + q.key && this.source.containsKey(q.key)));
       }
-      if (!explicit && !pinned && !this.empty && anchor < 0) {
+      if (!explicit && (this.historyOpen || (!pinned && !this.empty && anchor < 0))) {
+        this.detachedTail = result;
+        this.interrupted = false;
+        if (!this.side && !result.liveLabel && (tail || proof).sourceVersion !== result.sourceVersion) {
+          this.cachePage(result, rows);
+        }
         // Do not replace the reader's window or its proof with a disjoint page.
         // Retire stale controls immediately. The recent-page button rechecks
         // the request and session together before exposing any choices.
         this.setComposer(null); this.activity = '';
         this.notice = result.questionCount ? '有待回答的问题' : '有新消息'; return;
       }
-      const jump = explicit && (this.historyOpen || anchor < 0 || !!this.notice);
+      const jump = explicit;
+      this.detachedTail = null;
       if (!jump && anchor >= 0) { route.remember(rows, anchor, folded ? 0 : this.route.offset); }
       if (continuous) { this.source.retainProcesses(rows); }
-      const quoted = this.mayQuote();
       this.historyOpen = false; this.notice = ''; this.proof = result; this.timeline = timeline;
       this.turnRevision++;
       clearTimeout(this.reflowTimer); this.reflowTimer = -1;
-      this.route = route; this.endRoute = pinned || jump ? route : null; this.more = page.next; this.newer = false; this.setReadingTitle(page);
+      this.route = route; this.endRoute = pinned || jump ? route : null; this.more = timeline.olderCursor(); this.newer = false; this.setReadingTitle(page);
       this.anchorRoute = continuous && !pinned && !jump && anchor >= 0 && this.anchorRoute &&
         this.anchorMovement === movement ? route : null;
       const priorActivity = this.activity, priorNotice = this.responseNotice;
       const priorForm = this.approvals[0]?.version;
       if (resumed) {
         this.interrupted = false;
-        if (!sameReader) { this.segmentEpoch++; }
-        this.glideUntil = pinned && sameReader ? Date.now() + 1200 : 0;
         this.metrics?.mark('恢复正文已合并');
       }
       const age = Date.now() - result.liveObservedAt;
-      this.setComposer(age < 0 || age >= 15000 ? null : result, true);
+      this.setComposer(age < 0 || age >= 15000 ? null : result);
       this.empty = rows.length === 0;
       const synced = readingClock(page.synced);
       this.detail = this.sideReady || this.composeReady ? '' : synced ? '只读 · ' + synced : '只读';
       if (continuous) { this.source.bindOrigins(rows, page.rows); }
-      if (!sameReader || quoted !== this.mayQuote()) {
-        // Rebind action closures once with the already projected, verified rows.
-        this.source.load(rows);
-      } else {
-        this.source.update(rows, sameReader,
-          continuous && !resumed && pinned && !jump && !explicit && this.presented && !this.questionVersion &&
-          !this.imageName && !this.queueOpen && !this.previewBlock);
-      }
+      this.source.update(rows, true,
+        continuous && !resumed && pinned && !jump && this.presented && !this.questionVersion &&
+        !this.imageName && !this.queueOpen && !this.previewBlock);
       this.observeActivity(result);
       // The gateway version describes the upstream turn. A missing local
       // chunk can finish under that same version, even after a manual retry.
@@ -1509,14 +1535,19 @@ export struct NativeReadingPage {
       // if that exact message is still partial in the same visible window.
       const retry = this.retryBody, current = this.proof;
       this.retryBody = null;
-      if (retry && this.attached && generation === this.liveGeneration && current?.page &&
+      const latest = this.latestMovement;
+      this.latestMovement = -1;
+      if (latest === this.movement && generation === this.liveGeneration && this.attached && !this.scrolling &&
+          !this.finding && current?.page) {
+        this.refreshRecent('latest');
+      } else if (retry && this.attached && generation === this.liveGeneration && current?.page &&
           current.verifiedSession === proof.verifiedSession && current.binding === proof.binding &&
           current.draftAccount === proof.draftAccount && current.draftGateway === proof.draftGateway &&
           current.directory === proof.directory && current.sideParent === proof.sideParent &&
           this.canPrepend && !this.finding && !this.historyOpen && !this.paging && !this.checking &&
           current.page.rows.some((row: ReadingRow) => row.truncated && row.key === retry.key &&
             row.version === retry.version && row.role === retry.role && row.turn === retry.turn)) {
-        this.refreshRecent(false, true);
+        this.refreshRecent('repair');
       } else if (this.dirty) { this.hint(true); }
     }
   }
@@ -1576,10 +1607,10 @@ export struct NativeReadingPage {
       this.liveGeneration++;
       clearTimeout(this.liveTimer); this.liveTimer = -1;
       clearTimeout(this.renewalTimer); clearTimeout(this.freshnessTimer);
-      this.cancelBodyRecovery(); this.liveRead?.cancel();
+      this.cancelBodyRecovery(); this.liveRead?.cancel(); this.cancelChunk();
       // Retain forms in their existing owner, but hide their write grants
       // until the first verified post-view update. Avoid rebuilding hidden rows.
-      this.setComposer(null, true); this.activity = '';
+      this.setComposer(null); this.activity = '';
       this.dirty = false;
     }
     if (!this.streamFocused && this.presented && this.streamPaused && this.attached) {
@@ -1697,7 +1728,7 @@ export struct NativeReadingPage {
     } catch { if (current()) { this.imageFailure = true; } }
   }
   aboutToDisappear(): void {
-    this.retainForms([]); this.formBinding = null;
+    this.releasePressure(); this.motion.stop(); this.retainForms([]); this.formBinding = null;
     const position = this.sidePosition;
     if (this.side && position && position.session === this.proof?.verifiedSession &&
         position.account === this.proof?.draftAccount && !this.proof?.denied) {
@@ -1709,6 +1740,7 @@ export struct NativeReadingPage {
     }
     clearTimeout(this.settleEndTimer); clearTimeout(this.reflowTimer);
     this.queryFocusPending = false; clearTimeout(this.findTimer); this.finding = false;
+    this.detachedTail = null; this.latestMovement = -1; this.cancelChunk();
     this.anchorRoute = null; this.cancelBodyRecovery(); this.attached = false; this.retryBody = null; this.liveGeneration++; this.unfollow(); this.liveRead?.cancel();
     clearTimeout(this.liveTimer); clearTimeout(this.freshnessTimer); clearTimeout(this.renewalTimer);
     this.cancelCopy(); this.closePicture(); this.closeBlock();
@@ -1748,15 +1780,64 @@ export struct NativeReadingPage {
       this.load(previous);
     });
   }
+  private chunkReader: OnlineReader | ArchiveReader | null = null;
+  private cancelChunk(): void {
+    this.chunkReader?.cancel(); this.chunkReader = null;
+  }
+  private async fillBody(item: ReadingRow, forward: boolean, retry: boolean = false): Promise<void> {
+    const owner = item.original, proof = this.proof, timeline = this.timeline, route = this.route;
+    if (!owner || !owner.bodyChunks.length || !timeline || !this.presented || this.streamPaused ||
+        (this.snapshot ? !proof?.page || !this.online || this.interrupted || this.readingOnly || owner.savedWindow :
+          !this.archive || !owner.savedWindow) ||
+        this.chunkReader || this.paging || this.checking || this.finding || this.loading ||
+        !this.source.contains(item) || !this.canPrepend || route.mode !== 'recent' || (!retry && item.chunkFailure)) { return; }
+    const offset = owner.chunkCursor(item, forward);
+    if (offset < 0) { return; }
+    const remote = this.snapshot ? this.online!.projectReader() : null;
+    const local = remote ? null : new ArchiveReader(this.archive!, this.account);
+    const reader = remote || local!, generation = this.liveGeneration;
+    this.chunkReader = reader;
+    const current = (): boolean => this.chunkReader === reader && this.liveGeneration === generation &&
+      this.proof === proof && this.route === route && this.timeline === timeline &&
+      this.presented && (!remote || (!this.interrupted && !this.readingOnly)) && this.source.contains(item) && item.original === owner &&
+      owner.chunkCursor(item, forward) === offset;
+    const failed = (): void => {
+      if (current()) { item.chunkFailure = forward ? 1 : -1; this.source.refreshItem(item); }
+    };
+    try {
+      const request = route.detail(owner).advance(String(offset));
+      request.wideChunk = owner.chunkWidth === 65536;
+      const result = remote ? await remote.read(request, this.detachedTail || proof) : null;
+      const page = local ? await local.savedChunk(request) : result?.page;
+      if (!current()) { return; }
+      if (result?.denied) { this.accepted(result, this.revision); return; }
+      if (!page || page.session !== route.session || page.cursor !== request.cursor || page.rows.length !== 1 ||
+          !owner.acceptChunk(page.rows[0], offset, forward)) { failed(); return; }
+      this.remember();
+      if (item.chunkFailure) { item.chunkFailure = 0; this.source.refreshItem(item); }
+      const rows = this.projectRows(timeline, proof, true);
+      this.source.update(rows);
+      const index = this.source.locate(route);
+      if (index >= 0 && index !== this.first && this.source.getData(index).key === route.anchorKey) {
+        this.first = index;
+        this.scroll.scrollToIndex(index, false, ScrollAlign.START, { extraOffset: LengthMetrics.vp(route.offset) });
+      } else if (this.following()) { this.followBottom(); }
+    } catch { failed(); }
+    finally { if (reader === this.chunkReader) { this.chunkReader = null; } }
+  }
   private open(item: ReadingRow): void {
     if (this.finding) { this.endFind(true); }
     if (this.initialPage || this.loading || this.paging || this.checking || !this.source.contains(item)) { return; }
+    if (item.original?.bodyChunks.length) {
+      if (item.chunkFailure) { this.fillBody(item, item.chunkFailure > 0, true); }
+      return;
+    }
     if (this.snapshot) {
       if (item.truncated && this.liveRead && this.canPrepend && !this.historyOpen &&
           ['assistant', 'user', 'error'].includes(item.role)) {
         if (this.liveBusy) {
           if (!this.readingBody) { this.retryBody = item.original || item; }
-        } else { this.refreshRecent(false, true); }
+        } else { this.refreshRecent('repair'); }
         return;
       }
       this.detailPage(this.route.detail(item), 'open');
@@ -1778,7 +1859,7 @@ export struct NativeReadingPage {
     if (!result || revision !== this.revision) { return false; }
     if (result.denied) {
       this.source.load([]); this.timeline = null; this.title = ''; this.headerTitle = ''; this.detail = '';
-      this.proof = null; this.parents = []; this.snapshot = false;
+      this.proof = null; this.detachedTail = null; this.parents = []; this.snapshot = false;
       if (result.identityRejected) { this.reject(); return false; }
       this.unavailable();
       return false;
@@ -1836,7 +1917,7 @@ export struct NativeReadingPage {
       if (this.attached) { this.endRoute = null; this.historyOpen = true; this.activity = ''; clearTimeout(this.freshnessTimer); clearTimeout(this.renewalTimer); }
       const items = this.projectRows(timeline);
       this.empty = !items.length;
-      this.source.load(items); this.more = timeline.olderCursor(); this.newer = timeline.hasNewer();
+      this.source.update(items); this.more = timeline.olderCursor(); this.newer = timeline.hasNewer();
       if (!items.some((item: ReadingRow) => item.key === this.route.anchorKey)) {
         this.route.remember(items, older ? 0 : items.length - 1, 0);
       }
@@ -2006,7 +2087,7 @@ export struct NativeReadingPage {
                     .wordBreak(WordBreak.BREAK_WORD).constraintSize({ maxWidth: '100%' })
                 }
                 ActionButton({ label: this.refreshing ? '正在核对' : '查看最近页', secondary: true, quiet: true,
-                  available: !this.paging && !this.checking && !this.refreshing, action: () => { this.refreshRecent(true); } })
+                  available: !this.paging && !this.checking && !this.refreshing, action: () => { this.refreshRecent('latest'); } })
               }.width('100%')
             }
             if (!this.draft && !this.finding && !this.initialProof && this.online && this.canPrepend && !this.empty && !this.failed && !this.loading) {
@@ -2110,14 +2191,18 @@ export struct NativeReadingPage {
                   .onSizeChange((previous, current) => this.rowResized(item, Number(previous.height), Number(current.height)))
                   .onVisibleAreaChange([0.0], (visible: boolean, ratio: number) => {
                     if (visible && ratio > 0 && !this.loading && !this.checking && this.route.mode === 'recent' &&
-                      ['user', 'assistant'].includes(item.role) && item.text.trim() && this.source.contains(item)) {
+                      ['user', 'assistant'].includes(item.role) && this.source.contains(item)) {
+                      if (item.original?.bodyChunks.length && (item.chunkFirst || item.chunkLast)) {
+                        this.fillBody(item, item.chunkLast && (!item.chunkFirst || this.towardEnd));
+                      }
+                      if (!item.text.trim()) { return; }
                       if (this.initialPage) { this.metrics?.mark('候选正文可见'); }
                       else { this.metrics?.mark('可见正文', this.attempt); }
                     }
                   })
               }
             }
-          }, (item: ReadingRow) => JSON.stringify([this.route.session, this.snapshot, this.route.mode, this.route.mode === 'body' ? this.route.cursor : '', item.key, item.renderId, this.mayQuote(), item.role === 'process' ? this.segmentEpoch : 0]))
+          }, (item: ReadingRow) => JSON.stringify([this.route.session, this.snapshot, this.route.mode, this.route.mode === 'body' ? this.route.cursor : '', item.key, item.renderId]))
           if (!this.pendingReview && this.canPrepend && !this.historyOpen && !this.finding && (this.composeReady || this.sideReady)) {
             ForEach(this.approvals.filter((entry: Approval) => !entry.questions.length), (card: Approval) => {
               ListItem() {
@@ -2153,8 +2238,8 @@ export struct NativeReadingPage {
         }.width('100%').layoutWeight(1).cachedCount(3)
           .onAppear(() => this.listReady())
           .onTouch((event: TouchEvent) => {
-            if (event.type === TouchType.Down && (this.interrupted || this.glideUntil > Date.now())) {
-              this.glideUntil = 0; this.endRoute = null; this.movement++; clearTimeout(this.restoreTimer);
+            if (event.type === TouchType.Down && (this.interrupted || this.motion.active())) {
+              this.protectSelection();
             }
           })
           .onReachEnd(() => {
@@ -2163,7 +2248,7 @@ export struct NativeReadingPage {
           })
           .onAreaChange((oldArea, area) => {
             this.listHeight = Number(area.height);
-            if (this.glideUntil > Date.now() && Number(oldArea.height) > 0 && oldArea.height !== area.height) {
+            if (this.returning && Number(oldArea.height) > 0 && oldArea.height !== area.height) {
               this.metrics?.mark('恢复布局位移');
             }
             if (Number(oldArea.height) > 0 && oldArea.height !== area.height && this.canKeepEnd()) { this.keepEnd(); }
@@ -2221,7 +2306,7 @@ export struct NativeReadingPage {
             openComposer: this.openComposer, openSide: this.openSide, metrics: this.metrics, newChat: this.canCreate() ? this.newChat : null,
             canManage: this.queueAvailable && !this.historyOpen, canStop: !!this.stopVersion && !this.historyOpen, reject: this.reject,
             stop: () => { this.confirmStop(); }, refresh: () => {
-              if (this.historyOpen) { this.refreshRecent(true); } else { this.hint(true); }
+              this.hint(true, 'control');
             },
             manage: () => { if (this.queueAvailable) { this.queueOwner = this.proof; this.queueOpen = true; } },
             writing: (active: boolean) => {

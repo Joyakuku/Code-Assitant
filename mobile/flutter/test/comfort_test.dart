@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:code_assistant/main.dart';
+import 'package:code_assistant/follow_physics.dart';
 import 'package:code_assistant/preferences.dart';
 import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/workbench.dart';
@@ -350,104 +351,178 @@ void main() {
       },
     );
   }
-  for (final mode in ['follow', 'touch', 'reduce', 'history']) {
-    testWidgets('resume across appended messages, frame by frame: $mode', (
-      t,
-    ) async {
-      t.view.physicalSize = const Size(412, 792);
-      t.view.devicePixelRatio = 1;
-      addTearDown(t.view.reset);
-      if (mode == 'reduce') {
-        t.platformDispatcher.accessibilityFeaturesTestValue =
-            const FakeAccessibilityFeatures(disableAnimations: true);
-        addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
-      }
-      w.dispose();
-      w = Workbench(io);
-      io.messages.clear();
-      void append(int n) {
-        for (int i = 0; i < n; i++) {
-          final id = io.messages.length;
-          io.messages.add({
-            'role': 'user',
-            'key': 'message$id',
-            'version': '1',
-            'text': '恢复测试第$id条消息',
-          });
-        }
-      }
-
-      append(16);
-      await w.connect(machine);
-      final container = ProviderContainer(
-        overrides: [workbenchProvider.overrideWith((_) => w)],
-      );
-      await t.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: const AssistantApp(),
+  testWidgets('sliver insertions and pivot moves keep both row states', (
+    t,
+  ) async {
+    const center = ValueKey('center');
+    final keys = <String, GlobalKey>{};
+    Future<void> show(List<String> ids, String pivot) async {
+      final items = [
+        for (final id in ids) <String, dynamic>{'key': id},
+      ];
+      final slivers = ReadingSlivers(
+        items,
+        ids.indexOf(pivot),
+        (i) => SelectableText(
+          ids[i],
+          key: keys.putIfAbsent(ids[i], () => GlobalKey()),
         ),
       );
-      await t.pumpAndSettle();
-      final list = find.byType(CustomScrollView).first;
-      final position = t.widget<CustomScrollView>(list).controller!.position;
-      expect(position.extentAfter, lessThan(1));
-      if (mode == 'history') {
-        await t.drag(list, const Offset(0, 320));
-        await t.pumpAndSettle();
-        expect(w.location, isNotNull);
-      }
-      final point = w.location;
-      final first = point == null
-          ? null
-          : find.text('恢复测试第${point.key.substring(7)}条消息');
-      final y = first == null ? null : t.getTopLeft(first).dy;
-      final field = find.byType(TextField).last;
-      final size = t.getRect(field);
-      final start = position.pixels;
-      await w.disconnect(pause: true);
-      await t.pump();
-      expect(t.getRect(field), size);
-      expect(position.pixels, closeTo(start, .01));
-      append(4);
-      w.suspended = false;
-      await w.connect(machine, resuming: true);
-      await t.pump();
-      expect(
-        t.widget<CustomScrollView>(list).controller!.position,
-        same(position),
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CustomScrollView(
+              center: center,
+              anchor: .5,
+              slivers: [
+                slivers.list(earlier: true),
+                slivers.list(key: center),
+              ],
+            ),
+          ),
+        ),
       );
-      expect(t.getRect(field), size);
-      if (mode == 'history') {
-        expect(t.getTopLeft(first!).dy, closeTo(y!, .01));
-        await t.pumpAndSettle();
-        expect(t.getTopLeft(first).dy, closeTo(y, .01));
-      } else if (mode == 'reduce') {
-        expect(position.extentAfter, lessThan(1));
-      } else {
-        expect(position.pixels, closeTo(start, .01));
-        await t.pump();
-        await t.pump(const Duration(milliseconds: 64));
-        expect(position.pixels, greaterThan(start));
-        expect(position.extentAfter, greaterThan(1));
-        if (mode == 'touch') {
-          final finger = await t.startGesture(t.getCenter(list));
-          final stopped = position.pixels;
-          await t.pump(const Duration(milliseconds: 400));
-          expect(position.pixels, closeTo(stopped, .01));
-          await finger.up();
-          await t.pumpAndSettle();
-          expect(position.extentAfter, greaterThan(1));
-        } else {
-          await t.pump(const Duration(milliseconds: 320));
-          expect(position.extentAfter, lessThan(1));
-        }
+    }
+
+    await show(['a', 'b', 'c', 'd'], 'c');
+    final states = {for (final key in keys.keys) key: keys[key]!.currentState};
+    expect(states.length, 4);
+    for (final pivot in ['c', 'b', 'd']) {
+      await show(['a', 'x', 'b', 'c', 'y', 'd'], pivot);
+      for (final entry in states.entries) {
+        expect(entry.value, isNotNull);
+        expect(keys[entry.key]!.currentState, same(entry.value));
       }
-      expect(t.getRect(field), size);
-      expect(io.writes, isEmpty);
-      await t.pumpWidget(const SizedBox.shrink());
-      await w.disconnect();
-    });
+    }
+  });
+  for (final mode in ['follow', 'touch', 'reduce', 'history']) {
+    for (final resume in [false, true]) {
+      final event = resume
+          ? 'resume across appended messages'
+          : 'live paragraph updates and retarget';
+      testWidgets('$event, frame by frame: $mode', (t) async {
+        t.view.physicalSize = const Size(412, 792);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        if (mode == 'reduce') {
+          t.platformDispatcher.accessibilityFeaturesTestValue =
+              const FakeAccessibilityFeatures(disableAnimations: true);
+          addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+        }
+        w.dispose();
+        w = Workbench(io);
+        io.messages.clear();
+        void append(int n) {
+          for (int i = 0; i < n; i++) {
+            final id = io.messages.length;
+            io.messages.add({
+              'role': 'user',
+              'key': 'message$id',
+              'version': '1',
+              'text': '恢复测试第$id条消息',
+            });
+          }
+        }
+
+        append(16);
+        await w.connect(machine);
+        final container = ProviderContainer(
+          overrides: [workbenchProvider.overrideWith((_) => w)],
+        );
+        await t.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const AssistantApp(),
+          ),
+        );
+        await t.pumpAndSettle();
+        final list = find.byType(CustomScrollView).first;
+        final position = t.widget<CustomScrollView>(list).controller!.position;
+        expect(position.extentAfter, lessThan(1));
+        if (mode == 'history') {
+          await t.drag(list, const Offset(0, 320));
+          await t.pumpAndSettle();
+          expect(w.location, isNotNull);
+        }
+        final point = w.location;
+        final first = point == null
+            ? null
+            : find.text('恢复测试第${point.key.substring(7)}条消息');
+        final y = first == null ? null : t.getTopLeft(first).dy;
+        final field = find.byType(TextField).last;
+        final size = t.getRect(field);
+        final start = position.pixels;
+        final visible = find.text('恢复测试第15条消息');
+        final startY = mode == 'history' ? null : t.getTopLeft(visible).dy;
+        if (resume) {
+          await w.disconnect(pause: true);
+          await t.pump();
+          expect(t.getRect(field), size);
+          expect(position.pixels, closeTo(start, .01));
+          append(4);
+          w.suspended = false;
+          await w.connect(machine, resuming: true);
+        } else {
+          append(2);
+          await w.refresh(directory: false);
+        }
+        await t.pump();
+        expect(
+          t.widget<CustomScrollView>(list).controller!.position,
+          same(position),
+        );
+        expect(t.getRect(field), size);
+        if (mode == 'history') {
+          expect(t.getTopLeft(first!).dy, closeTo(y!, .01));
+          await t.pumpAndSettle();
+          expect(t.getTopLeft(first).dy, closeTo(y, .01));
+        } else if (mode == 'reduce') {
+          expect(position.extentAfter, lessThan(1));
+        } else {
+          expect(position.pixels, closeTo(start, .01));
+          await t.pump();
+          await t.pump(const Duration(milliseconds: 64));
+          expect(position.pixels, greaterThan(start));
+          expect(position.extentAfter, greaterThan(1));
+          if (!resume) {
+            final beforeUpdate = position.pixels;
+            final middleY = t.getTopLeft(visible).dy;
+            expect(middleY, lessThan(startY!));
+            expect(t.getRect(field), size);
+            append(2);
+            await w.refresh(directory: false);
+            await t.pump();
+            expect(position.pixels, closeTo(beforeUpdate, .01));
+            final samples = <double>[];
+            for (var i = 0; i < 4; i++) {
+              await t.pump(const Duration(milliseconds: 16));
+              samples.add(position.pixels);
+              expect(t.getRect(field), size);
+            }
+            expect(samples.first, greaterThan(beforeUpdate));
+            expect(samples, orderedEquals(samples.toList()..sort()));
+            expect(samples.toSet(), hasLength(samples.length));
+            expect(t.getTopLeft(visible).dy, lessThan(middleY));
+          }
+          if (mode == 'touch') {
+            final finger = await t.startGesture(t.getCenter(list));
+            final stopped = position.pixels;
+            await t.pump(const Duration(milliseconds: 400));
+            expect(position.pixels, closeTo(stopped, .01));
+            await finger.up();
+            await t.pumpAndSettle();
+            expect(position.extentAfter, greaterThan(1));
+          } else {
+            await t.pump(const Duration(milliseconds: 320));
+            expect(position.extentAfter, lessThan(1));
+          }
+        }
+        expect(t.getRect(field), size);
+        expect(io.writes, isEmpty);
+        await t.pumpWidget(const SizedBox.shrink());
+        await w.disconnect();
+      });
+    }
   }
   for (final expanded in [false, true]) {
     testWidgets(

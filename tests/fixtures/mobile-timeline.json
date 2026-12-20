@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "initial": ["a", "b", "c", "d"],
+  "anchor": "b",
+  "offset": 17,
+  "cases": [
+    {"name":"append","recent":["c","d","e"],"before":"c","visible":["a","b","c","d","e"],"tail":"e","gap":false},
+    {"name":"overlap","recent":["b","c","d"],"before":"b","visible":["a","b","c","d"],"tail":"d","gap":false},
+    {"name":"burst","recent":["p","q","r"],"before":"p","visible":["a","b","c","d"],"tail":"r","gap":true},
+    {"name":"pending","recent":[],"before":"","pending":true,"visible":["a","b","c","d"],"tail":"d","gap":false},
+    {"name":"duplicate","recent":["c","d","d"],"before":"c","reject":true,"visible":["a","b","c","d"],"tail":"d","gap":false},
+    {"name":"revoke","recent":["p","q"],"before":"p","denied":true,"visible":[],"tail":"","gap":false}
+  ],
+  "intents": [
+    {"kind":"control","history":true,"jump":false,"read":true,"write":false},
+    {"kind":"tail","history":true,"jump":false,"read":true,"write":false},
+    {"kind":"repair","history":true,"jump":false,"read":true,"write":false},
+    {"kind":"latest","history":true,"jump":true,"read":true,"write":false},
+    {"kind":"denied","history":true,"jump":false,"read":false,"write":false}
+  ],
+  "command": {"updates":100,"unchangedDetails":0,"unaffectedRemounts":0,"jump":false},
+  "stream": ["第一段。","\n","\n第二段","继续。","\n\n","第三段。"]
+}

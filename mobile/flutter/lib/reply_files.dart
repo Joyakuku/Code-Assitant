@@ -195,6 +195,7 @@ class ReplyFiles {
     }
     final index = FileIndex(wire, str(s.meta['cwd']));
     for (final row in page) {
+      if (!live.contains(row)) continue;
       final old = previous[row['key']];
       if (old != null && !identical(old, row)) {
         if (row['version'] == old['version'] && row['text'] == old['text']) {
@@ -315,6 +316,10 @@ Map<ReplyFile, Json> bodyFiles(Reading reading, List<Json> pieces) {
   };
 }
 
+class ThumbnailTooLarge extends StateError {
+  ThumbnailTooLarge() : super('图片超过 5 MiB，点按查看原图');
+}
+
 class ReplySource {
   ReplySource(this.reading, this.file, {this.body})
     : stamp = str(reading.snapshot.wire['sourceVersion']);
@@ -325,6 +330,10 @@ class ReplySource {
   Workbench get w => reading.w;
   Snapshot get s => reading.snapshot;
   bool cancelled = false;
+  // Complete image rows have an independent range proof and live file grant.
+  // Paged bodies and separate reading windows still require the original stamp.
+  bool get _exactImage =>
+      file.image && body == null && reading.auxiliary == null;
   String? _verifiedDigest;
   bool get current =>
       !cancelled &&
@@ -337,7 +346,11 @@ class ReplySource {
       !s.deep &&
       _version.hasMatch(stamp) &&
       (reading.mainChat || !file.localProject) &&
-      reading.liveSnapshot?.wire['sourceVersion'] == stamp &&
+      (reading.liveSnapshot?.wire['sourceVersion'] == stamp ||
+          _exactImage &&
+              _version.hasMatch(
+                str(reading.liveSnapshot?.wire['sourceVersion']),
+              )) &&
       reading.messages.any(
         (row) =>
             row['key'] == reading.root['key'] &&
@@ -359,10 +372,11 @@ class ReplySource {
 
   Future<void> verify() async {
     check();
-    final fresh = await reading.verifySource();
+    final fresh = await reading.verifyBinding();
     check();
+    final latest = str(fresh.wire['sourceVersion']);
     _require(
-      fresh.wire['sourceVersion'] == stamp &&
+      (_exactImage ? _version.hasMatch(latest) : latest == stamp) &&
           fresh.meta['readable'] != false &&
           fresh.access['readable'] != false &&
           fresh.wire['readable'] != false,
@@ -378,7 +392,7 @@ class ReplySource {
       _require(
         safeDetail(s, page) &&
             page['gaps'] != true &&
-            (page['sourceVersion'] == null || page['sourceVersion'] == stamp),
+            (page['sourceVersion'] == null || page['sourceVersion'] == latest),
       );
     }
     final exact = rows(page['rows']).singleOrNull;
@@ -389,7 +403,7 @@ class ReplySource {
           page['readable'] != false &&
           obj(page['meta'])['readable'] != false &&
           obj(obj(page['meta'])['access'])['readable'] != false &&
-          (page['sourceVersion'] == null || page['sourceVersion'] == stamp) &&
+          (page['sourceVersion'] == null || page['sourceVersion'] == latest) &&
           obj(page['meta'])['loadingHistory'] != true &&
           range['complete'] == true &&
           range['start'] == row['key'] &&
@@ -490,6 +504,7 @@ class ReplySource {
     _require(file.image);
     final now = await info();
     _require(visible());
+    if (now.size > 5 * mib && now.size <= 20 * mib) throw ThumbnailTooLarge();
     return _preview(now);
   }
 

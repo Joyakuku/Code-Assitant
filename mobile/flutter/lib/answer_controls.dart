@@ -47,8 +47,21 @@ class AnswerActions extends StatefulWidget {
 class _AnswerActionsState extends State<AnswerActions> {
   bool loading = false;
   int operation = 0;
+
+  bool get ready {
+    if (!widget.answer.paged) return true;
+    final snapshot = widget.side == null
+        ? widget.w.view
+        : widget.side!.view?.snapshot;
+    final bodies = widget.side?.bodies ?? widget.w.bodies;
+    return snapshot != null &&
+        widget.answer.parts.every(
+          (row) => row['truncated'] != true || bodies.complete(snapshot, row),
+        );
+  }
+
   Future<void> run(String action) async {
-    if (loading) return;
+    if (loading || !ready) return;
     final w = widget.w,
         ticket = w.generation,
         answer = widget.answer,
@@ -57,6 +70,7 @@ class _AnswerActionsState extends State<AnswerActions> {
     bool stale() =>
         !mounted ||
         operation != id ||
+        !ready ||
         w.generation != ticket ||
         side != widget.side ||
         side != null && (!side.current || side.invalid) ||
@@ -108,7 +122,23 @@ class _AnswerActionsState extends State<AnswerActions> {
   @override
   Widget build(BuildContext context) {
     final w = widget.w;
+    final available = ready;
+    if (!available) {
+      final snapshot = widget.side == null
+          ? widget.w.view
+          : widget.side!.view?.snapshot;
+      final bodies = widget.side?.bodies ?? widget.w.bodies;
+      if (snapshot == null ||
+          widget.answer.parts.any(
+            (row) =>
+                row['truncated'] == true &&
+                bodies.display(snapshot, row) == null,
+          )) {
+        return const SizedBox.shrink();
+      }
+    }
     final writable =
+        available &&
         !widget.locked &&
         (widget.side == null
             ? w.view?.writable == true
@@ -131,7 +161,7 @@ class _AnswerActionsState extends State<AnswerActions> {
       children: [
         IconButton(
           tooltip: '复制完整答复',
-          onPressed: () => run('copy'),
+          onPressed: available ? () => run('copy') : null,
           icon: const Icon(Icons.copy_rounded, size: 17),
         ),
         IconButton(
@@ -141,6 +171,7 @@ class _AnswerActionsState extends State<AnswerActions> {
         ),
         PopupMenuButton<String>(
           tooltip: '更多答复操作',
+          enabled: available,
           onSelected: run,
           itemBuilder: (_) => [
             PopupMenuItem(

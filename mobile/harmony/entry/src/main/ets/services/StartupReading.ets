@@ -75,7 +75,12 @@ export class LocalChat {
         await archive.db.run('DELETE FROM launch_pages WHERE address=?', [base]); return false;
       }
       await archive.transaction(async () => {
-        await archive.db.run('INSERT OR REPLACE INTO launch_pages(address,account,epoch,revision,synced,content) VALUES(?,?,?,?,?,?)',
+        // A watch update can change only the control surface. Keep the
+        // original body timestamp and avoid rewriting the encrypted page.
+        await archive.db.run('INSERT INTO launch_pages(address,account,epoch,revision,synced,content) VALUES(?,?,?,?,?,?) ' +
+          'ON CONFLICT(address) DO UPDATE SET account=excluded.account,epoch=excluded.epoch,revision=excluded.revision,' +
+          'synced=excluded.synced,content=excluded.content WHERE launch_pages.account<>excluded.account OR ' +
+          'launch_pages.epoch<>excluded.epoch OR launch_pages.revision<>excluded.revision OR launch_pages.content<>excluded.content',
           [base, account.id, account.epoch, account.revision, page.synced, content]);
         if (!current()) { throw new Error('启动选择已变化'); }
       });

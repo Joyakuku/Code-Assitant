@@ -104,34 +104,6 @@ int plainTail(String source) {
   return from;
 }
 
-// Each stop is a UTF-16 boundary between extended grapheme clusters.
-List<int> phraseStops(String full, int shown, {required bool completed}) {
-  final start = plainTail(full);
-  if (start < 0 || full.length - shown < 7 || shown < 0) return const [];
-  final from = shown.clamp(start, full.length);
-  final ends = <int>[];
-  int offset = start;
-  for (final cluster in full.substring(start).characters) {
-    offset += cluster.length;
-    if (offset > from) ends.add(offset);
-  }
-  final max = completed ? 4 : 9;
-  final step = (ends.length / max).ceil().clamp(6, 8192);
-  final breaks = RegExp(r'[\s，。！？、,.!?；;]');
-  final result = <int>[];
-  for (int i = step - 1; i < ends.length - 2; i += step) {
-    for (int j = i; j < ends.length && j < i + 7; j++) {
-      if (breaks.hasMatch(full[ends[j] - 1])) {
-        i = j;
-        break;
-      }
-    }
-    if (i >= ends.length - 2) break;
-    result.add(ends[i]);
-  }
-  return result;
-}
-
 class StreamingProse extends StatefulWidget {
   const StreamingProse({
     super.key,
@@ -151,40 +123,41 @@ class StreamingProse extends StatefulWidget {
 
 class _StreamingProseState extends State<StreamingProse> {
   Timer? timer;
-  int? cut;
+  String? pendingDisplay;
   String? selected;
-  String get visible =>
-      cut == null ? widget.text : widget.text.substring(0, cut);
+  String get visible => pendingDisplay ?? widget.text;
 
   void release() {
     if (mounted && selected != null) setState(() => selected = null);
   }
 
-  bool enabled = false, initial = true;
+  bool enabled = false;
   void finish() {
     timer?.cancel();
     timer = null;
-    cut = null;
+    pendingDisplay = null;
   }
 
-  void advance(int from) {
-    finish();
-    if (!enabled || !widget.follow || !liveCandidate(widget.row)) return;
-    final stops = phraseStops(
-      widget.text,
-      from,
-      completed: widget.row['turnStatus'] == 'completed',
-    );
-    if (stops.isEmpty) return;
-    cut = stops.first;
-    timer = Timer.periodic(const Duration(milliseconds: 36), (t) {
-      setState(() {
-        if (t.tick >= stops.length) {
-          finish();
-        } else {
-          cut = stops[t.tick];
-        }
-      });
+  // Preserve every update in the source. Publish the current suffix together
+  // at the first deadline, even if new fragments never stop arriving.
+  static final _boundary = RegExp(
+    r'\r?\n[ \t]*\r?\n|^(?:```|~~~)[ \t]*\r?\n',
+    multiLine: true,
+  );
+
+  void append(String previous) {
+    final from = previous.length;
+    if (!enabled ||
+        widget.row['turnStatus'] != 'inProgress' ||
+        _boundary
+            .allMatches(widget.text, (from - 6).clamp(0, from))
+            .any((match) => match.end > from)) {
+      finish();
+      return;
+    }
+    pendingDisplay ??= previous;
+    timer ??= Timer(const Duration(milliseconds: 80), () {
+      if (mounted) setState(finish);
     });
   }
 
@@ -200,8 +173,6 @@ class _StreamingProseState extends State<StreamingProse> {
       selected = null;
       finish();
     }
-    if (initial && widget.arrival) advance(0);
-    initial = false;
   }
 
   @override
@@ -229,7 +200,7 @@ class _StreamingProseState extends State<StreamingProse> {
         !widget.text.startsWith(oldWidget.text)) {
       finish();
     } else if (widget.text != oldWidget.text) {
-      advance(cut ?? oldWidget.text.length);
+      append(oldWidget.text);
     } else if (widget.row['turnStatus'] == 'completed') {
       finish();
     }
@@ -282,7 +253,11 @@ class _StreamingProseState extends State<StreamingProse> {
                 child: widget.render(extra),
               )
             else
-              TextButton(onPressed: release, child: const Text('显示新增内容')),
+              SelectableText(
+                extra,
+                onSelectionChanged: (v, _) =>
+                    ReadingSelection.changed(context, v),
+              ),
         ],
       ),
     );

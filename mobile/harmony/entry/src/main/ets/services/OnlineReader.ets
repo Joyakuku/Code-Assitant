@@ -5,7 +5,8 @@ import { WindowLink } from './WindowLink';
 import { Digest } from './Digest';
 import { DeliverySettings } from './DeliverySettings';
 import { Approval, liveApprovals } from './Approval';
-import { childId, ProjectDownload, ProjectRequest, ProjectResponse, ProjectView } from './ProjectTools';
+import { PicturePreview } from './PicturePreview';
+import { childId, ProjectImage, ProjectDownload, ProjectRequest, ProjectResponse, ProjectView } from './ProjectTools';
 import { DeviceBinding } from './DeviceBinding';
 import { GatewayHttp, GatewayOperation, GatewayReadBatch } from './GatewayHttp';
 import { OfflineArchive, ArchiveAccount, ArchiveObject } from './OfflineArchive';
@@ -214,6 +215,12 @@ const queueDigest = /^[0-9a-f]{64}$/;
 const digestPattern = /^[0-9a-f]{24}$/;
 
 function queryFor(route: ReadingRoute): string {
+  if (route.mode === 'recent' && route.rangeStart) {
+    if (!cursorPattern.test(route.rangeStart) || !cursorPattern.test(route.rangeEnd) ||
+        !cursorPattern.test(route.key) || !digestPattern.test(route.version)) { throw new Error('无效的阅读范围'); }
+    return 'mode=range&start=' + route.rangeStart + '&end=' + route.rangeEnd +
+      '&limit=3&known=' + route.key + ':' + route.version;
+  }
   if (route.mode === 'recent') {
     if (!route.cursor) { return 'mode=recent&limit=40'; }
     if (cursorPattern.test(route.cursor)) { return 'mode=older&limit=20&before=' + route.cursor; }
@@ -228,7 +235,8 @@ function queryFor(route: ReadingRoute): string {
   }
   if (route.mode === 'body' && cursorPattern.test(route.key) && digestPattern.test(route.version) &&
       /^(0|[1-9][0-9]{0,8})$/.test(route.cursor || '0')) {
-    return 'mode=body&key=' + route.key + '&version=' + route.version + '&offset=' + (route.cursor || '0');
+    return 'mode=body&key=' + route.key + '&version=' + route.version + '&offset=' + (route.cursor || '0') +
+      (route.wideChunk ? '&wide=1' : '');
   }
   throw new Error('在线记录位置无效');
 }
@@ -245,9 +253,9 @@ export class ReferenceContent {
 // Only live sync descriptors can supply an artifact ID. Host descriptors
 // never authorize automatic reads. On tap the existing project preview can
 // accept their exact project-relative suffix, with no host scope.
-export function bindReadingFiles(page: ReadingPage, wire: ArchiveObject, version: string, directory: string): void {
+function readingFileIndex(session: string, wire: ArchiveObject, version: string, directory: string): Map<string, ReadingFile | null> | null {
   const files = wire['files'] as ArchiveObject[];
-  if (!digestPattern.test(version) || !Array.isArray(files) || !files.length || files.length > 512) { return; }
+  if (!digestPattern.test(version) || !Array.isArray(files) || !files.length || files.length > 512) { return null; }
   const index = new Map<string, ReadingFile | null>();
   const root = directory.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
   let count = 0;
@@ -273,7 +281,7 @@ export function bindReadingFiles(page: ReadingPage, wire: ArchiveObject, version
     if (aliases !== undefined && (!Array.isArray(aliases) || aliases.length > 512)) { continue; }
     const references = [value(file, 'reference')].concat(aliases || []);
     count += references.length;
-    if (count > 2048) { return; }
+    if (count > 2048) { return null; }
     for (const raw of references) {
       if (typeof raw !== 'string' || raw.length > 4096) { continue; }
       const reference = readingDestination(raw);
@@ -281,9 +289,15 @@ export function bindReadingFiles(page: ReadingPage, wire: ArchiveObject, version
       const prior = index.get(reference);
       if (prior === null || (prior && (prior.id !== id || prior.name !== name || prior.project !== project ||
           prior.image !== file['image']))) { index.set(reference, null); continue; }
-      index.set(reference, new ReadingFile(reference, name, id, file['image'] as boolean, page.session, version, project));
+      index.set(reference, new ReadingFile(reference, name, id, file['image'] as boolean, session, version, project));
     }
   }
+  return index;
+}
+
+export function bindReadingFiles(page: ReadingPage, wire: ArchiveObject, version: string, directory: string): void {
+  const index = readingFileIndex(page.session, wire, version, directory);
+  if (!index) { return; }
   for (const row of page.rows) {
     if (!row.turn || row.response || !['assistant', 'user'].includes(row.bodyRole || row.role) ||
         !row.key || !row.version || (!row.text.includes('](') && !row.text.includes(':codex-file-citation{'))) { continue; }
@@ -317,6 +331,7 @@ export interface SendLookup {
 }
 
 export class ReaderSnapshot {
+  removedKey: string = '';
   recentDelivery: boolean = false;
   continuitySupported: boolean = false;
   continuity: string = '';
@@ -647,6 +662,7 @@ interface PreviewBytes {
 }
 
 interface PreviewTransfer {
+  thumbnail: boolean;
   current: () => boolean;
   result: Promise<PreviewBytes | null>;
 }
@@ -660,10 +676,17 @@ interface BodyFetch {
 export class OnlineReader {
   private readingImages: Map<string, PreviewTransfer> = new Map();
   private previews: Map<string, PreviewBytes> = new Map();
+  private clearRootAnswers: (() => void) | null = null;
+  private memoryListeners: Set<() => void> = new Set();
+  onPressure(listener: () => void): () => void {
+    this.memoryListeners.add(listener);
+    return () => { this.memoryListeners.delete(listener); };
+  }
   trimMemory(): void {
     // All child readers share this bounded cache. Mounted images and rows
     // have their own references and never depend on a cache hit.
-    this.previews.clear();
+    this.previews.clear(); this.reopened.clear(); this.clearRootAnswers?.();
+    this.memoryListeners.forEach((listener: () => void) => listener());
   }
   private http: GatewayHttp = new GatewayHttp(10000);
   private generation: number = 0;
@@ -1825,6 +1848,9 @@ export class OnlineReader {
       this.deltaEnabled, this.composeEnabled, this.isolatedDrafts);
     child.binding = this.binding; child.side = this.side; child.sideRoot = this.sideRoot;
     child.previews = this.previews; child.readingImages = this.readingImages;
+    child.memoryListeners = this.memoryListeners;
+    // Notify the owner without sharing any of its cached text with a child.
+    child.clearRootAnswers = this.clearRootAnswers || (() => { this.reopened.clear(); });
     return child;
   }
   // Writes additionally require a current parent permission, not just an
@@ -1932,19 +1958,45 @@ export class OnlineReader {
     result.directory = thread.directory; result.sideParent = thread.parent; result.temporary = thread.temporary;
     return catalog;
   }
+  private writerIdentity(directory: string, meta: ArchiveObject): Promise<string> {
+    const scope = JSON.stringify([directory, meta['owner'], meta['provider'], meta['auth'], meta['modelProvider'],
+      (meta['access'] as ArchiveObject)?.['runtime'], this.sideRoot?.writerScope]);
+    return Digest.sha256(new util.TextEncoder().encodeInto(scope));
+  }
+  // A new turn changes the conversation stamp. Prove the original row and
+  // file against the current authorized projection, even outside the tail.
+  private async confirmImage(target: SessionTarget, proof: ReaderSnapshot, row: ReadingRow, file: ReadingFile,
+    get: (path: string) => Promise<ArchiveObject>): Promise<boolean> {
+    const key = row.key;
+    const wire = await get(target.sync('mode=range&start=' + key + '&end=' + key + '&limit=1&indexOnly=1'));
+    const meta = wire['meta'] as ArchiveObject, range = wire['range'] as ArchiveObject;
+    const index = wire['index'] as ArchiveObject[];
+    if (wire['pending'] || wire['reset'] || wire['loadingHistory'] || wire['readable'] === false ||
+        wire['temporary'] || wire['attachedParent'] || !meta || !this.allows(target, meta) || meta['loadingHistory'] ||
+        value(meta, 'draftAccountIdentity') !== proof.draftAccount || (meta['cwd'] && meta['cwd'] !== proof.directory) ||
+        !range || range['complete'] !== true || range['start'] !== key || range['end'] !== key ||
+        !Array.isArray(index) || index.length !== 1 || index[0]['key'] !== key || index[0]['version'] !== row.version ||
+        index[0]['turnId'] !== row.turn || index[0]['role'] !== (row.bodyRole || row.role) ||
+        await this.writerIdentity(proof.directory, meta) !== proof.writerScope) { return false; }
+    const updated = readingFileIndex(proof.verifiedSession, wire, file.version, proof.directory)?.get(file.reference);
+    return !!updated && file.sameTarget(updated);
+  }
   referenceIssue: string = '';
   private referenceStale: boolean = false;
   private sameReferenceScope(proof: ReaderSnapshot, next: ReaderSnapshot | null): boolean {
     return !!next && !next.denied && !proof.denied && next.binding === proof.binding && next.writerScope === proof.writerScope &&
       next.draftGateway === proof.draftGateway && next.draftAccount === proof.draftAccount &&
       next.verifiedSession === proof.verifiedSession && next.directory === proof.directory &&
-      next.sideParent === proof.sideParent && next.temporary === proof.temporary;
+      next.sideParent === proof.sideParent && next.parentAccount === proof.parentAccount && next.temporary === proof.temporary;
   }
   // Reading history can intentionally freeze the visible window. Recheck a
   // changed stamp once in this independent reader, never move the viewport.
   async currentReference(proof: ReaderSnapshot, row: ReadingRow, file: ReadingFile,
-    access: () => ReaderSnapshot | null): Promise<ReferenceContent | null> {
-    const first = await this.previewReference(proof, row, file);
+    access: () => ReaderSnapshot | null, thumbnail: boolean = false): Promise<ReferenceContent | null> {
+    const retained = file.image && file.version !== proof.sourceVersion &&
+      cursorPattern.test(row.key) && digestPattern.test(row.version) && digestPattern.test(proof.sourceVersion) &&
+      this.sameReferenceScope(proof, access());
+    const first = await this.previewReference(proof, row, file, thumbnail, retained);
     const visible = access();
     if (!visible || !this.sameReferenceScope(proof, visible)) { return null; }
     if (first) { return first; }
@@ -1959,25 +2011,29 @@ export class OnlineReader {
     }
     const updated = source?.file(file.reference);
     if (!source || !updated || !file.sameTarget(updated) || updated.version !== next.sourceVersion) { return null; }
-    const second = await this.previewReference(next, source, updated);
+    const second = await this.previewReference(next, source, updated, thumbnail);
     const after = access();
     if (!after || !this.sameReferenceScope(proof, after) ||
         (after.sourceVersion !== visible.sourceVersion && after.sourceVersion !== next.sourceVersion)) { return null; }
     return second;
   }
-  async previewReference(proof: ReaderSnapshot, row: ReadingRow, file: ReadingFile): Promise<ReferenceContent | null> {
+  async previewReference(proof: ReaderSnapshot, row: ReadingRow, file: ReadingFile, thumbnail: boolean = false,
+    retained: boolean = false): Promise<ReferenceContent | null> {
     this.cancel();
     this.referenceIssue = '文件引用已失效，请重新打开对话。';
     this.referenceStale = false;
-    const session = proof.verifiedSession;
+    const session = proof.verifiedSession, version = proof.sourceVersion;
     if (!proof.page || proof.page.session !== session || proof.binding !== this.binding || proof.denied ||
-        file.session !== session || !digestPattern.test(file.version) || file.version !== proof.sourceVersion ||
+        file.session !== session || !digestPattern.test(file.version) ||
+        (retained ? !file.image || !digestPattern.test(version) || !cursorPattern.test(row.key) ||
+          !digestPattern.test(row.version) : file.version !== version) ||
         !row.turn || !row.key || !row.version || row.file(file.reference) !== file || !row.text.includes(file.reference) ||
         !!proof.sideParent !== !!this.side || (this.side && (proof.sideParent !== this.side.parent ||
           proof.temporary !== this.side.temporary || session !== this.side.session))) { return null; }
     const target = new SessionTarget(session), ticket = this.generation, cookie = DeviceBinding.cookies(this.base);
     const current = (): boolean => ticket === this.generation && this.selected() && !proof.denied &&
-      proof.verifiedSession === session && proof.sourceVersion === file.version && row.file(file.reference) === file &&
+      proof.verifiedSession === session && proof.sourceVersion === version &&
+      row.file(file.reference)?.sameTarget(file) === true &&
       DeviceBinding.cookies(this.base) === cookie;
     const reads: GatewayReadBatch = {};
     const get = async (path: string): Promise<ArchiveObject> => {
@@ -2001,21 +2057,32 @@ export class OnlineReader {
       const watch = target.sync('mode=watch&waitMs=0');
       const matches = async (): Promise<boolean> => {
         const stamp = value(await get(watch), 'version');
-        this.referenceStale = digestPattern.test(stamp) && stamp !== file.version;
+        if (!digestPattern.test(stamp)) { return false; }
+        this.referenceStale = stamp !== file.version;
+        // An unchanged retained row may predate the current recent page.
+        // Prove it and the exact file before *and* after reading any bytes.
+        if ((retained || this.referenceStale) && file.image && cursorPattern.test(row.key) && digestPattern.test(row.version)) {
+          this.referenceStale = false;
+          this.referenceIssue = '无法核对这条消息里的原图，请刷新后重试。';
+          return await this.confirmImage(target, proof, row, file, get) && current();
+        }
         if (stamp !== file.version) { this.referenceIssue = '对话已更新，请重新打开文件。'; return false; }
         return current();
       };
       if (!await matches()) { return null; }
-      this.referenceIssue = '文件不可用，或超出预览大小限制。';
+      this.referenceIssue = file.image || project?.imageType() ? '图片读取失败，请检查连接后重试。' : '文件不可用，或超出预览大小限制。';
       const result = new ReferenceContent();
-      if (project) {
+      if (project && project.imageType()) {
+        const picture = await this.projectImage(target, project, cookie, current);
+        result.bytes = picture.data; result.mime = picture.mime;
+      } else if (project) {
         const data = await get(target.project(project));
         if (!['image', 'text'].includes(value(data, 'kind'))) { return null; }
         result.project = new ProjectView(project, data);
         if (data['kind'] === 'image' && !result.project.imageData) { return null; }
         result.text = result.project.source;
       } else if (file.image) {
-        const image = await this.imageBytes(proof, artifact, cookie, true, current, matches, reads);
+        const image = await this.imageBytes(proof, artifact, cookie, true, current, matches, reads, thumbnail);
         if (!image || !current()) { return null; }
         result.bytes = image.data; result.mime = image.mime; result.imageIdentity = image.identity;
         this.referenceIssue = '';
@@ -2034,21 +2101,31 @@ export class OnlineReader {
       if (!await matches() || !await this.bound() || !current()) { return null; }
       this.referenceIssue = '';
       return result;
-    } catch { return null; }
-    finally { reads.finish?.(); }
+    } catch (error) {
+      if (file.image && (error as Error).message === '网关响应超过限制') {
+        this.referenceIssue = thumbnail ? '点按查看原图' : '图片超过 20 MiB，无法打开。';
+      }
+      return null;
+    } finally { reads.finish?.(); }
   }
   private async imageBytes(proof: ReaderSnapshot, path: string, cookie: string, artifact: boolean,
-    current: () => boolean, matches: () => Promise<boolean>, reads: GatewayReadBatch): Promise<PreviewBytes | null> {
+    current: () => boolean, matches: () => Promise<boolean>, reads: GatewayReadBatch,
+    thumbnail: boolean = false): Promise<PreviewBytes | null> {
     const cacheKey = JSON.stringify([this.account.epoch, this.account.revision, proof.draftGateway,
       proof.draftAccount, proof.sideParent, proof.parentAccount, proof.verifiedSession, proof.directory, path]);
-    if (proof.temporary) { return this.readImage(proof, path, cookie, artifact, current, matches, cacheKey, reads); }
+    if (proof.temporary) { return this.readImage(proof, path, cookie, artifact, current, matches, cacheKey, reads, thumbnail); }
     const key = cacheKey + ':' + proof.sourceVersion;
     const active = this.readingImages.get(key);
     if (active && active.current()) {
       let shared: PreviewBytes | null = null;
       try { shared = await active.result; }
-      catch { if (active.current()) { return null; } }
+      catch (error) {
+        if (active.current() && (!active.thumbnail || thumbnail || (error as Error).message !== '网关响应超过限制')) { return null; }
+      }
       if (!current()) { return null; }
+      if (shared && thumbnail && shared.data.length > PicturePreview.thumbnailLimit) {
+        this.referenceIssue = '点按查看原图'; return null;
+      }
       if (shared && this.previews.get(cacheKey) === shared) {
         // The byte transfer is shared. A reader still owns its own watch,
         // binding, selection and mutable image buffer.
@@ -2056,21 +2133,22 @@ export class OnlineReader {
             this.previews.get(cacheKey) !== shared) { return null; }
         return { tag: shared.tag, mime: shared.mime, data: shared.data.slice(), identity: shared.identity };
       }
-      if (!shared && active.current()) { return null; }
+      if (!shared && active.current() && active.thumbnail === thumbnail) { return null; }
       // A cancelled owner cannot strand another reader. A no-store reply
       // belongs to the original caller only and cannot satisfy a second tap.
-      if (shared) { return this.readImage(proof, path, cookie, artifact, current, matches, cacheKey, reads); }
+      if (shared) { return this.readImage(proof, path, cookie, artifact, current, matches, cacheKey, reads, thumbnail); }
       const replacement = this.readingImages.get(key);
       if (replacement && replacement !== active && replacement.current()) {
-        return this.imageBytes(proof, path, cookie, artifact, current, matches, reads);
+        return this.imageBytes(proof, path, cookie, artifact, current, matches, reads, thumbnail);
       }
     }
-    const transfer: PreviewTransfer = { current: current,
-      result: this.readImage(proof, path, cookie, artifact, current, matches, cacheKey, reads) };
+    const transfer: PreviewTransfer = { current: current, thumbnail: thumbnail,
+      result: this.readImage(proof, path, cookie, artifact, current, matches, cacheKey, reads, thumbnail) };
     this.readingImages.set(key, transfer);
     try {
       const image = await transfer.result;
       if (!image || !current()) { return null; }
+      if (this.previews.get(cacheKey) !== image) { return image; }
       return { tag: image.tag, mime: image.mime, data: image.data.slice(), identity: image.identity };
     } finally {
       if (this.readingImages.get(key) === transfer) { this.readingImages.delete(key); }
@@ -2095,8 +2173,9 @@ export class OnlineReader {
   }
   private async readImage(proof: ReaderSnapshot, path: string, cookie: string, artifact: boolean,
     current: () => boolean, matches: () => Promise<boolean>, cacheKey: string,
-    reads: GatewayReadBatch): Promise<PreviewBytes | null> {
-    const limit = 8 * 1024 * 1024;
+    reads: GatewayReadBatch, thumbnail: boolean): Promise<PreviewBytes | null> {
+    const limit = thumbnail ? PicturePreview.thumbnailLimit : PicturePreview.openLimit;
+    const cacheBudget = 8 * 1024 * 1024;
     const memory = proof.temporary ? undefined : this.previews.get(cacheKey);
     let diskKey = '';
     if (!proof.temporary && !proof.sideParent && proof.verifiedSession && proof.draftGateway) {
@@ -2109,7 +2188,7 @@ export class OnlineReader {
     if (!current() || (!proof.temporary && this.previews.get(cacheKey) !== memory)) { return null; }
     // Revalidate the actual resource, including access, even when the chat version is unchanged.
     const extra: Record<string, string> = {};
-    if (artifact && !proof.temporary) { extra['X-Bridge-Preview'] = 'revalidate'; }
+    if (artifact && !proof.temporary) { extra['X-Bridge-Preview'] = thumbnail ? 'thumbnail' : 'revalidate'; }
     if (stored) { extra['If-None-Match'] = stored.tag; }
     const response = await this.http.request(this.base, path, cookie, limit, undefined, undefined, extra,
       undefined, reads);
@@ -2122,21 +2201,27 @@ export class OnlineReader {
     const allowed = !proof.temporary && (artifact ? /^"sha256-[a-f0-9]{64}"$/.test(tag) : /^"[a-f0-9]{64}"$/.test(tag)) &&
       /(?:^|,)\s*private\s*(?:,|$)/.test(policy) && !policy.includes('no-store');
     let data = response.data, mime = header('content-type').toLowerCase();
+    if (response.status === 413 || data.length > limit) {
+      this.referenceIssue = thumbnail ? '点按查看原图' : '图片超过 20 MiB，无法打开。'; return null;
+    }
+    if (response.status === 404) { this.referenceIssue = '图片已移除或当前会话无法访问。'; }
+    if (response.status === 401 || response.status === 403) { this.referenceIssue = '当前没有查看此图片的权限。'; }
     if (response.status === 304) {
       if (!allowed || !stored || tag !== stored.tag || data.length || this.previews.get(cacheKey) !== memory) {
         this.previews.delete(cacheKey); await this.removePreview(diskKey); return null;
       }
+      if (stored.data.length > limit) { this.referenceIssue = '点按查看原图'; return null; }
       data = stored.data; mime = stored.mime;
     } else {
       if (!proof.temporary && (response.status !== 200 || !allowed)) {
         this.previews.delete(cacheKey); await this.removePreview(diskKey);
       }
-      if (response.status !== 200 || !data.length || data.length > limit ||
+      if (response.status !== 200 || !data.length ||
           !['image/png', 'image/jpeg', 'image/webp'].includes(mime)) { return null; }
     }
     if (!await matches() || !await this.bound() || !current()) { return null; }
     const image: PreviewBytes = { tag: tag, mime: mime, data: data };
-    if (allowed) {
+    if (allowed && data.length <= cacheBudget) {
       image.identity = response.status === 304 && stored?.identity ? stored.identity : new Object();
       if (this.previews.get(cacheKey) !== memory) { return null; }
       if (diskKey && response.status === 200) {
@@ -2161,7 +2246,7 @@ export class OnlineReader {
       let used = 0;
       this.previews.forEach((entry: PreviewBytes) => { used += entry.data.length; });
       for (const key of this.previews.keys()) {
-        if (this.previews.size <= 12 && used <= limit) { break; }
+        if (this.previews.size <= 12 && used <= cacheBudget) { break; }
         used -= this.previews.get(key)!.data.length;
         this.previews.delete(key);
       }
@@ -2205,6 +2290,28 @@ export class OnlineReader {
     } catch { return null; }
     finally { reads.finish?.(); }
   }
+  // Project previews use the existing bounded binary route. JSON's 2 MiB
+  // envelope cannot safely carry a full-sized base64 image.
+  private async projectImage(target: SessionTarget, request: ProjectRequest, cookie: string,
+    current: () => boolean): Promise<ProjectImage> {
+    const mime = request.imageType();
+    if (!mime || !current()) { throw new Error('无效项目图片'); }
+    const path = target.projectReceipt(request.path) + '&preview=1';
+    const reply = await this.http.request(this.base, path, cookie, PicturePreview.openLimit);
+    if (reply.status !== 200 || !current()) { throw new Error('网关请求失败 ' + reply.status); }
+    const header = (name: string): string => {
+      const key = Object.keys(reply.headers).find((field: string) => field.toLowerCase() === name);
+      return key ? String(reply.headers[key]) : '';
+    };
+    const data = reply.data;
+    if (!data.length || data.length > PicturePreview.openLimit || header('content-range') ||
+        header('content-length') !== String(data.length) ||
+        !['application/octet-stream', mime].includes(header('content-type').toLowerCase()) ||
+        header('etag') !== '"sha256-' + await Digest.sha256(data) + '"' || !current()) {
+      throw new Error('图片校验失败');
+    }
+    return new ProjectImage(mime, data);
+  }
   async project(proof: ReaderSnapshot, request: ProjectRequest): Promise<ProjectResponse | null> {
     this.cancel();
     const ticket = this.generation, result = new ProjectResponse(), identity = new ReaderSnapshot();
@@ -2228,7 +2335,7 @@ export class OnlineReader {
         result.denied = true; result.identityRejected = identity.identityRejected; return result;
       }
       authenticated = true;
-      if (query.action === 'download-info' && (proof.binding !== this.binding || !proof.directory ||
+      if ((query.action === 'download-info' || query.imageType()) && (proof.binding !== this.binding || !proof.directory ||
           identity.draftGateway !== proof.draftGateway)) { result.denied = true; return result; }
       if (query.action === 'reference' && (!proof.canCompose || !proof.directory ||
           !proof.draftGateway || identity.draftGateway !== proof.draftGateway)) {
@@ -2238,6 +2345,12 @@ export class OnlineReader {
       const catalog = await this.root(target, identity, get);
       if (!catalog || (proof.directory && proof.directory !== identity.directory)) {
         result.denied = true; return result;
+      }
+      if (query.imageType()) {
+        const picture = await this.projectImage(target, query, cookie, current);
+        if (!await this.bound() || proof.denied) { result.denied = true; return result; }
+        if (!current()) { return null; }
+        result.image = picture; result.message = ''; return result;
       }
       let data: ArchiveObject;
       let taskView: ProjectView | null = null;
@@ -2275,6 +2388,10 @@ export class OnlineReader {
       if (!current()) { result.denied = true; return result; }
       if (/ 401$/.test(message) || (!authenticated && / 403$/.test(message))) {
         result.denied = true; result.identityRejected = true;
+      } else if (message === '网关响应超过限制' || / 413$/.test(message)) {
+        result.message = '图片超过 20 MiB 或电脑端的传输限额。';
+      } else if (message === '图片校验失败') {
+        result.message = '图片校验失败，请重新读取。';
       } else if (/ 403$/.test(message)) {
         result.message = '无权查看此项目内容';
       } else if (/ (400|404|409)$/.test(message)) {
@@ -2348,7 +2465,7 @@ export class OnlineReader {
       if (!this.side && (parent?.sideParent || prior?.sideParent)) { return result.deny(); }
       // Explicit opens, refreshes and sends only need the selected member
       // of this host page. Startup and preview still rank the whole page.
-      const memberOnly = !startup && !preview && ((!!parent && route.mode === 'process') ||
+      const memberOnly = !startup && !preview && ((!!parent && (route.mode === 'process' || !!route.rangeStart)) ||
         (!parent && route.mode === 'recent' && !route.cursor && (forSend || !!prior || !!showBody)));
       const catalog = await this.scope(target, result, get, memberOnly);
       if (!catalog) { return result; }
@@ -2458,6 +2575,36 @@ export class OnlineReader {
             .some((item: SideThread) => this.side!.matches(item)))) { return result.deny(); }
       if (!await this.bound()) { return result.deny(); }
       if (!current()) { return null; }
+      if (route.rangeStart) {
+        // The range and the enclosing recent read must describe the same
+        // projection. A watch stamp alone cannot authenticate an older range.
+        const scope = (wire['session'] || wire['meta']) as ArchiveObject;
+        if (wire['readable'] === false || wire['temporary'] || wire['attachedParent'] ||
+            (scope && !this.allows(target, scope))) { return result.deny(); }
+        if (!parent || !scope || wire['pending'] || wire['reset'] || wire['loadingHistory'] || scope['loadingHistory'] ||
+            wire['sourceVersion'] !== parent.sourceVersion || !value(wire, 'version')) { return result; }
+        if (value(scope, 'draftAccountIdentity') !== parent.draftAccount ||
+            (scope['cwd'] && scope['cwd'] !== parent.directory) ||
+            await this.writerIdentity(parent.directory, scope) !== parent.writerScope) { return result.deny(); }
+        if (!current()) { return null; }
+        const range = wire['range'] as ArchiveObject, index = wire['index'] as ArchiveObject[];
+        const changed = wire['rows'] as ArchiveObject[], deleted = wire['deleted'] as string[];
+        if (!range || range['complete'] !== true || range['start'] !== route.rangeStart || range['end'] !== route.rangeEnd ||
+            !Array.isArray(index) || !index.length || index.length > 3 || index[0]['key'] !== route.rangeStart ||
+            index[index.length - 1]['key'] !== route.rangeEnd || !Array.isArray(changed) || !Array.isArray(deleted) ||
+            index.some((entry: ArchiveObject) => !cursorPattern.test(value(entry, 'key')) || !digestPattern.test(value(entry, 'version'))) ||
+            new Set<string>(index.map((entry: ArchiveObject) => value(entry, 'key'))).size !== index.length) { return result; }
+        const anchor = index.find((entry: ArchiveObject) => entry['key'] === route.key);
+        const rows = changed.filter((row: ArchiveObject) => row['key'] === route.key);
+        if (!anchor) {
+          if (deleted.length === 1 && deleted[0] === route.key && !rows.length) { result.removedKey = route.key; }
+          return result;
+        }
+        if (deleted.length || rows.length !== 1 || anchor['version'] === route.version) { return result; }
+        // Read the revised row through the ordinary body and file validators.
+        // Neighbouring rows are boundary evidence only.
+        wire['rows'] = rows; wire['index'] = [anchor]; wire['hasMore'] = false; wire['before'] = '';
+      }
       if (fileIndex >= 0) {
         const length = readingPoints(value(wire, 'text'));
         const meta = (wire['session'] || wire['meta']) as ArchiveObject;
@@ -2479,7 +2626,7 @@ export class OnlineReader {
         if (checked.page) { checked.page = null; checked.message = '消息列表正在更新，请稍后重试'; }
         return checked;
       }
-      const snapshot = this.page(route, target, wire, result, parent?.page?.synced || Date.now());
+      const snapshot = this.page(route, target, wire, result, parent?.page?.synced || Date.now(), route.wideChunk);
       const meta = (wire['session'] || wire['meta']) as ArchiveObject;
       const answers = new Map<ReadingRow, string>();
       if (!forSend && snapshot.page && !snapshot.denied && (route.mode === 'recent' || route.mode === 'process')) {
@@ -2510,11 +2657,23 @@ export class OnlineReader {
         const pending = showBody && !parent && !prior && route.mode === 'recent' && !route.cursor ?
           snapshot.page.rows.slice().reverse() : snapshot.page.rows;
         for (const row of pending) {
-          if (!row.truncated || !['assistant', 'user', 'error'].includes(row.role)) { continue; }
+          if (!['assistant', 'user', 'error'].includes(row.role)) { continue; }
           const previous = prior?.page?.rows.find((old: ReadingRow) => old.key === row.key && old.version === row.version &&
-            old.role === row.role && old.turn === row.turn && !old.files.length);
-          if (previous && !previous.truncated) { row.finishBody(previous.text); }
-          else if (previous && previous.resumeOffset > 0 && previous.text.startsWith(row.text)) {
+            old.role === row.role && old.turn === row.turn && old.kind === row.kind &&
+            old.phase === row.phase && old.response === row.response);
+          // Recent carries a fresh manifest, even for conditionally reused
+          // bodies. Discard old file grants and bind only that manifest below.
+          if (previous && !previous.truncated && (!previous.files.length || Array.isArray(wire['files']))) {
+            row.reuseBody(previous);
+          }
+          if (!row.truncated) { continue; }
+          if (previous && previous.bodyChunks.length && previous.phase === row.phase && previous.kind === row.kind &&
+              previous.text === row.text && !previous.response && !row.response) {
+            row.chunkWidth = previous.chunkWidth; row.bodyLength = previous.bodyLength;
+            row.bodyChunks = previous.bodyChunks.slice();
+            continue;
+          }
+          if (previous && previous.resumeOffset > 0 && previous.text.startsWith(row.text)) {
             row.text = previous.text; row.resumeOffset = previous.resumeOffset; row.bodyLength = previous.bodyLength;
           }
           const prefix = wire['bodyPrefix'] as ArchiveObject;
@@ -2588,7 +2747,7 @@ export class OnlineReader {
               // A revised or missing body cannot invalidate unrelated messages.
               return null;
             }
-          });
+          }, route.mode === 'recent' && !parent && row === snapshot.page.rows[snapshot.page.rows.length - 1]);
           if (!current()) { return null; }
           if (snapshot.denied) { return snapshot; }
           // File grants are never carried forward by a text checkpoint.
@@ -2617,7 +2776,7 @@ export class OnlineReader {
         bindReadingFiles(snapshot.page, wire, snapshot.sourceVersion,
           parent?.directory || result.directory || (meta ? value(meta, 'cwd') : ''));
       }
-      if (!snapshot.denied && route.mode === 'recent' && !route.cursor && !wire['pending'] && !wire['reset'] &&
+      if (!snapshot.denied && route.mode === 'recent' && !route.rangeStart && !route.cursor && !wire['pending'] && !wire['reset'] &&
           meta && this.allows(target, meta) && !wire['temporary'] && !wire['attachedParent'] && wire['readable'] !== false) {
         const listed = result.directory, actual = value(meta, 'cwd');
         if (listed && actual && listed !== actual) { return snapshot.deny(); }
@@ -2636,9 +2795,7 @@ export class OnlineReader {
           snapshot.liveObservedAt = observedAt;
         }
         // Only the comparison digest may accompany an encrypted draft.
-        const scope = JSON.stringify([snapshot.directory, meta['owner'], meta['provider'], meta['auth'], meta['modelProvider'],
-          (meta['access'] as ArchiveObject)?.['runtime'], this.sideRoot?.writerScope]);
-        snapshot.writerScope = await Digest.sha256(new util.TextEncoder().encodeInto(scope));
+        snapshot.writerScope = await this.writerIdentity(snapshot.directory, meta);
         if (!current()) { return null; }
         if (prior?.canCompose || prior?.sideEditable) {
           if (prior.writerScope !== snapshot.writerScope) { return snapshot.deny(); }

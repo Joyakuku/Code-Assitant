@@ -175,11 +175,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(w.selected?.id, second);
       expect(io.writes, isEmpty);
-      await tester.tap(find.text('展开正文'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.textContaining('继续加载正文'));
-      await tester.pumpAndSettle();
-      expect(find.text('完成'), findsOneWidget);
+      expect(find.text('展开正文'), findsNothing);
+      expect(find.text('🙂好完成'), findsOneWidget);
       expect(find.textContaining('继续加载正文'), findsNothing);
       await w.disconnect();
     },

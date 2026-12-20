@@ -106,7 +106,19 @@ void main() {
         io.overrides = value;
         await start(1);
         expect(w.messages.any((r) => r['key'] == 'old-1'), isFalse);
-        expect(w.error, '无法加载更早的消息');
+        if (value.containsKey('rows')) {
+          expect(w.error, '无法加载更早的消息');
+          expect(w.view, isNotNull);
+        } else {
+          expect(w.error, '会话身份或读取权限已变化，请重新选择');
+          expect(w.view, isNull);
+          expect(w.messages, isEmpty);
+          expect(w.canSubmit, isFalse);
+          expect(w.launchReading, isNull);
+          expect(io.writes, isEmpty);
+          io.overrides = {};
+          await w.open(w.chats.first);
+        }
       }
       io.overrides = {};
       io.cycle = true;

@@ -17,7 +17,7 @@ class BodyFixture extends Fixture {
   int recent = 0;
   final offsets = <int>[];
   void Function(Json, int)? alterPiece;
-  void Function(Json)? alterRecent;
+  void Function(Json)? alterRecent, alterRange;
   Json get answer => {
     'role': 'assistant',
     'turnId': 't',
@@ -75,6 +75,18 @@ class BodyFixture extends Fixture {
       return data;
     }
     final data = await super.request(path, body);
+    if (q['mode'] == 'range' && path.contains(first) && alterRange != null) {
+      if (q['start'] != key || q['end'] != key || q['limit'] != '1') {
+        throw StateError('unexpected range');
+      }
+      data.addAll({
+        'bodyWindow': 65536,
+        'sourceVersion': source,
+        'rows': [answer],
+        'range': <String, dynamic>{'start': key, 'end': key, 'complete': true},
+      });
+      alterRange!(data);
+    }
     if (q['mode'] == 'recent' && path.contains(first)) {
       recent++;
       data.addAll({

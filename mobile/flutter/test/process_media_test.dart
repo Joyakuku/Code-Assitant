@@ -380,15 +380,15 @@ print(json.dumps([p,a,b]))
         await t.pumpAndSettle();
       }
 
-      await tap(find.text('展开正文'));
+      await tap(find.text('查看步骤全文'));
       expect(find.text('复制命令'), findsOneWidget);
-      await tap(find.textContaining('继续加载正文'));
+      await tap(find.textContaining('继续读取步骤'));
       expect(find.text('全部通过 🌙'), findsOneWidget);
       await t.pageBack();
       await t.pumpAndSettle();
       await tap(find.text('下一页过程'));
       expect(find.text('验收结果.png'), findsNothing);
-      await tap(find.text('展开正文'));
+      await tap(find.text('查看步骤全文'));
       await t.tap(find.text('验收结果.png').hitTestable());
       await t.pump();
       await t.pump(const Duration(milliseconds: 350));

@@ -134,6 +134,25 @@ class DownloadHttpTests(unittest.TestCase):
         self.assertRegex(other, r'^[a-f0-9]{16},1$')
         self.assertNotEqual(other, values[0])
 
+    def test_image_limits_distinguish_thumbnail_open_and_explicit_download(self):
+        path = self.root / 'sample.png'
+        self.server.bridge.artifact = lambda *_: {'path': path, 'name': path.name, 'image': True}
+        url = '/api/sessions/' + support.THREAD + '/files/' + 'a' * 64
+        project = '/api/sessions/' + support.THREAD + '/workspace/download?path=sample.png&preview=1'
+        auth = self.login()
+        for dest, intent, mib in ((url, 'thumbnail', 5), (url, 'revalidate', 20), (project, None, 20)):
+            headers = {**auth, **({'X-Bridge-Preview': intent} if intent else {})}
+            with path.open('wb') as stream:
+                stream.truncate(mib << 20)
+            status, reply, data = self.get(headers, dest)
+            self.assertEqual((status, len(data)), (200, mib << 20))
+            self.assertEqual(reply['ETag'], '"sha256-' + hashlib.sha256(data).hexdigest() + '"')
+            with path.open('ab') as stream:
+                stream.write(b'x')
+            self.assertEqual(self.get({**headers, 'If-None-Match': reply['ETag']}, dest)[0], 413)
+            self.assertEqual(self.get({**auth, 'Range': 'bytes=1-4'}, url)[0], 206)
+        self.assertEqual(self.get({}, project)[0], 401)
+
     def test_image_revalidation_requires_live_grant_and_exact_snapshot(self):
         path = self.root / 'sample.png'
         path.write_bytes(self.data)

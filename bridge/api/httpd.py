@@ -21,7 +21,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from bridge.features.workspace.uploads import MAX_FILE
-from bridge.features.workspace.workspace import MAX_TRANSFER, UPLOAD_CHUNK, Workspace
+from bridge.features.workspace.workspace import MAX_TRANSFER, UPLOAD_CHUNK, DownloadTooLarge, Workspace
 from bridge.features.workspace.preferences import transfer_settings
 from bridge.features.workspace.files import workspace_relative_path, media_type
 from bridge.features.notifications.channels import change_delivery, delivery_overview
@@ -2105,6 +2105,12 @@ class Handler(BaseHTTPRequestHandler):
         except SyncCursorChanged as exc:
             self.close_connection = True
             self.output(409, {"error": str(exc), "code": exc.code})
+        except DownloadTooLarge as exc:
+            self.close_connection = True
+            image_preview = (self.headers.get('X-Bridge-Preview') in ('thumbnail', 'revalidate')
+                             or (path.endswith('/workspace/download') and query.get('preview') == ['1']
+                                 and query.get('path', [''])[0].lower().endswith(('.png', '.jpg', '.jpeg', '.webp'))))
+            self.output(413 if image_preview else 400, {"error": str(exc)})
         except ValueError as exc:
             self.close_connection = True
             self.output(400, {"error": str(exc)})
@@ -2187,15 +2193,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.output(200, {**result, **policy})
         # Walk the authorized absolute path without following replaced parent
         # symlinks. Inline images retain their independent preview size bound.
-        with Workspace(path.anchor).download(path.relative_to(path.anchor).as_posix(),
-                limit=50 * 1024 * 1024 if artifact['image'] else policy['clickDownloadMiB'] * 1024 * 1024, **self.download_request()) as (metadata, stream):
+        intent = self.headers.get('X-Bridge-Preview') if not self.headers.get_all('Range') else None
+        limit = {'thumbnail': 5, 'revalidate': 20}.get(intent, 50) if artifact['image'] else policy['clickDownloadMiB']
+        with workspace.download(relative, limit=limit * 1024 * 1024, **self.download_request()) as (metadata, stream):
             mime = mimetypes.guess_type(artifact['name'])[0] if artifact['image'] else media_type(artifact['name']) if preview else None
             return self.download_response(metadata, stream, mime or 'application/octet-stream',
                                           'inline' if artifact['image'] or mime else 'attachment',
                                           validate_image=artifact['image'] and not getattr(bridge, 'temporary', False)
                                           and mime in ('image/png', 'image/jpeg', 'image/webp')
-                                          and self.headers.get('X-Bridge-Preview') == 'revalidate'
-                                          and not self.headers.get_all('Range'))
+                                          and intent in ('thumbnail', 'revalidate'))
 
     def download_request(self):
         # Duplicate Range fields are an unsupported multi-range request.

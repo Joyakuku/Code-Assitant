@@ -201,8 +201,17 @@ class RecentDelta {
           jsonEncode(a) == jsonEncode(b);
 
   Snapshot? merge(Chat chat, Json wire) {
-    if (wire['reset'] == true) throw ReadingRevoked();
-    if (wire['pending'] == true) return null;
+    final meta = obj(wire['session'] ?? wire['meta']);
+    if (wire['readable'] == false ||
+        meta['readable'] == false ||
+        obj(meta['access'])['readable'] == false) {
+      throw ReadingRevoked();
+    }
+    if (wire['reset'] == true ||
+        wire['scanReset'] == true ||
+        wire['pending'] == true) {
+      return null;
+    }
     final fresh = Snapshot(chat, wire);
     checkReading(fresh, previous);
     final raw = wire['unchanged'];
@@ -271,6 +280,14 @@ class RecentDelta {
       Json? copy;
       for (final field in _dynamic) {
         final present = item.containsKey(field);
+        // The assistant index always emits these two optional labels. A
+        // missing label and an explicit null both render as no label. Every
+        // capability field still compares presence as well as value.
+        if ((field == 'model' || field == 'effort') &&
+            item[field] == null &&
+            source[field] == null) {
+          continue;
+        }
         if (present == source.containsKey(field) &&
             (!present || _equal(item[field], source[field]))) {
           continue;

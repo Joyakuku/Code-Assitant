@@ -206,7 +206,7 @@ class _DetailPageState extends State<DetailPage> {
                 builder: (_) => DetailPage(widget.reading, r, origin: origin),
               ),
             ),
-            child: const Text('展开正文'),
+            child: const Text('查看步骤全文'),
           ),
         const Divider(height: 30),
       ],
@@ -222,7 +222,7 @@ class _DetailPageState extends State<DetailPage> {
       final count = process ? groups.length : items.length;
       return Scaffold(
         appBar: AppBar(
-          title: Text(process ? '执行过程' : '消息正文'),
+          title: Text(process ? '执行过程' : '步骤详情'),
           actions: [
             if (valid &&
                 !process &&
@@ -313,7 +313,7 @@ class _DetailPageState extends State<DetailPage> {
                                     child: Text(
                                       process
                                           ? '下一页过程'
-                                          : '继续加载正文（$next / $total）',
+                                          : '继续读取步骤（$next / $total）',
                                     ),
                                   )
                                 : const SizedBox.shrink();

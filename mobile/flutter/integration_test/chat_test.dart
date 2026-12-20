@@ -791,15 +791,15 @@ void main() {
       await tap(find.text('临时侧聊'));
       await tap(find.text('新建'));
       expect(find.text('临时侧聊 · 结束后清除'), findsOneWidget);
-      await tap(find.text('展开正文'));
-      await tap(find.textContaining('继续加载正文'));
+      expect(find.text('展开正文'), findsNothing);
+      expect(find.textContaining('继续加载正文'), findsNothing);
+      expect(find.textContaining('也能控制内存占用', findRichText: true), findsWidgets);
       await tap(find.text('cache.md'));
       expect(find.text('存储位置', findRichText: true), findsOneWidget);
       expect(
         io.calls.where((p) => p.contains('/${SideFixture.created}/files/')),
         isNotEmpty,
       );
-      await back();
       await back();
       await tester.enterText(find.byType(TextField).last, '仅留内存');
       FocusManager.instance.primaryFocus?.unfocus();
@@ -1501,8 +1501,8 @@ void main() {
       expect(find.text('复查构建与截图'), findsOneWidget);
       await tap(find.text('复查构建与截图'));
       await photo();
-      await tap(find.text('展开正文').first);
-      await tap(find.textContaining('继续加载正文'));
+      await tap(find.text('查看步骤全文').first);
+      await tap(find.textContaining('继续读取步骤'));
       expect(find.text('全部通过 🌙'), findsOneWidget);
       expect(find.text('复制输出'), findsOneWidget);
       await back();
@@ -1511,7 +1511,7 @@ void main() {
       io.onlyPicture = true;
       await tap(find.text('复查构建与截图'));
       expect(find.text('验收结果.png'), findsNothing);
-      await tap(find.text('展开正文').last);
+      await tap(find.text('查看步骤全文').last);
       await photo();
       await back();
       await back();

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // See THIRD_PARTY_NOTICES.md.
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'reading_position.dart';
 import 'turn_folding.dart';
 import 'transport.dart';
@@ -32,25 +33,104 @@ class FollowPhysics extends ScrollPhysics {
       isScrolling: isScrolling,
       velocity: velocity,
     );
-    if (isScrolling || velocity != 0 || !follows()) return adjusted;
-    // 上一帧之后可能刚追过底(帧后 jumpTo):看当前位置,也看上次记下的。
-    final at = newPosition.pixels > oldPosition.pixels
-        ? newPosition.pixels
-        : oldPosition.pixels;
-    if (oldPosition.maxScrollExtent - at > 1 && !glides()) return adjusted;
-    if (glides() && newPosition.maxScrollExtent >= at) return adjusted;
+    if (!follows()) return adjusted;
+    // Keep the currently painted location through the first layout. Clamping
+    // after a shrink still happens here, before an uncovered edge can paint.
+    if (glides()) {
+      return newPosition.pixels.clamp(
+        newPosition.minScrollExtent,
+        newPosition.maxScrollExtent,
+      );
+    }
     return newPosition.maxScrollExtent;
   }
 }
 
-Future<void> glideToEnd(ScrollPosition p) {
-  final distance =
-      p.extentAfter / p.viewportDimension.clamp(1, double.infinity);
-  final ms = (180 + distance * 65).clamp(180, 360).round();
-  return p.animateTo(
-    p.maxScrollExtent,
-    duration: Duration(milliseconds: ms),
-    curve: Curves.easeOutCubic,
+// A single driven activity per viewport. A cubic Hermite segment ends at
+// rest. Retargeting uses the current velocity rather than restarting a new
+// easing curve from every height notification.
+class _FollowActivity extends ScrollActivity {
+  _FollowActivity(_ReadingPosition p) : super(p) {
+    _target(p, Duration.zero);
+    _ticker = p.context.vsync.createTicker(_tick)..start();
+  }
+  late final Ticker _ticker;
+  late double _from, _end, _seconds, _slope;
+  Duration _since = Duration.zero, _last = Duration.zero;
+  @override
+  double velocity = 0;
+  @override
+  bool get shouldIgnorePointer => false;
+  @override
+  bool get isScrolling => true;
+
+  void _target(_ReadingPosition p, Duration elapsed) {
+    _from = p.pixels;
+    _end = p.maxScrollExtent;
+    _since = elapsed;
+    final distance = _end - _from;
+    _seconds =
+        (.18 + .065 * distance / p.viewportDimension.clamp(1, double.infinity))
+            .clamp(.18, .36);
+    // Bound the slope to the monotone range even if the new target is closer.
+    _slope = distance <= 0 ? 0 : (velocity * _seconds / distance).clamp(0, 3);
+  }
+
+  void _tick(Duration elapsed) {
+    final p = delegate as _ReadingPosition;
+    if (p.extentAfter <= 0 || !p.owner.mayFollow()) {
+      p.goIdle();
+      return;
+    }
+    if (_end != p.maxScrollExtent) _target(p, _last);
+    _last = elapsed;
+    final t = ((elapsed - _since).inMicroseconds / 1000000 / _seconds).clamp(
+      0.0,
+      1.0,
+    );
+    final rest = 1 - t;
+    final fraction = t * t * (3 - 2 * t) + _slope * t * rest * rest;
+    velocity =
+        (_end - _from) * rest * (6 * t + _slope * (1 - 3 * t)) / _seconds;
+    final next = (_from + (_end - _from) * fraction).clamp(p.pixels, _end);
+    if (p.setPixels(next) != 0 || t >= 1) p.goIdle();
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+}
+
+// Sliver indices on the earlier side count backwards from the pivot.
+// The outer key lets Flutter move the existing child across an insertion
+// inside one sliver. The inner row GlobalKey handles crossing the pivot.
+class ReadingSlivers {
+  ReadingSlivers(this.items, this.origin, this.render);
+  final List<Json> items;
+  final int origin;
+  final Widget Function(int) render;
+  late final _indices = {
+    for (final (i, item) in items.indexed) str(item['key']): i,
+  };
+
+  SliverList list({Key? key, bool earlier = false}) => SliverList.builder(
+    key: key,
+    itemCount: earlier ? origin : items.length - origin,
+    findChildIndexCallback: (key) {
+      if (key is! ValueKey<String>) return null;
+      final index = _indices[key.value];
+      if (index == null || (index < origin) != earlier) return null;
+      return earlier ? origin - 1 - index : index - origin;
+    },
+    itemBuilder: (_, i) {
+      final at = earlier ? origin - 1 - i : origin + i;
+      return KeyedSubtree(
+        key: ValueKey(str(items[at]['key'])),
+        child: render(at),
+      );
+    },
   );
 }
 
@@ -69,24 +149,38 @@ mixin ReadingViewport<T extends StatefulWidget> on State<T> {
 
   void interruptMotion() {
     motion++;
+    scroll.stopFollowing();
     scroll.restoreOffset = null;
   }
 
   bool get canFollow => following && !touching && !selectionHold;
 
-  // A layout change can enqueue another follow while an animation is running.
-  // Only the latest intent may move this route, and only on its own controller.
-  Future<void> followEnd(int ticket, {required bool glide}) async {
-    if (!mounted || motion != ticket || !canFollow || !scroll.hasClients) {
-      return;
+  bool _positioned = false;
+  bool _motionAllowed = false;
+  bool get glide => _positioned && _motionAllowed;
+  bool _pending = false;
+
+  void followTail() {
+    if (_pending || !canFollow) return;
+    _pending = true;
+    final ticket = motion;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pending = false;
+      if (mounted && motion == ticket) followEnd();
+    });
+  }
+
+  void followEnd({bool immediate = false}) {
+    if (!mounted || !canFollow || !scroll.hasClients) return;
+    final p = scroll.position as _ReadingPosition;
+    final animate = glide && !immediate;
+    _positioned = true;
+    if (p.extentAfter <= .5) return;
+    if (!animate) {
+      p.jumpTo(p.maxScrollExtent);
+    } else {
+      p.follow();
     }
-    final position = scroll.position;
-    if (position.extentAfter <= .5) return;
-    if (!glide || MediaQuery.disableAnimationsOf(context)) {
-      position.jumpTo(position.maxScrollExtent);
-      return;
-    }
-    await glideToEnd(position);
   }
 
   void restorePoint(ReadingPosition point) {
@@ -120,6 +214,13 @@ mixin ReadingViewport<T extends StatefulWidget> on State<T> {
     required bool retain,
     ReadingPosition? fallback,
   }) {
+    _motionAllowed =
+        !MediaQuery.disableAnimationsOf(context) &&
+        !MediaQuery.accessibleNavigationOf(context) &&
+        TickerMode.of(context) &&
+        (ModalRoute.isCurrentOf(context) ?? true);
+    scroll.onGrowth = followTail;
+    scroll.mayFollow = () => mounted && canFollow && _motionAllowed;
     ReadingPosition? kept;
     if (retain &&
         !following &&
@@ -151,6 +252,12 @@ class ReadingScrollController extends ScrollController {
   ReadingScrollController({super.initialScrollOffset})
     : super(keepScrollOffset: false);
   double? restoreOffset;
+  VoidCallback? onGrowth;
+  bool Function() mayFollow = () => false;
+
+  void stopFollowing() {
+    if (hasClients) (position as _ReadingPosition).stopFollowing();
+  }
 
   @override
   ScrollPosition createScrollPosition(
@@ -175,6 +282,13 @@ class _ReadingPosition extends ScrollPositionWithSingleContext {
       );
   final ReadingScrollController owner;
   int corrections = 0;
+  void follow() {
+    if (activity is IdleScrollActivity) beginActivity(_FollowActivity(this));
+  }
+
+  void stopFollowing() {
+    if (activity is _FollowActivity) goIdle();
+  }
 
   @override
   bool applyContentDimensions(double minScrollExtent, double maxScrollExtent) {
@@ -188,6 +302,17 @@ class _ReadingPosition extends ScrollPositionWithSingleContext {
     }
     corrections = 0;
     owner.restoreOffset = null;
-    return super.applyContentDimensions(minScrollExtent, maxScrollExtent);
+    final grew = hasContentDimensions && maxScrollExtent > this.maxScrollExtent;
+    final accepted = super.applyContentDimensions(
+      minScrollExtent,
+      maxScrollExtent,
+    );
+    if (grew &&
+        offset == null &&
+        maxScrollExtent > pixels &&
+        activity is IdleScrollActivity) {
+      owner.onGrowth?.call();
+    }
+    return accepted;
   }
 }

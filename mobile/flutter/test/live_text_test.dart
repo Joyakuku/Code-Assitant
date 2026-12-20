@@ -8,6 +8,7 @@ import 'package:code_assistant/workbench.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'fixture.dart';
 import 'side_fixture.dart';
 
@@ -24,34 +25,6 @@ Json message(String text) => {
 };
 
 void main() {
-  for (final text in [
-    'hello',
-    '````dart\n```\n\n$sample',
-    '```dart\n```nested\n\n$sample',
-    '<details>\n\n$sample',
-    r'\('
-        '\n\n$sample',
-    'a' * 8193,
-    '**加粗部分保持完整**',
-    r'$$x+y$$',
-    '- 不可分割的列表条目',
-    '[长链接](https://site.test/path)',
-    '1. 检查目录与文件',
-    'https://site.test',
-    '```dart\n\n$sample',
-    'x|y|z|x|y|z',
-    '~~格式化内容~~',
-    '<proposed_plan>$sample',
-    '正文\n    缩进代码片段',
-    '联系人 user@mail.test',
-  ].indexed) {
-    test(
-      'structured or tiny content ${text.$1} goes straight to the reader',
-      () {
-        expect(phraseStops(text.$2, 0, completed: false), isEmpty);
-      },
-    );
-  }
   for (final entry in <String, dynamic>{
     'kind': 'plan',
     'role': 'user',
@@ -74,25 +47,6 @@ void main() {
       ),
     );
   }
-  test('bounded grapheme-safe steps after a closed code fence', () {
-    const code = '```dart\nreturn 1;\n```\n\n';
-    final full = code + ('👨‍👩‍👧‍👦🇨🇳é👍🏽🌙' * 60);
-    final boundaries = <int>{};
-    int pos = 0;
-    for (final cluster in full.characters) {
-      pos += cluster.length;
-      boundaries.add(pos);
-    }
-    for (final completed in [false, true]) {
-      final stops = phraseStops(full, 0, completed: completed);
-      expect(stops, isNotEmpty);
-      expect(stops.length, lessThan(completed ? 4 : 9));
-      expect(stops.first, greaterThan(code.length));
-      expect(stops.every(boundaries.contains), isTrue);
-      expect(stops.toSet().length, stops.length);
-      expect(stops, orderedEquals(stops.toList()..sort()));
-    }
-  });
   Widget host(
     String text, {
     bool follow = true,
@@ -106,46 +60,104 @@ void main() {
         disableAnimations: reduced,
         accessibleNavigation: accessible,
       ),
-      child: StreamingProse(
-        row: {...message(text), ...extra},
-        text: text,
-        follow: follow,
-        arrival: arrival,
-        render: (s) => Text(s),
+      child: SingleChildScrollView(
+        child: StreamingProse(
+          row: {...message(text), ...extra},
+          text: text,
+          follow: follow,
+          arrival: arrival,
+          render: (s) => Text(s),
+        ),
       ),
     ),
   );
+  for (final text in [
+    'hello',
+    '````dart\n```\n\n$sample',
+    '```dart\n```nested\n\n$sample',
+    '<details>\n\n$sample',
+    r'\('
+        '\n\n$sample',
+    'a' * 8193,
+    '**加粗部分保持完整**',
+    r'$$x+y$$',
+    '- 不可分割的列表条目',
+    '[长链接](https://site.test/path)',
+    '1. 检查目录与文件',
+    'https://site.test',
+    '```dart\n\n$sample',
+    'x|y|z|x|y|z',
+    '~~格式化内容~~',
+    '<proposed_plan>$sample',
+    '正文\n    缩进代码片段',
+    '联系人 user@mail.test',
+  ].indexed) {
+    testWidgets(
+      'structured or tiny content ${text.$1} goes straight to the reader',
+      (t) async {
+        await t.pumpWidget(host(text.$2, arrival: true));
+        expect(find.text(text.$2), findsOneWidget);
+      },
+    );
+  }
+  testWidgets('a burst commits the latest complete text within 80 ms', (
+    t,
+  ) async {
+    await t.pumpWidget(host(prefix));
+    await t.pumpWidget(host(sample));
+    expect(find.text(prefix), findsOneWidget);
+    await t.pump(const Duration(milliseconds: 60));
+    await t.pumpWidget(host(sample + tail));
+    expect(find.text(prefix), findsOneWidget);
+    await t.pump(const Duration(milliseconds: 20));
+    expect(find.text(sample + tail), findsOneWidget);
+    await t.pumpWidget(host('改写后的另一条消息'));
+    expect(find.text('改写后的另一条消息'), findsOneWidget);
+  });
   testWidgets(
-    'existing history appears immediately, append progresses and finishes',
-    (t) async {
-      await t.pumpWidget(host(prefix));
-      expect(find.text(prefix), findsOneWidget);
-      await t.pumpWidget(host(sample));
-      final first = t.widget<Text>(find.byType(Text)).data!;
-      expect(first, startsWith(prefix));
-      expect(first.length, lessThan(sample.length));
-      await t.pump(const Duration(milliseconds: 36));
-      expect(
-        t.widget<Text>(find.byType(Text)).data!.length,
-        greaterThan(first.length),
-      );
-      await t.pump(const Duration(milliseconds: 330));
-      expect(find.text(sample), findsOneWidget);
-    },
-  );
-  testWidgets(
-    'fast consecutive updates never jump backwards or replay old suffix',
+    'paragraph, closed fence and final text publish without playback',
     (t) async {
       await t.pumpWidget(host(sample, arrival: true));
-      final visible = t.widget<Text>(find.byType(Text)).data!;
-      expect(visible.length, lessThan(sample.length));
-      await t.pumpWidget(host(sample + tail));
-      expect(t.widget<Text>(find.byType(Text)).data!, startsWith(visible));
-      await t.pumpWidget(host('改写后的另一条消息'));
-      await t.pump(const Duration(milliseconds: 380));
-      expect(find.text('改写后的另一条消息'), findsOneWidget);
+      expect(find.text(sample), findsOneWidget);
+      for (final end in ['\n\n正文', '\n```dart\nreturn 1;\n```\n']) {
+        await t.pumpWidget(host(sample));
+        await t.pumpWidget(host(sample + end));
+        expect(find.text(sample + end), findsOneWidget);
+      }
+      final full = sample + '👨‍👩‍👧‍👦🇨🇳é👍🏽🌙' * 60;
+      await t.pumpWidget(host(sample));
+      await t.pumpWidget(host(full, extra: {'turnStatus': 'completed'}));
+      expect(find.text(full), findsOneWidget);
     },
   );
+  testWidgets('stream keeps the first paragraph parser and its state', (
+    t,
+  ) async {
+    Future<void> show(String value) => t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ChatBody(
+            row: message(value),
+            text: value,
+            follow: true,
+            arrival: false,
+            fontSize: 16,
+          ),
+        ),
+      ),
+    );
+    await show(prefix);
+    final first = find.byType(MarkdownBody).first;
+    final initial = t.widget(first), state = t.state(first);
+    await show('$prefix\n\n$tail');
+    expect(find.byType(MarkdownBody), findsNWidgets(2));
+    expect(t.state(first), same(state));
+    expect(t.widget(first), same(initial));
+    await show('$prefix\n\n$tail$tail');
+    await t.pump(const Duration(milliseconds: 80));
+    expect(t.widget(first), same(initial));
+    expect(find.text(tail + tail, findRichText: true), findsWidgets);
+  });
   for (final reason in [
     'reduced',
     'accessibility',
@@ -159,8 +171,9 @@ void main() {
     testWidgets(
       '$reason cancels remaining presentation and keeps the full source',
       (t) async {
-        await t.pumpWidget(host(sample, arrival: true));
-        expect(find.text(sample), findsNothing);
+        await t.pumpWidget(host(prefix));
+        await t.pumpWidget(host(sample));
+        expect(find.text(prefix), findsOneWidget);
         await t.pumpWidget(
           host(
             sample,
@@ -259,7 +272,7 @@ void main() {
     );
   }
   testWidgets(
-    'workbench refresh reveals phrases, defers reply actions and follows the stream',
+    'workbench refresh coalesces the tail, defers reply actions and follows the stream',
     (t) async {
       final io = Fixture()..active = true;
       io.messages
@@ -355,6 +368,51 @@ void main() {
     w.dispose();
     await io.events.close();
   });
+  for (final id in [SideFixture.saved, SideFixture.temporary]) {
+    testWidgets('side follows new paragraphs with intermediate frames $id', (
+      t,
+    ) async {
+      final io = SideFixture()..live = true;
+      final w = Workbench(io);
+      addTearDown(() async {
+        w.dispose();
+        await io.events.close();
+        await io.ledger.events.close();
+      });
+      for (var i = 0; i < 10; i++) {
+        io.sent.add({...message('第$i段'), 'key': 'note-$i', 'turnId': io.turn});
+      }
+      await w.connect(machine);
+      final space = SideSpace(w);
+      final reader = SideReader(space, (await space.directory()).find(id)!);
+      await t.pumpWidget(MaterialApp(home: SideConversation(reader)));
+      await t.pumpAndSettle();
+      final list = find.byType(CustomScrollView).first;
+      final position = t.widget<CustomScrollView>(list).controller!.position;
+      expect(position.extentAfter, lessThan(1));
+      final last = find.text('第9段', findRichText: true);
+      final y = t.getTopLeft(last).dy;
+      final composer = find.byType(TextField).last;
+      final rect = t.getRect(composer);
+      io.sent.add({...message(tail * 4), 'turnId': io.turn});
+      await t.pump(const Duration(seconds: 3));
+      await t.pump();
+      expect(reader.messages.last['text'], tail * 4);
+      expect(t.getTopLeft(last).dy, closeTo(y, .01));
+      expect(position.extentAfter, greaterThan(1));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 65));
+      expect(t.getTopLeft(last).dy, lessThan(y));
+      expect(position.extentAfter, greaterThan(1));
+      expect(t.getRect(composer), rect);
+      await t.pumpAndSettle();
+      expect(position.extentAfter, lessThan(1));
+      expect(t.getRect(composer), rect);
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await w.disconnect();
+    });
+  }
   for (final target in ['user', 'markdown', 'code']) {
     testWidgets(
       'side $target selection pauses the side only and protects the root draft',

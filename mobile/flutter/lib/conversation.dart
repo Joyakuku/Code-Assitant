@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'timeline_gap.dart';
 import 'timing.dart';
 import 'chat_timeline.dart';
 import 'question_button.dart';
@@ -58,6 +59,7 @@ class _ConversationState extends State<Conversation>
   @override
   late final ReadingScrollController scroll;
   final turns = TurnChoices();
+  int? _gapMotion;
   final tail = TailTracker();
   final reveal = SearchReveal();
   ReadingPosition? searchHit;
@@ -66,8 +68,6 @@ class _ConversationState extends State<Conversation>
   bool localFrame = false;
   String lastStatus = '';
   final processFrames = ProcessFrames();
-  bool glide = false;
-  Timer? glideWindow;
   final measured = <String, double>{};
   (double, double)? measuredFor;
   double? extraHeight;
@@ -112,13 +112,6 @@ class _ConversationState extends State<Conversation>
       resumeMark?.call(Stage.layoutShift);
     }
     previousFooter = y;
-  }
-
-  void followTail() {
-    final ticket = ++motion;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(followEnd(ticket, glide: glide));
-    });
   }
 
   Object? _projectionKey;
@@ -204,6 +197,7 @@ class _ConversationState extends State<Conversation>
       return;
     }
     if (searchTicket != w.generation || w.suspended || w.pickerPaused) return;
+    w.session.viewportAnchor = str(projected[point.index]['key']);
     unawaited(
       w.remember(ReadingPosition.capture(projected, point.index, point.offset)),
     );
@@ -211,7 +205,6 @@ class _ConversationState extends State<Conversation>
 
   @override
   void dispose() {
-    glideWindow?.cancel();
     widget.w.releaseScreen(searchTicket);
     editor.dispose();
     scroll.dispose();
@@ -223,6 +216,7 @@ class _ConversationState extends State<Conversation>
     if (local != null) {
       local.moveTo(null);
     } else if (searchTicket == w.generation) {
+      w.session.viewportAnchor = null;
       unawaited(w.remember(null));
     }
   }
@@ -263,9 +257,7 @@ class _ConversationState extends State<Conversation>
         s != null && (localFrame || searchTicket != w.generation);
     if (local != null && !localFrame) {
       captureLayout();
-      motion++;
-      glideWindow?.cancel();
-      glide = false;
+      interruptMotion();
       resumeMark = w.resumeTiming ?? w.timing.start(Stage.localFrame);
       final frame = local;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -286,12 +278,6 @@ class _ConversationState extends State<Conversation>
         turns.reveal = null;
       }
       searchTicket = w.generation;
-      glide = following && !selectionHold && !touching;
-      glideWindow?.cancel();
-      glideWindow = Timer(const Duration(milliseconds: 1200), () {
-        glide = false;
-        resumeMark = null;
-      });
       _composerKey = null;
       final session = w.generation;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -325,7 +311,7 @@ class _ConversationState extends State<Conversation>
         s,
         w.messages,
         w.answers,
-        complete: (row) => w.bodies.lookup(s, row)?.complete == true,
+        complete: (row) => w.bodies.presentedComplete(s, row),
       );
       _projectionKey = key;
       w.screenRows(_layout);
@@ -364,6 +350,11 @@ class _ConversationState extends State<Conversation>
       pivot = items.last['key'];
     }
 
+    if (s != null && !following && scroll.hasClients) {
+      w.session.viewportAnchor = pivot;
+    } else if (s != null && following) {
+      w.session.viewportAnchor = null;
+    }
     final start = originIndex;
     const center = ValueKey('recent');
     Widget row(int i) {
@@ -411,7 +402,34 @@ class _ConversationState extends State<Conversation>
       if (height == null) {
         return NotificationListener<ReferencePainted>(
           onNotification: trackReference,
-          child: cell,
+          child:
+              (local?.mountedGaps ?? w.session.timeline.gaps).contains(rowKey)
+              ? Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TimelineGap(
+                      key: ValueKey(rowKey),
+                      local: local != null,
+                      automatic: () {
+                        if (_gapMotion == motion || touching) return false;
+                        _gapMotion = motion;
+                        return !following &&
+                            !selectionHold &&
+                            !w.pickerPaused &&
+                            !w.suspended;
+                      },
+                      load:
+                          local != null ||
+                              w.reading ||
+                              w.pickerPaused ||
+                              w.suspended
+                          ? null
+                          : () => w.older(gap: rowKey),
+                    ),
+                    cell,
+                  ],
+                )
+              : cell,
         );
       }
       return NotificationListener<ReferencePainted>(
@@ -431,6 +449,7 @@ class _ConversationState extends State<Conversation>
       );
     }
 
+    final slivers = ReadingSlivers(items, start, row);
     return SafeArea(
       top: false,
       child: LayoutBuilder(
@@ -487,7 +506,6 @@ class _ConversationState extends State<Conversation>
                           scroll.position.extentAfter > .5) {
                         setState(() => following = false);
                       }
-                      glide = false;
                       interruptMotion();
                     },
                     onPointerUp: (_) {
@@ -496,120 +514,96 @@ class _ConversationState extends State<Conversation>
                     onPointerCancel: (_) {
                       touching = false;
                     },
-                    child: NotificationListener<ScrollMetricsNotification>(
-                      onNotification: (event) {
-                        if (event.depth == 0 &&
-                            following &&
-                            glide &&
-                            !touching &&
-                            scroll.hasClients &&
-                            !scroll.position.isScrollingNotifier.value &&
-                            event.metrics.extentAfter > .5) {
-                          followTail();
-                        }
-                        return false;
+                    child: NotificationListener<BodyComplete>(
+                      onNotification: (_) {
+                        setState(() {
+                          _projectionKey = null;
+                        });
+                        return true;
                       },
-                      child: NotificationListener<BodyComplete>(
-                        onNotification: (_) {
-                          setState(() {
-                            _projectionKey = null;
-                          });
+                      child: NotificationListener<ReadingSelection>(
+                        onNotification: (event) {
+                          if (!event.active) return true;
+                          interruptMotion();
+                          w.cancelSeek();
+                          selectionHold = true;
+                          if (following) {
+                            setState(() => following = false);
+                            WidgetsBinding.instance.addPostFrameCallback(
+                              (_) => savePosition(),
+                            );
+                          }
                           return true;
                         },
-                        child: NotificationListener<ReadingSelection>(
-                          onNotification: (event) {
-                            if (!event.active) return true;
-                            interruptMotion();
-                            w.cancelSeek();
-                            selectionHold = true;
-                            if (following) {
-                              setState(() => following = false);
-                              WidgetsBinding.instance.addPostFrameCallback(
-                                (_) => savePosition(),
-                              );
+                        child: NotificationListener<ScrollNotification>(
+                          onNotification: (n) {
+                            if (n.depth == 0 &&
+                                n is ScrollStartNotification &&
+                                n.dragDetails != null) {
+                              reveal.cancel();
+                              local?.moveTo(null);
+                              selectionHold = false;
+                              w.cancelSeek();
                             }
-                            return true;
+                            if (n.depth == 0 &&
+                                n is ScrollUpdateNotification &&
+                                n.dragDetails != null &&
+                                following) {
+                              setState(() => following = false);
+                            }
+                            if (n.depth == 0 &&
+                                n is ScrollEndNotification &&
+                                !following) {
+                              if (!reveal.moving &&
+                                  !selectionHold &&
+                                  n.metrics.extentAfter <= 8) {
+                                clearPosition();
+                                searchHit = null;
+                                setState(() => following = true);
+                              } else {
+                                final ticket = motion;
+                                WidgetsBinding.instance.addPostFrameCallback((
+                                  _,
+                                ) {
+                                  if (!mounted ||
+                                      ticket != motion ||
+                                      reveal.moving) {
+                                    return;
+                                  }
+                                  savePosition();
+                                  settleOrigin();
+                                });
+                              }
+                            }
+                            return false;
                           },
-                          child: NotificationListener<ScrollNotification>(
-                            onNotification: (n) {
-                              if (n.depth == 0 &&
-                                  n is ScrollStartNotification &&
-                                  n.dragDetails != null) {
-                                reveal.cancel();
-                                local?.moveTo(null);
-                                selectionHold = false;
-                                w.cancelSeek();
-                              }
-                              if (n.depth == 0 &&
-                                  n is ScrollUpdateNotification &&
-                                  n.dragDetails != null &&
-                                  following) {
-                                setState(() => following = false);
-                              }
-                              if (n.depth == 0 &&
-                                  n is ScrollEndNotification &&
-                                  !following) {
-                                if (!reveal.moving &&
-                                    !selectionHold &&
-                                    n.metrics.extentAfter <= 8) {
-                                  clearPosition();
-                                  searchHit = null;
-                                  setState(() => following = true);
-                                } else {
-                                  final ticket = motion;
-                                  WidgetsBinding.instance.addPostFrameCallback((
-                                    _,
-                                  ) {
-                                    if (!mounted ||
-                                        ticket != motion ||
-                                        reveal.moving) {
-                                      return;
-                                    }
-                                    savePosition();
-                                    settleOrigin();
-                                  });
-                                }
-                              }
-                              return false;
-                            },
-                            child: CustomScrollView(
-                              controller: scroll,
-                              center: center,
-                              anchor: tailOrigin ? 1 : 0,
-                              cacheExtent: 100,
-                              physics: FollowPhysics(
-                                () => canFollow,
-                                glides: () => glide,
-                              ),
-                              slivers: [
-                                if (w.before.isNotEmpty && !w.pickerPaused)
-                                  SliverToBoxAdapter(
-                                    child: TextButton(
-                                      onPressed: w.reading ? null : w.older,
-                                      child: Text(
-                                        w.reading ? '读取中…' : '加载更早的消息',
-                                      ),
-                                    ),
-                                  ),
-                                if (start > 0)
-                                  SliverList.builder(
-                                    itemCount: start,
-                                    itemBuilder: (_, i) => row(start - 1 - i),
-                                  ),
-                                SliverList.builder(
-                                  key: center,
-                                  itemCount: items.length - start,
-                                  itemBuilder: (_, i) => row(start + i),
-                                ),
-                                if (lastStatus.isNotEmpty)
-                                  SliverToBoxAdapter(
-                                    child: TimelineStatus(
-                                      lastStatus,
-                                      pending: localFrame,
-                                    ),
-                                  ),
-                              ],
+                          child: CustomScrollView(
+                            controller: scroll,
+                            center: center,
+                            anchor: tailOrigin ? 1 : 0,
+                            cacheExtent: 100,
+                            physics: FollowPhysics(
+                              () => canFollow,
+                              glides: () => glide,
                             ),
+                            slivers: [
+                              if (w.before.isNotEmpty && !w.pickerPaused)
+                                SliverToBoxAdapter(
+                                  child: TextButton(
+                                    onPressed: w.reading ? null : w.older,
+                                    child: Text(w.reading ? '读取中…' : '加载更早的消息'),
+                                  ),
+                                ),
+                              if (start > 0) slivers.list(earlier: true),
+                              slivers.list(key: center),
+                              if (lastStatus.isNotEmpty)
+                                SliverToBoxAdapter(
+                                  child: TimelineStatus(
+                                    lastStatus,
+                                    pending: localFrame,
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                       ),
@@ -1148,10 +1142,7 @@ class Message extends StatelessWidget {
             InlineBody(source, renderBody, key: ValueKey(item['key']))
           else if (!user || text.isNotEmpty)
             MessagePaths.online(source, text, renderBody(text)),
-          if (answer != null ||
-              item['truncated'] == true ||
-              item['role'] != 'assistant' && !user ||
-              legacyReply(item))
+          if (answer != null || legacyReply(item))
             Wrap(
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
@@ -1189,8 +1180,6 @@ class Message extends StatelessWidget {
                             },
                     ),
                 ],
-                if (item['truncated'] == true)
-                  TextButton(onPressed: details, child: const Text('展开正文')),
               ],
             ),
         ],
@@ -1243,8 +1232,9 @@ class ChatBody extends StatelessWidget {
   final ValueChanged<String>? openFile;
   @override
   Widget build(BuildContext context) {
-    Widget render(String visible) => _Prose(visible, fontSize, openFile);
-    if (!liveCandidate(row)) return render(text);
+    final live = liveCandidate(row);
+    Widget render(String visible) => _Prose(visible, fontSize, openFile, live);
+    if (!live) return render(text);
     return StreamingProse(
       key: ValueKey((row['turnId'], row['key'], row['phase'])),
       row: row,
@@ -1259,7 +1249,8 @@ class ChatBody extends StatelessWidget {
 // Keep only the current visible cell. With explicit file callbacks, always
 // rebuild so that an old access grant cannot be retained by this cache.
 class _Prose extends StatefulWidget {
-  const _Prose(this.text, this.fontSize, this.openFile);
+  const _Prose(this.text, this.fontSize, this.openFile, this.live);
+  final bool live;
   final String text;
   final double fontSize;
   final ValueChanged<String>? openFile;
@@ -1269,32 +1260,80 @@ class _Prose extends StatefulWidget {
 
 class _ProseState extends State<_Prose> {
   Widget? _cached;
+  final _prefix = <(String, Widget)>[];
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _cached = null;
+    _prefix.clear();
   }
 
   @override
   void didUpdateWidget(_Prose oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.text != oldWidget.text ||
+    if (widget.live != oldWidget.live ||
         widget.fontSize != oldWidget.fontSize ||
         widget.openFile != null ||
         oldWidget.openFile != null) {
+      _prefix.clear();
+      _cached = null;
+    } else if (widget.text != oldWidget.text) {
       _cached = null;
     }
   }
 
+  // A blank line closes a plain paragraph. Keep its parser mounted and
+  // leave the first possibly structured paragraph and everything following
+  // it together, so references, lists, tables and fences retain context.
+  List<Widget> _blocks() {
+    final text = widget.text;
+    final children = <Widget>[];
+    int start = 0, count = 0;
+    if (widget.live && widget.openFile == null) {
+      while (start < text.length && count < 128) {
+        final boundary = text.indexOf('\n\n', start);
+        final end = boundary < 0 ? text.length : boundary;
+        if (end - start > 8192) break;
+        final part = text.substring(start, end);
+        if (count < _prefix.length && _prefix[count].$1 != part) {
+          _prefix.length = count;
+        }
+        if (count == _prefix.length) {
+          if (plainTail(part) != 0) break;
+          final body = markdown(
+            context,
+            part,
+            fontSize: widget.fontSize,
+          ).single;
+          _prefix.add((part, _spaced(body, count)));
+        }
+        children.add(_prefix[count++].$2);
+        start = boundary < 0 ? end : end + 2;
+      }
+    }
+    _prefix.length = count;
+    if (start < text.length) {
+      for (final child in markdown(
+        context,
+        text.substring(start),
+        fontSize: widget.fontSize,
+        openFile: widget.openFile,
+      )) {
+        children.add(_spaced(child, count));
+        count = 0;
+      }
+    }
+    return children;
+  }
+
+  Widget _spaced(Widget body, int previous) => previous == 0
+      ? body
+      : Padding(padding: const EdgeInsets.only(top: 12), child: body);
+
   @override
   Widget build(BuildContext context) => _cached ??= Column(
     crossAxisAlignment: CrossAxisAlignment.start,
-    children: markdown(
-      context,
-      widget.text,
-      fontSize: widget.fontSize,
-      openFile: widget.openFile,
-    ).toList(),
+    children: _blocks(),
   );
 }
 
@@ -1639,8 +1678,6 @@ class LocalMessage extends StatelessWidget {
                 ),
               if (row['answer'] == true)
                 const IconButton(onPressed: null, icon: Icon(Icons.more_vert)),
-              if (row['paged'] == true)
-                const TextButton(onPressed: null, child: Text('展开正文')),
             ],
           ),
         ],

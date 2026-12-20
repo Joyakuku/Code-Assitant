@@ -115,6 +115,7 @@ class _ReplyThumbnailState extends State<ReplyThumbnail>
   ModalRoute<dynamic>? route;
   final positions = <ScrollPosition>[];
   bool scheduled = false, failed = false;
+  String? notice;
 
   bool get visible {
     final state = WidgetsBinding.instance.lifecycleState;
@@ -151,6 +152,7 @@ class _ReplyThumbnailState extends State<ReplyThumbnail>
     picture?.dispose();
     picture = null;
     failed = false;
+    notice = null;
   }
 
   @override
@@ -185,7 +187,6 @@ class _ReplyThumbnailState extends State<ReplyThumbnail>
     super.didUpdateWidget(oldWidget);
     final a = oldWidget.source, b = widget.source;
     if (!a.current ||
-        a.stamp != b.stamp ||
         !a.file.same(b.file) ||
         a.reading.ticket != b.reading.ticket ||
         a.reading.snapshot.binding != b.reading.snapshot.binding ||
@@ -253,8 +254,13 @@ class _ReplyThumbnailState extends State<ReplyThumbnail>
       } else {
         decoded.dispose();
       }
-    } catch (_) {
-      if (current()) setState(() => failed = true);
+    } catch (error) {
+      if (current()) {
+        setState(() {
+          failed = true;
+          if (error is ThumbnailTooLarge) notice = error.message;
+        });
+      }
     } finally {
       slots.release();
       if (request == job) request = null;
@@ -268,6 +274,7 @@ class _ReplyThumbnailState extends State<ReplyThumbnail>
       label: widget.label,
       picture: source.current ? picture : null,
       failed: failed,
+      notice: notice,
       onTap: () {
         if (visible) {
           openReplyFile(
@@ -287,12 +294,14 @@ class ThumbnailFrame extends StatelessWidget {
     this.label = '图片',
     this.picture,
     this.failed = false,
+    this.notice,
     this.onTap,
     super.key,
   });
   final String label;
   final ui.Image? picture;
   final bool failed;
+  final String? notice;
   final VoidCallback? onTap;
   @override
   Widget build(BuildContext context) {
@@ -328,7 +337,7 @@ class ThumbnailFrame extends StatelessWidget {
                     ? Padding(
                         padding: const EdgeInsets.all(12),
                         child: Text(
-                          '未能载入缩略图，点按查看',
+                          notice ?? '未能载入缩略图，点按查看',
                           textAlign: TextAlign.center,
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,

@@ -653,6 +653,73 @@ export class ReadingRow {
   private range: ReadingBlock[] | null = null;
   prefixContinues: boolean = false;
   prefixStart: number = 0;
+  // A very long result has a bounded, bidirectional body window. These
+  // fragments contain display text only. Protocol operations always use
+  // the original row, never a generated layout key or a partial answer.
+  bodyChunks: ReadingRow[] = [];
+  chunkWidth: number = 0;
+  savedWindow: boolean = false;
+  chunkBefore: number = -1;
+  chunkFirst: boolean = false;
+  chunkLast: boolean = false;
+  chunkFailure: number = 0;
+  chunkCursor(item: ReadingRow, forward: boolean): number {
+    if (!this.bodyChunks.length || item.original !== this || (!this.chunkWidth && !this.savedWindow)) { return -1; }
+    const edge = this.bodyChunks[forward ? this.bodyChunks.length - 1 : 0];
+    if (item.bodyOffset !== edge.bodyOffset) { return -1; }
+    if (forward) { return item.chunkLast && edge.bodyNext ? Number(edge.bodyNext) : -1; }
+    if (this.savedWindow) { return item.chunkFirst ? edge.chunkBefore : -1; }
+    return item.chunkFirst && edge.bodyOffset >= this.chunkWidth ? edge.bodyOffset - this.chunkWidth : -1;
+  }
+  acceptChunk(part: ReadingRow, offset: number, forward: boolean): boolean {
+    const end = offset + part.points();
+    if (offset < 0 || part.bodyOffset !== offset || part.version !== this.version || part.key !== this.key ||
+        !part.text || part.points() < 1 || (!offset && !part.text.startsWith(this.text))) { return false; }
+    if (this.savedWindow) {
+      if ((offset && (part.chunkBefore < 0 || part.chunkBefore >= offset)) ||
+          (part.bodyNext && Number(part.bodyNext) !== end && Number(part.bodyNext) !== offset + part.text.length)) { return false; }
+    } else if (!this.chunkWidth || offset % this.chunkWidth || part.bodyLength !== this.bodyLength ||
+        end !== Math.min(this.bodyLength, offset + this.chunkWidth) ||
+        part.bodyNext !== (end === this.bodyLength ? '' : String(end))) { return false; }
+    if (this.bodyChunks.length) {
+      const edge = this.bodyChunks[forward ? this.bodyChunks.length - 1 : 0];
+      if (forward ? String(offset) !== edge.bodyNext : part.bodyNext !== String(edge.bodyOffset)) { return false; }
+    }
+    if (forward) {
+      this.bodyChunks.push(part);
+      if (this.bodyChunks.length > 3) { this.bodyChunks.shift(); }
+    } else {
+      this.bodyChunks.unshift(part);
+      if (this.bodyChunks.length > 3) { this.bodyChunks.pop(); }
+    }
+    return true;
+  }
+  private chunkRows(): ReadingRow[] {
+    const result: ReadingRow[] = [];
+    for (const part of this.bodyChunks) {
+      const text = part.text;
+      for (let start = 0; start < text.length;) {
+        let end = Math.min(start + 4096, text.length);
+        if (end < text.length) {
+          const paragraph = text.lastIndexOf('\n\n', end - 2);
+          if (paragraph > start + 2048) { end = paragraph + 2; }
+          if (text.charCodeAt(end - 1) >= 0xd800 && text.charCodeAt(end - 1) <= 0xdbff) { end--; }
+        }
+        const key = part.bodyOffset || start ? JSON.stringify(['reading-body', this.key, part.bodyOffset, start]) : this.key;
+        const view = new ReadingRow({ 'key': key, 'role': this.role, 'turnId': this.turn, 'version': this.version,
+          'text': text.slice(start, end), 'phase': this.phase, 'turnStatus': this.turnStatus,
+          'order': this.order, 'truncated': true } as ArchiveObject);
+        view.original = this; view.prefixContinues = true; view.bodyOffset = part.bodyOffset;
+        view.chunkFirst = start === 0; view.chunkLast = end === text.length;
+        // Attachments belong to the original result, after its last text.
+        if (view.chunkLast && !part.bodyNext) {
+          view.attachments = this.attachments; view.attachmentRefs = this.attachmentRefs;
+        }
+        result.push(view); start = end;
+      }
+    }
+    return result;
+  }
   // Only split a verified contiguous prefix at complete blank lines.
   // A fragment is never parsed as Markdown or used as a protocol key.
   private prefixParts(): ReadingRow[] {
@@ -680,6 +747,7 @@ export class ReadingRow {
     return rows;
   }
   readingParts(preview: boolean): ReadingRow[] {
+    if (!preview && this.bodyChunks.length) { return this.chunkRows(); }
     if (!preview && this.truncated && this.resumeOffset > 0 && this.text.length >= 8192 &&
         this.role === 'assistant' && this.phase === 'final_answer' && !this.original && !this.response &&
         !this.turnError && !this.files.length && !this.attachments.length && !this.attachmentRefs.length) {
@@ -721,6 +789,15 @@ export class ReadingRow {
       this.countedPoints = readingPoints(this.text);
     }
     return this.countedPoints;
+  }
+  // Share a completed parse, never an attachment or an authorization.
+  // The current index must account for the entire original body identity.
+  reuseBody(old: ReadingRow): void {
+    if (old.truncated || old.key !== this.key || old.version !== this.version || old.turn !== this.turn ||
+        old.kind !== this.kind || old.role !== this.role || old.phase !== this.phase || old.response !== this.response) { return; }
+    if (this.truncated) { this.finishBody(old.text); }
+    if (this.role === 'assistant' && !this.truncated && !this.response && this.completed && old.completed &&
+        old.text === this.text && !old.pendingMarkup && old.markup) { this.markup = old.markup; }
   }
   finishBody(text: string): void {
     if (!this.truncated || !text || !text.startsWith(this.text)) { return; }
@@ -1120,6 +1197,9 @@ export class ReadingRoute {
   key: string;
   version: string;
   cursor: string;
+  wideChunk: boolean = false;
+  rangeStart: string = '';
+  rangeEnd: string = '';
   bodyKind: string = '';
   bodyRole: string = '';
   bodyStatus: string = '';
@@ -1291,6 +1371,81 @@ export class ReadingWindow {
   constructor(page: ReadingPage, route: ReadingRoute) {
     this.pages = [page]; this.newer = route.newer.slice();
   }
+  // The recent response is authoritative only from its real "before"
+  // boundary. Context inserted before that key was removed by OnlineReader.
+  // Share older rows only at a proved overlap, never by position or text.
+  retainBefore(prior: ReadingWindow): void {
+    const tail = this.pages[0], first = tail.rows[0];
+    if (!first || tail.gaps || tail.cursor || !tail.next || tail.next !== first.key ||
+        prior.hasNewer() || prior.pages[0].session !== tail.session) { return; }
+    const known = new Set<string>(tail.rows.map((row: ReadingRow) => row.key));
+    if (known.size !== tail.rows.length || known.has('')) { return; }
+    const earlier: ReadingRow[] = [];
+    for (const held of prior.pages) {
+      if (held.gaps) { return; }
+      for (const row of held.rows) {
+        if (row.key === first.key) {
+          if (!earlier.length || row.turn !== first.turn || row.role !== first.role ||
+              row.kind !== first.kind || row.phase !== first.phase || row.version !== first.version) { return; }
+          // A partial turn cannot acquire completion or folding evidence
+          // from the previous snapshot across a changed turn boundary.
+          const last = earlier[earlier.length - 1];
+          if (last.turn === first.turn && (row.turnStatus !== first.turnStatus ||
+              row.completionKnown !== first.completionKnown)) { return; }
+          // At most two extra online pages, also bounded by the existing
+          // plain-text reopen budget. Eviction retains an exclusive cursor.
+          let start = earlier.length, units = 0;
+          while (start && earlier.length - start < 80) {
+            units += earlier[start - 1].text.length;
+            if (units > 2097152) { break; }
+            start--;
+          }
+          if (start === earlier.length) { return; }
+          const route = new ReadingRoute('recent', tail.session, '', '', tail.next);
+          const prefix = new ReadingPage(route, { 'id': tail.session, 'rows': [], 'turns': [] } as ArchiveObject);
+          prefix.rows = earlier.slice(start); prefix.synced = tail.synced;
+          prefix.next = start ? prefix.rows[0].key : prior.olderCursor();
+          this.pages.unshift(prefix);
+          return;
+        }
+        if (!row.key || known.has(row.key)) { return; }
+        known.add(row.key); earlier.push(row);
+      }
+    }
+  }
+  // Ask only for the visible anchor, bracketed by real neighbours. A
+  // missing endpoint can never prove its own deletion.
+  anchorProbe(item: ReadingRow): ReadingRoute | null {
+    const rows: ReadingRow[] = [];
+    for (const held of this.pages) {
+      if (held.gaps) { return null; }
+      for (const row of held.rows) { rows.push(row); }
+    }
+    const index = rows.findIndex((row: ReadingRow) => row.key === item.key && row.version === item.version);
+    if (index < 0) { return null; }
+    const probe = new ReadingRoute('recent', this.pages[0].session, item.key, item.version);
+    probe.rangeStart = (rows[index - 1] || item).key; probe.rangeEnd = (rows[index + 1] || item).key;
+    return probe;
+  }
+  repair(probe: ReadingRoute, replacement: ReadingRow | null): boolean {
+    if (probe.session !== this.pages[0].session) { return false; }
+    for (const page of this.pages) {
+      const index = page.rows.findIndex((row: ReadingRow) => row.key === probe.key && row.version === probe.version);
+      if (index < 0) { continue; }
+      const old = page.rows[index];
+      if (replacement) {
+        if (replacement.key !== old.key || replacement.turn !== old.turn ||
+            replacement.role !== old.role || replacement.version === old.version) { return false; }
+        page.rows[index] = replacement;
+      } else {
+        // Do not invalidate an outstanding pagination boundary.
+        if (page.next === old.key || page.rows.length === 1) { return false; }
+        page.rows.splice(index, 1);
+      }
+      return true;
+    }
+    return false;
+  }
   syncedAt(): number { return this.pages[0].synced; }
   olderCursor(): string { return this.pages[0].next; }
   hasNewer(): boolean { return this.newer.length > 0; }
@@ -1441,7 +1596,7 @@ export async function activityText(route: ReadingRoute, shown: ReadingRow, part:
 // Read transport chunks behind a single message. Offline rows can use
 // UTF-16 offsets. The live gateway always counts Unicode code points.
 export async function completeReadingBody(row: ReadingRow, session: string, online: boolean,
-  read: (route: ReadingRoute, expected: number) => Promise<ReadingPage | null>): Promise<void> {
+  read: (route: ReadingRoute, expected: number) => Promise<ReadingPage | null>, latest: boolean = false): Promise<void> {
   if (!row.truncated || !row.key || !row.version || !['user', 'assistant', 'error'].includes(row.role)) { return; }
   const route = new ReadingRoute('recent', session).detail(row);
   const start = online ? row.resumeOffset : 0;
@@ -1470,6 +1625,19 @@ export async function completeReadingBody(row: ReadingRow, session: string, onli
     parts.push(text); points += count; units += text.length;
     if (online && expected >= 0 && (page.next ? points >= expected : points !== expected)) { return; }
     if (!page.next) { row.finishBody(parts.join('')); return; }
+    if (online && row.role === 'assistant' && !row.response && row.phase === 'final_answer' &&
+        !cursor && expected > 1048576 && (count === 16000 || count === 65536) && Number(page.next) === count) {
+      row.bodyLength = expected; row.chunkWidth = count;
+      if (!text.startsWith(row.text)) { return; }
+      if (latest) {
+        const finalOffset = Math.floor((expected - 1) / count) * count;
+        const finalPage = await read(route.advance(String(finalOffset)), expected);
+        if (finalPage && finalPage.session === session && finalPage.rows.length === 1 &&
+            finalPage.cursor === String(finalOffset) && row.acceptChunk(finalPage.rows[0], finalOffset, true)) { return; }
+      }
+      row.acceptChunk(part, 0, true);
+      return;
+    }
     byPoints = byPoints && page.next === String(points);
     byUnits = byUnits && page.next === String(units);
     if (!byPoints && !byUnits) { return; }
@@ -1485,6 +1653,21 @@ export class ArchiveReader {
     this.archive = archive; this.account = account;
   }
   cancel(): void { this.generation++; }
+  async savedChunk(route: ReadingRoute): Promise<ReadingPage | null> {
+    const ticket = this.generation;
+    const part = await this.archive.serial(async (): Promise<ArchiveObject | null> => {
+      if (ticket !== this.generation) { return null; }
+      const current = await this.archive.current(this.account, false);
+      if (current.revision !== this.account.revision || current.status !== this.account.status) {
+        throw new Error('本机记录已变化');
+      }
+      return this.archive.savedChunk(current, route.session, route.key, route.version, Number(route.cursor));
+    }) as ArchiveObject | null;
+    if (!part || ticket !== this.generation) { return null; }
+    const page = new ReadingPage(route, part);
+    page.rows[0].chunkBefore = Number(part['prior']);
+    return page;
+  }
   async read(route: ReadingRoute): Promise<ReadingPage | null> {
     const ticket = ++this.generation;
     const result = await this.archive.serial(async () => {
@@ -1505,6 +1688,15 @@ export class ArchiveReader {
     if (route.mode === 'recent' || route.mode === 'process') {
       for (const row of page.rows) {
         if (ticket !== this.generation) { return null; }
+        if (route.mode === 'recent' && row.truncated && !row.response && row.role === 'assistant' && row.phase === 'final_answer') {
+          const first = await this.savedChunk(route.detail(row));
+          if (ticket !== this.generation) { return null; }
+          if (first) {
+            row.savedWindow = true;
+            if (!row.acceptChunk(first.rows[0], 0, true)) { throw new Error('正文与本机记录不符'); }
+            continue;
+          }
+        }
         await completeReadingBody(row, route.session, false, async (part: ReadingRoute): Promise<ReadingPage | null> => {
           const data = await this.archive.serial(async (): Promise<ArchiveObject | null> => {
             if (ticket !== this.generation) { return null; }

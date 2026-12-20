@@ -32,6 +32,8 @@ Map<String, Answer> collectAnswers(
   List<Json> messages, {
   bool gaps = false,
   bool newer = false,
+  Set<String> breaks = const {},
+  Map<String, Answer> previous = const {},
 }) {
   final result = <String, Answer>{};
   if (gaps) return result;
@@ -40,6 +42,11 @@ Map<String, Answer> collectAnswers(
   final parts = <Json>[];
   final seen = <String>{};
   for (final (i, row) in messages.indexed) {
+    if (breaks.contains(row['key'])) {
+      turn = '';
+      valid = false;
+      parts.clear();
+    }
     final role = row['role'], kind = row['kind'];
     if (_question(row)) {
       turn = str(row['turnId']);
@@ -97,6 +104,7 @@ Map<String, Answer> collectAnswers(
     parts.add(row);
     var next = i + 1;
     while (next < messages.length &&
+        !breaks.contains(messages[next]['key']) &&
         _annotation(messages[next]) &&
         messages[next]['turnId'] == turn &&
         _completed(messages[next])) {
@@ -105,8 +113,18 @@ Map<String, Answer> collectAnswers(
     if (valid &&
         (next == messages.length
             ? !newer
-            : _question(messages[next]) && messages[next]['turnId'] != turn)) {
-      result[row['key']] = Answer(List.unmodifiable(parts));
+            : !breaks.contains(messages[next]['key']) &&
+                  _question(messages[next]) &&
+                  messages[next]['turnId'] != turn)) {
+      final held = previous[row['key']];
+      result[row['key']] =
+          held != null &&
+              held.parts.length == parts.length &&
+              parts.indexed.every(
+                (pair) => identical(pair.$2, held.parts[pair.$1]),
+              )
+          ? held
+          : Answer(List.unmodifiable(parts));
     }
   }
   return result;

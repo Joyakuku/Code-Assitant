@@ -155,8 +155,17 @@ class _InlineProcessState extends State<InlineProcess> {
         before.snapshot.wire['sourceVersion'] !=
         reading.snapshot.wire['sourceVersion'];
     final sameScope =
-        reading.mainChat &&
-        before.mainChat &&
+        (reading.mainChat && before.mainChat ||
+            reading.side != null &&
+                reading.side == before.side &&
+                reading.side!.current &&
+                !reading.side!.invalid &&
+                samePayload(
+                  before.snapshot.meta['attachedParent'],
+                  reading.snapshot.meta['attachedParent'],
+                ) &&
+                before.snapshot.meta['temporary'] ==
+                    reading.snapshot.meta['temporary']) &&
         RegExp(r'^process-[a-f0-9]{24}$').hasMatch(str(root['key'])) &&
         [before, reading].every(
           (r) =>
@@ -165,7 +174,13 @@ class _InlineProcessState extends State<InlineProcess> {
               str(r.root['version']).isNotEmpty &&
               r.snapshot.wire['gaps'] != true &&
               r.snapshot.wire['hasNewer'] != true &&
-              safeDetail(r.snapshot, r.snapshot.wire),
+              (r.mainChat
+                  ? safeDetail(r.snapshot, r.snapshot.wire)
+                  : r.snapshot.meta['readable'] != false &&
+                        r.snapshot.access['readable'] != false &&
+                        r.snapshot.wire['readable'] != false &&
+                        obj(r.snapshot.meta['attachedParent'])['id'] ==
+                            r.side!.thread.parent.id),
         );
     if (before.snapshot.binding != reading.snapshot.binding ||
         before.ticket != reading.ticket ||

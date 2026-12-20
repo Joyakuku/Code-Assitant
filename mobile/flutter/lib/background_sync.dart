@@ -262,9 +262,7 @@ final class _PassiveRun {
   final _dirty = <int>{};
   int _attempts = 0;
   final _verified = <bool, String>{};
-  final _limits = <bool, int>{};
   bool _pendingFinal = false;
-  bool _incomplete = false;
   TaskSnapshot? _previous;
   bool get current =>
       !closed &&
@@ -480,7 +478,7 @@ final class _PassiveRun {
     end(
       unknown
           ? '任务范围未确认，已暂停'
-          : complete && !_incomplete
+          : complete
           ? '上次后台任务已待机'
           : '最后更新待前台补齐',
     );
@@ -507,7 +505,13 @@ final class _PassiveRun {
         final data = await api.io.request(
           '${chat.route('sync')}&mode=watch&$params',
         );
-        return data['pendingFinal'] == true ? '' : str(data['version']);
+        if (data['readable'] == false) throw ReadingRevoked();
+        return data['pendingFinal'] == true ||
+                data['pending'] == true ||
+                data['reset'] == true ||
+                data['scanReset'] == true
+            ? ''
+            : str(data['version']);
       }
 
       final known = _verified[child];
@@ -549,12 +553,12 @@ final class _PassiveRun {
           page.meta['orphanedSideChat'] == true) {
         throw ReadingRevoked();
       }
-      final data = [...rows(wire['rows'])];
-      if (data.length != (wire['rows'] as List).length ||
+      final data = TimelineWindow.page(wire);
+      if (data.isEmpty ||
           data.length > 100 ||
-          data.map((r) => str(r['key'])).toSet().length != data.length ||
-          data.any((r) => str(r['key']).isEmpty)) {
-        throw const FormatException();
+          wire['hasNewer'] == true ||
+          wire['gaps'] == true) {
+        return false;
       }
       var full = true;
       // Only finish the current public answer. Never fetch media or a tool
@@ -595,13 +599,37 @@ final class _PassiveRun {
           }
         }
       }
+      if (!current ||
+          w.launchReading != local ||
+          child &&
+              (reader != side ||
+                  reader!.closed ||
+                  reader.invalid ||
+                  !identical(w.openedSide, reader))) {
+        return false;
+      }
+      final old =
+          reader?.session.timeline ??
+          TimelineWindow(local.mountedRows ?? local.rows, local.mountedGaps);
+      final anchor = reader == null
+          ? (local.moved ? local.currentMark : local.mark)?.key
+          : reader.session.protectedKey;
+      final next = _displayPage(old, data, reader?.pausedRows, anchor);
+      if (next == null) return false;
       if (reader == null) {
         if (!page.canListSides && side != null) _removeSide();
         local.retained = RecentDelta.retain(page, LaunchReading.publicRow);
-        local.mountedRows = _merge(local.mountedRows ?? local.rows, data);
-      } else if (reader == side && !reader.invalid && !reader.closed) {
-        final updated = _merge(reader.messages, data, slots: reader.pausedRows);
-        reader.messages = updated;
+        local.mountedRows = next.items;
+        local.mountedGaps = next.gaps;
+      } else {
+        reader.session.timeline = next;
+        reader.pausedRows
+          ..clear()
+          ..addEntries(
+            next.items
+                .where(LaunchReading.publicRow)
+                .map((row) => MapEntry(str(row['key']), row)),
+          );
       }
       received = true;
       final version = str(wire['sourceVersion']);
@@ -611,8 +639,10 @@ final class _PassiveRun {
       }
       if (version.isEmpty ||
           !full ||
-          wire['hasNewer'] == true ||
-          wire['gaps'] == true) {
+          next.gaps.isNotEmpty ||
+          last < 0 ||
+          data[last]['text'] is! String ||
+          data[last]['textRef'] != null) {
         return false;
       }
       _verified[child] = version;
@@ -657,29 +687,53 @@ final class _PassiveRun {
     side = null;
   }
 
-  // Publish only display-safe rows, never online controls or attachment
-  // grants. A gap in the overlap is repaired by the normal foreground reader.
-  List<Json> _merge(
-    List<Json> old,
-    List<Json> fresh, {
+  // Filter before merging. Keep the last mounted copy of a partial body and
+  // opaque process slots. No newly received online actions or grants survive.
+  TimelineWindow? _displayPage(
+    TimelineWindow old,
+    List<Json> fresh,
     Map<String, Json>? slots,
-  }) {
-    final maximum = _limits.putIfAbsent(slots != null, () => old.length + 100);
-    final result = [...old];
-    final index = {for (final (i, item) in old.indexed) str(item['key']): i};
-    var tail = old.isEmpty;
+    String? anchor,
+  ) {
+    final previous = {
+      for (final r in old.items)
+        r['key']:
+            slots?[r['key']] ??
+            (slots == null
+                ? r
+                : {
+                    'key': r['key'],
+                    'role': r['role'],
+                    'version': r['version'],
+                    if (r['turnId'] != null) 'turnId': r['turnId'],
+                    if (!LaunchReading.publicRow(r)) 'slot': true,
+                    if (LaunchReading.publicRow(r)) 'text': str(r['text']),
+                  }),
+    };
+    final safe = <Json>[];
     for (final row in fresh) {
-      final key = str(row['key']);
-      final at = index[key];
-      if (at == old.length - 1) tail = true;
+      final prior = previous[row['key']];
+      if (prior != null &&
+          (prior['role'] != row['role'] ||
+              prior['turnId'] != null && prior['turnId'] != row['turnId'])) {
+        return null;
+      }
       if (!LaunchReading.publicRow(row) ||
           row['text'] is! String ||
           row['truncated'] == true ||
           row['textRef'] != null) {
+        if (prior != null) safe.add(prior);
         continue;
       }
-      final item = <String, dynamic>{
-        for (final k in [
+      if (prior?['slot'] == true) return null;
+      if (prior != null &&
+          prior['version'] == row['version'] &&
+          prior['text'] == row['text']) {
+        safe.add(prior);
+        continue;
+      }
+      safe.add({
+        for (final k in const [
           'key',
           'version',
           'role',
@@ -691,31 +745,17 @@ final class _PassiveRun {
           'phase',
         ])
           if (row[k] is String || row[k] is num) k: row[k],
-      };
-      if (at != null) {
-        final previous = slots == null ? old[at] : slots[key];
-        if (previous == null ||
-            previous['slot'] == true ||
-            previous['role'] != item['role'] ||
-            previous['turnId'] != null &&
-                previous['turnId'] != item['turnId']) {
-          _incomplete = true;
-          continue;
-        }
-        if (previous['version'] == item['version'] &&
-            previous['text'] == item['text']) {
-          continue;
-        }
-        if (previous['expanded'] == true) item['expanded'] = true;
-        result[at] = item;
-      } else if (tail && result.length < maximum) {
-        result.add(item);
-      } else {
-        _incomplete = true;
-        continue;
-      }
-      slots?[key] = item;
+        if (prior?['expanded'] == true) 'expanded': true,
+      });
     }
-    return result;
+    if (safe.isEmpty) return null;
+    final base = slots == null
+        ? old
+        : TimelineWindow(previous.values.toList(), old.gaps);
+    final pivot = previous.containsKey(anchor)
+        ? anchor
+        : str(old.items.firstOrNull?['key']);
+    // A passive page cannot prove deletion of a mounted history segment.
+    return base.recent(safe, more: true, anchor: pivot).window.bounded(pivot);
   }
 }

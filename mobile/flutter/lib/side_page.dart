@@ -1,4 +1,5 @@
 import 'chat_timeline.dart';
+import 'timeline_gap.dart';
 import 'question_button.dart';
 import 'search_controls.dart';
 import 'search_mark.dart';
@@ -947,11 +948,12 @@ class _SideConversationState extends State<SideConversation>
   }
 
   void bottom() {
-    unawaited(followEnd(motion, glide: recoveringChild));
+    followEnd();
   }
 
   Future<void> load({
     bool older = false,
+    String? gap,
     bool silent = false,
     bool checked = false,
   }) async {
@@ -965,7 +967,10 @@ class _SideConversationState extends State<SideConversation>
     loading = true;
     if (!silent) setState(() {});
     try {
-      if (older) {
+      if (gap != null) {
+        await r.older(gap: gap);
+        if (operation != loadEpoch || target != r || !mounted) return;
+      } else if (older) {
         await r.older();
         if (operation != loadEpoch || target != r || !mounted) return;
         following = false;
@@ -1262,10 +1267,7 @@ class _SideConversationState extends State<SideConversation>
             InlineBody(source, renderBody, key: ValueKey(item['key']))
           else if (!user || body.isNotEmpty)
             MessagePaths.online(source, body, renderBody(body)),
-          if (answer != null ||
-              item['truncated'] == true ||
-              item['role'] != 'assistant' && !user ||
-              legacyReply(item))
+          if (answer != null || legacyReply(item))
             Wrap(
               children: [
                 if (answer != null)
@@ -1283,8 +1285,6 @@ class _SideConversationState extends State<SideConversation>
                     body,
                     resolve: () => source.current ? body : null,
                   ),
-                if (item['truncated'] == true)
-                  TextButton(onPressed: details, child: const Text('展开正文')),
                 if (answer == null &&
                     legacyReply(item) &&
                     r.view?.editable == true)
@@ -1393,6 +1393,7 @@ class _SideConversationState extends State<SideConversation>
   }
 
   final turns = TurnChoices();
+  int? _gapMotion;
   TailTracker tail = TailTracker();
   ReadingPosition? searchHit;
   Widget history() {
@@ -1409,7 +1410,7 @@ class _SideConversationState extends State<SideConversation>
       s,
       r.messages,
       r.answers,
-      complete: (row) => r.bodies.lookup(s, row)?.complete == true,
+      complete: (row) => r.bodies.presentedComplete(s, row),
     );
     final arrival = tail.update(r.view!.snapshot, r.messages, r.w.generation);
     projectWindow(
@@ -1420,41 +1421,66 @@ class _SideConversationState extends State<SideConversation>
           (recoveringChild || layout.differsFrom(projected)),
     );
     final items = projected;
-    Widget render(Json item) => NotificationListener<ReferencePainted>(
-      onNotification: (event) => referenceTracker.observe(
-        event,
-        viewport,
-        rowKeys,
-        localChild,
-        localChild || recoveringChild ? referenceMark : null,
-      ),
-      child: layout.decorate(
-        item,
-        SearchMark.apply(
-          searchHit,
-          item,
-          Builder(
-            builder: (context) => row(
-              context,
-              item,
-              layout.expanded.contains(item),
-              arrival && item == items.last,
-            ),
-          ),
-          reveal: reveal,
+    if (!localChild) r.session.viewportAnchor = following ? null : pivot;
+    Widget render(Json item) {
+      final cell = NotificationListener<ReferencePainted>(
+        onNotification: (event) => referenceTracker.observe(
+          event,
+          viewport,
+          rowKeys,
+          localChild,
+          localChild || recoveringChild ? referenceMark : null,
         ),
-        localChild
-            ? null
-            : (header) => setState(() {
-                interruptMotion();
-                saved = null;
-                turns.toggle(header);
-                following = false;
-              }),
-        key: rowKeys.putIfAbsent(item['key'], () => GlobalKey()),
-      ),
-    );
+        child: layout.decorate(
+          item,
+          SearchMark.apply(
+            searchHit,
+            item,
+            Builder(
+              builder: (context) => row(
+                context,
+                item,
+                layout.expanded.contains(item),
+                arrival && item == items.last,
+              ),
+            ),
+            reveal: reveal,
+          ),
+          localChild
+              ? null
+              : (header) => setState(() {
+                  interruptMotion();
+                  saved = null;
+                  turns.toggle(header);
+                  following = false;
+                }),
+          key: rowKeys.putIfAbsent(item['key'], () => GlobalKey()),
+        ),
+      );
+      final key = str(item['key']);
+      if (!r.session.timeline.gaps.contains(key)) return cell;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TimelineGap(
+            key: ValueKey(key),
+            local: localChild,
+            automatic: () {
+              if (_gapMotion == motion || touching) return false;
+              _gapMotion = motion;
+              return !following && !selectionHold && foreground;
+            },
+            load: loading || !foreground || !r.current
+                ? null
+                : () => load(gap: key),
+          ),
+          cell,
+        ],
+      );
+    }
+
     final start = originIndex;
+    final slivers = ReadingSlivers(items, start, (i) => render(items[i]));
     return Stack(
       key: viewport,
       children: [
@@ -1506,6 +1532,7 @@ class _SideConversationState extends State<SideConversation>
                       }
                       if (localChild) saved = capture();
                       settleOrigin();
+                      if (!localChild) r.session.viewportAnchor = pivot;
                     });
                   }
                 }
@@ -1514,10 +1541,7 @@ class _SideConversationState extends State<SideConversation>
               child: CustomScrollView(
                 controller: scroll,
                 center: center,
-                physics: FollowPhysics(
-                  () => canFollow,
-                  glides: () => recoveringChild,
-                ),
+                physics: FollowPhysics(() => canFollow, glides: () => glide),
                 slivers: [
                   if (r.before.isNotEmpty && (start > 0 || restoringFirst))
                     SliverToBoxAdapter(
@@ -1528,11 +1552,7 @@ class _SideConversationState extends State<SideConversation>
                         child: const Text('加载更早的消息'),
                       ),
                     ),
-                  if (start > 0)
-                    SliverList.builder(
-                      itemCount: start,
-                      itemBuilder: (_, i) => render(items[start - 1 - i]),
-                    ),
+                  if (start > 0) slivers.list(earlier: true),
                   SliverMainAxisGroup(
                     key: center,
                     slivers: [
@@ -1545,10 +1565,7 @@ class _SideConversationState extends State<SideConversation>
                             child: const Text('加载更早的消息'),
                           ),
                         ),
-                      SliverList.builder(
-                        itemCount: items.length - start,
-                        itemBuilder: (_, i) => render(items[start + i]),
-                      ),
+                      slivers.list(),
                       if (lastStatus.isNotEmpty)
                         SliverToBoxAdapter(
                           child: TimelineStatus(
@@ -1576,7 +1593,7 @@ class _SideConversationState extends State<SideConversation>
                 selectionHold = false;
                 searchHit = null;
                 setState(() => following = true);
-                bottom();
+                followEnd(immediate: true);
               },
               icon: const Icon(Icons.arrow_downward),
             ),
@@ -1975,6 +1992,11 @@ class _SideConversationState extends State<SideConversation>
                           child: Listener(
                             onPointerDown: (_) {
                               touching = true;
+                              if (following &&
+                                  scroll.hasClients &&
+                                  scroll.position.extentAfter > .5) {
+                                setState(() => following = false);
+                              }
                               interruptMotion();
                             },
                             onPointerUp: (_) => touching = false,

@@ -54,6 +54,7 @@ part 'recovery.dart';
 part 'startup.dart';
 part 'session_resume.dart';
 part 'session_store.dart';
+part 'timeline_window.dart';
 part 'session_runtime.dart';
 part 'background_sync.dart';
 part 'launch_reading.dart';
@@ -116,6 +117,22 @@ class Workbench extends ChangeNotifier {
   AlertFeed? _feed;
   int _tap = 0;
   String alertStatus = '';
+  void trimMemory() {
+    previews.clear();
+    previewRows = const [];
+    // Keep the mounted rows, anchor and complete visible text. The next sync
+    // can always request a full bounded page instead of these delta hints.
+    if (displayReading case final WarmReading local) {
+      local.retained = const {};
+    }
+    if (view == null || suspended || pickerPaused || joiningWindow) return;
+    final previous = session.timeline;
+    before = session.commit(previous, before, pressure: true);
+    final changed = !identical(previous, session.timeline);
+    if (changed) _updateReading(view!, const {}, const []);
+    if (openedSide?.trimTimeline() == true || changed) notifyListeners();
+  }
+
   void _alertChanged() => notifyListeners();
   late final timing = TimingLog(
     io is PrivateTransport ? (io as PrivateTransport).networkTiming : null,
@@ -555,12 +572,14 @@ class Workbench extends ChangeNotifier {
   final replyFiles = ReplyFiles();
   void _updateReading(Snapshot s, Json wire, List<Json> page) {
     _screenLayout = null;
-    bodies.retain(s);
+    bodies.retain(s, messages);
     replyFiles.update(s, wire, page, messages);
     answers = collectAnswers(
       messages,
       gaps: wire['gaps'] == true || s.wire['gaps'] == true,
       newer: s.wire['hasNewer'] == true,
+      breaks: session.timeline.gaps,
+      previous: answers,
     );
   }
 
@@ -1818,21 +1837,19 @@ class Workbench extends ChangeNotifier {
           }
           return;
         }
-        final page = rows(fresh.wire['rows']);
-        var cursor = str(fresh.wire['before']);
+        if (old != null && fresh.meta['loadingHistory'] == true) return;
+        final page = TimelineWindow.page(fresh.wire);
+        var cursor = page.isEmpty && fresh.wire['hasMore'] != true
+            ? ''
+            : str(fresh.wire['before']);
         final restoredPages = <(Json, List<Json>)>[];
-        // The gateway may prepend a question from a partially visible turn.
-        // Retaining that prefix would duplicate it on the next older page.
-        final boundary = page.indexWhere((m) => m['key'] == cursor);
-        if (boundary > 0) page.removeRange(0, boundary);
-        final cut = page.isEmpty
-            ? -1
-            : messages.indexWhere((m) => m['key'] == page.first['key']);
-        final merged = [if (cut > 0) ...messages.take(cut), ...page];
+        final result = session.timeline.recent(
+          page,
+          more: cursor.isNotEmpty || fresh.wire['hasMore'] == true,
+          anchor: session.protectedKey,
+        );
+        final merged = result.window.items;
         final keys = merged.map((row) => str(row['key'])).toSet();
-        if (keys.contains('') || keys.length != merged.length) {
-          throw StateError('消息游标重复或缺失');
-        }
         final first = view == null;
         if (first) {
           _visit?.synced();
@@ -1982,6 +1999,17 @@ class Workbench extends ChangeNotifier {
           _visit?.content();
           _visit = null;
         }
+        // Budget before publishing a new snapshot or surrendering the local view.
+        final window = result.window.withContext(fresh.wire);
+        final windowCursor = session.commit(
+          window,
+          result.keptHead
+              ? before
+              : identical(window, result.window)
+              ? cursor
+              : str(window.items.first['key']),
+          sourceRows: fresh.wire['index'] == null ? page.length : 0,
+        );
         previewRows = const [];
         final resumedLocal = first ? launchReading : null;
         _joiningWindow = false;
@@ -2027,11 +2055,35 @@ class Workbench extends ChangeNotifier {
         }
         _persistLocalEditor(resumedLocal);
         _expectedBinding = null;
-        if (cut <= 0) before = cursor;
-        messages = merged;
-        _updateReading(fresh, fresh.wire, page);
+        before = windowCursor;
+        _updateReading(
+          fresh,
+          fresh.wire,
+          identical(window, result.window) ? page : window.items,
+        );
         for (final (wire, history) in restoredPages) {
           _updateReading(fresh, wire, history);
+        }
+        if (old != null && session.protectedKey != null) {
+          final base = session.timeline;
+          final focus = session.protectedKey;
+          bool valid() =>
+              current() &&
+              identical(view, fresh) &&
+              identical(base, session.timeline) &&
+              session.protectedKey == focus;
+          final patch = await base.recheck(
+            api,
+            old,
+            fresh,
+            focus,
+            () => current() && identical(view, fresh),
+          );
+          if (!current()) return;
+          if (patch != null && valid()) {
+            before = session.commit(patch.window, before);
+            _updateReading(fresh, patch.wire, patch.page);
+          }
         }
         if (first) {
           // Publish verified content before optional cache setup. Keep open()
@@ -2180,10 +2232,14 @@ class Workbench extends ChangeNotifier {
     return page.where((r) => known.add(r['key'])).toList();
   }
 
-  Future<void> older() async {
-    if (reading || before.isEmpty) return;
+  Future<void> older({String? gap}) async {
+    if (reading ||
+        (gap == null ? before.isEmpty : !session.timeline.gaps.contains(gap))) {
+      return;
+    }
     final mark = timing.start(Stage.older);
-    final t = generation, cursor = before, epoch = _displayEpoch;
+    final t = generation, cursor = gap ?? before, epoch = _displayEpoch;
+    final base = session.timeline;
     reading = true;
     notifyListeners();
     try {
@@ -2191,23 +2247,37 @@ class Workbench extends ChangeNotifier {
         selected!,
         'mode=older&limit=50&before=${encode(cursor)}',
       );
-      if (t != generation || cursor != before || epoch != _displayEpoch) return;
+      if (t != generation || epoch != _displayEpoch) {
+        return;
+      }
       final page = _olderRows(
         wire,
         view!,
         cursor,
-        messages.map((r) => str(r['key'])).toSet(),
+        gap == null ? messages.map((r) => str(r['key'])).toSet() : <String>{},
       );
-      messages = [...page, ...messages];
+      if (!identical(base, session.timeline)) return;
+      final cursorBefore = str(wire['before']);
+      final next = gap == null
+          ? base.prepend(page)
+          : base.fill(gap, page, more: cursorBefore.isNotEmpty);
+      before = session.commit(
+        next,
+        gap == null ? cursorBefore : before,
+        incoming: page.firstOrNull?['key'],
+      );
       _updateReading(view!, wire, page);
       mark(Stage.history);
-      before = str(wire['before']);
       if (error == '无法加载更早的消息') error = '';
     } catch (failure) {
       final current = t == generation && epoch == _displayEpoch;
       mark(current ? Stage.failed : Stage.cancelled);
       if (current && failure is GatewayHttpFailure && failure.denied) {
         _accessDenied();
+      } else if (current && failure is ReadingRevoked) {
+        _cancel();
+        _forgetScreen(host);
+        error = '会话身份或读取权限已变化，请重新选择';
       } else if (current) {
         error = '无法加载更早的消息';
       }

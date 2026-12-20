@@ -158,7 +158,14 @@ export struct ReadingDocument {
     try {
       const request = new ProjectRequest('preview', path);
       const response = await reader.project(proof, request);
-      if (!current() || !response?.data || response.denied) { throw new Error('不可用'); }
+      if (!current() || !response || response.denied) { throw new Error('不可用'); }
+      if (response.image) {
+        const picture = await PicturePreview.decode(response.image.data, current, response.image.mime);
+        if (!current()) { await picture?.release(); return; }
+        if (!picture) { throw new Error('无法解码'); }
+        this.label = path; this.picture = picture; this.status = ''; return;
+      }
+      if (!response.data) { this.status = response.message; return; }
       const view = new ProjectView(request, response.data);
       if (view.imageMime) {
         const image = await PicturePreview.project(view.imageData, view.imageSize, view.imageMime, current);

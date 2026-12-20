@@ -71,6 +71,12 @@ export class ProjectRequest {
     next.task = this.task; next.depth = this.depth; next.inset = this.inset;
     return next;
   }
+  imageType(): string {
+    if (this.action !== 'preview' || !relative(this.path)) { return ''; }
+    if (/\.png$/i.test(this.path)) { return 'image/png'; }
+    if (/\.jpe?g$/i.test(this.path)) { return 'image/jpeg'; }
+    return /\.webp$/i.test(this.path) ? 'image/webp' : '';
+  }
   suffix(): string {
     if (this.action === 'download-info' && relative(this.path)) { return '/download'; }
     if (this.action === 'reference' && relative(this.path)) { return '/info'; }
@@ -144,7 +150,14 @@ export class ProjectDownload {
   }
 }
 
+export class ProjectImage {
+  mime: string;
+  data: Uint8Array;
+  constructor(mime: string, data: Uint8Array) { this.mime = mime; this.data = data; }
+}
+
 export class ProjectResponse {
+  image: ProjectImage | null = null;
   data: ArchiveObject | null = null;
   tasks: ProjectView | null = null;
   denied: boolean = false;

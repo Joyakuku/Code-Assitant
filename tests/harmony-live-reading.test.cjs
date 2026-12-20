@@ -185,13 +185,13 @@ test('stream focus defers burst reads once, cancels old projection, keeps denial
     const proof={page:{session:'same'}};
     Object.assign(page,{side,attached:true,proof,streamFocused:false,presented:true,liveGeneration:1,liveTimer:-1,
       canPrepend:true,liveRead:{cancel(){cancels++;},refresh(){reads++;return new Promise(r=>resolve=r);}},
-      cancelBodyRecovery(){},remember(){projection++;},cancelCopy(){},closeBlock(){},setComposer(){},
+      motion:{stop(){}},cancelBodyRecovery(){},cancelChunk(){},remember(){projection++;},cancelCopy(){},closeBlock(){},setComposer(){},
       draft:{value:'pending'},route:{anchorKey:'k'},first:4});
-    const old=page.refreshRecent(false);
+    const old=page.refreshRecent('tail');
     page.streamFocused=true;page.presented=false;page.syncStreamFocus();page.syncStreamFocus();
     assert.equal(cancels,1);resolve({page:{session:'same'}});await old;
     for(let i=0;i<5000;i++){page.hint(true);}
-    await page.refreshRecent(false);
+    await page.refreshRecent('tail');
     assert.equal(reads,1);assert.equal(jobs.size,0);assert.equal(projection,0);
     page.hint(false);assert.equal(page.interrupted,true);
     page.streamFocused=false;page.syncStreamFocus();assert.equal(jobs.size,0);
@@ -290,26 +290,33 @@ test('foreground resume accepts only the current local check without waiting for
   }
 });
 
-test('resume glide coalesces frames, respects touch, unchanged position and reduced motion',()=>{
+test('T14 ordinary and resumed text glide to the measured edge, retarget in flight and yield to touch',()=>{
   const src=read('pages/ReadingPage');
   const body=src.slice(src.indexOf('  private followBottom('),src.indexOf('  private async refreshRecent('));
-  const events=[],timers=new Map();let seq=0,atEnd=true,reduced=false;
-  const host=runInNewContext(stripTypeScriptTypes('new (class Page {\n'+body+'})()'),{
-    reducedMotion:()=>reduced,Curve:{EaseOut:1},Edge:{Bottom:1},ScrollAlign:{END:1},
-    clearTimeout:id=>timers.delete(id),setTimeout:fn=>{timers.set(++seq,fn);return seq;}
+  const events=[],frames=[];let atEnd=true,reduced=false,y=400,target=700,time=0;
+  const host=runInNewContext(stripTypeScriptTypes(read('pages/ReadingMotion')+'\nclass Page { motion = new ReadingMotion();\n'+body+'}\nnew Page()'),{
+    FrameCallback:class{},reducedMotion:()=>reduced,Edge:{Bottom:1},ScrollAlign:{END:1},clearTimeout
   });
-  const flush=()=>{const queue=[...timers.values()];timers.clear();queue.forEach(fn=>fn());};
+  const frame=()=>{assert.equal(frames.length,1);time+=16666667;frames.shift().onFrame(time);};
+  const ui={postFrameCallback:fn=>frames.push(fn)};
   Object.assign(host,{attached:true,presented:true,route:{},revision:1,movement:0,following:()=>true,
-    glideUntil:Date.now()+10000,listHeight:500,source:{totalCount:()=>3},
-    scroll:{isAtEnd:()=>atEnd,currentOffset:()=>({yOffset:400}),getItemRect:()=>({y:710,height:90}),
-      scrollTo:opts=>events.push(opts),scrollEdge:()=>events.push('end'),scrollToIndex:()=>events.push('index')}});
-  host.followBottom();flush();assert.deepEqual(events,[]);
-  atEnd=false;host.followBottom();host.movement++;flush();assert.deepEqual(events,[]);
-  host.followBottom();host.followBottom();assert.equal(timers.size,1);flush();
-  assert.equal(events.length,1);assert.equal(events[0].yOffset,700);
-  assert.equal(events[0].animation.curve,1);assert.equal(events[0].animation.duration,219);
-  reduced=true;host.followBottom();flush();assert.equal(events[1],'end');
-  host.interrupted=true;host.followBottom();flush();assert.equal(events.length,2);
+    getUIContext:()=>ui,listHeight:500,approvals:[],source:{totalCount:()=>3},
+    scroll:{isAtEnd:()=>atEnd,getItemRect:()=>({y:target-y+410,height:90}),
+      scrollBy:(dx,dy)=>{y+=dy;events.push(y);},scrollEdge:()=>events.push('end'),scrollToIndex:()=>events.push('index')}});
+  host.followBottom();frame();assert.deepEqual(events,[]);
+  atEnd=false;host.followBottom();host.movement++;frame();assert.deepEqual(events,[]);
+  host.followBottom();host.followBottom();frame();
+  assert(events[0]>400&&events[0]<450);frame();frame();
+  const last=events.at(-1),velocity=last-events.at(-2);
+  target+=100;host.followBottom();host.followBottom();frame();
+  assert(y-last>velocity/2&&y-last<velocity*2);
+  for(let i=0;frames.length&&i<45;i++)frame();
+  assert.equal(y,800);assert.equal(frames.length,0);assert(events.length>8);
+  assert(events.every((v,i)=>!i||v>events[i-1]));assert(events.at(-1)-events.at(-2)<1);
+  target+=150;host.followBottom();frame();const stopped=y;host.movement++;frame();
+  assert.equal(y,stopped);assert.equal(frames.length,0);
+  reduced=true;host.followBottom();frame();assert.equal(events.at(-1),'end');
+  const count=events.length;host.interrupted=true;host.followBottom();frame();assert.equal(events.length,count);
 });
 
 test('only an empty draft accepts the same writer’s launch edit once at editor readiness',()=>{
@@ -338,5 +345,35 @@ test('only an empty draft accepts the same writer’s launch edit once at editor
     if(mode==='same')assert.deepEqual(model.fields.range,[2,4]);
     if(['pending','saved','review'].includes(mode))assert.equal(host.following,'恢复中输入');
     if(mode==='other')assert.equal(host.following,'');
+  }
+});
+
+test('T13 arbitrary packet boundaries produce one live message and the same final Markdown',()=>{
+  const {stream}=JSON.parse(readFileSync('tests/fixtures/mobile-timeline.json','utf8'));
+  const blocks=stream.concat(['\n\n','- first\n- second\n\n','|a|b|\n|---|---|\n|1|2|\n\n',
+    '~~~ts\nconst n=1;\n~~~\n\n','原文📖e\u0301👨‍👩‍👦'.repeat(75)]);
+  const text=blocks.join(''),bytes=Buffer.from(text),decoder=new TextDecoder(),packets=[];
+  for(let i=0,seed=7841;i<bytes.length;){
+    seed=seed*16807%2147483647;
+    const end=Math.min(i+1+seed%29,bytes.length);
+    const part=decoder.decode(bytes.subarray(i,end),{stream:end<bytes.length});
+    if(part)packets.push(part);
+    i=end;
+  }
+  for(const parts of [blocks,[text],Array.from(text),packets]){
+    const source=new ReadingSource(),events=[];
+    let accumulated=parts[0];source.load([row(accumulated)]);
+    const view=source.getData(0);
+    source.registerDataChangeListener({onDataChange:i=>events.push(i),onDataReloaded:()=>events.push('all')});
+    for(const part of parts.slice(1)){
+      accumulated+=part;
+      source.update([row(accumulated)],true,true);view.presentation();
+      assert.equal(source.getData(0),view);assert.equal(source.totalCount(),1);
+    }
+    assert.equal(view.text,text);assert.deepEqual(events,[]);
+    const final=row(text,{turnStatus:'completed',phase:'final_answer',version:'final'});
+    source.update([final],true,true);
+    assert.equal(source.totalCount(),1);assert.deepEqual(events,[0]);
+    assert.deepEqual(source.getData(0).presentation(),row(text,{turnStatus:'completed'}).presentation());
   }
 });

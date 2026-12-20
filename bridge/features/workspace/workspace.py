@@ -23,6 +23,10 @@ GIT_PAGE_SIZE = 200
 IMAGES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp'}
 
 
+class DownloadTooLarge(ValueError):
+    """The file exceeds the selected transfer policy before any bytes are sent."""
+
+
 def _windows_reparse_point(path):
     # Keep this payload self-contained for SSH. Python 3.9-3.11 have no
     # Path.is_junction(), but lstat exposes Windows reparse attributes.
@@ -368,7 +372,7 @@ class Workspace:
                 try: info = os.fstat(handle)
                 finally: os.close(handle)
             if not stat.S_ISREG(info.st_mode): raise ValueError('仅支持普通文件')
-            if limit is not None and info.st_size > limit: raise ValueError('文件超过 %d MB 下载限制' % (limit // 1024 // 1024))
+            if limit is not None and info.st_size > limit: raise DownloadTooLarge('文件超过 %d MB 下载限制' % (limit // 1024 // 1024))
             if info.st_size > MAX_TRANSFER:
                 stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
                 with _cached_transfer(('file', str(self.root), path, stamp), lambda: self._download(path, '', '', limit), range_header, if_range) as value:
@@ -393,7 +397,7 @@ class Workspace:
                 with os.fdopen(handle, 'rb') as stream:
                     before = os.fstat(stream.fileno())
                     if not stat.S_ISREG(before.st_mode): raise ValueError('仅支持普通文件')
-                    if limit is not None and before.st_size > limit: raise ValueError('文件超过 %d MB 下载限制' % (limit // 1024 // 1024))
+                    if limit is not None and before.st_size > limit: raise DownloadTooLarge('文件超过 %d MB 下载限制' % (limit // 1024 // 1024))
                     def copy_range(selection):
                         digest, size = hashlib.sha256(), 0
                         stream.seek(0); snapshot.seek(0); snapshot.truncate()
@@ -401,7 +405,7 @@ class Workspace:
                             chunk = stream.read(65536)
                             if not chunk: break
                             end = size + len(chunk)
-                            if limit is not None and end > limit: raise ValueError('文件超过 %d MB 下载限制' % (limit // 1024 // 1024))
+                            if limit is not None and end > limit: raise DownloadTooLarge('文件超过 %d MB 下载限制' % (limit // 1024 // 1024))
                             digest.update(chunk)
                             left = max(size, selection['offset'])
                             right = min(end, selection['offset'] + selection['length'])

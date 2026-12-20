@@ -215,6 +215,55 @@ void main() {
       await finish(t);
     },
   );
+  for (final empty in [false, true]) {
+    testWidgets(
+      'an unverified tail never becomes a final receipt, empty=$empty',
+      (t) async {
+        await start(t);
+        await hide(t);
+        final local = w.launchReading!;
+        final initial = local.mountedRows!.first;
+        io.messages.clear();
+        if (!empty) {
+          io.messages.add({
+            'key': 'distant',
+            'version': '9' * 24,
+            'role': 'assistant',
+            'text': '新的一页',
+            'phase': 'final_answer',
+            'editMessageId': 'private',
+            'attachments': [
+              {'grant': 'not-for-display'},
+            ],
+          });
+        }
+        io.taskRev++;
+        io.signals.add(null);
+        await t.pump();
+        expect(local.mountedRows!.first, same(initial));
+        if (!empty) {
+          expect(local.mountedRows!.last['text'], '新的一页');
+          expect(local.mountedGaps, {'distant'});
+          expect(
+            local.mountedRows!.last.keys,
+            isNot(contains('editMessageId')),
+          );
+          expect(local.mountedRows!.last.keys, isNot(contains('attachments')));
+        }
+        io.running = io.waiting = 0;
+        io.signals.add(null);
+        await t.pump();
+        expect(host.armed, isNull);
+        expect(w.backgroundStatus, contains('补齐'));
+        final reads = io.readsInBackground.length;
+        await t.pump(const Duration(minutes: 2));
+        expect(io.readsInBackground, hasLength(reads));
+        expect(io.writes, isEmpty);
+        await finish(t);
+      },
+    );
+  }
+
   testWidgets('unavailable projection leaves the task observer active', (
     t,
   ) async {

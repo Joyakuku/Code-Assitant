@@ -28,6 +28,7 @@ class LaunchReading {
   final List<(String, String)> open;
   // Transient only. The encrypted projection never contains editor contents.
   List<Json>? mountedRows;
+  Set<String> mountedGaps = const {};
   BodyShelf? completed;
   final comments = <(String, String, String), List<Json>>{};
   DraftQuotes? quotes;
@@ -215,7 +216,22 @@ class LaunchReading {
     final list = <Json>[];
     int remaining = 24000;
     final backwards = start < 0;
-    final roots = backwards ? items.reversed : items.skip(start);
+    final gaps = w.session.timeline.gaps;
+    // The disk format describes a single contiguous excerpt. Never imply
+    // adjacency between the reading position and a disconnected recent page.
+    Iterable<Json> contiguous() sync* {
+      for (
+        int i = backwards ? items.length - 1 : start;
+        i >= 0 && i < items.length;
+        i += backwards ? -1 : 1
+      ) {
+        if (!backwards && i != start && gaps.contains(items[i]['key'])) break;
+        yield items[i];
+        if (backwards && gaps.contains(items[i]['key'])) break;
+      }
+    }
+
+    final roots = contiguous();
     final projected = roots.expand<Json>((row) {
       final comments = w._screenComments[_groupKey(row)];
       if (comments == null) return [row];
@@ -494,6 +510,7 @@ final class WarmReading extends LaunchReading {
     comments.addAll(w._screenComments);
     quotes = w.quotes;
     fileNames = [for (final file in w.files) str(file.row['name'])];
+    mountedGaps = w.session.timeline.gaps;
     mountedRows = [
       for (final row in w._visibleLayout.items)
         {
@@ -687,7 +704,7 @@ extension ReadingRecovery on Workbench {
       s,
       messages,
       answers,
-      complete: (row) => bodies.lookup(s, row)?.complete == true,
+      complete: (row) => bodies.presentedComplete(s, row),
     );
     session.record(layout);
     return layout;

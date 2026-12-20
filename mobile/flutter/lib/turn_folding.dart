@@ -198,16 +198,30 @@ class TurnDisclosure extends StatelessWidget {
         );
 }
 
-// A versioned detail cursor proves which row owns the remaining text.
-// Folding needs only that structure. Copy and quote still need the full body.
+// A detail cursor proves ownership, not completeness. A previously checked
+// full display may keep a disclosure while grants are being refreshed.
 bool _displayable(Json row, bool Function(Json)? complete) =>
-    row['truncated'] != true ||
-    complete?.call(row) == true ||
-    row['detailCursor'] == row['key'] &&
-        str(row['text']).isNotEmpty &&
-        RegExp(r'^[a-f0-9]{24}$').hasMatch(str(row['version']));
+    row['truncated'] != true || complete?.call(row) == true;
+
+// Rows are immutable once committed. Reuse only the static structure of a
+// verified completed turn. User choices and current grants are never cached.
+class _TurnStructure {
+  _TurnStructure(this.members, this.answer, this.time, this.foldable);
+  final List<Json> members;
+  final Answer answer;
+  final String time;
+  final Set<Json> foldable;
+  bool matches(List<Json> rows, Answer next) {
+    if (answer != next || members.length != rows.length) return false;
+    for (int i = 0; i < members.length; i++) {
+      if (!identical(members[i], rows[i])) return false;
+    }
+    return true;
+  }
+}
 
 class TurnChoices {
+  Expando<_TurnStructure> _structures = Expando<_TurnStructure>();
   final _open = <TurnIdentity>{};
   ReadingPosition? reveal;
   void restore(String binding, List<(String, String)> saved) {
@@ -232,6 +246,7 @@ class TurnChoices {
 
   void reset() {
     _open.clear();
+    _structures = Expando<_TurnStructure>();
     reveal = null;
   }
 
@@ -293,7 +308,9 @@ class TurnChoices {
       }
       final first = work.indexOf(answer.parts.first);
       final id = (binding, turn, str(question['key']));
-      final time = elapsedLabel([question, ...work]);
+      final cached = _structures[question];
+      final reusable = cached != null && cached.matches(work, answer);
+      final time = reusable ? cached.time : elapsedLabel([question, ...work]);
       if (first == 0 && time.isNotEmpty) {
         layout.headers[question] = TurnHeader(id, time, false, 0);
       }
@@ -301,20 +318,26 @@ class TurnChoices {
         layout.items.addAll(work);
         continue;
       }
-      final foldable = work
-          .take(first)
-          .where(
-            (r) =>
-                (isProcess(r) ||
-                    r['phase'] == 'commentary' ||
-                    r['kind'] == 'plan' ||
-                    r['role'] == 'user' && r['interaction'] == 'response') &&
-                r['role'] != 'fileChanges' &&
-                r['fileSummary'] == null &&
-                rows(r['attachments']).isEmpty &&
-                rows(r['changes']).isEmpty,
-          )
-          .toSet();
+      final foldable = reusable
+          ? cached.foldable
+          : work
+                .take(first)
+                .where(
+                  (r) =>
+                      (isProcess(r) ||
+                          r['phase'] == 'commentary' ||
+                          r['kind'] == 'plan' ||
+                          r['role'] == 'user' &&
+                              r['interaction'] == 'response') &&
+                      r['role'] != 'fileChanges' &&
+                      r['fileSummary'] == null &&
+                      rows(r['attachments']).isEmpty &&
+                      rows(r['changes']).isEmpty,
+                )
+                .toSet();
+      if (!reusable) {
+        _structures[question] = _TurnStructure(work, answer, time, foldable);
+      }
       if (foldable.isEmpty) {
         layout.items.addAll(work);
         continue;

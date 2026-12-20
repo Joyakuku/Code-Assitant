@@ -8,7 +8,7 @@ async function fixture(){
   Base64Helper:class{encodeToStringSync(data){return Buffer.from(data).toString('base64');}decodeSync(data){return new Uint8Array(Buffer.from(data,'base64'));}},
   TextDecoder:{create(){const decoder=new TextDecoder('utf-8',{fatal:true});return {decodeToString:(data,options)=>decoder.decode(data,options)};}}
  },cryptoFramework:{createMd(){const digest=crypto.createHash('sha256');return {update:async({data})=>digest.update(data),digest:async()=>({data:digest.digest()})};}}});
- for(const name of ['OfflineArchive','RecordStream','Digest','HistoryTransfer']){
+ for(const name of ['OfflineArchive','RecordStream','Digest','PicturePreview','HistoryTransfer']){
   const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/'+name+'.ets','utf8').replace(/^import .*;\r?\n/gm,'').replaceAll('export class','class').replaceAll('export type','type');
   vm.runInContext(stripTypeScriptTypes(source)+'\nglobalThis.'+name+'='+name+';',context);
  }

@@ -254,7 +254,7 @@ export class GatewayHttp {
       headers['Cookie'] = cookie;
       if (id) { headers['X-Bridge-Sample'] = id; }
       for (const key of Object.keys(extra)) {
-        const artifact = body === undefined && !consume && extra['X-Bridge-Preview'] === 'revalidate' &&
+        const artifact = body === undefined && !consume && ['revalidate', 'thumbnail'].includes(extra['X-Bridge-Preview']) &&
           /^\/api\/sessions\/[a-f0-9-]{36}\/files\/[a-f0-9]{64}\?/.test(path) &&
           (key === 'X-Bridge-Preview' || (key === 'If-None-Match' && /^"sha256-[a-f0-9]{64}"$/.test(extra[key])));
         const preview = key === 'If-None-Match' && body === undefined && !consume &&
@@ -267,8 +267,12 @@ export class GatewayHttp {
       const request = new rcp.Request(base + path, body === undefined ? 'GET' : 'POST', headers);
       if (batch) { request.configuration = config; }
       if (body !== undefined) { request.content = body; }
-      const response = await session.fetch(request);
-      if (overflow || failed) { throw new Error('无法安全接收网关响应'); }
+      const response = await session.fetch(request).catch((error: Error) => {
+        if (overflow) { throw new Error('网关响应超过限制'); }
+        throw error;
+      });
+      if (overflow) { throw new Error('网关响应超过限制'); }
+      if (failed) { throw new Error('无法安全接收网关响应'); }
       // Fail closed even if the platform ever ignores the redirect option.
       if (response.effectiveUrl && response.effectiveUrl.toString() !== base + path) {
         throw new Error('网关地址发生跳转');

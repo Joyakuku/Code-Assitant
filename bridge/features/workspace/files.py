@@ -431,10 +431,16 @@ def artifact_paths(state, codex_home):
     return result
 
 
+def message_file_items(messages):
+    """Keep displayed file references distinct from trusted runtime ImageView evidence."""
+    return [{'type': 'userMessage' if row['role'] == 'user' else 'agentMessage',
+             'text': row.get('text', ''), 'content': row.get('attachments', [])}
+            for row in messages if row.get('role') in ('assistant', 'user')]
+
+
 def workspace_references(messages, cwd, host_files=False):
     """Link displayed files, using host scope only for explicit read-only actions."""
-    state = {'cwd': cwd, 'turns': [{'items': [{'type': 'userMessage' if row.get('role') == 'user' else 'agentMessage', 'text': row.get('text', ''), 'content': row.get('attachments', [])}
-             for row in messages if row.get('role') in ('assistant', 'user')]} ]}
+    state = {'cwd': cwd, 'turns': [{'items': message_file_items(messages)}]}
     if host_files:
         return host_file_links(state)
     if not cwd or not Path(cwd).is_absolute(): return []

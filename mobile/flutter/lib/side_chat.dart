@@ -558,12 +558,14 @@ class SideReader {
   final replyFiles = ReplyFiles();
   void _updateReading(Json wire, List<Json> page) {
     final snapshot = view!.snapshot;
-    bodies.retain(snapshot);
+    bodies.retain(snapshot, messages);
     replyFiles.update(snapshot, wire, page, messages);
     answers = collectAnswers(
       messages,
       gaps: wire['gaps'] == true || snapshot.wire['gaps'] == true,
       newer: snapshot.wire['hasNewer'] == true,
+      breaks: session.timeline.gaps,
+      previous: answers,
     );
   }
 
@@ -652,15 +654,16 @@ class SideReader {
         samePayload(view!.snapshot.chat.row, next.snapshot.chat.row)) {
       return;
     }
-    final page = rows(next.snapshot.wire['rows']);
-    final cursor = str(next.snapshot.wire['before']);
-    final index = page.indexWhere((r) => r['key'] == cursor);
-    if (index > 0) page.removeRange(0, index);
-    final cut = page.isEmpty
-        ? -1
-        : messages.indexWhere((r) => r['key'] == page.first['key']);
-    final merged = [if (cut > 0) ...messages.take(cut), ...page];
-    _check(merged.map((r) => r['key']).toSet().length == merged.length);
+    if (view != null && next.snapshot.meta['loadingHistory'] == true) return;
+    final page = TimelineWindow.page(next.snapshot.wire);
+    final cursor = page.isEmpty && next.snapshot.wire['hasMore'] != true
+        ? ''
+        : str(next.snapshot.wire['before']);
+    final result = session.timeline.recent(
+      page,
+      more: cursor.isNotEmpty || next.snapshot.wire['hasMore'] == true,
+      anchor: session.protectedKey,
+    );
     if (view == null) {
       final name = space.childKey(thread, next.account);
       await w.sideDraftWrites;
@@ -689,41 +692,123 @@ class SideReader {
       draft = text ?? '';
       this.cursor = savedCursor;
     }
+    final previous = view?.snapshot;
+    final window = result.window.withContext(next.snapshot.wire);
+    before = session.commit(
+      window,
+      result.keptHead
+          ? before
+          : identical(window, result.window)
+          ? cursor
+          : str(window.items.first['key']),
+      sourceRows: next.snapshot.wire['index'] == null ? page.length : 0,
+    );
     invalid = false;
     supportsStream = advertised;
     view = next;
     questionForms.sync(next.snapshot, next.cards);
-    messages = merged;
-    _updateReading(next.snapshot.wire, page);
-    if (cut <= 0) before = cursor;
+    _updateReading(
+      next.snapshot.wire,
+      identical(window, result.window) ? page : window.items,
+    );
+    final base = session.timeline, focus = session.protectedKey;
+    bool valid() =>
+        current &&
+        ticket == _revision &&
+        !invalid &&
+        identical(view, next) &&
+        identical(base, session.timeline) &&
+        focus == session.protectedKey;
+    try {
+      final patch = await base.recheck(
+        w.api,
+        previous,
+        next.snapshot,
+        focus,
+        () => current && ticket == _revision && identical(view, next),
+      );
+      if (patch != null && valid()) {
+        before = session.commit(patch.window, before);
+        _updateReading(patch.wire, patch.page);
+      }
+    } catch (error) {
+      if (current && ticket == _revision) _rejectPage(error);
+      rethrow;
+    }
   }
 
-  Future<void> older() async {
-    final cursor = before, ticket = ++_revision;
+  void _rejectPage(Object error) {
+    if (error is ReadingRevoked ||
+        error is GatewayIdentityRejected ||
+        error is GatewayHttpFailure && error.denied) {
+      invalid = true;
+      session.releaseOnline();
+      pausedRows.clear();
+      replyFiles.reset();
+      bodies.clear();
+      answers = {};
+    }
+  }
+
+  bool trimTimeline() {
+    if (!current || invalid || view == null) return false;
+    final previous = session.timeline;
+    before = session.commit(previous, before, pressure: true);
+    if (identical(previous, session.timeline)) return false;
+    _updateReading(const {}, const []);
+    return true;
+  }
+
+  Future<void> older({String? gap}) async {
+    final base = session.timeline;
+    if (gap != null && !base.gaps.contains(gap)) return;
+    final cursor = gap ?? before, ticket = ++_revision;
     _check(cursor.isNotEmpty && view != null);
-    await space.verifyThread(thread);
-    guard();
-    final data = await w.api.page(
-      thread.chat,
-      'mode=older&limit=50&before=${encode(cursor)}',
-    );
-    guard();
-    if (ticket != _revision) return;
-    final meta = obj(data['meta']);
-    if (meta.isNotEmpty) {
-      thread.validate(meta);
-      _check(
-        meta['draftAccountIdentity'] == null ||
-            meta['draftAccountIdentity'] == view!.account,
+    final Json data;
+    try {
+      try {
+        await space.verifyThread(thread);
+      } on StateError {
+        throw ReadingRevoked();
+      }
+      guard();
+      if (ticket != _revision) return;
+      data = await w.api.page(
+        thread.chat,
+        'mode=older&limit=50&before=${encode(cursor)}',
       );
+      guard();
+      if (ticket != _revision) return;
+      final meta = obj(data['meta']);
+      if (meta.isNotEmpty) {
+        try {
+          thread.validate(meta);
+        } on StateError {
+          throw ReadingRevoked();
+        }
+      }
+      if (data['readable'] == false ||
+          meta['readable'] == false ||
+          obj(meta['access'])['readable'] == false ||
+          [meta, data].any(
+            (m) =>
+                m['draftAccountIdentity'] != null &&
+                m['draftAccountIdentity'] != view!.account,
+          ) ||
+          ['owner', 'provider', 'auth', 'modelProvider'].any(
+            (k) => meta.containsKey(k) && meta[k] != view!.snapshot.meta[k],
+          )) {
+        throw ReadingRevoked();
+      }
+    } catch (error) {
+      if (current && ticket == _revision) _rejectPage(error);
+      rethrow;
     }
     _check(
       data['reset'] != true &&
           data['pending'] != true &&
-          data['before'] != cursor &&
-          data['readable'] != false &&
-          (data['draftAccountIdentity'] == null ||
-              data['draftAccountIdentity'] == view!.account),
+          data['scanReset'] != true &&
+          data['before'] != cursor,
     );
     final keys = messages.map((r) => r['key']).toSet();
     final page = _rows(data['rows']);
@@ -731,10 +816,20 @@ class SideReader {
       page.every((r) => str(r['key']).isNotEmpty) &&
           page.map((r) => r['key']).toSet().length == page.length,
     );
-    final older = page.where((r) => keys.add(r['key'])).toList();
-    messages = [...older, ...messages];
+    final older = gap == null
+        ? page.where((r) => keys.add(r['key'])).toList()
+        : page;
+    final head = str(data['before']);
+    if (!identical(base, session.timeline)) return;
+    final next = gap == null
+        ? base.prepend(older)
+        : base.fill(gap, page, more: head.isNotEmpty);
+    before = session.commit(
+      next,
+      gap == null ? head : before,
+      incoming: older.firstOrNull?['key'],
+    );
     _updateReading(data, older);
-    before = str(data['before']);
   }
 
   Future<void> quote(String text, {Answer? answer, Json? row}) async {

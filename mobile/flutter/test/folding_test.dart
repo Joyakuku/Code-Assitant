@@ -349,7 +349,7 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
     },
   );
   test(
-    'versioned final body keeps its disclosure while details are pending',
+    'a cursor does not fold a missing final body, verified completion does',
     () {
       final data = [
         ...w.messages.take(2),
@@ -359,7 +359,13 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
           'detailCursor': w.messages.last['key'],
         },
       ];
-      final projected = project(data);
+      expect(project(data).items, data);
+      final projected = choices.project(
+        w.view!,
+        data,
+        collectAnswers(data),
+        complete: (row) => row == data.last,
+      );
       expect(projected.headers.values.single.count, 1);
       expect(projected.items, [data.first, data.last]);
     },
@@ -529,7 +535,7 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
       await tap(t, find.byTooltip('完整详情'));
       expect(find.byTooltip('复制'), findsNothing);
       expect(find.text('复制完整内容'), findsNothing);
-      expect(find.text('展开正文'), findsOneWidget);
+      expect(find.text('查看步骤全文'), findsOneWidget);
     });
   }
   testWidgets('pure reasoning reads only after deliberate disclosure', (

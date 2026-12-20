@@ -2,6 +2,7 @@ import { util } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { OfflineArchive, ArchiveAccount, ArchiveObject } from './OfflineArchive';
 import { GatewayHttp, GatewayResponse } from './GatewayHttp';
+import { PicturePreview } from './PicturePreview';
 import { Digest } from './Digest';
 import { RecordStream } from './RecordStream';
 import { NetworkPolicy } from './NetworkPolicy';
@@ -291,7 +292,7 @@ export class HistoryTransfer {
     if (!current()) { return null; }
     const meta = await this.archive.serial(() => this.attachment(account, event)) as ArchiveObject;
     const size = meta['bytes'] as number, version = meta['version'] as string;
-    if (!current() || !version || (expected && expected !== version) || !Number.isSafeInteger(size) || size <= 0 || size > 8 * 1024 * 1024 ||
+    if (!current() || !version || (expected && expected !== version) || !Number.isSafeInteger(size) || size <= 0 || size > PicturePreview.openLimit ||
       !['image/png', 'image/jpeg', 'image/webp'].includes(meta['mediaType'] as string)) { return null; }
     const data = new Uint8Array(size);
     for (let offset = 0; offset < size; offset += HistoryTransfer.CHUNK) {

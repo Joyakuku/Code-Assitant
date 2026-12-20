@@ -6,6 +6,8 @@ import 'package:code_assistant/side_chat.dart';
 import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/workbench.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/material.dart';
+import 'package:code_assistant/side_page.dart';
 import 'side_reply_fixture.dart';
 import 'side_fixture.dart';
 import 'fixture.dart';
@@ -53,6 +55,20 @@ void main() {
   }
 
   for (final id in [SideFixture.saved, SideFixture.temporary]) {
+    testWidgets('legacy side reply shows the final attachment inline $id', (
+      tester,
+    ) async {
+      io.paged = true;
+      final side = await tester.runAsync(() => open(id));
+      await tester.pumpWidget(MaterialApp(home: SideConversation(side!)));
+      await tester.pumpAndSettle();
+      expect(find.text('展开正文'), findsNothing);
+      expect(find.textContaining('继续加载正文'), findsNothing);
+      expect(find.textContaining('也能控制内存占用', findRichText: true), findsWidgets);
+      expect(find.text('cache.md'), findsOneWidget);
+      expect(w.draft, '主聊原文');
+      await tester.pumpWidget(const SizedBox());
+    });
     test(
       'complete reply and selection only use the original draft $id',
       () async {

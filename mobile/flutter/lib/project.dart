@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'documents.dart' show mib;
 import 'gateway.dart';
+import 'image_digest.dart';
 import 'transport.dart';
 import 'workbench.dart';
 
@@ -133,6 +135,13 @@ class ProjectItem {
 }
 
 class ProjectResult {
+  ProjectResult._picture(this.query, this.image)
+    : data = {
+        'kind': 'image',
+        'path': query.path,
+        'name': query.path.split('/').last,
+      };
+
   ProjectResult(this.query, this.data) {
     final q = query, path = q.path;
     final entries = rows(data['entries']);
@@ -416,6 +425,43 @@ class ProjectReader {
     _check(allowed());
     await verify();
     _check(allowed());
+    final io = w.io;
+    if (query.tool == ProjectTool.preview &&
+        RegExp(
+          r'\.(png|jpe?g|webp)$',
+          caseSensitive: false,
+        ).hasMatch(query.path) &&
+        io is BinaryTransport) {
+      final route =
+          "${chat.route('workspace/download')}&path=${encode(query.path)}&preview=1";
+      final reply = await (io as BinaryTransport).download(route);
+      if (!allowed() ||
+          reply.status != 200 ||
+          reply.length < 1 ||
+          reply.length > 20 * mib ||
+          reply.contentRange.isNotEmpty ||
+          !RegExp(r'^"sha256-[a-f0-9]{64}"$').hasMatch(reply.etag)) {
+        await reply.data.listen(null).cancel();
+        throw StateError(
+          reply.status == 413 || reply.length > 20 * mib
+              ? '图片超过打开限制，请检查图片大小与电脑端传输设置'
+              : '项目图片不可用，请刷新后重试',
+        );
+      }
+      final bytes = Uint8List(reply.length);
+      var offset = 0;
+      await for (final chunk in reply.data) {
+        _check(allowed() && offset + chunk.length <= bytes.length);
+        bytes.setRange(offset, offset + chunk.length, chunk);
+        offset += chunk.length;
+      }
+      _check(
+        offset == bytes.length &&
+            reply.etag == '"sha256-${await imageDigest(bytes)}"' &&
+            allowed(),
+      );
+      return ProjectResult._picture(query, bytes);
+    }
     final response = await _readOnce(path);
     _check(allowed());
     if (query.tool == ProjectTool.diff) {

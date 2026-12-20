@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:code_assistant/conversation.dart';
 import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/workbench.dart';
@@ -57,7 +58,7 @@ class Probe extends StartupFixture {
 }
 
 void main() {
-  late List long, two, mixed, pagedProgress, changedFiles;
+  late List long, two, mixed, pagedProgress, changedFiles, burst;
   setUpAll(() async {
     final result = await Process.run('python3', [
       '-B',
@@ -74,13 +75,17 @@ def turn(n,answer=None,comments=()):
     if answer:
         messages.append(dict(id='a'+n,role='assistant',kind='agentMessage',phase='final_answer',text=answer))
     return dict(id=n,status='completed' if answer else 'inProgress',messages=messages)
-for case in ['long','two','mixed','paged','files']:
+for case in ['long','two','mixed','paged','files','burst']:
     timeline = Timeline()
     previous = {}
     out=[]
-    for i in range(2):
+    for i in range(101 if case=='burst' else 2):
         turns=[turn('t',comments=['stable-comment','writing'+str(i)])]
-        if case=='long':
+        if case=='burst':
+            turns=[turn('old','中'*2000+'EXTRA_BODY'),turn('t')]
+            turns[-1]['messages'].append(dict(id='cmd',role='activity',kind='commandExecution',
+                text='command output '+str(i),status='completed' if i==100 else 'inProgress'))
+        elif case=='long':
             turns.insert(0,turn('old','中'*2000+'EXTRA_BODY'))
         elif case=='two':
             turns.insert(0,dict(turn('old',comments=['earlier-comment']),status='interrupted'))
@@ -122,7 +127,8 @@ for case in ['long','two','mixed','paged','files']:
     two = frames[1];
     mixed = frames[2];
     pagedProgress = frames[3];
-    changedFiles = frames.last;
+    changedFiles = frames[4];
+    burst = frames.last;
   });
   for (final cold in [false, true]) {
     test(
@@ -223,6 +229,61 @@ for case in ['long','two','mixed','paged','files']:
       await io.events.close();
     },
   );
+  testWidgets('100 command updates preserve the earlier body and parser', (
+    t,
+  ) async {
+    t.view.physicalSize = const Size(1080, 3400);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final io = Probe(burst);
+    final w = Workbench(io);
+    addTearDown(() async {
+      w.dispose();
+      await io.events.close();
+    });
+    await w.connect(machine);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: w,
+            builder: (_, _) => Conversation(w),
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    final text = find.byWidgetPredicate(
+      (x) => x is MarkdownBody && x.data.endsWith('EXTRA_BODY'),
+    );
+    final before = t.widget(text);
+    final state = t.state(text);
+    final rect = t.getRect(text);
+    final answer = w.answers.values.single;
+    for (int i = 1; i <= 100; i++) {
+      io.update = i;
+      await w.refresh(directory: false);
+      await t.pump(const Duration(milliseconds: 20));
+      expect(t.state(text), same(state), reason: 'command $i');
+      expect(t.widget(text), same(before), reason: 'command $i');
+      expect(t.getRect(text), rect);
+      final fresh = w.answers.values.single;
+      final original = answer.parts.single, next = fresh.parts.single;
+      expect(
+        fresh,
+        same(answer),
+        reason:
+            'index=$i varying fields '
+            '${{...original.keys, ...next.keys}.where((k) => !original.containsKey(k) || !next.containsKey(k) || original[k] != next[k])}',
+      );
+    }
+    await t.pumpAndSettle();
+    expect(io.deltas, 100);
+    expect(io.bodiesRead, 1);
+    expect(io.writes, isEmpty);
+    await t.pumpWidget(const SizedBox());
+    await w.disconnect();
+  });
   for (final name in ['long', 'two']) {
     testWidgets('retain unchanged replies during a delayed $name update', (
       t,

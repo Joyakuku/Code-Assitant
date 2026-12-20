@@ -1569,15 +1569,16 @@ test('A11 A13 session drawer and project tools preserve one reader, focus and mo
 
 function nativeLivePage(f,reader,proof){
  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingPage.ets','utf8');
- const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/RowUpdates.ets','utf8').replace('export ','')+'\n'+
+ const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingMotion.ets','utf8').replace(/^import .*;$/gm,'').replace('export ','')+'\n'+
+   fs.readFileSync('mobile/harmony/entry/src/main/ets/services/RowUpdates.ets','utf8').replace('export ','')+'\n'+
    src.slice(src.indexOf('class ReadingSource'),src.indexOf('@Component'))+
    src.slice(src.indexOf('export struct NativeReadingPage')).split('  build() {')[0]
     .replace('export struct NativeReadingPage','class LivePage').replace(/@Watch\('[a-zA-Z]+'\) /g,'').replace(/@(State|Prop) /g,'')+'}';
- Object.assign(f.context,{setTimeout,clearTimeout,Edge:{Bottom:1},LengthMetrics:{vp:n=>n},ScrollAlign:{START:1,END:2},
+ Object.assign(f.context,{setTimeout,clearTimeout,FrameCallback:class{},reducedMotion:()=>true,Edge:{Bottom:1},LengthMetrics:{vp:n=>n},ScrollAlign:{START:1,END:2},
   Scroller:class{getItemRect(){return {y:-8};}isAtEnd(){return false;}scrollToIndex(){}scrollEdge(){this.bottom=true;}}});
  if(!f.context.LivePage)vm.runInContext(stripTypeScriptTypes(source)+'\nglobalThis.LivePage=LivePage;',f.context);
- const page=new f.context.LivePage();page.initialProof=proof;page.online=reader;page.side=!!proof.sideParent;
- page.follow=(key,notify)=>{assert.equal(key,proof.page.session);page.signal=notify;return ()=>{page.detached=true;};};
+ const page=new f.context.LivePage();page.getUIContext=()=>({postFrameCallback:cb=>setTimeout(()=>cb.onFrame(Date.now()*1e6),0)});page.initialProof=proof;page.online=reader;page.side=!!proof.sideParent;
+ page.follow=(key,notify,initial,attempt,latest)=>{page.currentTail=latest;assert.equal(key,proof.page.session);page.signal=notify;return ()=>{page.detached=true;};};
  page.aboutToAppear();return page;
 }
 
@@ -1628,7 +1629,7 @@ print(json.dumps(pages))
    assert(!page.composeReady&&!page.approvals.length);
    const first=page.source.getData(0);
    for(const label of ['思考中','思考中','正在执行工具','思考中','正在输出','']){
-    await page.refreshRecent(false);
+    await page.refreshRecent('tail');
     assert.equal(page.activity,label,'phase '+n+' '+page.notice);
     assert.equal(page.source.getData(0),first);
     const answers=page.source.items.filter(i=>i.answer);
@@ -1667,11 +1668,12 @@ test('A06 A07 repeated hints coalesce, disconnection cancels late activity and h
    await new Promise(resolve=>setTimeout(resolve,165));assert.equal(waits.length,1);
    page.signal(true);page.signal(false);waits.shift()({...root,liveLabel:'思考中'});await new Promise(setImmediate);
    assert.equal(page.activity,'');assert.equal(page.notice,'');assert.equal(page.currentInput(),null);assert.equal(page.dirty,false);
-   page.historyOpen=true;await page.refreshRecent(false);assert.equal(waits.length,0);
+   page.historyOpen=true;const background=page.refreshRecent('tail');assert.equal(waits.length,1);
+   waits.shift()({...root,liveObservedAt:Date.now()});await background;assert(page.historyOpen);assert(!page.following());
    page.historyOpen=false;
-   const pending=page.refreshRecent(false);page.movement++;waits.shift()({...root,liveLabel:'思考中'});await pending;
+   const pending=page.refreshRecent('tail');page.movement++;waits.shift()({...root,liveLabel:'思考中'});await pending;
    assert.equal(page.activity,'');assert(!page.scroll.bottom);
-   const last=page.refreshRecent(false);page.aboutToDisappear();waits.shift()({...root,liveLabel:'思考中'});await last;
+   const last=page.refreshRecent('tail');page.aboutToDisappear();waits.shift()({...root,liveLabel:'思考中'});await last;
    assert.equal(page.activity,'');assert(page.detached);
   }finally{if(!page.detached)page.aboutToDisappear();}
  }finally{f.close();}
@@ -1736,7 +1738,7 @@ test('A07 A13 native find cycles through loaded rows without replacing the list 
    page.locateHit(1);assert.equal(page.first,0);
    page.find('second');assert.equal(page.first,1);
    let reads=0;page.liveRead.refresh=async()=>{reads++;return root;};
-   await page.refreshRecent(false);assert.equal(reads,0);
+   await page.refreshRecent('tail');assert.equal(reads,0);
    page.back();await new Promise(resolve=>setTimeout(resolve,10));
    assert.equal(page.finding,false);assert.equal(visited.at(-1)[0],0);assert.equal(visited.at(-1).at(-1).extraOffset,8);
    assert.equal(page.source.totalCount(),2);
@@ -2926,7 +2928,8 @@ test('A15 editing the first final segment rebinds the last row even with an unch
   assert.equal(source.getData(0),original[0]);assert(!source.contains(original[2]));
   assert.equal(source.getData(2).version,original[2].version);assert.notEqual(source.getData(2).renderId,ids[2]);
   assert.equal(source.getData(2).answer,'edited\n\nlast');
-  assert.match(src,/item\.key, item\.renderId, this\.mayQuote\(\)/);
+  assert.match(src,/item\.key, item\.renderId\]/);
+  assert.doesNotMatch(src,/item\.renderId, this\.mayQuote\(\)/);
  }finally{f.close();}
 });
 
@@ -3110,7 +3113,7 @@ test('A04 A12 online attachment pages preserve readable prose and use only bound
     assert.equal(args.length,9);assert.equal(args[0],reader.base);assert.equal(args[2],'session=fixture');
     assert.equal(args[4],undefined);assert.equal(args[5],undefined);
     assert.deepEqual(Object.keys(args[6]),[]);assert.equal(args[7],undefined);assert.ok(args[8]);
-    assert.equal(args[3],8*1024*1024);paths.push(args[1]);
+    assert.equal(args[3],20*1024*1024);paths.push(args[1]);
     if(late)reader.cancel();
     return {data:new Uint8Array([1,2]),headers:{'Content-Type':type},status};
   };
@@ -3566,7 +3569,7 @@ finally:
   try{
    assert(page.empty);
    for(const [i,label] of ['思考中','正在输出','思考中',''].entries()){
-    state.reply=pages[i+1];await page.refreshRecent(false);
+    state.reply=pages[i+1];await page.refreshRecent('tail');
     assert.equal(page.activity,label,page.notice);assert(!page.empty);
     assert(!page.composeReady&&!page.approvals.length);
     const finals=page.source.items.filter(r=>r.answer);
@@ -3575,10 +3578,10 @@ finally:
    }
    assert.equal(paths.filter(p=>p.includes('&known=')).length,3);
    page.liveRead.http.json=async()=>{throw Error('offline');};
-   await page.refreshRecent(false);assert(page.source.totalCount()>0);assert.equal(expired,0);
+   await page.refreshRecent('tail');assert(page.source.totalCount()>0);assert.equal(expired,0);
    page.liveRead.http.json=read;state.directory.chats=[];
    const before=paths.filter(p=>p.includes('/sync?')).length;
-   await page.refreshRecent(true);
+   await page.refreshRecent('latest');
    assert.equal(expired,1);assert.equal(page.source.totalCount(),0);
    assert.equal(paths.filter(p=>p.includes('/sync?')).length,before);
   }finally{page.aboutToDisappear();assert(page.detached);}
@@ -5140,7 +5143,9 @@ test('A15 side chat rebinding drops selectable quote controls during find and re
    page.side=true;page.sideReady=true;proof.sideEditable=true;
    const grants=[];
    page.source.registerDataChangeListener({onDataReloaded:()=>grants.push(page.mayQuote())});
-   page.beginFind();page.endFind(true);assert.deepEqual(grants,[false,true]);
+   const row=page.source.getData(0),id=row.renderId;
+   page.beginFind();assert(!page.mayQuote());page.endFind(true);assert(page.mayQuote());
+   assert.deepEqual(grants,[]);assert.equal(page.source.getData(0),row);assert.equal(row.renderId,id);
   }finally{page.aboutToDisappear();}
  }finally{f.close();}
 });
@@ -5461,6 +5466,100 @@ test('A04 A14 creation limits projects to the chosen host and retains an uncerta
  }finally{f.close();}
 });
 
+test('A12 visible thumbnails stop at 5 MiB, a tap accepts 20 MiB and oversized bytes never enter the cache',async()=>{
+ const f=await fixture();try{
+  const {reader,wire,target,respond}=snapshotFixture(f);
+  wire.rows[1].text='![大图](big.png)';wire.sourceVersion='a'.repeat(24);
+  wire.files=[{name:'big.png',image:true,id:'1'.repeat(64),reference:'big.png'}];
+  const proof=await reader.recent(target()),row=proof.page.rows[1],file=row.files[0];
+  const MiB=1024*1024;
+  let size=5*MiB,status=200,thumbnail=true;
+  reader.http.json=async(...args)=>args[1].includes('mode=watch')?{version:wire.sourceVersion}:respond(...args);
+  reader.http.request=async(_base,_path,_cookie,limit,_consume,_body,headers)=>{
+   assert.equal(limit,(thumbnail?5:20)*MiB);
+   assert.equal(headers['X-Bridge-Preview'],thumbnail?'thumbnail':'revalidate');
+   return {status,headers:{'Content-Type':'image/png','Cache-Control':'private, must-revalidate',
+    ETag:'"sha256-'+'1'.repeat(64)+'"'},data:new Uint8Array(size)};
+  };
+  const open=()=>reader.currentReference(proof,row,file,()=>proof,thumbnail);
+  assert.equal((await open()).bytes.length,size);reader.trimMemory();
+  size++;assert.equal(await open(),null);assert.equal(reader.previews.size,0);
+  thumbnail=false;assert.equal((await open()).bytes.length,size);
+  size=0;status=304;thumbnail=true;assert.equal(await open(),null);
+  reader.trimMemory();status=200;thumbnail=false;size=20*MiB;
+  assert.equal((await open()).bytes.length,size);assert.equal(reader.previews.size,0);
+  size++;assert.equal(await open(),null);assert.match(reader.referenceIssue,/20 MiB/);
+  size=0;status=413;assert.equal(await open(),null);assert.match(reader.referenceIssue,/20 MiB/);
+ }finally{f.close();}
+});
+
+test('A12 project PNG bypasses the JSON size ceiling, verifies the binary snapshot and releases replaced pictures',async()=>{
+ const f=await fixture();try{
+  const {reader,target,catalog,wire,respond}=directoryFixture(f);
+  catalog.sessions[0].cwd=wire.meta.cwd='/demo';
+  const proof=await reader.recent(target()),{ProjectRequest}=f.context.project;
+  const preview=new ProjectRequest('preview','assets/图.png');
+  const bytes=new Uint8Array(2*1024*1024+13);
+  const tag='"sha256-'+crypto.createHash('sha256').update(bytes).digest('hex')+'"';
+  const panel=projectPanel(f,reader,proof);
+  let loads=0,released=0,gets=0,status=200,etag=tag,mime='application/octet-stream';
+  const path='/api/sessions/'+wire.meta.id+'/workspace/download?host=local&path=assets%2F%E5%9B%BE.png&preview=1';
+  reader.http.json=async(...args)=>{
+   assert(!args[1].includes('/workspace/preview'));
+   return respond(...args);
+  };
+  reader.http.request=async(_base,url,cookie,limit)=>{
+   gets++;assert.equal(url,path);assert.equal(cookie,'session=fixture');assert(limit>=bytes.length);
+   return {status,headers:{ETag:etag,'Content-Length':String(bytes.length),'Content-Type':mime},data:bytes};
+  };
+  f.context.image={createImageSource(buffer){
+   loads++;assert.equal(buffer.byteLength,bytes.length);
+   return {getImageInfo:async()=>({mimeType:'image/png',size:{width:2048,height:1536}}),release:async()=>{},
+    createPixelMap:async()=>({release:async()=>{released++;}})};
+  }};
+  await panel.load(preview);assert(panel.picture,panel.error);assert.equal(gets,1);
+  etag='"sha256-'+'0'.repeat(64)+'"';await panel.load(preview);assert(!panel.picture);assert(panel.error);assert.equal(released,1);
+  etag=tag;mime='text/html';await panel.load(preview);assert(panel.error);
+  mime='application/octet-stream';status=403;await panel.load(preview);assert(panel.error);
+  assert.equal(loads,1);assert.equal(gets,4);
+ }finally{f.close();}
+});
+
+test('A12 an advancing conversation can revalidate one older image without refreshing the reading window',async()=>{
+ const f=await fixture();try{
+  const {reader,wire,target,respond}=snapshotFixture(f);
+  const key='1'.repeat(24)+'-0',version='2'.repeat(24);
+  Object.assign(wire.rows[1],{key,version,text:'![旧图](old.png)'});
+  wire.index[1]={...wire.rows[1]};wire.sourceVersion='a'.repeat(24);
+  wire.files=[{id:'1'.repeat(64),name:'old.png',image:true,reference:'old.png'}];
+  const proof=await reader.recent(target()),row=proof.page.rows[1],file=row.files[0];
+  let ranges=0,reads=0,recents=0,stamps=0;
+  const range={index:[wire.index[1]],rows:[],meta:wire.meta,files:wire.files,range:{start:key,end:key,complete:true}};
+  reader.http.json=async(...args)=>{
+   const path=args[1];
+   if(path.includes('mode=watch'))return {version:(++stamps).toString(16).padStart(24,'0')};
+   if(path.includes('mode=range')){
+    ranges++;assert(path.includes('start='+key)&&path.includes('end='+key)&&path.includes('indexOnly=1'));
+    return range;
+   }
+   if(path.includes('mode=recent')){recents++;throw Error('reading window moved');}
+   return respond(...args);
+  };
+  reader.http.request=async()=>{reads++;return {status:200,headers:{'Content-Type':'image/png'},data:Buffer.from('PNG')};};
+  const take=()=>reader.currentReference(proof,row,file,()=>proof);
+  assert.equal((await take())?.mime,'image/png');assert.deepEqual([ranges,reads,recents],[2,1,0]);
+  for(const invalid of [{files:[]},{files:[{...wire.files[0],id:'3'.repeat(64)}]},
+   {index:[{...wire.index[1],version:'4'.repeat(24)}]},{range:{...range.range,complete:false}},
+   {meta:{...wire.meta,owner:'other'}},{meta:{...wire.meta,draftAccountIdentity:'other'}},{meta:{...wire.meta,readable:false}}]){
+   const original={...range};Object.assign(range,invalid);
+   assert.equal(await take(),null);Object.assign(range,original);
+  }
+  assert.equal(reads,1);assert.equal(recents,0);
+  reader.http.request=async()=>{range.files=[];return {status:200,headers:{'Content-Type':'image/png'},data:Buffer.from('PNG')};};
+  assert.equal(await take(),null);assert.equal(proof.sourceVersion,'a'.repeat(24));
+ }finally{f.close();}
+});
+
 test('A07 A12 native Markdown files use exact aliases from current sync, never read remote links or host paths as images',async()=>{
  const f=await fixture();try{
   const {reader,wire,catalog,target,respond,requests}=snapshotFixture(f);
@@ -5493,7 +5592,7 @@ test('A07 A12 native Markdown files use exact aliases from current sync, never r
   };
   const load=path=>reader.previewReference(proof,row,row.file(path));
   assert.equal((await load('/demo/图.png')).mime,'image/png');
-  assert.deepEqual(calls[0],['/api/sessions/'+wire.meta.id+'/files/'+image+'?host=local',8388608]);
+  assert.deepEqual(calls[0],['/api/sessions/'+wire.meta.id+'/files/'+image+'?host=local',20971520]);
   mime='application/octet-stream';assert.equal((await load('docs/a.md#L3')).text,'abc');
   assert.equal(calls[1][1],524288);assert.equal((await load('src/x.ets:7')).text,'hello');
   mime='text/html';assert.equal(await load('/demo/图.png'),null);
@@ -5531,10 +5630,10 @@ test('A07 A12 previews follow the same verified file through a new stamp, cancel
    await page.openReference(row,span);
    assert.equal(page.document.note,'第 2 行');assert.equal(page.document.parts[1].text,'two');
    const before=page.document;
-   wire.sourceVersion='b'.repeat(24);await page.refreshRecent(false);
+   wire.sourceVersion='b'.repeat(24);await page.refreshRecent('tail');
    assert.equal(page.source.getData(1),row);assert.equal(page.document,before);
    assert.equal(row.file(span.reference).version,wire.sourceVersion);
-   wire.files[0].id='2'.repeat(64);await page.refreshRecent(false);
+   wire.files[0].id='2'.repeat(64);await page.refreshRecent('tail');
    assert(!page.source.contains(row));assert.equal(page.document,null);assert.equal(page.filePath,'');
    const replacement=page.source.getData(1);
    const late=Promise.withResolvers();child.currentReference=()=>late.promise;
@@ -5542,7 +5641,7 @@ test('A07 A12 previews follow the same verified file through a new stamp, cancel
    page.closePicture();late.resolve(await load());await open;
    assert.equal(page.document,null);assert.equal(page.imageName,'');
    child.currentReference=load;await page.openReference(replacement,span);
-   assert(page.document);wire.files=[];await page.refreshRecent(false);
+   assert(page.document);wire.files=[];await page.refreshRecent('tail');
    assert.equal(page.document,null);assert.equal(page.imageName,'');
   }finally{page.aboutToDisappear();}
  }finally{f.close();}
@@ -5621,19 +5720,19 @@ test('A07 main and side follow after layout, pause on drag and resume only on a 
    page.liveRead.refresh=async previous=>({...previous,liveObservedAt:Date.now()});
    try{
     page.listReady();await wait();assert.equal(edges,1);assert(page.following());
-    await page.refreshRecent(false);await wait();assert.equal(edges,2);
+    await page.refreshRecent('tail');await wait();assert.equal(edges,2);
     end=true;
     const retained=page.source.getData(0), priorNotice=page.notice;
-    for(let i=0;i<5;i++)await page.refreshRecent(false);
+    for(let i=0;i<5;i++)await page.refreshRecent('tail');
     await wait();assert.equal(edges,2);assert.equal(page.source.getData(0),retained);
     page.scroll.isAtEnd=()=>{throw Error('detached');};
-    await page.refreshRecent(false);await wait();assert.equal(edges,2);assert.equal(page.notice,priorNotice);
+    await page.refreshRecent('tail');await wait();assert.equal(edges,2);assert.equal(page.notice,priorNotice);
     page.scroll.isAtEnd=()=>end;end=false;
     page.scrollStarted(-50,4);page.scrollFinished();assert(!page.following());
     end=true;page.scrollStarted(50,2);page.scrollFinished();assert(!page.following());
-    await page.refreshRecent(false);await wait();assert.equal(edges,2);
+    await page.refreshRecent('tail');await wait();assert.equal(edges,2);
     page.scrollStarted(30,4);page.scrollStarted(10,5);page.scrollFinished();assert(page.following());
-    end=false;await page.refreshRecent(false);await wait();assert.equal(edges,3);
+    end=false;await page.refreshRecent('tail');await wait();assert.equal(edges,3);
     page.scrollStarted(-10,4);page.scrollFinished();await new Promise(done=>setTimeout(done,105));
     assert.equal(edges,3);assert(!page.following());
     page.listReady();assert(!page.following());
@@ -5869,7 +5968,7 @@ test('A07 pending activity refresh preserves commentary through a failed read an
     wire.rows[1]={...group,version:String(n).repeat(24),processCount:n};
     wire.index=structuredClone(wire.rows);wire.sourceVersion=wire.rows[1].version;
     const next=await reader.recent(target());assert(next.page,next.message);
-    page.liveRead.refresh=async()=>next;await page.refreshRecent(false);
+    page.liveRead.refresh=async()=>next;await page.refreshRecent('tail');
     return page.source.getData(1);
   };
   const item=await fresh(3);assert.equal(item.pendingSections[0].text,progress.text);
@@ -6020,7 +6119,7 @@ test('A02 A07 cold handoff keeps the mounted list and waits for the last fling p
    const {reader,proof,save,load}=await startupCacheFixture(f);await save();
    const cache=await load(),setup=nativeLivePage(f,reader,proof);setup.aboutToDisappear();
    f.context.ScrollSource={SCROLLER:1,SCROLLER_ANIMATION:2,EDGE_EFFECT:3,DRAG:4};
-   page=new f.context.LivePage();page.initialPage=cache.page;
+   page=new f.context.LivePage();page.getUIContext=setup.getUIContext;page.initialPage=cache.page;
    let follows=0,offset=55,edges=0,reloads=0;const calls=[];
    page.follow=()=>{follows++;return ()=>{};};
    page.verifiedProof=()=>proof;page.verifiedOnline=()=>reader;
@@ -6113,10 +6212,10 @@ test('A04 A07 verified Codex main conversation accepts zero messages, keeps send
   const locked=await reader.recent(target());assert(locked.page&&!locked.canCompose);
   wire.meta.access.canSend=true;wire.rows=initial.rows;wire.index=initial.index;wire.sourceVersion='3'.repeat(24);
   page.liveRead.refresh=()=>reader.refresh(proof);
-  await page.refreshRecent(false);assert(!page.empty);assert.equal(page.source.totalCount(),2);
+  await page.refreshRecent('tail');assert(!page.empty);assert.equal(page.source.totalCount(),2);
   const latest=page.proof;emptyMainWire(wire);
   const stale=await reader.refresh(latest);assert(!stale.page&&!stale.canCompose);
-  page.liveRead.refresh=async()=>stale;await page.refreshRecent(false);
+  page.liveRead.refresh=async()=>stale;await page.refreshRecent('tail');
   assert.equal(page.source.totalCount(),2);assert.equal(page.source.getData(0).text,'Q');
  }finally{page?.aboutToDisappear();f.close();}
 });
@@ -6421,7 +6520,7 @@ test('A07 retry taps during a live refresh wait for a missing body, coalesce and
    page.liveRead.refresh=proof=>new Promise(resolve=>calls.push({resolve,proof}));
    page.following=()=>false;
    try{
-    const pending=page.refreshRecent(false);
+    const pending=page.refreshRecent('tail');
     for(let i=0;i<10;i++)page.open(item);
     assert.equal(calls.length,1);
     if(outcome==='disconnected')page.signal(false);
@@ -6613,7 +6712,7 @@ test('A06 A07 paused process rows and stale page reads cannot revoke a live work
   reader.selected=()=>online;
   const proof=await reader.recent(target()),page=nativeLivePage(f,reader,proof);
   let revoked=0,registered=0;
-  page.unavailable=()=>revoked++;
+  page.reject=page.unavailable=()=>revoked++;
   page.liveRead.http.json=respond;
   try{
    for(let i=0;i<2;i++){
@@ -6629,7 +6728,7 @@ test('A06 A07 paused process rows and stale page reads cannot revoke a live work
     assert.equal(revoked,0,'old detail after pause');
     assert.equal(page.timeline,timeline);assert.equal(page.source.totalCount(),2);
     assert.equal(page.currentInput(),null);
-    online=true;page.signal(true);await page.refreshRecent(false);
+    online=true;page.signal(true);await page.refreshRecent('tail');
     assert.equal(page.interrupted,false);assert.equal(page.route.session,target());
    }
    reader.projectReader=()=>({read:async()=>({denied:true}),cancel(){}});
@@ -6993,7 +7092,7 @@ test('P0 quiet completed answer recovers a transient missing tail once without a
      assert.equal(page.source.getData(1).text,start+end);
      assert(!page.source.getData(1).truncated);
      assert.deepEqual(saved,[[proof.sourceVersion,start+end]],mode);
-     await page.refreshRecent(false);
+     await page.refreshRecent('tail');
      assert.equal(saved.length,1,'identical full refresh must not rewrite the launch page');
     }else if(mode==='still-down'){
      await new Promise(done=>setTimeout(done,800));
@@ -7052,7 +7151,7 @@ test('A07 the visible paragraph survives the transition from a long interrupted 
   const calls=[];
   page.scroll.scrollToIndex=(...args)=>calls.push(args);
   page.liveRead.refresh=async()=>complete;
-  await page.refreshRecent(false,true);
+  await page.refreshRecent('repair');
   await new Promise(done=>setTimeout(done,20));
   assert.equal(page.proof,complete);assert(!page.following());
   assert.equal(calls.length,1);
@@ -7416,10 +7515,10 @@ test('interrupted reader preserves the same rows, defers new questions and revok
  try{
   const {reader,target}=snapshotFixture(f),proof=await reader.recent(target());
   page=nativeLivePage(f,reader,proof);page.editable=()=>true;proof.canCompose=true;page.setComposer(proof);
-  const old=page.source.getData(0),epoch=page.segmentEpoch;
+  const old=page.source.getData(0),renderId=old.renderId;
   page.stopVersion='old';page.signal(false);
   assert.equal(page.currentInput(),null);assert.equal(page.stopVersion,'');assert.equal(page.source.getData(0),old);
-  assert.equal(page.segmentEpoch,epoch);assert(page.interrupted);
+  assert.equal(page.source.getData(0).renderId,renderId);assert(page.interrupted);
   proof.approvals=[{version:'approval',id:'question',questions:[{}]}];proof.questionCount=1;
   page.interrupted=false;page.setComposer(proof,true);assert(page.pendingReview);
   assert.equal(page.questionVersion,'');assert(page.postponed.has('approval'));
@@ -7538,5 +7637,286 @@ test('gateway denial on side reads revokes the identity, scope denial and late r
     assert.equal(proof.denied,mode!=='unavailable',mode);
    }
   }
+ }finally{f.close();}
+});
+
+test('T02 a control result arriving in history cannot navigate to the latest page',async()=>{
+ const text=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingPage.ets','utf8');
+ const callback=text.slice(text.indexOf('refresh: () =>',text.indexOf('ConversationInput({')),text.indexOf('manage: () =>',text.indexOf('ConversationInput({')));
+ const bind=vm.runInNewContext('function binding(){return ({'+callback+'}).refresh;} binding');
+ const calls=[],host={historyOpen:false,hint:()=>calls.push('verify'),refreshRecent:jump=>calls.push(jump?'jump':'verify')};
+ const completed=bind.call(host);
+ host.historyOpen=true;completed();
+ assert.deepEqual(calls,['verify']);
+});
+
+test('T02 current quote permission can expire and recover without remounting any message',async()=>{
+ for(const side of [false,true]){
+  const f=await fixture();
+  try{
+   const {reader,target}=snapshotFixture(f),proof=await reader.recent(target());
+   if(side){proof.sideParent='parent';proof.sideEditable=true;}else{proof.canCompose=true;}
+   const page=nativeLivePage(f,reader,proof);page.editable=()=>true;
+   const before=Array.from(page.source.items,x=>x.renderId);let reloads=0;
+   page.source.registerDataChangeListener({onDataReloaded(){reloads++;}});
+   try{
+    page.setComposer(proof);assert(page.mayQuote());
+    page.setComposer(null);assert(!page.mayQuote());
+    page.setComposer(proof);assert(page.mayQuote());
+    assert.deepEqual({reloads,ids:Array.from(page.source.items,x=>x.renderId)},{reloads:0,ids:before});
+    page.signal(false);assert(!page.mayQuote());assert(!page.currentInput());
+   }finally{page.aboutToDisappear();}
+  }finally{f.close();}
+ }
+});
+
+test('T03 repeated disjoint recent pages advance the retained tail, without replacing the reading anchor',async()=>{
+ const f=await fixture();try{
+  const {reader,target,wire}=snapshotFixture(f),proof=await reader.recent(target()),page=nativeLivePage(f,reader,proof);
+  const old=page.source.getData(0);let reads=0;const bases=[];
+  page.listReady();page.protectSelection();page.remember();
+  const replace=async key=>{
+   wire.rows=[{...wire.rows[0],key,text:key}];wire.index=wire.rows.map(r=>({...r}));
+   const fresh=await reader.recent(target());fresh.liveObservedAt=Date.now();return fresh;
+  };
+  const a=await replace('tail-a'),b=await replace('tail-b');
+  page.liveRead.refresh=async p=>{bases.push(p.page.rows[0].key);return reads++===0?a:b;};
+  try{
+   await page.refreshRecent('tail');await page.refreshRecent('tail');
+   assert.deepEqual(bases,['q','tail-a']);assert.equal(page.source.getData(0),old);
+   assert.equal(page.route.anchorKey,'q');assert(!page.following());
+   await page.refreshRecent('latest');assert.equal(page.source.getData(0).key,'tail-b');assert.equal(reads,2);
+  }finally{page.aboutToDisappear();}
+ }finally{f.close();}
+});
+
+test('T03 T06 T08 shared windows preserve the anchor across overlap, gap, pending and rejected projections',async()=>{
+ const fixtureData=JSON.parse(fs.readFileSync('tests/fixtures/mobile-timeline.json','utf8'));
+ for(const scenario of fixtureData.cases){
+  const f=await fixture();let page;
+  try{
+   const {reader,target,wire,respond}=snapshotFixture(f);
+   const key=s=>s.charCodeAt(0).toString(16).padStart(24,'0')+'-0';
+   function publish(keys,before){
+    wire.rows=keys.map((k,i)=>({key:key(k),version:'a'.repeat(24),role:'user',text:k,turnId:'t'+k,order:i}));
+    Object.assign(wire,{index:structuredClone(wire.rows),sourceVersion:'b'.repeat(24),hasMore:!!before,before:before?key(before):null});
+   }
+   publish(fixtureData.initial,'');const first=await reader.recent(target());
+   page=nativeLivePage(f,reader,first);page.first=fixtureData.initial.indexOf(fixtureData.anchor);
+   page.scroll.getItemRect=()=>({y:-fixtureData.offset,height:100});page.protectSelection();page.remember();
+   const anchor=page.source.getData(page.first),renderId=anchor.renderId;
+   let revoked=0;page.reject=page.unavailable=()=>revoked++;page.liveRead.http.json=respond;
+   publish(scenario.recent,scenario.before);wire.pending=!!scenario.pending;wire.readable=!scenario.denied;
+   await page.refreshRecent('tail');
+   assert.deepEqual(Array.from(page.source.items,r=>r.text),scenario.visible,scenario.name);
+   assert.equal(revoked,Number(!!scenario.denied));
+   if(scenario.denied){assert(!page.detachedTail&&!page.timeline);continue;}
+   assert.equal(page.route.anchorKey,key(fixtureData.anchor));assert.equal(page.route.offset,fixtureData.offset);
+   assert.equal(page.source.items.find(r=>r.key===anchor.key)?.renderId,renderId,scenario.name);
+   assert.equal(!!page.detachedTail,scenario.gap,scenario.name);
+   assert.equal((page.detachedTail||page.proof).page.rows.at(-1).text,scenario.tail,scenario.name);
+  }finally{page?.aboutToDisappear();f.close();}
+ }
+});
+
+test('T12 oversized results read adjacent chunks inline and bound resident text in both directions',async()=>{
+ for(const width of [16000,65536]){
+  const f=await fixture();let page;
+  try{
+   const {reader,target,wire,respond}=snapshotFixture(f),key='7'.repeat(24)+'-0',version='8'.repeat(24);
+   const size=1048576+width*2+9;if(width===65536)wire.bodyWindow=width;
+   Object.assign(wire.rows[1],{key,version,detailCursor:key,phase:'final_answer',turnStatus:'completed',truncated:true,text:'初'});
+   wire.index=structuredClone(wire.rows);wire.sourceVersion='c'.repeat(24);
+   const offsets=[];
+   const serve=async(...args)=>{
+    const path=args[1];
+    if(path.includes('mode=watch'))return {version:wire.sourceVersion};
+    if(!path.includes('mode=body'))return respond(...args);
+    const query=new URL(path,'https://fixture.invalid').searchParams;
+    assert.equal(query.get('wide'),width===65536?'1':null);
+    const offset=Number(query.get('offset')),end=Math.min(offset+width,size);
+    offsets.push(offset);
+    return {key,version,offset,bodyLength:size,next:end<size?end:null,text:
+      (offset?'':'初')+'文'.repeat(end-offset-Number(!offset)-Number(end===size))+(end===size?'末':'')};
+   };
+   reader.http.json=serve;
+   const proof=await reader.recent(target());
+   assert(offsets.length<=2,'opening a single result must not drain the body');
+   page=nativeLivePage(f,reader,proof);page.protectSelection();
+   const make=reader.projectReader.bind(reader);
+   reader.projectReader=()=>{const child=make();child.http.json=serve;return child;};
+   const resident=()=>page.source.items.filter(x=>x.original?.key===key);
+   for(const forward of [false,true]){
+    for(let i=0;i<80;i++){
+     const parts=resident();assert(parts.length);assert(parts.reduce((n,p)=>n+p.text.length,0)<=3*width);
+     const item=forward?parts.at(-1):parts[0];assert.equal(item.answer,'');
+     if(forward?item.text.endsWith('末'):item.text.startsWith('初'))break;
+     page.first=page.source.items.indexOf(item);
+     await page.fillBody(item,forward);
+    }
+    assert(forward?resident().at(-1).text.endsWith('末'):resident()[0].text.startsWith('初'));
+   }
+   assert(offsets.length<=2*Math.ceil(size/width)+1);assert(page.canPrepend);assert(!page.following());
+  }finally{page?.aboutToDisappear();f.close();}
+ }
+});
+
+test('T06 visible row repair accepts a matched current range and requires explicit deletion evidence',async()=>{
+ for(const scenario of ['edit','deleted','incomplete','stale','legacy','absent','refused']){
+  const f=await fixture();let page;
+  try{
+   const {reader,target,wire,respond}=snapshotFixture(f),id=n=>String(n).repeat(24)+'-0';
+   const row=n=>({key:id(n),version:'a'.repeat(24),turnId:'t'+n,role:'assistant',order:n,text:'r'+n});
+   Object.assign(wire,{rows:[row(1),row(2),row(3)],sourceVersion:'c'.repeat(24)});wire.index=structuredClone(wire.rows);
+   const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+   page.first=1;page.protectSelection();page.remember();let ranges=0,revoked=0;
+   page.reject=page.unavailable=()=>revoked++;
+   wire.rows=[row(6)];wire.index=structuredClone(wire.rows);wire.sourceVersion='d'.repeat(24);
+   page.liveRead.http.json=async(...args)=>{
+    if(args[1].includes('mode=watch'))return {version:wire.sourceVersion};
+    if(!args[1].includes('mode=range'))return respond(...args);
+    ranges++;if(scenario==='refused')throw Error('gateway 403');
+    const rows=[row(1),row(3)];if(scenario==='edit')rows.splice(1,0,{...row(2),version:'e'.repeat(24),text:'updated'});
+    return {...wire,rows,index:structuredClone(rows),deleted:['edit','absent'].includes(scenario)?[]:[id(2)],
+      sourceVersion:scenario==='stale'?'c'.repeat(24):scenario==='legacy'?undefined:wire.sourceVersion,
+      range:{start:id(1),end:id(3),complete:scenario!=='incomplete'}};
+   };
+   await page.refreshRecent('tail');assert.equal(ranges,1,scenario);
+   assert.equal(revoked,Number(scenario==='refused'));
+   assert.deepEqual(Array.from(page.source.items,r=>r.text),scenario==='refused'?[]:scenario==='deleted'?['r1','r3']:
+     ['r1',scenario==='edit'?'updated':'r2','r3'],scenario);
+   if(scenario==='deleted'){assert.equal(page.route.anchorKey,id(3));assert.equal(page.route.offset,0);}
+  }finally{page?.aboutToDisappear();f.close();}
+ }
+});
+
+test('T10 background handoff advances only to the verified tail and never hands off the visible historical proof',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,target,wire}=snapshotFixture(f),proof=await reader.recent(target());
+  page=nativeLivePage(f,reader,proof);const old=page.source.getData(0);page.protectSelection();page.historyOpen=true;
+  const saved=[];page.cachePage=(snapshot,rows)=>saved.push([snapshot,rows.map(r=>r.text).join('')]);
+  assert.equal(page.currentTail(),null);
+  wire.rows=[{...wire.rows[1],key:'new',text:'new tail',phase:'final_answer',turnStatus:'completed'}];
+  wire.index=structuredClone(wire.rows);wire.sourceVersion='f'.repeat(24);wire.meta.status='idle';
+  const fresh=await reader.recent(target());page.liveRead.refresh=async()=>fresh;
+  await page.refreshRecent('tail');assert.equal(page.currentTail(),fresh);
+  assert.deepEqual(saved,[[fresh,'new tail']]);assert.equal(page.source.getData(0),old);
+  page.signal(false);assert.equal(page.currentTail(),null);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('T11 memory pressure drops detached, reopen and image caches without unmounting the reading window',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,target}=snapshotFixture(f),proof=await reader.recent(target());
+  page=nativeLivePage(f,reader,proof);const old=page.source.getData(0);page.detachedTail=proof;
+  reader.reopened.set('body','test');reader.previews.set('warm',{data:new Uint8Array(1)});
+  const sibling=reader.projectReader();sibling.trimMemory();
+  assert.equal(reader.previews.size,0);assert.equal(reader.reopened.size,0);assert.equal(page.detachedTail,null);
+  assert.equal(page.source.getData(0),old);assert.equal(page.proof,proof);
+  page.aboutToDisappear();assert.equal(reader.memoryListeners.size,0);page=null;
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('T11 identical launch projections skip database writes even when the watch version and read time change',async()=>{
+ const f=await fixture();
+ try{
+  const {proof,save,load}=await startupCacheFixture(f);proof.page.synced-=500;await save();
+  const changes=()=>f.sql.prepare('SELECT total_changes() AS n').get().n;
+  const prior=changes();proof.page.synced+=200;proof.sourceVersion='d'.repeat(24);
+  await save();assert.equal(changes(),prior);
+  proof.page.rows.at(-1).text='updated';await save();assert.equal(changes(),prior+1);
+  const latest=await load();assert.equal(latest.page.rows.at(-1).text,'updated');
+ }finally{f.close();}
+});
+
+test('T01 the retained prefix can open a picture only after proving the identical current message and file',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,wire,target,respond}=snapshotFixture(f),key='1'.repeat(24)+'-0',version='2'.repeat(24);
+  Object.assign(wire.rows[1],{key,version,text:'![旧图](old.png)'});
+  wire.index[1]={...wire.rows[1]};wire.sourceVersion='a'.repeat(24);
+  wire.files=[{id:'1'.repeat(64),name:'old.png',image:true,reference:'old.png'}];
+  const prior=await reader.recent(target()),row=prior.page.rows[1],file=row.files[0];
+  const range={index:[wire.index[1]],rows:[],meta:wire.meta,files:wire.files,range:{start:key,end:key,complete:true}};
+  wire.sourceVersion='b'.repeat(24);wire.rows=wire.rows.slice(0,1);wire.index=wire.index.slice(0,1);wire.files=[];
+  const current=await reader.recent(target());let reads=0,ranges=0;
+  reader.http.json=async(...args)=>{
+   if(args[1].includes('mode=watch'))return {version:current.sourceVersion};
+   if(args[1].includes('mode=range')){ranges++;return range;}
+   return respond(...args);
+  };
+  reader.http.request=async()=>{reads++;return {status:200,headers:{'Content-Type':'image/png'},data:Buffer.from('PNG')};};
+  const take=()=>reader.currentReference(current,row,file,()=>current);
+  assert.equal((await take())?.mime,'image/png');assert.deepEqual([ranges,reads],[2,1]);
+  range.index=[{...range.index[0],version:'3'.repeat(24)}];assert.equal(await take(),null);assert.equal(reads,1);
+ }finally{f.close();}
+});
+
+test('T01 100 command updates preserve a selected long illustrated answer without another body read or parse',async()=>{
+ const {command}=JSON.parse(fs.readFileSync('tests/fixtures/mobile-timeline.json','utf8'));
+ const f=await fixture();let page;
+ try{
+  const {reader,target,wire,respond}=snapshotFixture(f),key='1'.repeat(24)+'-0',version='2'.repeat(24);
+  const q='3'.repeat(24)+'-0',run='process-'+'4'.repeat(24),body='开头\n\n![图](old.png)\n\n'+'正文'.repeat(4000);
+  Object.assign(wire.rows[0],{key:q,version,turnStatus:'completed'});
+  Object.assign(wire.rows[1],{key,version,text:'开头',detailCursor:key,truncated:true,turnStatus:'completed',phase:'final_answer'});
+  wire.rows.push({key:run,version,role:'activity',kind:'processPage',turnId:'t2',turnStatus:'inProgress',processCursor:run,processCount:1});
+  wire.index=structuredClone(wire.rows);wire.sourceVersion='a'.repeat(24);
+  wire.files=[{id:'1'.repeat(64),name:'old.png',image:true,reference:'old.png'}];
+  let details=0,recents=0,remounts=0;
+  const serve=async(...args)=>{
+   const path=args[1];
+   if(path.includes('mode=body')){details++;return {key,version,offset:0,next:null,bodyLength:body.length,text:body};}
+   if(!path.includes('mode=recent'))return respond(...args);
+   recents++;
+   const response=structuredClone(wire);
+   if(path.includes('known=')){response.unchanged=[q,key];response.rows=response.rows.slice(-1);}
+   return response;
+  };
+  reader.http.json=serve;const proof=await reader.recent(target());assert.equal(details,1);
+  page=nativeLivePage(f,reader,proof);page.liveRead.http.json=serve;page.first=1;page.protectSelection();page.remember();
+  const selected=page.source.getData(1),ids=page.source.items.slice(0,2).map(r=>r.renderId);
+  const blocks=selected.presentation();assert.equal(selected.files.length,1);
+  page.source.registerDataChangeListener({onDataChange(i){if(i<2)remounts++;},onDataReloaded(){remounts++;}});
+  for(let i=1;i<=command.updates;i++){
+   wire.sourceVersion=i.toString(16).padStart(24,'0');
+   Object.assign(wire.rows[2],{version:wire.sourceVersion,processCount:i+1});wire.index=structuredClone(wire.rows);
+   await page.refreshRecent('tail');
+   assert.equal(page.source.getData(1),selected);assert.equal(selected.files[0].version,wire.sourceVersion);
+  }
+  assert.equal(recents,command.updates+1);assert.equal(details-1,command.unchangedDetails);
+  assert.equal(remounts,command.unaffectedRemounts);assert.deepEqual(page.source.items.slice(0,2).map(r=>r.renderId),ids);
+  assert.equal(page.following(),command.jump);assert.equal(page.proof.page.rows[1].presentation(),blocks);
+  wire.files=[];await page.refreshRecent('tail');
+  assert.equal(page.source.getData(1).files.length,0);assert.equal(page.source.getData(1).text,body);assert.equal(details,1);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('T12 offline giant Unicode answer uses the stored variable-width neighbours without materializing all parts',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,route}=nativeReader(f);
+  const text='初'+'😀中'.repeat(360000)+'末';
+  await f.merge({complete:true,turns:[{id:'turn',questionTime:100,messages:[
+   message('giant',text,1,{turnStatus:'completed',phase:'final_answer'})]}]});
+  f.queries.length=0;
+  const recent=route('recent',f.session),page=await reader.read(recent),owner=page.rows[0];
+  assert.equal(owner.bodyChunks.length,1);assert(owner.truncated);assert(owner.text.length<=6000);
+  assert(f.queries.filter(q=>q.includes('p.content FROM parts')).length<=1);
+  for(const forward of [true,false]){
+   for(let n=0;n<80;n++){
+    const rows=owner.readingParts(false);assert(rows.reduce((n,p)=>n+p.text.length,0)<=3*16000);
+    const item=forward?rows.at(-1):rows[0],at=owner.chunkCursor(item,forward);
+    if(at<0)break;
+    const part=await reader.savedChunk(recent.detail(owner).advance(String(at)));
+    assert(part);assert(owner.acceptChunk(part.rows[0],at,forward));
+   }
+   const rows=owner.readingParts(false);
+   assert(forward?rows.at(-1).text.endsWith('末'):rows[0].text.startsWith('初'));
+  }
+  await f.archive.clear(f.account,0,101);
+  await assert.rejects(reader.savedChunk(recent.detail(owner).advance('0')));
  }finally{f.close();}
 });
