@@ -48,6 +48,26 @@ class WindowsOrdinaryLaunchTests(unittest.TestCase):
                 codex_launch.install(self.root, self.config, self.helper, ['gateway.exe'])
             write.assert_not_called();environment.assert_not_called()
 
+    def test_registration_requires_current_user_dispatcher_and_matching_record(self):
+        from sys import executable
+        config = {**self.config, 'command': [executable]}
+        state = {'enabled': True, 'registration': runtime._registration_digest(config),
+                 'installedEnvironment': str(self.helper), 'dispatcherDigest': runtime._registration_digest(self.record)}
+        with patch.object(runtime.sys, 'platform', 'win32'), \
+                patch.object(runtime, 'takeover_state', return_value=state), \
+                patch.object(runtime, 'settings', return_value=config), \
+                patch.object(runtime, '_read', return_value=self.record) as read, \
+                patch.object(runtime, 'owned_cli_override', return_value=True), \
+                patch.object(runtime, '_peer_adapter'), \
+                patch.object(codex_launch, 'capture_environment',
+                             return_value={'value': str(self.helper), 'kind': 1}) as env:
+            self.assertTrue(runtime.launch_registered(self.home))
+            env.return_value = {'value': 'another-tool.exe', 'kind': 1}
+            self.assertFalse(runtime.launch_registered(self.home))
+            env.return_value = {'value': str(self.helper), 'kind': 1}
+            read.return_value = {**self.record, 'command': ['other.exe']}
+            self.assertFalse(runtime.launch_registered(self.home))
+
     def test_explicit_app_launch_exports_dispatcher_without_private_gateway_environment(self):
         with patch.object(runtime.sys,'platform','win32'), \
              patch.object(runtime,'takeover_disabled',return_value=False), \

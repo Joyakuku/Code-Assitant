@@ -1081,6 +1081,26 @@ class Accounts:
             self.invalidate()
             return self.public()
 
+    def register_desktop_launch(self):
+        """Local, explicit consent for future GUI launches. No account operation."""
+        if sys.platform not in ('darwin', 'win32', 'linux') or self.bridge.host != 'local':
+            raise ValueError('仅支持在本机登记 Codex 桌面启动入口')
+        from bridge.clients.codex.desktop_runtime import register_desktop_launch
+        with self.gate, self.lock:
+            self.assert_editable()
+            if self.bridge.closed.is_set():
+                raise ValueError('网关已停止，未登记启动入口')
+            cli = self.runtime
+            executable = self.index.get('desktopExecutable') or DesktopApp.discover(cli)
+            app = DesktopApp(executable or DesktopApp.scan(cli, self.home), self.home)
+            app.validate(cli)
+            try:
+                register_desktop_launch(self.home, app.executable, cli)
+            except (OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                raise ValueError('无法核验 Codex 启动入口，已保留现有应用') from exc
+            self.desktop_preparation = {'state': 'configured', 'ordinaryLaunch': True}
+            return {'registered': True}
+
     def initialize_desktop_runtime(self, value):
         if sys.platform not in ('darwin', 'win32', 'linux') or getattr(self.bridge, 'host', 'local') != 'local':
             raise ValueError('此入口不支持 Codex 原生连接初始化')
@@ -1129,11 +1149,11 @@ class Accounts:
         if (sys.platform not in ('darwin', 'win32', 'linux') or getattr(self.bridge, 'host', 'local') != 'local'
                 or self.bridge.closed.is_set() or cancelled()):
             return False
-        from bridge.clients.codex.desktop_runtime import preparation, settings, takeover_disabled
+        from bridge.clients.codex.desktop_runtime import launch_registered, preparation, settings, takeover_disabled
         try:
             if takeover_disabled(self.home):
                 result = {'state': 'disabled'}
-            elif (preparation(self.home) or {}).get('state') == 'pending':
+            elif not launch_registered(self.home) and (preparation(self.home) or {}).get('state') == 'pending':
                 result = {'state': 'failed', 'reason': '上次初始化结果待核对，不会自动重试'}
             else:
                 existing = settings(self.home)

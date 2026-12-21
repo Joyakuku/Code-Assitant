@@ -64,6 +64,32 @@ class DesktopRuntimeAccountsTests(unittest.TestCase):
         self.manager.control(self.value)
         test_accounts.wait_for_account_worker(self)
 
+    def test_local_registration_never_initializes_stops_or_mutates_accounts(self):
+        self.manager.state = {'operation': 'desktopRuntime', 'phase': 'failed', 'error': 'old failure'}
+        original = dict(self.manager.state)
+        with patch.object(desktop_runtime, 'register_desktop_launch') as register, \
+                patch.object(self.manager, 'phase') as write, patch.object(self.manager, 'idle') as idle:
+            self.assertEqual(self.manager.register_desktop_launch(), {'registered': True})
+        register.assert_called_once_with(self.home, self.app.executable, self.manager.runtime)
+        self.assertEqual(self.manager.state, original)
+        self.assertEqual(self.manager.snapshot_files(), self.original)
+        for call in (self.app.start, self.app.stop, self.mocks['inspect'], self.mocks['stop'],
+                     self.mocks['connect'], self.manager.invalidate, self.manager.wait_ready,
+                     self.bridge.assert_desktop_idle, write, idle):
+            call.assert_not_called()
+        self.assertFalse((desktop_runtime.directory(self.home)/'preparation.json').exists())
+
+    def test_local_registration_rejects_remote_entries_and_in_progress_account_changes(self):
+        with patch.object(desktop_runtime, 'register_desktop_launch') as register:
+            self.bridge.host = 'remote'
+            with self.assertRaises(ValueError):
+                self.manager.register_desktop_launch()
+            self.bridge.host = 'local'
+            self.manager.state = {'phase': 'switching'}
+            with self.assertRaises(ValueError):
+                self.manager.register_desktop_launch()
+            register.assert_not_called()
+
     def test_manual_prepare_repairs_owned_cli_environment_only_after_exit(self):
         events=[]
         self.mocks['stop'].side_effect=lambda *a,**k:events.append('stop')

@@ -91,7 +91,7 @@ class GatewayControl:
                         if upgrade and upgrade.trial and action != 'status':
                             private_json(request.with_suffix('.response'), {'ok': False, 'error': '网关仍在启动自检'})
                             continue
-                        if action in ('account', 'accounts', 'harness', 'desktop-sessions', 'cli-access') and (account or harness or desktop_sessions or cli_access):
+                        if action in ('account', 'accounts', 'harness', 'desktop-sessions', 'cli-access') and (account or accounts or harness or desktop_sessions or cli_access):
                             if upgrade and not upgrade.acquire():
                                 private_json(request.with_suffix('.response'), {'ok': False, 'error': '网关正在切换版本'})
                                 continue

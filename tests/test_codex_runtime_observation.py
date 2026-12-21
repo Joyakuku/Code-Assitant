@@ -168,3 +168,84 @@ class CodexRuntimeObservationTests(unittest.TestCase):
         self.assertIsNone(self.bridge.ipc.client_id)
         self.assertIsNone(self.bridge.ipc.socket)
         self.assertEqual([r['method'] for r in self.fixture.requests], ['initialize'])
+
+    def test_local_registration_is_distinct_from_passive_status_and_mobile_actions(self):
+        register = self.mock(self.bridge.accounts, 'register_desktop_launch', return_value={'registered': True})
+        self.mock(runtime, 'launch_registered', return_value=True)
+        command = {'action': 'registerDesktopLaunch', 'confirmed': True}
+        self.assertEqual(self.bridge.accounts_control({'action': 'desktopLaunchStatus'}),
+                         {'state': 'disconnected', 'registered': True})
+        for invalid in ({'action': command['action']}, dict(command, confirmed=1), dict(command, entry='local'),
+                        dict(command, executable='/tmp/untrusted')):
+            with self.assertRaises(ValueError):
+                self.bridge.accounts_control(invalid)
+        self.manager.config['enabled']['codex'] = False
+        with self.assertRaises(ValueError):
+            self.bridge.accounts_control(command)
+        self.manager.config['enabled']['codex'] = True
+        with self.assertRaises(ValueError):
+            self.bridge.accounts.control(command)
+        register.assert_not_called()
+        self.assertEqual(self.bridge.accounts_control(command), {'registered': True})
+        register.assert_called_once_with()
+        self.settle()
+
+    def test_local_check_can_recover_exhausted_publication_without_automatic_retry(self):
+        self.publish('active')
+        self.mock(runtime, 'launch_registered', return_value=True)
+        with patch('bridge.clients.codex.ipc.connect_stream', side_effect=ConnectionRefusedError()) as connect:
+            for _ in range(3):
+                self.tick()
+                stamp, count, _ = self.manager.runtime_failure
+                self.manager.runtime_failure = (stamp, count, 0)
+            self.bridge.accounts_control({'action': 'desktopLaunchStatus'})
+            self.tick()
+            self.assertEqual(connect.call_count, 3)
+            self.bridge.accounts_control({'action': 'desktopLaunchStatus', 'probe': True})
+            self.bridge.accounts_control({'action': 'desktopLaunchStatus', 'probe': True})
+            self.assertEqual(connect.call_count, 4)
+        self.manager.runtime_failure = (stamp, 4, 0)
+        self.tick()
+        self.assertFalse(self.fixture.requests)
+        state = self.bridge.accounts_control({'action': 'desktopLaunchStatus', 'probe': True})
+        self.assertEqual(state, {'state': 'connected', 'registered': True})
+        self.settle()
+        self.assertEqual([r['method'] for r in self.fixture.requests], ['initialize'])
+
+    def test_local_control_and_tray_round_trip_never_start_or_replay(self):
+        from types import SimpleNamespace
+        from bridge.app.console import register_desktop, snapshot
+        from bridge.app.lifecycle import GatewayControl
+        from bridge.app.upgrade import Coordinator
+        from bridge.app.upgrade_gate import UpgradeGate
+        manager = Coordinator(self.home / 'data' / 'config.json')
+        registered = self.mock(runtime, 'launch_registered', return_value=False)
+        def record():
+            registered.return_value = True
+            return {'registered': True}
+        save = self.mock(self.bridge.accounts, 'register_desktop_launch', side_effect=record)
+        server = SimpleNamespace(instance_id='local-test', auth=SimpleNamespace(gateway_id='fixture'),
+                                 bridge=self.bridge, desktop_sessions=self.manager)
+        gate = UpgradeGate(server, dict(origin='', port=1, systemd=False, socketActivation=False),
+                           ready=lambda: True)
+        control = GatewayControl(manager.directory)
+        self.addCleanup(control.close)
+        control.start(self.fail, instance_id=server.instance_id, accounts=self.bridge.accounts_control,
+                      upgrade=gate)
+        with patch('bridge.app.upgrade.health') as health:
+            state = snapshot(manager)
+            self.assertTrue(state.can_register)
+            self.assertFalse(state.origin)
+            register_desktop(manager, state.instance)
+            register_desktop(manager, state.instance)
+            self.assertEqual(snapshot(manager).desktop_detail, '未连接 · 已登记下次启动')
+            self.publish('active')
+            self.assertEqual(snapshot(manager, probe=True).desktop_detail, '已连接 · 已登记下次启动')
+            health.assert_called_with(1, server.instance_id)
+            gate.draining = True
+            with self.assertRaises(ValueError):
+                register_desktop(manager, state.instance)
+        save.assert_called_once_with()
+        self.assertEqual(gate.active, 0)
+        self.assertEqual([r['method'] for r in self.fixture.requests], ['initialize'])
+        self.settle()

@@ -2955,7 +2955,7 @@ class DesktopSessions:
         self.runtime_preparation_thread = threading.Thread(target=prepare, daemon=True, name='native-side-chat-preparation')
         self.runtime_preparation_thread.start()
 
-    def observe_codex_runtime(self):
+    def observe_codex_runtime(self, *, manual=False):
         """Join an already authorized App after either side starts or reconnects.
 
         The host maintenance tick and client status refresh share a single
@@ -2983,11 +2983,14 @@ class DesktopSessions:
             attempts = 0
             if self.runtime_failure and self.runtime_failure[0] == stamp:
                 _, attempts, after = self.runtime_failure
-                if attempts >= 3 or time.monotonic() < after:
+                # Only a deliberate local check can probe an exhausted generation.
+                # It neither resets the automatic budget nor queues another attempt.
+                if (attempts >= 3 and not manual) or time.monotonic() < after:
                     return
             self.runtime_probe = threading.Thread(target=self._observe_codex_runtime,
                 args=(ipc, cancelled, stamp, attempts), daemon=True, name='codex-desktop-observer')
             self.runtime_probe.start()
+            return self.runtime_probe
 
     def _observe_codex_runtime(self, ipc, cancelled, stamp, attempts):
         from bridge.clients.codex.ipc import IPCError

@@ -1,11 +1,11 @@
 """Local diagnostics and maintenance. Never imported by the mobile RPC surface."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 import sys
 import time
 
-from bridge.app.lifecycle import read_record
+from bridge.app.lifecycle import read_record, request_pairing
 from bridge.features.auth.auth import session_file_lock
 from bridge.features.releases import launcher
 
@@ -20,9 +20,65 @@ class Status:
     origin: str = ''
     checked: int = 0
     entries: int | None = None
+    desktop: str = '状态未知'
+    registered: bool | None = None
+
+    @property
+    def can_register(self):
+        return bool(self.instance and self.registered is False)
+
+    @property
+    def desktop_detail(self):
+        if self.registered is None:
+            return self.desktop
+        return self.desktop + (' · 已登记下次启动' if self.registered else ' · 未登记启动入口')
 
 
-def snapshot(manager):
+def _account_request(manager, info, value, timeout):
+    record = read_record(manager.record)
+    if (not isinstance(record, dict) or not record.get('accountsManagement') or not info.get('instance')
+            or record.get('instanceId') != info['instance'] or info.get('trial')
+            or info.get('desktopRegistration') is not True):
+        raise ValueError('请检查本机网关版本和运行实例')
+    result = request_pairing(manager.directory, {'action': 'accounts', 'value': value},
+                             timeout=timeout, expected=record)
+    if read_record(manager.record) != record or not isinstance(result, dict):
+        raise ValueError('实例或回执已变化，请重新核对状态')
+    return result
+
+
+def desktop_status(manager, info, *, probe=False):
+    if info.get('desktopRegistration') is not True:
+        return '请升级电脑网关后检查', None
+    try:
+        value = {'action': 'desktopLaunchStatus'}
+        if probe:
+            value['probe'] = True
+        result = _account_request(manager, info, value, 5)
+        if result.get('state') == 'disabled':
+            return '未启用', None
+        label = {'connected': '已连接', 'disconnected': '未连接'}.get(result.get('state'))
+        if label and type(result.get('registered')) is bool:
+            return label, result['registered']
+    except Exception:
+        pass  # Never display account worker errors or allow actions on uncertain state.
+    return '状态未知，请重新检查', None
+
+
+def register_desktop(manager, expected_instance=None):
+    info = manager.inspect()
+    if expected_instance is not None and info['instance'] != expected_instance:
+        raise ValueError('网关实例已变化，请重新检查连接')
+    _, registered = desktop_status(manager, info)
+    if registered is None:
+        raise ValueError('请检查本机网关版本及 Codex 接入是否启用')
+    if not registered:
+        result = _account_request(manager, info, {'action': 'registerDesktopLaunch', 'confirmed': True}, 140)
+        if result.get('registered') is not True:
+            raise ValueError('未确认启动入口，请重新检查连接')
+
+
+def snapshot(manager, *, probe=False):
     if not manager.record.exists():
         return Status('未发现运行实例', '如已配置套接字激活，设备请求仍可唤醒网关。')
     status = Status('无法核验实例', '请在本机运行 manage.py status 检查控制记录与健康端口。')
@@ -37,7 +93,9 @@ def snapshot(manager):
         count = info.get('enabledCount')
         if type(count) is not int or count < 0:
             count = None
-        status = Status('网关运行中', '私网映射尚未核验', info['instance'], version, mode, entries=count)
+        desktop, registered = desktop_status(manager, info, probe=probe)
+        status = Status('网关运行中', '私网映射尚未核验', info['instance'], version, mode,
+                        entries=count, desktop=desktop, registered=registered)
         origin = info['origin']
         if not re.fullmatch(r'https://[a-zA-Z0-9.-]+[.]ts[.]net', origin):
             return status
@@ -53,8 +111,8 @@ def snapshot(manager):
         record = read_record(manager.record) or {}
         if record.get('instanceId') != info['instance']:
             return Status('实例已变化', '请重新检查连接。')
-        return Status('网关运行中', 'Serve 映射已核验，设备在线状态未知', info['instance'],
-                      version, mode, origin, int(time.time()), count)
+        return replace(status, detail='Serve 映射已核验，设备在线状态未知',
+                       origin=origin, checked=int(time.time()))
     except Exception:
         # Raw subprocess errors can contain paths, account names and addresses.
         return status

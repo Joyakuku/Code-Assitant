@@ -113,14 +113,14 @@ def contract(folder):
     """Run the pinned tests against the assembled tree, never the main checkout."""
     core = json.loads((folder / 'gateway-host.json').read_bytes())['core']
     cases = ['test_gateway_contract', 'test_platform', 'test_bridge', 'test_private_gateway',
-             'private_workspace_http', 'pipe_fixture', 'test_session_resume', 'test_codex_runtime_observation']
+             'private_workspace_http', 'pipe_fixture', 'test_session_resume', 'test_codex_runtime_observation', 'test_gateway_console']
     tests = folder / 'tests'
     tests.mkdir()
     for case in cases:
         path = 'tests/' + case + '.py'
         (folder/path).write_bytes(git('show', core + ':' + path))
     for pattern, keyword in [('test_gateway_contract.py', ''), ('test_session_resume.py', ''),
-                             ('test_codex_runtime_observation.py', ''),
+                             ('test_codex_runtime_observation.py', ''), ('test_gateway_console.py', ''),
                              ('test_platform.py', 'test_gateway_process_start_auth_and_graceful_stop')]:
         subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', pattern,
                         *(['-k', keyword] if keyword else [])], cwd=folder, check=True)

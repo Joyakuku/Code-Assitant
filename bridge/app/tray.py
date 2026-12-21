@@ -10,7 +10,7 @@ from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor, QPen
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QDialog, QLabel, QMenu, QPushButton,
                                QSystemTrayIcon, QVBoxLayout)
-from .console import Status, snapshot
+from .console import Status, register_desktop, snapshot
 
 
 def icon(verified):
@@ -35,12 +35,15 @@ def icon(verified):
 class Tray(QObject):
     received = Signal(int, object)
     update_result = Signal(str)
+    registration_result = Signal(int, bool)
 
     def __init__(self, manager):
         super().__init__()
         self.manager = manager
         self.running = False
+        self.probing = False
         self.generation = 0
+        self.registering = False
         self.current = Status('正在检查网关', '等待本机核验')
         self.tray = QSystemTrayIcon(self)
         self.menu = QMenu()
@@ -48,7 +51,8 @@ class Tray(QObject):
         self.title.setEnabled(False)
         self.menu.addAction('打开网关概览', self.show)
         self.copy = self.menu.addAction('复制私网地址', self.copy_origin)
-        self.menu.addAction('检查连接', self.refresh)
+        self.menu.addAction('检查连接', self.probe)
+        self.register_action = self.menu.addAction('下次启动 Codex 时自动接入', self.register)
         self.menu.addAction('版本与更新', self.show_version)
         self.menu.addAction('托盘设置', self.show_settings)
         self.menu.addSeparator()
@@ -73,7 +77,13 @@ class Tray(QObject):
         self.details.setTextInteractionFlags(Qt.NoTextInteraction)
         layout.addWidget(self.heading)
         layout.addWidget(self.details)
-        for text, callback in [('重新检查连接', self.refresh), ('复制私网地址', self.copy_origin),
+        self.register_button = QPushButton(self.register_action.text())
+        self.register_button.clicked.connect(self.register)
+        layout.addWidget(self.register_button)
+        self.registration = QLabel()
+        self.registration.setWordWrap(True)
+        layout.addWidget(self.registration)
+        for text, callback in [('重新检查连接', self.probe), ('复制私网地址', self.copy_origin),
                                ('检查网关更新', self.check_update)]:
             button = QPushButton(text)
             button.clicked.connect(callback)
@@ -109,6 +119,7 @@ class Tray(QObject):
             button.setAutoDefault(False)
         self.received.connect(self.completed)
         self.update_result.connect(self.updated)
+        self.registration_result.connect(self.registered)
         self.render(self.current)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.panel)
@@ -157,19 +168,27 @@ class Tray(QObject):
         if record != self.last_record:
             self.last_record = record
             self.generation += 1
+            self.message.setText('更新和维护操作需在本机命令行确认。')
             self.render(Status('正在检查网关', '控制记录已变化'))
             if self.auto_check.isChecked():
                 self.refresh()
-        elif self.current.origin and time.time() - self.current.checked > 120:
+        elif not self.running and self.current.origin and time.time() - self.current.checked > 120:
             self.render(Status(self.current.label, '上次核验已过期，请重新检查连接。',
                                self.current.instance, self.current.version, self.current.mode))
 
-    def refresh(self):
+    def probe(self):
+        if not self.registering:
+            self.refresh(probe=True)
+
+    def refresh(self, *, probe=False):
         if self.running:
-            return
+            if not probe or self.probing:
+                return
+            self.generation += 1
+        self.probing = probe
         self.running = True
         generation = self.generation
-        threading.Thread(target=lambda: self.received.emit(generation, snapshot(self.manager)), daemon=True).start()
+        threading.Thread(target=lambda: self.received.emit(generation, snapshot(self.manager, probe=probe)), daemon=True).start()
 
     def completed(self, generation, result):
         if generation == self.generation:
@@ -180,15 +199,59 @@ class Tray(QObject):
         self.running = False
         self.tray.setIcon(icon(bool(state.origin)))
         self.title.setText(state.label)
-        self.tray.setToolTip(state.label + ' · ' + state.detail)
+        self.tray.setToolTip(state.label + ' · ' + state.detail + '\nCodex　' + state.desktop_detail)
         self.heading.setText(state.label)
         stamp = time.strftime('%H:%M:%S', time.localtime(state.checked)) if state.checked else '未核验'
-        self.details.setText(f'{state.detail}\n\n版本　{state.version}\n启动方式　{state.mode}\n'
+        self.details.setText(f'私网　{state.detail}\nCodex　{state.desktop_detail}\n\n版本　{state.version}\n启动方式　{state.mode}\n'
                              f'已启用接入　{state.entries if state.entries is not None else "未知"}\n'
                              f'私网核验　{stamp}\n{state.origin}')
+        self.render_registration()
         for action in (self.copy, self.copy_button):
             action.setEnabled(bool(state.origin))
             action.setToolTip('复制核验过的地址' if state.origin else '请先通过私网映射检查')
+
+    def render_registration(self):
+        state = self.current
+        for action in (self.register_action, self.register_button):
+            action.setEnabled(state.can_register and not self.registering)
+        text = ''
+        if self.registering:
+            text = '正在核验本机启动入口…'
+        elif state.registered and state.desktop == '未连接':
+            text = '已登记。工作结束后，请正常退出 Codex，再从已登记入口打开。'
+        elif state.can_register:
+            text = '只登记以后的启动入口，当前窗口和任务保持不变。'
+        self.registration.setText(text)
+        self.registration.setVisible(bool(text))
+
+    def register(self):
+        if self.registering or not self.current.can_register:
+            return
+        self.registering = True
+        generation, instance = self.generation, self.current.instance
+        self.render_registration()
+        self.window.show()
+        self.window.raise_()
+        def worker():
+            try:
+                register_desktop(self.manager, instance)
+            except Exception:
+                self.registration_result.emit(generation, False)
+            else:
+                self.registration_result.emit(generation, True)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def registered(self, generation, ok):
+        self.registering = False
+        if generation != self.generation:
+            self.render_registration()
+            return
+        # Discard older status probes, including those started while registering.
+        self.generation += 1
+        self.running = False
+        self.message.setText('已登记，当前窗口不受影响。' if ok else
+                             '未确认登记。请核对本机 Codex 安装和启动入口，再检查连接。')
+        self.refresh()
 
     def copy_origin(self):
         if self.current.origin and 0 <= time.time() - self.current.checked <= 120:

@@ -286,6 +286,182 @@ def takeover_disabled(home):
     return state is not None and state['enabled'] is False
 
 
+def _registration_digest(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def launch_registered(home):
+    """A local registration is independent of any prior initialization attempt."""
+    try:
+        return _registered_launch(home)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def _registered_launch(home):
+    state = takeover_state(home)
+    if not state or not state['enabled'] or not state.get('registration'):
+        return False
+    value = settings(home)
+    if not value or state['registration'] != _registration_digest(value):
+        return False
+    root = directory(home)
+    command = value.get('command') or []
+    if (not command or not all(Path(part).is_file() for part in [*command, value['application'], value['cli']])
+            or not os.access(command[0], os.X_OK)):
+        return False
+    _peer_adapter(value)  # Recheck retained dependencies, not just the executable.
+    if sys.platform != 'win32' and (not os.access(root/'codex-cli', os.X_OK)
+            or not owned_cli_override(home, str(root/'codex-cli'), set())):
+        return False
+    if sys.platform == 'linux':
+        entry = Path(state.get('desktopEntry', ''))
+        data = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')
+        if not data.is_absolute() or entry.parent != data/'applications' or entry.suffix != '.desktop':
+            return False
+        from bridge.platforms.linux.codex_launch import _snapshot
+        current = _snapshot(entry)
+        if not current or hashlib.sha256(current[1]).hexdigest() != state.get('desktopDigest'):
+            return False
+    elif sys.platform in ('win32', 'darwin'):
+        launcher = state.get('installedEnvironment')
+        if (not launcher or not owned_cli_override(home, launcher, set()) or
+                _registration_digest(_read(root/'ordinary-launch.json')) != state.get('dispatcherDigest')):
+            return False
+        if sys.platform == 'win32':
+            from bridge.platforms.windows import codex_launch
+            return codex_launch.capture_environment() == {'value': launcher, 'kind': 1}
+        from bridge.platforms.macos import codex_launch
+        import plistlib
+        plist = Path.home()/'Library/LaunchAgents'/(codex_launch.LABEL+'.plist')
+        info = plist.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                info.st_mode & 0o077 or info.st_size > 65536 or not os.access(launcher, os.X_OK)):
+            return False
+        try:
+            job = plistlib.loads(plist.read_bytes())
+        except plistlib.InvalidFileException:
+            return False
+        return (isinstance(job, dict) and job.get('Label') == codex_launch.LABEL and
+                job.get('ProgramArguments') == [launcher, '--register-environment'] and
+                job.get('RunAtLoad') is True and codex_launch.get_environment() == launcher and
+                codex_launch._login_service(plist, root) == {'program': launcher, 'interval': None})
+    else:
+        return False
+    return True
+
+
+def _register_ordinary(home, application, value):
+    root = directory(home)
+    previous = takeover_state(home)
+    target = root/'takeover.json'
+    if settings(home) != value:
+        raise ValueError('登记期间桌面接入设置已变化')
+    new_entry = False
+    if sys.platform == 'linux':
+        from bridge.platforms.linux import codex_launch
+        _, _, existing, _, _ = codex_launch._find(application, home, root/'codex-cli')
+        new_entry = 'X-CMB-Original-Exec' not in existing['Desktop Entry']
+    if previous and previous['enabled'] and previous.get('registration'):
+        if sys.platform == 'linux':
+            entry = Path(previous['desktopEntry'])
+            data = Path(os.environ.get('XDG_DATA_HOME') or Path.home()/'.local/share')
+            if entry.parent != data/'applications' or entry.suffix != '.desktop':
+                raise ValueError('桌面入口位置已变化，请核验原有登记')
+            current = codex_launch._snapshot(entry)
+            if current and hashlib.sha256(current[1]).hexdigest() != previous.get('desktopDigest'):
+                raise ValueError('已有桌面入口被外部修改，已保留原文件')
+        elif (root/'ordinary-launch.json').exists() and (
+                _registration_digest(_read(root/'ordinary-launch.json')) != previous.get('dispatcherDigest')):
+            raise ValueError('已有接入调度配置被外部修改，已保留原文件')
+    # A release is sticky unless this local, explicit registration succeeds.
+    if previous and not previous['enabled']:
+        _write(target, json.dumps({'version': VERSION, 'home': str(Path(home).resolve()), 'enabled': True}))
+    installed = False
+    try:
+        installed = enable_ordinary_launch(home, application)
+        if not installed:
+            raise ValueError('未能登记 Codex 桌面启动入口')
+        state = takeover_state(home) or {'version': VERSION, 'home': str(Path(home).resolve()), 'enabled': True}
+        if not state['enabled'] or settings(home) != value:
+            raise ValueError('登记期间桌面接入设置已变化')
+        registered = {**state, 'registration': _registration_digest(value)}
+        if sys.platform == 'linux':
+            entry, source, config, _, _ = codex_launch._find(application, home, root/'codex-cli')
+            if entry != source or 'X-CMB-Original-Exec' not in config['Desktop Entry']:
+                raise ValueError('未能核验 Codex 用户启动入口')
+            raw = codex_launch._snapshot(entry)
+            if not raw:
+                raise ValueError('Codex 用户启动入口已变化')
+            registered.update(desktopEntry=str(entry), desktopDigest=hashlib.sha256(raw[1]).hexdigest())
+        else:
+            registered['dispatcherDigest'] = _registration_digest(_read(root/'ordinary-launch.json'))
+        if registered != state:
+            _write(target, json.dumps(registered))
+    except Exception:
+        try:
+            if installed and new_entry and (root/'desktop-entry.json').is_file():
+                # Only undo our own new entry, never a legacy one or a concurrent
+                # edit. The platform verifies its private before-image and digest.
+                codex_launch.release(application, home, root/'codex-cli')
+        finally:
+            if previous and not previous['enabled'] and not takeover_disabled(home):
+                _write(target, json.dumps(previous))
+        raise
+
+
+def register_desktop_launch(home, application, cli):
+    """Prepare only the next launch, never take ownership of a running App."""
+    if sys.platform not in ('linux', 'darwin', 'win32') or not cli:
+        raise ValueError('无法确认本机 Codex 桌面启动条件')
+    home, application, cli = (Path(path).resolve() for path in (home, application, cli))
+    with initialization_lock(home):
+        root = directory(home)
+        launcher_settings(application)
+        inputs = launch_inputs(home, application, cli, registration=True)
+        current = settings(home)
+        state = takeover_state(home)
+        if (state and state.get('registration') and
+                (not current or _registration_digest(current) != state['registration'])):
+            raise ValueError('已有登记设置被外部修改，已保留原文件')
+        selected = bool(current and current['application'] == os.path.normcase(str(application))
+                        and current['cli'] == str(cli))
+        active = root/'active.json'
+        live = None
+        if active.exists() or active.is_symlink():
+            record = _read(active)
+            try:
+                require_inactive(record)
+            except ValueError:
+                if (not selected or record.get('ready') is not True or record.get('version') != VERSION
+                        or record.get('home') != current['home'] or record.get('cli') != current['cli']
+                        or record['app']['image'] != current['application']):
+                    raise ValueError('现有原生连接归属尚未核验，请保留当前桌面进程') from None
+                verify_record(record)
+                require_adapter_image(current, record['adapter'])
+                live = record
+        if live is not None or selected and launch_registered(home):
+            # Reuse the immutable generation the App is actually using. Do not
+            # wait on its runtime lock or supersede its settings on disk.
+            command = current.get('command') or []
+            if not command or not all(Path(part).is_file() for part in command):
+                raise ValueError('已登记的原生组件缺失，未替换当前接入')
+            _peer_adapter(current)
+            if live is not None and _read(active) != live:
+                raise ValueError('原生桌面进程已变化，请重新登记')
+            if sys.platform != 'win32' and not owned_cli_override(home, str(root/'codex-cli'), set()):
+                raise ValueError('无法核验已有启动器，保留原有配置')
+            _register_ordinary(home, application, current)
+            return
+        validate_runtime(cli)
+        prepared = prepare_command(home, cli, registration=True)
+        with exclusive_lock(home, 'runtime'):
+            if launch_inputs(home, application, cli, registration=True) != inputs:
+                raise ValueError('原生桌面程序或配置正在变化，请重新登记')
+            _configure(home, application, cli, prepared=prepared,
+                       after_publish=lambda value: _register_ordinary(home, application, value))
+
+
 def _record_environment(home, platform, launcher):
     state = takeover_state(home)
     if state is None or 'originalEnvironment' not in state:
@@ -387,7 +563,7 @@ def _snapshot_launch(path):
     return (info.st_dev, info.st_ino, info.st_ctime_ns, stat.S_IMODE(info.st_mode), path.read_bytes())
 
 
-def _publish_launch(root, value, files):
+def _publish_launch(root, value, files, *, after_publish=None):
     """Keep a private before-image while publishing a generation under the runtime lock."""
     import base64
     digest = lambda raw: hashlib.sha256(raw).hexdigest()
@@ -416,6 +592,8 @@ def _publish_launch(root, value, files):
         for name, current in installed.items():
             if _snapshot_launch(root/name) != current:
                 raise ValueError('接管文件发生并发修改，已保留外部内容')
+        if after_publish is not None:
+            after_publish(value)
     except Exception:
         conflicts = False
         for name, expected in reversed(list(installed.items())):
@@ -441,10 +619,10 @@ def _publish_launch(root, value, files):
         journal.unlink()
 
 
-def _configure(home, application, cli, *, prepared=None):
+def _configure(home, application, cli, *, prepared=None, after_publish=None):
     root = private_directory(directory(home))
     active = root / 'active.json'
-    if active.exists():
+    if active.exists() or active.is_symlink():
         old = _read(active)
         require_inactive(old)
         active.unlink()
@@ -467,7 +645,7 @@ def _configure(home, application, cli, *, prepared=None):
         value['command'] = prepared or _runtime_command(home)
         files = {'codex-cli': (_shell_launcher_script(home, value['cli'], command=value['command']), 0o700)}
     files['settings.json'] = (json.dumps(value), 0o600)
-    _publish_launch(root, value, files)
+    _publish_launch(root, value, files, after_publish=after_publish)
 
 
 def _runtime_command(home):
@@ -533,7 +711,7 @@ def _check_executable(command, option, expected):
         raise ValueError('缺少可用的原生启动组件，已保留官方启动方式') from exc
 
 
-def launch_inputs(home, application, cli):
+def launch_inputs(home, application, cli, *, registration=False):
     """Bind manual consent to this client, selected runtime and opt-out generation."""
     if not cli:
         raise ValueError('无法核验原生 CLI')
@@ -545,7 +723,7 @@ def launch_inputs(home, application, cli):
         paths.append(project_root()/'desktop.py')
     if sys.platform in ('darwin', 'win32'):
         paths.append(ordinary_launch_helper())
-    if sys.platform == 'win32':
+    if sys.platform == 'win32' and not registration:
         from bridge.platforms.windows.codex_quit import helper_path
         paths.append(helper_path())
     generation = []
@@ -569,7 +747,7 @@ def launch_inputs(home, application, cli):
     return generation, takeover_state(home), launch_files
 
 
-def prepare_command(home, cli):
+def prepare_command(home, cli, *, registration=False):
     root = directory(home)
     if Path(cli).resolve().is_relative_to(root) or Path(cli).resolve() == Path(sys.executable).resolve():
         raise ValueError('不能将接管启动器登记为官方 CLI')
@@ -579,7 +757,7 @@ def prepare_command(home, cli):
     _check_executable(source, '--check-codex-runtime', 'codex-desktop-runtime v1')
     if sys.platform in ('darwin', 'win32'):
         _check_executable([str(ordinary_launch_helper())], '--self-check', 'Codex ordinary launch dispatcher ready')
-    if sys.platform == 'win32':
+    if sys.platform == 'win32' and not registration:
         from bridge.platforms.windows.codex_quit import helper_path
         _check_executable([str(helper_path())], '--self-check', 'Codex menu selectors and cancellation guards OK')
     command = _runtime_command(home)

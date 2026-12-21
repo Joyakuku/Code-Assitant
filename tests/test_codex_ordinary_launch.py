@@ -35,6 +35,38 @@ class OrdinaryLaunchTests(unittest.TestCase):
         configuration.chmod(0o600)
 
     @unittest.skipIf(os.name == 'nt', 'macOS launcher fixture uses POSIX ownership, modes and flock')
+    def test_registration_needs_gui_environment_and_current_login_job(self):
+        from bridge.platforms.macos import codex_launch
+        self.application.parent.mkdir(parents=True)
+        self.application.touch()
+        cli = Path(self.config['cli'])
+        cli.parent.mkdir(parents=True)
+        cli.touch()
+        config = {**self.config, 'command': [str(self.helper)]}
+        launcher = str(self.helper)
+        runtime._write(self.root/'settings.json', json.dumps(config))
+        runtime._write(self.root/'ordinary-launch.json', json.dumps(config))
+        runtime._write(self.root/'takeover.json', json.dumps({'version':1, 'home':str(self.home),
+            'enabled':True, 'registration':runtime._registration_digest(config), 'installedEnvironment':launcher,
+            'dispatcherDigest':runtime._registration_digest(config)}))
+        runtime._write(self.root/'codex-cli', 'fixture', 0o700)
+        plist = self.home/'Library/LaunchAgents'/(codex_launch.LABEL+'.plist')
+        plist.parent.mkdir(parents=True)
+        plist.write_bytes(plistlib.dumps({'Label':codex_launch.LABEL, 'RunAtLoad':True,
+            'ProgramArguments':[launcher, '--register-environment']}))
+        plist.chmod(0o600)
+        with patch.object(runtime.sys, 'platform', 'darwin'), patch.object(Path, 'home', return_value=self.home), \
+                patch.object(runtime, '_peer_adapter'), patch.object(runtime, 'owned_cli_override', return_value=True), \
+                patch.object(codex_launch, 'get_environment', return_value=launcher) as env, \
+                patch.object(codex_launch, '_login_service', return_value={'program':launcher, 'interval':None}) as job:
+            self.assertTrue(runtime.launch_registered(self.home))
+            env.return_value = None
+            self.assertFalse(runtime.launch_registered(self.home))
+            env.return_value = launcher
+            job.return_value = None
+            self.assertFalse(runtime.launch_registered(self.home))
+
+    @unittest.skipIf(os.name == 'nt', 'macOS launcher fixture uses POSIX ownership, modes and flock')
     def test_connected_runtime_can_prepare_ordinary_launch_without_rewriting_live_archive(self):
         from bridge.platforms.macos import codex_launch
         with patch.object(runtime.sys, 'platform', 'darwin'), \

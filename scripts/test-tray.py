@@ -63,6 +63,40 @@ def main():
                 Path('/proc/self/smaps_rollup').read_text().splitlines()
                 if row.startswith(('Private_Clean:', 'Private_Dirty:')))
         print(json.dumps(metrics))
+        from bridge.app.console import Status
+        from unittest.mock import patch
+        import threading
+        entered, release = threading.Event(), threading.Event()
+        def register(target, instance):
+            assert target is manager and instance == 'test'
+            entered.set()
+            assert release.wait(3)
+        initial = Status('网关运行中', '未核验', 'test', desktop='未连接', registered=False)
+        done = Status('网关运行中', '未核验', 'test', desktop='未连接', registered=True)
+        with patch('bridge.app.tray.register_desktop', side_effect=register) as save, \
+                patch('bridge.app.tray.snapshot', return_value=done) as read:
+            tray.render(initial)
+            assert tray.register_action.isEnabled() and not tray.copy.isEnabled()
+            tray.register_button.click()
+            assert entered.wait(3)
+            tray.register_action.trigger()
+            assert not tray.register_button.isEnabled()
+            release.set()
+            deadline = time.monotonic() + 3
+            while (tray.registering or tray.running) and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.005)
+            save.assert_called_once()
+            read.assert_called_once_with(manager, probe=False)
+            assert tray.current == done and not tray.register_action.isEnabled()
+            assert '未连接' in tray.details.text() and '已登记' in tray.details.text()
+            tray.probe()
+            deadline = time.monotonic() + 3
+            while tray.running and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.005)
+            read.assert_called_with(manager, probe=True)
+            assert not tray.running and not list(Path(directory).iterdir())
 
 
 if __name__ == '__main__':

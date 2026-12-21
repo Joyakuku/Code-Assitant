@@ -2,6 +2,8 @@
 
 ## 三平台网关与移动端回归
 
+本机自动接入使用 `python3 -B scripts/test-backend.py --source-only -p test_codex_runtime_observation.py` 和 `python3 -B scripts/test-backend.py --source-only -p test_gateway_console.py`。控制通道、临时实例和替身套接字均隔离。覆盖两种启动顺序、登记与连接分离、同一入口重复点击、网关切换、手动检查和零业务激活。另用 `test_codex_linux_desktop.py` 检查旧入口修复、外改保留与登记失败撤回。不要在个人环境调用登记命令代替测试。
+
 使用 [平台构建流程](../docs/gateway-hosts.md)测试锁定组合。Linux 上运行 `python3 -B scripts/test-gateway-restarts.py --count 100` 启动独立的临时目录和测试监听。安装可选 Qt 依赖后运行 `python3 -B scripts/test-tray.py --seconds 90` 测离屏窗口。禁止把离屏和模拟链路的数据记作真实面板或功耗验收。
 
 `node --test tests/harmony-native-turn-disclosure.test.cjs tests/harmony-offline-archive.test.cjs` 覆盖摘要首帧、连续追加、详情返回、同一授权刷新和原生通道失效。用 `python3 -B scripts/test-backend.py --source-only` 复验服务端。真机不得用真实发送试探连接。具体结果见[验证记录](../VERIFICATION.md)。

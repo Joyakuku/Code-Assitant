@@ -37,6 +37,142 @@ class LinuxDesktopTests(unittest.TestCase):
         environment = patch.dict(os.environ, {'XDG_DATA_HOME': str(self.user), 'XDG_DATA_DIRS': str(self.system.parent)})
         environment.start();self.addCleanup(environment.stop)
 
+    def legacy_registration(self):
+        root = runtime.private_directory(runtime.directory(self.home))
+        value = {'version': 1, 'home': str(self.home), 'application': str(self.app), 'cli': str(self.cli),
+                 'command': [sys.executable, str(self.root/'removed-checkout/desktop.py')]}
+        runtime._write(root/'settings.json', json.dumps(value))
+        runtime._write(root/'codex-cli', runtime._legacy_launcher(self.home, value), 0o700)
+        runtime.record_preparation(self.home, 'old-initialization')
+        return root, value
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux source snapshot and ordinary GUI entry')
+    def test_registration_repairs_removed_legacy_checkout_without_consuming_pending_start(self):
+        root, value = self.legacy_registration()
+        self.assertFalse(Path(value['command'][-1]).exists())
+        pending = (root/'preparation.json').read_bytes()
+        with patch.object(runtime, 'validate_runtime') as validate, \
+                patch.object(runtime, 'spawn_native') as start, patch.object(runtime, 'connect') as connect:
+            runtime.register_desktop_launch(self.home, self.app, self.cli)
+            self.assertTrue(runtime.launch_registered(self.home))
+            command = runtime.settings(self.home)['command']
+            self.assertTrue(Path(command[-1]).is_relative_to(root/'bundles'))
+            self.assertTrue(Path(command[-1]).is_file())
+            paths = [root/'codex-cli', root/'settings.json', root/'takeover.json', self.user/'applications/codex.desktop']
+            stamp = [(file.stat().st_ino, file.stat().st_mtime_ns) for file in paths]
+            runtime.register_desktop_launch(self.home, self.app, self.cli)
+            self.assertEqual(stamp, [(file.stat().st_ino, file.stat().st_mtime_ns) for file in paths])
+            self.assertEqual((root/'preparation.json').read_bytes(), pending)
+            self.assertEqual(self.entry.read_text(), self.original)
+            validate.assert_called_once_with(self.cli)
+            start.assert_not_called()
+            connect.assert_not_called()
+            runtime.release_takeover(self.home)
+            self.assertFalse(runtime.launch_registered(self.home))
+            self.assertTrue(runtime.takeover_disabled(self.home))
+            runtime.register_desktop_launch(self.home, self.app, self.cli)
+            self.assertTrue(runtime.launch_registered(self.home))
+            self.assertFalse(runtime.takeover_disabled(self.home))
+            self.assertEqual((root/'preparation.json').read_bytes(), pending)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux ordinary entry')
+    def test_registration_is_not_ready_after_entry_edit_or_lost_runtime(self):
+        root, _ = self.legacy_registration()
+        with patch.object(runtime, 'validate_runtime'):
+            runtime.register_desktop_launch(self.home, self.app, self.cli)
+            target = self.user/'applications/codex.desktop'
+            target.unlink()
+            self.assertFalse(runtime.launch_registered(self.home))
+            runtime.register_desktop_launch(self.home, self.app, self.cli)
+            self.assertTrue(runtime.launch_registered(self.home))
+            command = runtime.settings(self.home)['command']
+            program = Path(command[-1])
+            backup = program.parent.with_name('missing-bundle')
+            program.parent.rename(backup)
+            self.assertFalse(runtime.launch_registered(self.home))
+            runtime.register_desktop_launch(self.home, self.app, self.cli)
+            self.assertTrue(runtime.launch_registered(self.home))
+            modified = target.read_bytes() + b'# external user setting\n'
+            target.write_bytes(modified)
+            self.assertFalse(runtime.launch_registered(self.home))
+            with self.assertRaisesRegex(ValueError, '外部修改'):
+                runtime.register_desktop_launch(self.home, self.app, self.cli)
+            self.assertEqual(target.read_bytes(), modified)
+            self.assertFalse(runtime.launch_registered(self.home))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux ordinary entry')
+    def test_registration_refuses_an_unconfirmed_runtime_and_an_external_wrapper(self):
+        root, value = self.legacy_registration()
+        runtime._write(root/'active.json', json.dumps({'ready':False}))
+        with patch.object(runtime, 'prepare_command') as stage, patch.object(runtime, 'validate_runtime'):
+            with self.assertRaises(ValueError):
+                runtime.register_desktop_launch(self.home, self.app, self.cli)
+            self.assertEqual(runtime.settings(self.home), value)
+            self.assertTrue((root/'active.json').exists())
+            (root/'active.json').unlink()
+            runtime._write(root/'codex-cli', '# custom', 0o700)
+            with self.assertRaisesRegex(ValueError, '已被修改'):
+                runtime.register_desktop_launch(self.home, self.app, self.cli)
+            self.assertEqual((root/'codex-cli').read_text(), '# custom')
+            self.assertFalse(runtime.launch_registered(self.home))
+            stage.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux source snapshot')
+    def test_failed_registration_receipt_does_not_leave_a_broken_desktop_entry(self):
+        root, value = self.legacy_registration()
+        write = runtime._write
+
+        def write_without_registration(path, *args):
+            if path == root/'takeover.json':
+                raise PermissionError('registration not writable')
+            return write(path, *args)
+
+        with patch.object(runtime, 'validate_runtime'), patch.object(runtime, '_write', side_effect=write_without_registration):
+            with self.assertRaises(PermissionError):
+                runtime.register_desktop_launch(self.home, self.app, self.cli)
+        self.assertFalse((self.user/'applications/codex.desktop').exists())
+        self.assertEqual(runtime.settings(self.home), value)
+        self.assertEqual(self.entry.read_text(), self.original)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux source snapshot')
+    def test_registration_entry_conflict_rolls_back_private_settings_and_preserves_opt_out(self):
+        root, value = self.legacy_registration()
+        before = (root/'codex-cli').read_bytes()
+        runtime._write(root/'takeover.json', json.dumps({'version':1, 'enabled':False, 'home':str(self.home)}))
+        with patch.object(runtime, 'validate_runtime'), \
+                patch.object(codex_launch, 'install', side_effect=ValueError('external change')):
+            with self.assertRaisesRegex(ValueError, 'external change'):
+                runtime.register_desktop_launch(self.home, self.app, self.cli)
+        self.assertEqual(runtime.settings(self.home), value)
+        self.assertEqual((root/'codex-cli').read_bytes(), before)
+        self.assertTrue(runtime.takeover_disabled(self.home))
+        self.assertFalse(runtime.launch_registered(self.home))
+        self.assertFalse((self.user/'applications/codex.desktop').exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux registration with a live hosted adapter')
+    def test_registration_reuses_live_verified_writer_while_runtime_lock_is_held(self):
+        root, value = self.legacy_registration()
+        command = value['command']
+        Path(command[1]).parent.mkdir()
+        Path(command[1]).touch()
+        adapter = {'image':str(Path(sys.executable).resolve())}
+        record = {'ready':True, 'version':1, 'home':str(self.home), 'app':{'image':str(self.app)},
+                  'adapter':adapter, 'cli':str(self.cli), 'runtime':{'pid':12}}
+        runtime._write(root/'active.json', json.dumps(record))
+        active = (root/'active.json').read_bytes()
+        with runtime.exclusive_lock(self.home, 'runtime'), \
+                patch.object(runtime, 'runtime_alive', return_value=True), \
+                patch.object(runtime, 'verify_record') as verify, \
+                patch.object(runtime, 'validate_runtime') as validate, \
+                patch.object(runtime, '_configure') as configure:
+            runtime.register_desktop_launch(self.home, self.app, self.cli)
+        verify.assert_called_once_with(record)
+        configure.assert_not_called()
+        validate.assert_not_called()
+        self.assertTrue(runtime.launch_registered(self.home))
+        self.assertEqual((root/'active.json').read_bytes(), active)
+        self.assertEqual(runtime.settings(self.home), value)
+
     def test_user_desktop_entry_preserves_original_arguments_and_never_changes_system_file(self):
         launcher = self.home/'private dir/codex-cli'
         codex_launch.install(self.app, self.home, launcher)

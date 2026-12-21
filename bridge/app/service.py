@@ -518,6 +518,28 @@ class Bridge:
 
     def accounts_control(self, value):
         value = dict(value)
+        if value.get('action') in ('desktopLaunchStatus', 'registerDesktopLaunch'):
+            manager = getattr(self, 'desktop_sessions', None)
+            if (self.host != 'local' or self.closed.is_set() or not self.accounts or not manager
+                    or manager.closed.is_set() or not manager.gateway_running or manager.settings_unavailable):
+                raise ValueError('本机接入状态无法核验')
+            enabled = manager.native_enabled('codex')
+            if value in ({'action': 'desktopLaunchStatus'}, {'action': 'desktopLaunchStatus', 'probe': True}):
+                if not enabled:
+                    return {'state': 'disabled'}
+                if value.get('probe') is True:
+                    worker = manager.observe_codex_runtime(manual=True)
+                    if worker:
+                        worker.join(2.25)
+                from bridge.clients.codex.desktop_runtime import launch_registered
+                return {'state': 'connected' if self.desktop_connection_ready() else 'disconnected',
+                        'registered': launch_registered(self.codex_home)}
+            if (not enabled or value.get('confirmed') is not True or
+                    set(value) != {'action', 'confirmed'} or value['action'] != 'registerDesktopLaunch'):
+                raise ValueError('请在本机启用并确认 Codex 桌面接入')
+            result = self.accounts.register_desktop_launch()
+            manager.observe_codex_runtime()
+            return result
         target = self.account_target(value.pop('entry', 'desktop'))
         with target.entry_gate if target.entry_gate is not None else nullcontext():
             if target.closed.is_set():

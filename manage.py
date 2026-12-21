@@ -39,7 +39,7 @@ def run(argv=None):
     parser.add_argument('--config', type=Path, default=Path(__file__).resolve().parent / '.local/config.json')
     parser.add_argument('--service', help='迁移已运行的 Linux 用户服务，例如 bridge-private.service')
     parser.add_argument('--from-stopped', type=Path, help='已完整停止且没有升级命令的旧源码目录')
-    parser.add_argument('action', choices=('tray', 'release-desktop', 'start', 'stop', 'restart', 'status', 'devices', 'check', 'download', 'preflight',
+    parser.add_argument('action', choices=('tray', 'register-desktop', 'release-desktop', 'start', 'stop', 'restart', 'status', 'devices', 'check', 'download', 'preflight',
                                            'migrate', 'install', 'rollback', 'recover'))
     parser.add_argument('args', nargs=argparse.REMAINDER, help='设备授权子命令')
     args = parser.parse_args(argv)
@@ -58,12 +58,17 @@ def run(argv=None):
         except ImportError as exc:
             raise ValueError('请在独立 Python 环境安装 PySide6-Essentials') from exc
         return run_tray(manager)
-    if action != 'status':
+    if action not in ('status', 'register-desktop'):
         prepare(directory)
     if action in ('start', 'stop', 'restart'):
         from bridge.app.console import lifecycle
         lifecycle(manager, action, confirm, args.service)
         print('已完成', action)
+        return 0
+    if action == 'register-desktop':
+        from bridge.app.console import register_desktop
+        register_desktop(manager)
+        print('已登记。下次从已登记入口打开 Codex 时自动接入，当前窗口不受影响。')
         return 0
     if action == 'release-desktop':
         from bridge.app.lifecycle import read_record, request_pairing
@@ -95,6 +100,9 @@ def run(argv=None):
         if manager.record.exists():
             info = manager.inspect()
             print('运行实例', info['instance'], info['root'], '等待核验' if info['trial'] else '就绪')
+            from bridge.app.console import Status, desktop_status
+            desktop, registered = desktop_status(manager, info)
+            print('Codex', Status('', '', desktop=desktop, registered=registered).desktop_detail)
         else:
             print('无运行实例')
         return 0
