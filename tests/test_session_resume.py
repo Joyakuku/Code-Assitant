@@ -172,3 +172,49 @@ class Resume(private.WorkspaceEndpoint):
                 self.assertFalse(other.consume(ticket, 'owner', spec, (1, 2)))
         with self.assertRaises(ValueError):
             parse_specs({'specs': [dict(spec, continuity='invalid')]})
+
+    def test_transient_history_is_not_authoritative_absence(self):
+        self.target.timeline_read.side_effect = KeyError('racing history')
+        self.assertEqual(self.post()[1], dict(entry='codex', host='local', status='preparing', reason='unavailable'))
+        self.target.timeline_read.side_effect = None
+        for patch, expected in [({'reset': True}, ('preparing', 'reload')),
+                                ({'readable': False}, ('missing', 'revoked')),
+                                ({'meta': dict(self.meta, owner='changed')}, ('missing', 'conflict'))]:
+            self.target.timeline_read.return_value = dict(self.page, **patch)
+            data = self.post()[1]
+            self.assertEqual((data['status'], data['reason']), expected)
+            self.assertNotIn('page', data)
+
+    def test_desktop_detach_requires_a_full_passive_reload(self):
+        detached = dict(self.meta, connected=False, access=dict(source='desktop'))
+        self.target.timeline_read.return_value = dict(self.page, meta=detached)
+        data = self.post()[1]
+        self.assertEqual((data['status'], data['reason']), ('preparing', 'reload'))
+        self.assertNotIn('page', data)
+        self.assertNotIn('member', data)
+        self.target.timeline_read.return_value['meta']['auth'] = 'wrong'
+        self.assertEqual(self.post()[1]['reason'], 'conflict')
+        self.target.timeline_read.side_effect = PermissionError('revoked')
+        self.assertEqual(self.post()[0], 403)
+
+    def test_quota_requires_the_enabled_entry_and_strips_account_material(self):
+        from contextlib import nullcontext
+        import time
+        self.assertEqual(self.auth['accountQuota'], 1)
+        route = '/api/account/quota?client=codex'
+        self.assertEqual(self.request('GET', route)[0], 401)
+        self.assertEqual(self.request('GET', route+'&client=codex', headers=self.headers)[0], 400)
+        self.assertEqual(self.request('GET', route+':unknown', headers=self.headers)[0], 403)
+        account = self.target.account = Mock()
+        account.lock, account.rpc.return_value = nullcontext(), nullcontext()
+        identity = dict(loginType='chatgpt', _routeCacheKey='private-route', email='hidden')
+        account.context.return_value = identity
+        account.limits.return_value = dict(updatedAt=time.time(), limits=[
+            dict(name='Codex', windows=[dict(remainingPercent=35)])])
+        status, _, result = self.request('GET', route, headers=self.headers)
+        self.assertEqual((status, result['status']), (200, 'ok'))
+        self.assertNotIn('hidden', str(result))
+        self.assertNotIn('private-route', str(result))
+        account.context.side_effect = [identity, dict(identity, _routeCacheKey='changed')]
+        result = self.request('GET', route, headers=self.headers)[2]
+        self.assertEqual((result['status'], result['windows']), ('unavailable', []))

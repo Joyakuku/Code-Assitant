@@ -10,11 +10,10 @@
 | 选择后台保持模式，了解系统限制和提醒 | [关闭、智能保持、持久在线](getting-started.md#后台保持) |
 | 在手机继续工作，使用草稿和待发 | [Android](../mobile/flutter/README.md) |
 | 平板阅读、侧聊、草图和串流 | [HarmonyOS](../mobile/harmony/README.md) · [安装与升级](../mobile/harmony/INSTALL.md) |
-| 从电脑浏览器打开工作台 | [浏览器工作台](../web/README.md) |
 | 了解桌面与命令行会话的区别 | [Codex CLI](codex-cli.md) · [会话读写边界](architecture/history-control-separation.md) |
 | 使用 DeepSeek Harness | [DSH Web 接入](deepseek-harness.md#鸿蒙原生工作台连接-dsh-web) |
 | 新建和管理聊天 | [项目与聊天](project-chats.md) · [编辑与分支](message-management.md) · [答复操作](output-interactions.md) |
-| 查看项目内容 | [文件与上下文](architecture/file-actions-and-client-usage.md) · [文件预览](../web/README.md#文件阅读模块) |
+| 查看项目内容 | [文件与上下文](architecture/file-actions-and-client-usage.md) |
 
 ## 维护与验收
 

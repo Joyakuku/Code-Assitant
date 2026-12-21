@@ -1,6 +1,6 @@
 # Code Assitant mobile clients
 
-See [Flutter notices](flutter/THIRD_PARTY_NOTICES.md) for Android source adaptations and [Tailscale's license](harmony/tsnet/LICENSE.tailscale) for the embedded network node. Web rendering components retain their licenses in web/vendor.
+See [Flutter notices](flutter/THIRD_PARTY_NOTICES.md) for Android source adaptations and [Tailscale's license](harmony/tsnet/LICENSE.tailscale) for the embedded network node. Web rendering components retain their licenses in mobile/shared/vendor.
 
 Copyright (c) 2026 try2love. Project code is covered by GNU AGPLv3, version 3 only (AGPL-3.0-only). See the repository LICENSE and NOTICE for the license and retained historical MIT notice.
 

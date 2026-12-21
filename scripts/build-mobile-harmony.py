@@ -12,17 +12,17 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LOCAL_ASSETS = ('web/vendor/xterm', 'web/vendor/katex', 'web/vendor/mermaid', 'web/client-icons',
-                'web/shared/mermaid-render-shell.html', 'web/shared/mermaid-renderer.js',
-                'web/shared/mermaid-render-frame.js')
+LOCAL_ASSETS = ('mobile/shared/vendor/xterm', 'mobile/shared/vendor/katex', 'mobile/shared/vendor/mermaid', 'mobile/shared/client-icons',
+                'mobile/shared/mermaid-render-shell.html', 'mobile/shared/mermaid-renderer.js',
+                'mobile/shared/mermaid-render-frame.js')
 SOURCE_PATHS = ('mobile/harmony', *LOCAL_ASSETS, 'package.json',
                 'scripts/build-mobile-harmony.py', 'scripts/prepare-harmony.py',
                 'mobile/NOTICE.md', 'mobile/licenses', 'LICENSE', 'NOTICE')
 REQUIRED_SOURCES = ('mobile/harmony/AppScope/app.json5', 'mobile/harmony/build-profile.json5',
                     'mobile/harmony/entry/src/main/module.json5', 'mobile/harmony/README.md',
                     'mobile/harmony/INSTALL.md', 'scripts/build-mobile-harmony.py',
-                    'scripts/prepare-harmony.py', 'web/vendor/katex/katex.min.css', 'web/vendor/mermaid/mermaid.min.js',
-                    'web/vendor/xterm/xterm.js', 'web/shared/mermaid-render-shell.html', 'package.json', 'LICENSE',
+                    'scripts/prepare-harmony.py', 'mobile/shared/vendor/katex/katex.min.css', 'mobile/shared/vendor/mermaid/mermaid.min.js',
+                    'mobile/shared/vendor/xterm/xterm.js', 'mobile/shared/mermaid-render-shell.html', 'package.json', 'LICENSE',
                     'mobile/harmony/entry/src/main/cpp/bridge_cloud.cpp',
                     'mobile/harmony/entry/src/main/cpp/CMakeLists.txt',
                     'mobile/harmony/entry/src/main/cpp/exports.map',

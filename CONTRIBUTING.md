@@ -9,7 +9,7 @@
 ## 开发环境
 
 - 使用 Linux，支持 posix_spawn setsid 的系统 Python 3.12+、Node.js 24 和 npm。运行 `npm ci`，在隔离 Python 环境安装 `requirements-test.txt`。Go 模块当前使用 Go 1.27.5。
-- [Android](mobile/flutter/README.md) 与 [HarmonyOS](mobile/harmony/README.md) 分别使用各自的 SDK，共享 tsnet 和部分 Web 资源。
+- [Android](mobile/flutter/README.md) 与 [HarmonyOS](mobile/harmony/README.md) 分别使用各自的 SDK，共享 tsnet 和[离线渲染资源](mobile/shared/README.md)。
 - 本机配置、签名和运行数据保留在 `.local/`，生成文件与测试结果写入 `.tmp/`。勿提交授权凭据、聊天、截图、安装包或真实网络标识。
 
 ## 提交前

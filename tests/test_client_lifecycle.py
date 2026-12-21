@@ -19,6 +19,17 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ClientLifecycleTests(unittest.TestCase):
+    def test_approved_desktop_does_not_prompt_for_initialization_on_every_start(self):
+        self.running = False
+        self.bridge.desktop_connection_ready = Mock(return_value=False)
+        self.accounts.desktop_runtime_status = Mock(return_value={'supported': True, 'configured': True,
+            'preparation': {'state': 'configured'}})
+        row = self.manager.clients(refresh=True)['clients'][0]['entries'][0]
+        self.assertFalse(row['connected'])
+        self.assertEqual(row['connectionState'], 'idle')
+        self.assertIn('自动连接', row['reason'])
+        self.assertNotEqual(row['setupStatus'], 'needs-initialization')
+
     def test_codex_running_and_configured_is_not_connection_evidence(self):
         self.running = True
         self.bridge.desktop_connection_ready = Mock(return_value=False)
@@ -689,7 +700,7 @@ class ClientLifecycleTests(unittest.TestCase):
         self.assertTrue(self.running)
         self.assertTrue(self.manager.enabled('codex'))
         prepare.assert_called_once()
-        self.assertEqual(prepare.call_args.kwargs, {'allow_cold_start': False})
+        self.assertEqual(prepare.call_args.kwargs, {})
         self.accounts.idle.assert_not_called()
 
     def test_codex_explicit_enable_cancels_preparation_and_keeps_shared_launch_lock(self):
@@ -724,24 +735,13 @@ class ClientLifecycleTests(unittest.TestCase):
         self.assertEqual(app.home, self.accounts.home)
         self.launch.assert_not_called()
 
-    def test_codex_preparation_keeps_monitoring_after_ready_without_cold_relaunch(self):
-        from bridge.clients import manager as module
-        cancelled = threading.Event()
-        checks = []
-        class MonitorEvent:
-            is_set = cancelled.is_set
-            set = cancelled.set
-            def wait(self, delay):
-                self.delay = delay
-                return len(checks) >= 2
-        def ready(app, **options):
-            checks.append(options['allow_cold_start'])
-            return False
-        self.accounts.prepare_desktop_runtime.side_effect = ready
-        with patch.object(module, 'threading', SimpleNamespace(Event=lambda: MonitorEvent(), Thread=threading.Thread)):
-            self.manager._prepare_codex_runtime(self.manager.config['discovered']['codex'])
-            self.manager.runtime_preparation_thread.join(2)
-        self.assertEqual(checks, [True, False])
+    def test_codex_startup_probes_once_without_maintenance_loop(self):
+        self.manager._prepare_codex_runtime(self.manager.config['discovered']['codex'])
+        self.manager.runtime_preparation_thread.join(2)
+        self.assertFalse(self.manager.runtime_preparation_thread.is_alive())
+        self.accounts.prepare_desktop_runtime.assert_called_once()
+        self.assertEqual(set(self.accounts.prepare_desktop_runtime.call_args.kwargs), {'cancelled'})
+        self.launch.assert_not_called()
 
     def test_codex_disable_cancels_preparation_before_waiting_for_its_gate(self):
         entered, cancelled = threading.Event(), threading.Event()

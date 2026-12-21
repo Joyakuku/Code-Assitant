@@ -13,7 +13,7 @@
 
 Android 把窗口失焦与真正进入后台分开处理。首次隐藏或暂停时撤销在线写入和界面网络能力，保留同一进程内符合条件的阅读界面。启动时选择空白页只影响重新启动。明确关闭或清除预览时仍限制本机内容展示。返回时按原电脑和会话核对归属，主聊、普通侧聊和临时侧聊分别允许回看和编辑。文档选择器返回后再次核对原会话，未核验前不处理所选文件。
 
-按[后台恢复无感验收](../tests/README.md#后台恢复无感验收)逐阶段检查。下文的启动与恢复规则中，标明平台的条款仅适用于对应客户端。设备尺寸、ArkUI 和工作台布局规则适用于鸿蒙。页面与服务见[原生代码入口](architecture/harmony-arkts-visual-handoff.md)，验收范围见[能力与缺口](architecture/harmony-native-coverage.md)。[真机记录](architecture/harmony-visual-progress.md)只描述当次观察。浏览器工作台另按 [Web 维护说明](../web/README.md)开发。
+按[后台恢复无感验收](../tests/README.md#后台恢复无感验收)逐阶段检查。下文的启动与恢复规则中，标明平台的条款仅适用于对应客户端。设备尺寸、ArkUI 和工作台布局规则适用于鸿蒙。页面与服务见[原生代码入口](architecture/harmony-arkts-visual-handoff.md)，验收范围见[能力与缺口](architecture/harmony-native-coverage.md)。[真机记录](architecture/harmony-visual-progress.md)只描述当次观察。本地预览按[离线资源说明](../mobile/shared/README.md)维护。
 
 ## 设备、技术与视觉
 

@@ -202,7 +202,8 @@ def owned_cli_override(home, value, prior_paths):
             configured = settings(home)
             return bool(configured and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                         and not info.st_mode & 0o077
-                        and path.read_text() == _shell_launcher_script(home, configured['cli'], command=configured.get('command')))
+                        and path.read_text() in (_shell_launcher_script(home, configured['cli'], command=configured.get('command')),
+                                                 _legacy_launcher(home, configured)))
         except (OSError, ValueError):
             return False
     if path.parent.parent != root/'gui' or path.name not in ('codex-launcher','codex-launcher.exe'):
@@ -297,11 +298,13 @@ def _record_environment(home, platform, launcher):
     _write(directory(home)/'takeover.json', json.dumps({**state,'installedEnvironment':str(launcher)}))
 
 
-def release_takeover(home):
+def release_takeover(home, *, clean_overrides=None):
     """Disable future takeover without stopping the App or its current writer."""
-    if sys.platform not in ('darwin','win32'):
+    if sys.platform not in ('darwin','win32','linux'):
         raise ValueError('此系统尚未提供解除 Codex 桌面接管')
-    if sys.platform == 'darwin':
+    if sys.platform == 'linux':
+        from bridge.platforms.linux import codex_launch as platform
+    elif sys.platform == 'darwin':
         from bridge.platforms.macos import codex_launch as platform
     else:
         from bridge.platforms.windows import codex_launch as platform
@@ -309,12 +312,18 @@ def release_takeover(home):
         state = takeover_state(home) or {'version':VERSION,'home':str(Path(home).resolve())}
         # Publish the user's choice before external mutation. An interrupted
         # release must never allow another gateway/login job to reinstall it.
-        state = {**state,'enabled':False}
+        state = {**state, 'enabled':False, 'releaseId':uuid.uuid4().hex}
         _write(directory(home)/'takeover.json', json.dumps(state))
         record_path = directory(home)/'ordinary-launch.json'
         if record_path.exists() or record_path.is_symlink():
             record = _read(record_path)
             _write(record_path,json.dumps({**record,'enabled':False}))
+        if sys.platform == 'linux':
+            config = settings(home)
+            restored = bool(config and platform.release(config['application'], home, directory(home)/'codex-cli'))
+            if config and clean_overrides:
+                clean_overrides(legacy_cli_paths(home, config['application']))
+            return {'environmentRestored': restored, 'environmentPreserved': False, 'loginRemoved': False}
         previous = platform.get_environment()
         expected = state.get('installedEnvironment')
         if expected is None and previous and platform.owned_launcher(previous,directory(home)):
@@ -343,13 +352,13 @@ def record_preparation(home, request_id, *, complete=False):
         'requestId': request_id, 'state': 'complete' if complete else 'pending'}))
 
 
-def configure(home, application, cli):
+def configure(home, application, cli, *, prepared=None):
     """Called only after the lifecycle owner has verified idle and normal exit."""
     if sys.platform not in ('darwin', 'win32', 'linux'):
         raise ValueError('此系统尚未验证 Codex 共享接入')
     # GUI exit precedes the adapter's cooperative proxy/native shutdown.
     with exclusive_lock(home, 'runtime', timeout=35):
-        _configure(home, application, cli)
+        _configure(home, application, cli, **({'prepared': prepared} if prepared is not None else {}))
         if takeover_disabled(home):
             _write(directory(home)/'takeover.json', json.dumps({'version':VERSION,
                 'home':str(Path(home).resolve()),'enabled':True}))
@@ -365,7 +374,74 @@ def wait_stopped(home, *, timeout=35):
             require_inactive(_read(active))
 
 
-def _configure(home, application, cli):
+def _snapshot_launch(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_size > 65536 or info.st_nlink != 1 or
+            sys.platform != 'win32' and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+        raise ValueError('接管文件权限或身份异常，已保留原文件')
+    if sys.platform == 'win32':
+        _read(path)  # also checks protected owner and DACL
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, stat.S_IMODE(info.st_mode), path.read_bytes())
+
+
+def _publish_launch(root, value, files):
+    """Keep a private before-image while publishing a generation under the runtime lock."""
+    import base64
+    digest = lambda raw: hashlib.sha256(raw).hexdigest()
+    originals = {name: _snapshot_launch(root/name) for name in files}
+    rows = {}
+    for name, (raw, mode) in files.items():
+        before = originals[name]
+        rows[name] = {'original': base64.b64encode(before[-1]).decode() if before else None,
+                      'mode': before[-2] if before else None,
+                      'before': digest(before[-1]) if before else None,
+                      'after': digest(raw.encode()), 'installedMode': mode}
+    journal = root / ('launch-' + uuid.uuid4().hex + '.json')
+    receipt = {'home': value['home'], 'application': value['application'], 'files': rows}
+    _write(journal, json.dumps(receipt))
+    installed = {}
+    try:
+        for name, (raw, mode) in files.items():
+            target = root/name
+            if _snapshot_launch(target) != originals[name]:
+                raise ValueError('接管文件正在变化，已保留外部修改')
+            _write(target, raw, mode)
+            current = _snapshot_launch(target)
+            if not current or current[-1] != raw.encode() or sys.platform != 'win32' and current[-2] != mode:
+                raise ValueError('接管文件发布后已变化，已保留外部修改')
+            installed[name] = current
+        for name, current in installed.items():
+            if _snapshot_launch(root/name) != current:
+                raise ValueError('接管文件发生并发修改，已保留外部内容')
+    except Exception:
+        conflicts = False
+        for name, expected in reversed(list(installed.items())):
+            path = root/name
+            try:
+                if _snapshot_launch(path) != expected:
+                    conflicts = True
+                    continue
+                before = originals[name]
+                if before is None:
+                    path.unlink()
+                elif sys.platform == 'win32':
+                    from bridge.platforms.windows.local_service import write_private
+                    write_private(path, before[-1])
+                else:
+                    _write(path, before[-1].decode(), before[-2])
+            except (OSError, ValueError):
+                conflicts = True
+        if conflicts:
+            raise ValueError('启动文件已被修改，保留外部内容与私有恢复记录')
+        raise
+    else:
+        journal.unlink()
+
+
+def _configure(home, application, cli, *, prepared=None):
     root = private_directory(directory(home))
     active = root / 'active.json'
     if active.exists():
@@ -378,24 +454,29 @@ def _configure(home, application, cli):
         # Bind the replaceable installation separately from its retained reader.
         # A later upgrade at this location must not retire the App-owned writer.
         value['gatewayExecutable'] = str(Path(sys.executable).resolve())
+    if prepared is not None:
+        from .desktop_runtime_bundle import verify
+        verify(root / 'bundles', prepared[-1], private_directory)
+        _check_executable(prepared, '--check-codex-runtime', 'codex-desktop-runtime v1')
     if sys.platform == 'win32':
         value.update(launcher_settings(application))
-        value['command'] = _runtime_command(home)
+        value['command'] = prepared or _runtime_command(home)
         value['launcher'] = value['command'][0]
-        _write(root / 'settings.json', json.dumps(value))
-        return
-    launcher = root / 'codex-cli'
-    value['command'] = _runtime_command(home)
-    _write(launcher, _shell_launcher_script(home, value['cli'], command=value['command']), 0o700)
-    _write(root / 'settings.json', json.dumps(value))
+        files = {}
+    else:
+        value['command'] = prepared or _runtime_command(home)
+        files = {'codex-cli': (_shell_launcher_script(home, value['cli'], command=value['command']), 0o700)}
+    files['settings.json'] = (json.dumps(value), 0o600)
+    _publish_launch(root, value, files)
 
 
 def _runtime_command(home):
-    if not getattr(sys, 'frozen', False):
-        return [sys.executable, str(project_root() / 'desktop.py')]
-    from .desktop_runtime_bundle import install
+    from .desktop_runtime_bundle import install, install_source
     with exclusive_lock(home, 'gateway-bundle', timeout=35):
         root = private_directory(directory(home) / 'bundles')
+        if not getattr(sys, 'frozen', False):
+            retained = install_source(root, project_root(), private_directory)
+            return [str(Path(sys.executable).resolve()), str(retained)]
         return [str(install(root, sys.executable, private_directory))]
 
 
@@ -419,11 +500,91 @@ def _shell_launcher_script(home, cli, *, command=None):
     command = list(command) if command is not None else (
         [sys.executable] if getattr(sys, 'frozen', False) else
         [sys.executable, str(project_root() / 'desktop.py')])
-    command += ['codex-desktop-runtime', '--configuration', str(directory(home) / 'settings.json'), '--']
+    config = directory(home) / 'settings.json'
+    native = shlex.quote(str(cli))
+    # This branch is legal only before handing stdin to any native writer.
+    fallback = 'export CODEX_CLI_PATH='+native+'; unset CMB_CODEX_DESKTOP_CONFIGURATION; exec '+native+' "$@"'
+    script = '#!/bin/sh\n'
+    script += 'if [ ! -x '+shlex.quote(command[0])+' ]; then '+fallback+'; fi\n'
+    script += 'if [ ! -f '+shlex.quote(str(config))+' ]; then '+fallback+'; fi\n'
+    script += 'if ! '+shlex.join(command)+' --check-codex-runtime </dev/null >/dev/null 2>&1; then '+fallback+'; fi\n'
+    command += ['codex-desktop-runtime', '--configuration', str(config), '--']
+    return script+'exec ' + shlex.join(command) + ' "$@"\n'
+
+
+def _legacy_launcher(home, config):
+    command = config.get('command') or [sys.executable, str(project_root() / 'desktop.py')]
     script = '#!/bin/sh\n'
     if sys.platform == 'linux':
-        script += 'if [ ! -x '+shlex.quote(command[0])+' ]; then exec '+shlex.quote(cli)+' "$@"; fi\n'
-    return script+'exec ' + shlex.join(command) + ' "$@"\n'
+        script += 'if [ ! -x '+shlex.quote(command[0])+' ]; then exec '+shlex.quote(config['cli'])+' "$@"; fi\n'
+    args = [*command, 'codex-desktop-runtime', '--configuration', str(directory(home) / 'settings.json'), '--']
+    return script + 'exec ' + shlex.join(args) + ' "$@"\n'
+
+
+def _check_executable(command, option, expected):
+    try:
+        result = subprocess.run([*command, option], check=True, timeout=10, cwd=Path(command[0]).parent,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**os.environ, 'PYTHONDONTWRITEBYTECODE':'1', 'PYINSTALLER_RESET_ENVIRONMENT':'1'},
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if result.stdout.decode('utf-8-sig').strip() != expected:
+            raise ValueError('原生启动组件自检响应不匹配')
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError('缺少可用的原生启动组件，已保留官方启动方式') from exc
+
+
+def launch_inputs(home, application, cli):
+    """Bind manual consent to this client, selected runtime and opt-out generation."""
+    if not cli:
+        raise ValueError('无法核验原生 CLI')
+    native = Path(cli).resolve()
+    if native.is_relative_to(directory(home)) or native == Path(sys.executable).resolve():
+        raise ValueError('不能将接管启动器登记为官方 CLI')
+    paths = [Path(application), native, Path(sys.executable)]
+    if not getattr(sys, 'frozen', False):
+        paths.append(project_root()/'desktop.py')
+    if sys.platform in ('darwin', 'win32'):
+        paths.append(ordinary_launch_helper())
+    if sys.platform == 'win32':
+        from bridge.platforms.windows.codex_quit import helper_path
+        paths.append(helper_path())
+    generation = []
+    for path in paths:
+        try:
+            actual = path.resolve(strict=True)
+            info = actual.stat()
+        except OSError as error:
+            raise ValueError('缺少原生启动组件，已保留官方启动方式') from error
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('原生启动组件路径无效')
+        generation.append((actual, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    root = directory(home)
+    launch_files = [_snapshot_launch(root/'settings.json')]
+    if sys.platform != 'win32':
+        shell = root/'codex-cli'
+        previous = _snapshot_launch(shell)
+        if previous and not owned_cli_override(home, str(shell), set()):
+            raise ValueError('原有 CLI 启动器已被修改，已保留现有接管文件')
+        launch_files.append(previous)
+    return generation, takeover_state(home), launch_files
+
+
+def prepare_command(home, cli):
+    root = directory(home)
+    if Path(cli).resolve().is_relative_to(root) or Path(cli).resolve() == Path(sys.executable).resolve():
+        raise ValueError('不能将接管启动器登记为官方 CLI')
+    source = [sys.executable]
+    if not getattr(sys, 'frozen', False):
+        source.append(str(project_root() / 'desktop.py'))
+    _check_executable(source, '--check-codex-runtime', 'codex-desktop-runtime v1')
+    if sys.platform in ('darwin', 'win32'):
+        _check_executable([str(ordinary_launch_helper())], '--self-check', 'Codex ordinary launch dispatcher ready')
+    if sys.platform == 'win32':
+        from bridge.platforms.windows.codex_quit import helper_path
+        _check_executable([str(helper_path())], '--self-check', 'Codex menu selectors and cancellation guards OK')
+    command = _runtime_command(home)
+    _check_executable(command, '--check-codex-runtime', 'codex-desktop-runtime v1')
+    return command
 
 
 def _peer_adapter(config):
@@ -432,6 +593,9 @@ def _peer_adapter(config):
                                 or not all(isinstance(part, str) and part for part in command)):
         raise ValueError('原生接入启动命令无法核验')
     adapter = Path(command[0] if command else config.get('launcher') or sys.executable)
+    if command and len(command) == 2 and Path(command[1]).parent.parent == directory(config['home']) / 'bundles':
+        from .desktop_runtime_bundle import verify
+        verify(directory(config['home']) / 'bundles', command[1], private_directory)
     if command is not None and len(command) == 1:
         from .desktop_runtime_bundle import verify
         verify(directory(config['home']) / 'bundles', adapter, private_directory)
@@ -480,7 +644,7 @@ def launcher_settings(application):
     if sys.platform != 'win32':
         return {}
     if not getattr(sys, 'frozen', False):
-        raise ValueError('请使用已编译的网关 App 初始化 Windows 原生连接')
+        raise ValueError('缺少 Windows 原生组件，请使用带有已编译网关和启动助手的安装包')
     from bridge.platforms.windows.discovery_ext import application_user_model_id, application_execution_alias
     identity = application_user_model_id(application)
     packaged = any((parent / 'AppxManifest.xml').is_file() for parent in Path(application).parents)
@@ -494,9 +658,10 @@ def launcher_settings(application):
 def validate_runtime(cli):
     """Read native capabilities before any App exit; no model or daemon starts."""
     try:
-        for arguments, required in ((['app-server', '--help'], 'unix://'),
-                                    (['app-server', 'proxy', '--help'], '--sock')):
-            options = {'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}
+        probes = ((['app-server', '--help'], 'stdio://'),) if sys.platform == 'win32' else (
+            (['app-server', '--help'], 'unix://'), (['app-server', 'proxy', '--help'], '--sock'))
+        for arguments, required in probes:
+            options = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)} if sys.platform == 'win32' else {}
             result = subprocess.run([str(cli), *arguments], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     text=True, timeout=10, check=True, **options)
@@ -525,6 +690,9 @@ def launch_environment(home, application):
         return {'CODEX_CLI_PATH': str(launcher),
                 'CODEX_APP_SERVER_WS_URL': '', 'CODEX_APP_SERVER_FORCE_CLI': '0'}
     launcher = directory(home) / 'codex-cli'
+    if (not owned_cli_override(home, str(launcher), set()) or
+            any(not Path(part).is_file() for part in value.get('command', []))):
+        raise DesktopRuntimeOutdated('共享接入启动器缺失或已变化，请解除或重新初始化')
     info = launcher.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError('共享接入启动器身份无法确认')
@@ -553,6 +721,7 @@ def enable_ordinary_launch(home, application, *, cancelled=lambda: False):
         with exclusive_lock(home, 'ordinary-launch'):
             if takeover_disabled(home):
                 return False
+            original = codex_launch.capture_environment()
             for previous in (codex_launch.get_environment(), os.environ.get(codex_launch.KEY)):
                 if previous and not codex_launch.owned_launcher(previous,directory(home)):
                     raise ValueError('已有其他 Codex 启动配置，保留原配置；当前连接不受影响')
@@ -561,13 +730,27 @@ def enable_ordinary_launch(home, application, *, cancelled=lambda: False):
             # Capture the original registry value/type before first install.
             launcher = codex_launch.install(directory(home), value, ordinary_launch_helper(), command,
                                             register_environment=False)
+            if cancelled() or takeover_disabled(home):
+                return False
+            if codex_launch.capture_environment() != original:
+                raise ValueError('系统启动环境已变化，已保留外部修改')
             _record_environment(home,codex_launch,launcher)
+            if codex_launch.capture_environment() != original:
+                raise ValueError('系统启动环境已变化，已保留外部修改')
             codex_launch.set_environment(launcher)
+            if codex_launch.get_environment() != str(launcher):
+                raise ValueError('系统启动环境未生效，请在电脑上核对')
         return True
     if sys.platform == 'linux':
         from bridge.platforms.linux.codex_launch import install
-        install(application, home, directory(home)/'codex-cli')
-        return True
+        with exclusive_lock(home, 'ordinary-launch'):
+            if cancelled() or takeover_disabled(home):
+                return False
+            value = settings(home)
+            if not value or value['application'] != str(Path(application).resolve()):
+                raise DesktopRuntimeOutdated('Codex 程序已变化，未接管启动入口')
+            install(application, home, directory(home)/'codex-cli')
+            return True
     if sys.platform != 'darwin':
         return False
     value = settings(home)
@@ -599,7 +782,7 @@ def enable_ordinary_launch(home, application, *, cancelled=lambda: False):
             launcher.chmod(0o700)
         elif launcher.is_symlink() or hashlib.sha256(launcher.read_bytes()).hexdigest() != digest:
             raise ValueError('普通启动接入组件身份已变化')
-        command = _runtime_command(home)
+        command = list(value.get('command') or _runtime_command(home))
         command += ['codex-desktop-runtime', '--configuration', str(root / 'settings.json'), '--']
         record = {**value, 'command': command, 'launcher': str(launcher)}
         target = root / 'ordinary-launch.json'
@@ -688,8 +871,7 @@ def record_ordinary_launch_status(home, *, ready=False, error=None):
 def repair_ordinary_launch(home, application, cli, *, cancelled=lambda: False):
     """Repair only a completed macOS registration, independently of live tasks.
 
-    This never configures a runtime or completes/replays an initialization.
-    The caller's existing maintenance loop supplies the retry cadence.
+    Only an explicit repair can use this. No startup loop may reregister it.
     """
     if sys.platform != 'darwin' or cancelled():
         return None

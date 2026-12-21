@@ -1,4 +1,4 @@
-"""Targeted regressions for core backend manager, HTTP/WS, notifications, assets, and providers."""
+"""Targeted regressions for core backend manager, HTTP/WS, notifications, and providers."""
 import base64
 import http.client
 import io
@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from bridge.api import assets, httpd, updates
+from bridge.api import httpd, updates
 from bridge.clients.errors import DesktopInternalError
 from bridge.clients.manager import DesktopSessions, DesktopWorkspace
 from bridge.features.notifications.channels import Notifications, publish, write_json
@@ -285,30 +285,6 @@ class HttpUpdatesNotificationsHardeningTests(unittest.TestCase):
         self.assertEqual(rfile.read(6), b'FRAME2')
         self.assertFalse(updates._has_input(handler))
 
-    def test_p2_3_assets_cache_invalidates_on_mtime_change_and_no_dead_helper(self):
-        self.assertFalse(hasattr(assets, '_versioned_url'))
-        web = Path(self.temp.name) / 'web'
-        (web / 'features/chat').mkdir(parents=True)
-        for url, (src, _) in assets.STATIC.items():
-            for rel in ((src,) if isinstance(src, str) else src):
-                p = web / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                if not p.exists():
-                    p.write_text('/* asset */', encoding='utf-8')
-        index = web / 'index.html'
-        app = web / (assets.STATIC['/app.js'][0] if isinstance(assets.STATIC['/app.js'][0], str) else assets.STATIC['/app.js'][0][0])
-        app.write_text('console.log("v1");', encoding='utf-8')
-        index.write_text('<script src="/app.js"></script>', encoding='utf-8')
-        assets.clear_asset_caches()
-        first = assets.served_asset_bytes(web, '/')
-        second = assets.served_asset_bytes(web, '/')
-        self.assertEqual(first, second)
-        app.write_text('console.log("v2-updated");', encoding='utf-8')
-        st = app.stat()
-        os.utime(app, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
-        third = assets.served_asset_bytes(web, '/')
-        self.assertNotEqual(first, third)
-
     def test_p2_1_http_error_closed_across_clients(self):
         # ntfy publish
         err = _FakeHTTPError(500)
@@ -355,7 +331,7 @@ class HttpUpdatesNotificationsHardeningTests(unittest.TestCase):
         with patch('bridge.api.httpd.Auth.close', autospec=True) as auth_close, \
                 patch('bridge.api.httpd.UpdateBroker.close', autospec=True) as broker_close:
             with self.assertRaises(OSError):
-                httpd.GatewayServer(('127.0.0.1', port), bridge, cfg, ROOT / 'web', data_dir=self.temp.name)
+                httpd.GatewayServer(('127.0.0.1', port), bridge, cfg, data_dir=self.temp.name)
         auth_close.assert_called_once()
         broker_close.assert_called_once()
 
@@ -369,8 +345,7 @@ class HttpUpdatesNotificationsHardeningTests(unittest.TestCase):
         proxy = patch('bridge.api.tailnet.verify_proxy')
         proxy.start()
         self.addCleanup(proxy.stop)
-        server = httpd.GatewayServer(socket_path, bridge, {'auth': {'mode': 'tailscale'}, 'origins': [private.ORIGIN]},
-                                    ROOT / 'web', data_dir=self.temp.name)
+        server = httpd.GatewayServer(socket_path, bridge, {'auth': {'mode': 'tailscale'}, 'origins': [private.ORIGIN]}, data_dir=self.temp.name)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.desktop_sessions.close)

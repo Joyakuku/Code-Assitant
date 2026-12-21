@@ -36,11 +36,19 @@ run.main()
 '''
 
 
+PAYLOAD = {
+    'desktop.py': '# fixture',
+    'bridge/api/httpd.py': '# fixture',
+    'bridge/features/sessions/store.py': '# fixture',
+    'scripts/gateway-resources.json': json.dumps(['desktop.py', 'bridge/features/sessions/store.py']),
+}
+
+
 def release(directory, tag, *, run=SYNTHETIC, extra=None, schema=1):
     path = directory / (tag + '.zip')
     with zipfile.ZipFile(path, 'w') as archive:
-        for name in sorted(managed.REQUIRED):
-            data = ''
+        for name in sorted(managed.REQUIRED | set(PAYLOAD)):
+            data = PAYLOAD.get(name, '')
             if name == 'run.py':
                 data = run
             if name == 'gateway-version.json':
@@ -154,8 +162,9 @@ class Managed(unittest.TestCase):
         manager = Coordinator(config)
         manager.base.mkdir()
         source = self.root / 'source'
-        (source / 'web').mkdir(parents=True)
-        (source / 'web/assets.json').write_text('{}')
+        for name in PAYLOAD:
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_text(PAYLOAD[name])
         (source / 'run.py').write_text(SYNTHETIC, encoding='utf-8')
         (source / 'dirty').write_text('original changes')
         (config.parent / 'preserved').write_text('same user')

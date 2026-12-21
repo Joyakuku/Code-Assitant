@@ -2,7 +2,7 @@
 import socket
 import threading
 
-from bridge.clients.codex.transport import WindowsPipe
+from bridge.platforms.windows.transport import WindowsPipe
 
 
 class PipeListener:

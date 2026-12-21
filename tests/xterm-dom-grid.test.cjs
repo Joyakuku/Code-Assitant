@@ -6,7 +6,7 @@ const vm=require('node:vm');
 const path=require('node:path');
 
 // Execute the bundled row factory itself while replacing only its browser/services.
-const source=fs.readFileSync(path.join(__dirname,'../web/vendor/xterm/xterm.js'),'utf8');
+const source=fs.readFileSync(path.join(__dirname,'../mobile/shared/vendor/xterm/xterm.js'),'utf8');
 const marker='let f=t.DomRendererRowFactory=';
 const start=source.indexOf(marker);
 assert.ok(start>=0,'DOM row factory is bundled');

@@ -73,14 +73,11 @@ tasks.named("preBuild").configure { dependsOn("verifyPrivateNetwork") }
 val readingAssets = layout.buildDirectory.dir("generated/readingAssets")
 val copyReadingAssets by tasks.registering(Sync::class) {
     into(readingAssets)
-    from("../../../../web") {
+    from("../../../shared") {
         include("vendor/katex/katex.min.js", "vendor/katex/katex.min.css",
             "vendor/katex/fonts/*.woff2", "vendor/katex/LICENSE",
-            "vendor/mermaid/mermaid.min.js", "vendor/mermaid/LICENSE")
-        into("reading")
-    }
-    from("../../../../web/shared") {
-        include("mermaid-renderer.js", "mermaid-render-frame.js")
+            "vendor/mermaid/mermaid.min.js", "vendor/mermaid/LICENSE",
+            "mermaid-renderer.js", "mermaid-render-frame.js")
         into("reading")
     }
 }

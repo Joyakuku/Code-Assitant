@@ -78,51 +78,6 @@ Claude Desktop Code 与 DSH 在原生接口可用且回复有可核验的原生�
 
 Claude 连接器和部分 Harness 插件参考 MIT 项目 [2389859005/coding-mobile](https://github.com/2389859005/coding-mobile/tree/7a8f003dcb88bb28c6a043b7c8531e337c6b8c9b)，归属及许可保留在 `bridge/clients/LICENSE.coding-mobile`。实现位置见[架构导航](architecture/README.md)。
 
-## 可选：Harness 官方 Web 转发
+## 旧版网页转发
 
-网关可以启动本机 DeepSeek Harness，并通过同一个登录入口转发它的官方 Web 界面。Codex 聊天入口继续保留；Harness 使用自己的工作区、模型设置、会话记录和权限确认界面。
-
-### 使用
-
-1. 按 [Harness 官方说明](https://github.com/deepseek-ai/deepseek-harness)单独安装 Harness。网关不自动安装，也不随安装包捆绑 Harness。
-2. 在桌面网关 App 的 **Harness 官方 Web** 页点击 **扫描本机 Harness**，或选择程序。支持独立可执行程序和 npm 包中的 `@deepseek-ai/dsh/lib/bin.js`。JavaScript 入口需要 Node.js；Windows 的 `.cmd` / `.bat` 不直接执行。
-3. 选择工作目录和 Harness 数据目录并保存。默认数据目录是网关数据目录下的 `harness-home`，与既有 Harness 配置分开。请勿让两个运行中的 Harness 共用这个目录。
-4. 启动网关，再点击 **启动 Harness**。首次启动可能需要更长时间。模型提供商及凭据在官方 Web 界面中设置。
-5. 在获准的私网设备上用浏览器访问原网关的 `/harness/`。仅当控制器、网关和 Harness 均提供对应能力时使用。
-6. 返回 Codex 网关可使用浏览器返回，或重新打开网关首页。停止 Harness 不停止 Codex 网关；停止网关会一并停止它启动的 Harness，运行中的 Harness 任务会中断。重新启动网关后需手动启动 Harness。
-
-Harness 程序、目录配置和进程启停只在桌面控制器中提供。Web 入口不提供网关层的安装、配置或启动接口；官方 Harness 界面自身的设置功能仍然保留。
-
-### 网络和访问
-
-- 只通过原网关的 Serve HTTPS 入口访问，不公开 Harness 端口。
-- 另行核对 `/harness/` 下的 WebSocket 实时连接、上传限额和超时。
-- 所有 Harness 页面、资源、HTTP API 和 WebSocket 都要求有效的网关登录。写请求和 WebSocket 必须来自当前入口的精确同源地址。
-- Harness 的启动令牌和登录 Cookie 只保存在网关进程内。浏览器不接收它们，网关 Cookie 也不会转发给 Harness。
-- 注销、撤销登录、封禁设备 IP 或停止 Harness 后，已有 WebSocket 会断开。
-- 启动状态日志不记录 Harness 的原始输出，避免令牌、模型凭据和文件内容进入网关日志。
-- 支持有 Content-Length 的流式上传，单次上限 300 MiB；文件下载按流转发。不接受分块编码的请求体。
-
-所有登录网关的设备使用同一个 Harness 实例和数据目录，与官方单用户 Web 模式一致；此功能不提供不同用户之间的工作区隔离。
-
-### 兼容性与范围
-
-已在 macOS 上验证官方 npm 版本 **`@deepseek-ai/dsh@0.2.0-rc.2`**：启动、认证、官方页面及资源、模型目录和工作区接口、WebSocket 连接，以及真实 Electron 控制面板的保存和启停。测试未提交模型推理请求，未验证付费模型执行和实际工具批准流程。
-
-Windows / Linux 采用相同转发协议和各平台子进程启动方式，尚待对应系统实测。移动浏览器已检查 390 × 844 视口，布局由官方 Harness 控制。本轮未在 Android / iOS 真机验证；原生手机 App 的附件下载适配尚未覆盖 Harness，请优先使用手机浏览器。
-
-此独立 Web 入口不合并 Codex 与 Harness 的聊天列表、账号、模型列表或通知；不提供 Harness 的 SSH 运行管理。Harness 自身显示的内部服务地址仍为回环地址，手机应使用网关 `/harness/` 入口。
-
-### 开发验证
-
-```sh
-python3 -B -m unittest discover -s tests -p test_harness.py -v
-npm run test:desktop
-```
-
-协议测试使用本地模拟运行时，不调用模型，覆盖认证隔离、二进制上传下载、实时连接和进程关闭。真实桌面冒烟脚本为 `scripts/smoke-harness.cjs`，需用 Electron 运行，并设置全新的隔离 `CMB_DATA_DIR` 与已安装程序的 `CMB_HARNESS_EXECUTABLE`；禁止指向正在使用的数据目录。
-
-上游协议参考：[Web 包](https://github.com/deepseek-ai/deepseek-harness/tree/5badb15009ae1756c3afe0ae0cef1faafc290ccc/packages/bundle/web-app)、[公开部署说明](https://github.com/deepseek-ai/deepseek-harness/blob/5badb15009ae1756c3afe0ae0cef1faafc290ccc/docs/user/guide/public-deployments.md)。仓库版本的 `--public-url` 尚未出现在上述 npm 版本中，因此本实现使用共同支持的 `--profile web --no-open --port` 与官方前端的相对路径。
-
-
-通用插件安装、配对、核心范围与更新规则参见 [插件说明](../bridge/clients/deepseek/plugin/README.md)。官方一键接入入口保留；导出的 ZIP 和 npm 格式 `.tgz` 均可用于本地安装，不代表已发布插件市场。
+旧版 /harness/ 和首页已退役。上游 DSH Web 的插件与接入身份继续保留，Android 和鸿蒙通过授权 API 读取。升级前请在旧端自行保存本地内容。

@@ -2,7 +2,7 @@
 'use strict';
 const fs=require('node:fs');
 const path=require('node:path');
-const {icons}=require('../web/shared/process-icons.js');
+const {icons}=require('../mobile/shared/process-icons.js');
 const directory=path.resolve(__dirname,'../assets/process-icons');
 const attributes='fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"';
 const escape=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');

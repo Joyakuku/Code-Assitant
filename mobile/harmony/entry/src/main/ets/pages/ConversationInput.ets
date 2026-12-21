@@ -396,12 +396,12 @@ export struct ConversationInput {
       if (!this.editingDraft && !this.sideEditor && !this.previewOwner && (!this.ready || this.openingDraft || this.paused)) {
         Row({ space: PageMetrics.pair }) {
           Text(this.previewNote || (this.connecting ? '正在连接电脑端会话…' : this.ready ? '正在准备输入框…' :
-            this.connectAvailable ? '此对话尚未在电脑端打开' : '正在核对发送权限'))
+            this.connectAvailable ? '已载入历史，尚未连接原会话' : '正在核对发送权限'))
             .fontSize(TypeScale.note).fontColor($r('app.color.subtle')).layoutWeight(1)
           if (this.paused && this.resumeAction) {
             ActionButton({ label: this.resumeAction, quiet: true, secondary: true, action: this.resumeTap })
           } else if (!this.paused && !this.connecting && !this.ready) {
-            ActionButton({ label: this.connectAvailable ? '在电脑端打开' : '重新核对', quiet: true, secondary: true,
+            ActionButton({ label: this.connectAvailable ? '连接原会话' : '重新核对', quiet: true, secondary: true,
               action: this.recover })
           }
         }.width('100%').constraintSize({ minHeight: this.side ? PageMetrics.touch : PageMetrics.composerRest })

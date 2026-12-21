@@ -15,7 +15,6 @@ import socket
 import platform
 import threading
 import time
-from functools import lru_cache
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,7 +32,6 @@ from bridge.clients.manager import DesktopSessions, READS, WRITES
 from bridge.app.service import SubmissionRejected
 from bridge.clients.uploads import DesktopUploads
 from bridge.clients.deepseek.legacy_gateway import Harness
-from bridge.clients.deepseek.legacy_proxy import proxy as harness_proxy
 from bridge.api import tailnet, app_stream, session_resume
 from bridge.features.sessions.app_stream import Streams
 from bridge.features.auth.auth import Auth, LoginRejected
@@ -47,29 +45,15 @@ from bridge.features.sessions.display_preferences import DisplayPreferences
 from bridge.clients.codex.remote import RemoteUnavailable
 from bridge.features.sessions.create import ArchiveRejected, CreationError
 from bridge.features.accounts.account import AccountError
+from bridge.features.workspace.uploads import preview_data
 from bridge.features.terminals.manager import TerminalSessionMissing, TerminalProjectUnavailable
-from bridge.api.html_preview import SHELL_PATH, SHELL_FILE, SHELL_CSP
-from bridge.api.visualize import SHELL_PATH as VISUALIZE_SHELL_PATH, SHELL_CSP as VISUALIZE_CSP, shell_bytes as visualization_shell_bytes
-from bridge.api.mermaid_render import SHELL_PATH as MERMAID_SHELL_PATH, shell_csp as mermaid_shell_csp, shell_bytes as mermaid_shell_bytes, is_public_renderer_script
 
 LOG = logging.getLogger(__name__)
 from bridge.features.endpoints.registry import codex_list_hosts
-from bridge.api.assets import STATIC, FONT_ROUTE, PDF_CMAP_ROUTE, PDF_FONT_ROUTE, VERSION_KEY, served_asset_bytes
 from bridge.api import updates as update_api, background, releases
 from bridge.features.sessions.task_status import TaskMonitor
 from bridge.features.network.updates import UpdateBroker
 
-
-@lru_cache(maxsize=256)
-def _prepared_static(data, content_type, use_gzip):
-    digest = hashlib.sha256(data).hexdigest()
-    compressed = False
-    if use_gzip and content_type.startswith(('text/', 'application/manifest+json')) and len(data) >= 1024:
-        candidate = gzip.compress(data, compresslevel=5, mtime=0)
-        if len(candidate) < len(data):
-            data, compressed = candidate, True
-    etag = '"sha256-' + hashlib.sha256(data).hexdigest() + '"'
-    return digest, data, compressed, etag
 
 from bridge.features.sessions.cli_release import CliConnections
 from bridge.app.lifecycle import private_json
@@ -92,6 +76,18 @@ class GatewayServer(ThreadingHTTPServer):
     # HTTP/2 proxies fan a cold page out into many simultaneous HTTP/1.1 connects.
     request_queue_size = 128
 
+    def private_ready(self, owner, origin):
+        # Verify declarations and actual bound listener only. Never instantiate
+        # a deferred adapter or create a synthetic login for an upgrade probe.
+        return bool(self.serve_listener and self.socket.fileno() >= 0 and
+                    self.RequestHandlerClass is Handler and
+                    self.instance_id == owner.instance_id and self.auth is owner.auth and
+                    self.origins == {origin} and origin.startswith('https://') and
+                    self.secure_hosts == {urlsplit(origin).netloc} and
+                    self.notifications is not None and self.auth.config.get('mode') == 'tailscale' and
+                    self.desktop_sessions and 'codex' in self.desktop_sessions.locks and
+                    self.updates is owner.updates and not self.updates_closed.is_set())
+
     @property
     def local_access(self):
         return self.access_policy['localAccess']
@@ -100,7 +96,7 @@ class GatewayServer(ThreadingHTTPServer):
     def local_access(self, value):
         self.access_policy['localAccess'] = value
 
-    def __init__(self, address, bridge, config, web_dir, data_dir=None, shared=None, *, transfer_usage=None, updates=None, display_preferences=None, listener=None, serve_tcp=False):
+    def __init__(self, address, bridge, config, data_dir=None, shared=None, *, transfer_usage=None, updates=None, display_preferences=None, listener=None, serve_tcp=False):
         if serve_tcp and (os.name != 'nt' or isinstance(address, str) or address[0] != '127.0.0.1'):
             raise ValueError('TCP Serve 仅支持 Windows IPv4 回环')
         self.serve_listener = isinstance(address, str) or serve_tcp
@@ -135,13 +131,12 @@ class GatewayServer(ThreadingHTTPServer):
             self.hosts = {urlsplit(o).netloc for o in self.origins}
             self.secure_hosts = {urlsplit(o).netloc for o in self.origins if o.startswith("https://")}
             self.ui_language_path = Path(data_dir) / 'ui-language.json' if data_dir else None
-            self.web_dir = Path(web_dir)
             self.slots = threading.BoundedSemaphore(48)
             self.terminal_sockets = threading.BoundedSemaphore(8)
         else:
             # Listeners serve one gateway: shared sessions, pairing, limits and
             # mutable tunnel origins, with a single notification manager.
-            for name in ('bridge', 'cli_connections', 'harness', 'desktop_sessions', 'desktop_uploads', 'history_transfer', 'notifications', 'network_adaptation', 'instance_id', 'auth', 'origins', 'hosts', 'secure_hosts', 'web_dir', 'slots', 'terminal_sockets', 'ui_language_path'):
+            for name in ('bridge', 'cli_connections', 'harness', 'desktop_sessions', 'desktop_uploads', 'history_transfer', 'notifications', 'network_adaptation', 'instance_id', 'auth', 'origins', 'hosts', 'secure_hosts', 'slots', 'terminal_sockets', 'ui_language_path'):
                 setattr(self, name, getattr(shared, name))
         self.display_gateway_id = shared.display_gateway_id if shared is not None else self.auth.gateway_id
         self._resources_closed = False
@@ -363,20 +358,15 @@ class Handler(BaseHTTPRequestHandler):
         # Request bodies, cookies, query strings and conversation IDs are private.
         pass
 
-    def headers_common(self, cache_control="no-store", preview_shell=False, style_nonce=None, mermaid_shell=False, visualize_shell=False):
+    def headers_common(self, cache_control="no-store"):
         if getattr(self, '_transport_trace', None):
             self.send_header('X-Bridge-Request-Id', self._transport_trace['id'])
         self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("X-Frame-Options", "SAMEORIGIN" if preview_shell or mermaid_shell or visualize_shell else "DENY")
-        # KaTeX uses style attributes; only our terminal gets nonced dynamic styles.
-        host = self.headers.get('Host', '')
-        origin = ('https://' if host in self.server.secure_hosts else 'http://') + host
-        frame_source = origin + SHELL_PATH + ' ' + origin + MERMAID_SHELL_PATH + ' ' + origin + VISUALIZE_SHELL_PATH if host in self.server.hosts else "'none'"
-        style_source = "'self'" + (" 'nonce-" + style_nonce + "'" if style_nonce else "")
-        self.send_header("Content-Security-Policy", VISUALIZE_CSP if visualize_shell else SHELL_CSP if preview_shell else mermaid_shell_csp(origin if host in self.server.hosts else "'none'") if mermaid_shell else
-                         "default-src 'self'; script-src 'self'; style-src " + style_source + "; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src " + frame_source + "; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 
     def session_transfer_allowed(self):
@@ -419,11 +409,10 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, sqlite3.Error):
             logging.getLogger(__name__).warning('无法写入会话传输统计', exc_info=True)
 
-    def output(self, status, data, content_type="application/json; charset=utf-8", cookie=None, content_disposition=None, preview_shell=False, style_nonce=None, mermaid_shell=False, visualize_shell=False):
+    def output(self, status, data, content_type="application/json; charset=utf-8", cookie=None, content_disposition=None):
         if 200 <= status < 300 and not self.session_transfer_allowed():
             return
-        # Keep the browser cookie in step with the renewed server-side deadline,
-        # including long-lived pages that do not revisit /api/auth.
+        # Active mobile sessions may not revisit /api/auth before the cookie expires.
         if cookie is None and 200 <= status < 300 and urlsplit(self.path).path.startswith('/api/'):
             token = self.token()
             if token and self.server.auth.get(token):
@@ -440,7 +429,7 @@ class Handler(BaseHTTPRequestHandler):
                 body, compressed = candidate, True
         self._transport_status = status
         self.send_response(status)
-        self.headers_common(preview_shell=preview_shell, style_nonce=style_nonce, mermaid_shell=mermaid_shell, visualize_shell=visualize_shell)
+        self.headers_common()
         if getattr(self, '_sample_verified', 0) and 200 <= status < 300:
             # Timestamps stay in the requesting native client's bounded journal.
             # Do not log, store, or echo arbitrary caller-provided strings.
@@ -467,7 +456,8 @@ class Handler(BaseHTTPRequestHandler):
         if cookie:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != 'HEAD':
+            self.wfile.write(body)
         self._transport_written = True
         if 200 <= status < 300:
             self.record_session_bytes(len(body), data)
@@ -483,39 +473,6 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, CookieError):
                 pass
         return 'unknownRejected' if token else 'anonymous'
-
-    def static_output(self, path, content_type):
-        data = served_asset_bytes(self.server.web_dir, path)
-        if path in ('/', '/index.html'):
-            nonce = secrets.token_urlsafe(24)
-            data = data.replace(b'<head>', ('<head><meta name="bridge-style-nonce" content="' + nonce + '">').encode(), 1)
-            return self.output(200, data, content_type, style_nonce=nonce)
-        accepts_gzip = re.search(r'(?:^|,)\s*gzip\s*(?:;\s*q=([01](?:\.\d+)?))?\s*(?:,|$)',
-                                 self.headers.get('Accept-Encoding', ''), re.IGNORECASE)
-        use_gzip = bool(accepts_gzip and float(accepts_gzip[1] or '1') > 0)
-        digest, data, compressed, etag = _prepared_static(data, content_type, use_gzip)
-        version = parse_qsl(urlsplit(self.path).query, keep_blank_values=True)
-        immutable = version == [(VERSION_KEY, digest)]
-        cache_control = 'public, max-age=31536000, immutable' if immutable else 'no-cache'
-        validators = self.headers.get('If-None-Match', '')
-        matches = any(tag.strip() == '*' or tag.strip().removeprefix('W/') == etag
-                      for tag in validators.split(','))
-        self._transport_status = 304 if matches else 200
-        self.send_response(304 if matches else 200)
-        self.headers_common(cache_control=cache_control)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Vary', 'Accept-Encoding')
-        self.send_header('ETag', etag)
-        if compressed:
-            self.send_header('Content-Encoding', 'gzip')
-        if not matches:
-            self.send_header('Content-Length', str(len(data)))
-        if self.close_connection:
-            self.send_header('Connection', 'close')
-        self.end_headers()
-        if not matches:
-            self.wfile.write(data)
-        self._transport_written = True
 
     def cookie(self, token, clear=False):
         secure = "; Secure" if self.headers.get("Host") in self.server.secure_hosts else ""
@@ -559,19 +516,12 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get('Host', '')
         local_host = urlsplit('http://' + host).hostname in ('127.0.0.1', '::1', 'localhost')
         if not self.server.local_access and (local_host or (self.connection.getsockname()[0] in ('127.0.0.1', '::1') and host not in self.server.secure_hosts)):
-            raise PermissionError('本机网页访问已关闭')
+            raise PermissionError('本机访问已关闭')
         origin = self.headers.get("Origin")
         expected_origin = ('https://' if host in self.server.secure_hosts else 'http://') + host
         if len(self.headers.get_all("Origin", [])) > 1 or (origin and origin != expected_origin) or (write and not origin):
             raise PermissionError("不允许跨站请求")
-        # External links may open the public HTML shell. Fetches, embedded pages
-        # and API requests must still pass the cross-site restriction.
-        homepage_navigation = (not write and self.command == 'GET' and urlsplit(self.path).path in ('/', '/harness', '/harness/', '/mobile-channel')
-                               and self.headers.get('Sec-Fetch-Mode') == 'navigate'
-                               and self.headers.get('Sec-Fetch-Dest') == 'document')
-        renderer_script = is_public_renderer_script(urlsplit(self.path).path, self.command,
-                                                    self.headers.get('Sec-Fetch-Dest'))
-        if self.headers.get("Sec-Fetch-Site") == "cross-site" and not (homepage_navigation or renderer_script):
+        if self.headers.get("Sec-Fetch-Site") == "cross-site":
             raise PermissionError("不允许跨站请求")
 
     def authorized(self, write=False):
@@ -630,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
         return value
 
     def do_GET(self):
-        # cloudflared may forward empty chunked GETs. Unread framing must not be
+        # Serve may forward empty chunked GETs. Unread framing must not be
         # parsed as the next request on a pooled proxy connection.
         if ('Transfer-Encoding' in self.headers or
                 any(size.strip() != '0' for size in self.headers.get_all('Content-Length', []))):
@@ -640,20 +590,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_method(True)
 
-    def do_HEAD(self):
-        self.harness_method()
+    do_HEAD = do_GET
 
     def do_PUT(self):
-        self.harness_method()
+        self.close_connection = True
+        self.handle_method(True)
 
-    do_PATCH = do_PUT
-    do_DELETE = do_PUT
-
-    def harness_method(self):
-        if urlsplit(self.path).path.startswith('/harness/'):
-            self.handle_method(self.command not in ('GET', 'HEAD'))
-        else:
-            self.send_error(405)
+    do_PATCH = do_DELETE = do_PUT
 
     def handle_method(self, write):
         # Correlate transport boundaries without recording identities, URLs,
@@ -663,7 +606,7 @@ class Handler(BaseHTTPRequestHandler):
         operation = route[2] if route else None
         ray = self.headers.get('CF-Ray', '')
         ray = ray if re.fullmatch(r'[a-fA-F0-9]{16,32}(?:-[A-Z]{3})?', ray) else '-'
-        traced = operation in ('send', 'reconnect', 'message-management') or ray != '-' and path in STATIC
+        traced = operation in ('send', 'reconnect', 'message-management')
         self._transport_trace = {'id': secrets.token_hex(8), 'ray': ray} if traced else None
         self._sample_id = self.headers.get('X-Bridge-Sample', '')
         self._sample_verified = self._sample_start = 0
@@ -676,7 +619,7 @@ class Handler(BaseHTTPRequestHandler):
         started = time.monotonic()
         if traced:
             LOG.log(logging.INFO if operation else logging.DEBUG, 'HTTP transport id=%s ray=%s route=%s stage=received',
-                     self._transport_trace['id'], ray, operation or 'static')
+                     self._transport_trace['id'], ray, operation or 'other')
         try:
             gate = getattr(self.server, 'upgrade_gate', None)
             if gate is None:
@@ -693,7 +636,7 @@ class Handler(BaseHTTPRequestHandler):
                     logging.INFO if operation else logging.DEBUG)
                 detail = ' mode=' + self._reconnect_mode if operation == 'reconnect' else ''
                 LOG.log(level, 'HTTP transport id=%s ray=%s route=%s stage=response status=%d written=%s elapsed_ms=%.1f%s',
-                        self._transport_trace['id'], ray, operation or 'static', self._transport_status, self._transport_written, elapsed, detail)
+                        self._transport_trace['id'], ray, operation or 'other', self._transport_status, self._transport_written, elapsed, detail)
 
     def _handle_method(self, write):
         try:
@@ -708,35 +651,18 @@ class Handler(BaseHTTPRequestHandler):
             if not self.server.serve_listener:
                 raise PermissionError('仅允许 Tailscale Serve')
             self._device = tailnet.source(self.headers, self.server.secure_hosts)
-            if urlsplit(self.path).path == '/harness' or urlsplit(self.path).path.startswith('/harness/'):
-                return harness_proxy(self)
             self.check_request(write)
             if urlsplit(self.path).path in ("/api/login", "/api/pair", "/api/connection/prove"):
                 self.close_connection = True
                 return self.output(404, {"error": "接口不存在"})
             path = urlsplit(self.path).path
             query = parse_qs(urlsplit(self.path).query)
-            if not write and path == '/mobile-channel':
-                # The App supplies the transport code only to its verified secondary view.
-                return self.output(200, b'<!doctype html><meta charset=utf-8><title>Bridge</title>', 'text/html; charset=utf-8')
-            if not write and path in STATIC:
-                _, content_type = STATIC[path]
-                return self.static_output(path, content_type)
-            font = FONT_ROUTE.fullmatch(path)
-            if not write and font:
-                file = self.server.web_dir / 'vendor/katex/fonts' / font[1]
-                if file.is_file():
-                    return self.static_output(path, 'font/'+font[2])
-            cmap = PDF_CMAP_ROUTE.fullmatch(path)
-            if not write and cmap:
-                file = self.server.web_dir / 'vendor/pdfjs/cmaps' / cmap[1]
-                if file.is_file():
-                    return self.static_output(path, 'application/octet-stream')
-            pdf_font = PDF_FONT_ROUTE.fullmatch(path)
-            if not write and pdf_font:
-                file = self.server.web_dir / 'vendor/pdfjs/standard_fonts' / pdf_font[1]
-                if file.is_file():
-                    return self.static_output(path, 'font/ttf' if file.suffix == '.ttf' else 'application/octet-stream')
+            if not path.startswith('/api/') or path == '/api/harness' or path.startswith('/api/harness/'):
+                if write:
+                    self.close_connection = True
+                return self.output(404, {"error": "接口不存在"})
+            if self.command not in ('GET', 'POST'):
+                return self.output(405, {'error': '请求方式无效'})
             if not write and path == "/api/auth":
                 session = self.login_session()
                 token = self.token()
@@ -751,7 +677,7 @@ class Handler(BaseHTTPRequestHandler):
                                          **({'displayPreferences': {'version': 1, 'gatewayId': self.server.display_gateway_id, 'sync': True}} if session else {}),
                                          **({'windowStream': 1} if session and getattr(self.server,'streams',None) and session.get('trustedDevice') else {}),
                                          **({'releases': 1} if session and getattr(self.server, 'releases', None) else {}),
-                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionContinuity': 1, 'backgroundTasks': 1} if session else {}),
+                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionContinuity': 1, 'accountQuota': 1, 'backgroundTasks': 1} if session else {}),
                                          **({'enabledClients': self.server.desktop_sessions.navigation_clients() if self.server.desktop_sessions else ['codex']} if session else {}),
                                          **({'listCacheIdentity': hashlib.sha256((self.server.instance_id + '\0' + session['csrf']).encode()).hexdigest()} if session else {}),
                                          **({"computer": {"name": socket.gethostname(), "platform": platform.system()}} if session else {}),
@@ -872,21 +798,6 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('无效输出游标')
                 from bridge.api.terminal_ws import serve
                 return serve(self, bridge, thread, self.server.auth.key(self.token()), identifier, after, auth['csrf'], enabled)
-            if path == SHELL_PATH:
-                if write or query:
-                    return self.output(405, {'error': '请求方式无效'})
-                return self.output(200, (self.server.web_dir / SHELL_FILE).read_bytes(),
-                                   'text/html; charset=utf-8', preview_shell=True)
-            if path == VISUALIZE_SHELL_PATH:
-                if write or query:
-                    return self.output(405, {'error': '请求方式无效'})
-                return self.output(200, visualization_shell_bytes(self.server.web_dir),
-                                   'text/html; charset=utf-8', visualize_shell=True)
-            if path == MERMAID_SHELL_PATH:
-                if write or query:
-                    return self.output(405, {'error': '请求方式无效'})
-                return self.output(200, mermaid_shell_bytes(self.server.web_dir),
-                                   'text/html; charset=utf-8', mermaid_shell=True)
             if path == '/api/mobile/update' or path.startswith('/api/mobile/update/'):
                 return self.output(410, {'error': 'Code Assitant 仅提供源码，已停用旧版安装包更新'})
             if path == '/api/clients/claude/reconnect':
@@ -1133,8 +1044,6 @@ class Handler(BaseHTTPRequestHandler):
                 if feed is not None:
                     result['notificationRead'] = {key: feed[key] for key in ('streamId', 'cursor')}
                 return self.output(200, result)
-            if path == '/api/harness' and not write:
-                return self.output(200, self.server.harness.status() if self.server.harness else {'running': False, 'state': 'stopped', 'url': '/harness/'})
             if path == '/api/mobile/push':
                 manager = self.server.notifications
                 if manager is None:
@@ -1232,6 +1141,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise PermissionError('免密访问不能修改 CLI 接入')
                     return self.output(200, manager.change(self.read_json()))
                 return self.output(200, manager.public())
+            if path == '/api/account/quota':
+                from bridge.features.accounts import mobile_quota
+                if write or set(query) != {'client'} or len(query['client']) != 1:
+                    raise ValueError('额度查询参数无效')
+                return self.output(200, mobile_quota.read(self.server, query['client'][0]))
             account_bridge = self.server.bridge
             if path == '/api/account' or path.startswith('/api/accounts') or path == '/api/account/reset':
                 entry = query.get('entry', ['desktop'])[0]
@@ -2054,7 +1968,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('重建连接请求无效')
                 if body.get('activate') is True:
                     self._reconnect_mode = 'rebuild' if body.get('rebuild') else 'activate'
-                    if hasattr(bridge, 'reconnect_session'):
+                    if 'epoch' in body:
+                        if set(body) != {'activate', 'epoch'} or getattr(bridge, 'host', None) != 'local':
+                            raise ValueError('连接确认参数无效')
+                        session = bridge.attach_history(thread_id, body['epoch'])
+                    elif hasattr(bridge, 'reconnect_session'):
                         session = bridge.reconnect_session(thread_id, rebuild=bool(body.get('rebuild')))
                     else:
                         # WSL entries own their CLI runtime, not a Desktop IPC follower.
@@ -2256,7 +2174,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.attachment_preview(artifact, served_variant, private=side is not None or getattr(bridge, 'temporary', False), download=download)
 
     def attachment_preview(self, artifact, served_variant, private=False, download=False):
-        data = artifact['previewBytes'] if 'previewBytes' in artifact else Path(artifact["previewPath"]).read_bytes()
+        data = preview_data(artifact, download)
         if not self.session_transfer_allowed():
             return
         etag = '"' + artifact["previewSha256"] + '"'
@@ -2283,7 +2201,7 @@ class Handler(BaseHTTPRequestHandler):
         artifact, served_variant = bridge.desktop_image_preview(thread_id, image_id)
         if download:
             return self.attachment_preview(artifact, served_variant, download=True)
-        data = artifact['previewBytes'] if 'previewBytes' in artifact else Path(artifact["previewPath"]).read_bytes()
+        data = preview_data(artifact, download)
         if not self.session_transfer_allowed():
             return
         etag = '"' + artifact["previewSha256"] + '"'

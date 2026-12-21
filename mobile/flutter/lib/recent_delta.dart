@@ -12,7 +12,8 @@ class ReadingRevoked extends StateError {
 }
 
 void checkReading(Snapshot fresh, Snapshot? previous) {
-  if (fresh.meta['readable'] == false ||
+  if (!fresh.actionAllowed('read') ||
+      fresh.meta['readable'] == false ||
       fresh.wire['readable'] == false ||
       fresh.access['readable'] == false ||
       previous != null &&

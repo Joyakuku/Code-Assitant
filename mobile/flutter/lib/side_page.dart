@@ -1235,7 +1235,7 @@ class _SideConversationState extends State<SideConversation>
             ),
           )
         : Arrival(
-            animate: arrival,
+            animate: arrival && !liveCandidate(item),
             child: ChatBody(
               row: item,
               text: value,

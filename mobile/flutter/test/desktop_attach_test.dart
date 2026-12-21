@@ -27,6 +27,60 @@ void main() {
   });
   Future<void> attach() => w.attachSession(w.view!, w.generation);
   test(
+    'notLoaded history offers explicit connect, never a send grant',
+    () async {
+      io.changes['status'] = 'notLoaded';
+      await w.refresh();
+      expect(w.view!.canAttachSession, isTrue);
+      expect(w.canSubmit, isFalse);
+      expect(io.writes, isEmpty);
+      io.changes['queued'] = [
+        {'id': 'q'},
+      ];
+      await w.refresh();
+      expect(w.view!.canAttachSession, isFalse);
+    },
+  );
+  test('confirmed history posts the epoch without a message', () async {
+    final epoch = 'a' * 64;
+    io.grants['canSend'] = false;
+    io.changes['actions'] = {
+      'read': true,
+      'attach': true,
+      'epoch': epoch,
+      'send': false,
+    };
+    io.after['actions'] = {
+      'read': true,
+      'attach': false,
+      'epoch': 'b' * 64,
+      'send': true,
+    };
+    io.after['access'] = {
+      'source': 'desktop',
+      'runtime': 'desktop',
+      'canSend': true,
+    };
+    await w.refresh();
+    expect(w.canSubmit, isFalse);
+    await attach();
+    expect(io.bodies.single, {'activate': true, 'epoch': epoch});
+  });
+  test(
+    'epoch replacement during confirmation cannot activate a new owner',
+    () async {
+      io.changes['actions'] = {'read': true, 'attach': true, 'epoch': 'first'};
+      await w.refresh();
+      io.onMarker = () => io.changes['actions'] = {
+        'read': true,
+        'attach': true,
+        'epoch': 'second',
+      };
+      await expectLater(attach(), throwsStateError);
+      expect(io.writes, isEmpty);
+    },
+  );
+  test(
     'history stays passive and a confirmed explicit activation carries just the original draft',
     () async {
       expect(w.view!.canAttachSession, isTrue);

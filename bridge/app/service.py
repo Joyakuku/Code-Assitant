@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import uuid
-from bridge.features.sessions import sketch
+from bridge.features.sessions import actions, sketch
 import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,7 +77,7 @@ from bridge.features.accounts.draft_identity import codex_account_identity, draf
 from bridge.features.accounts.cli_access import CliAccess
 from bridge.features.accounts.models import valid_model_id
 from bridge.features.sessions.goal import GoalRPC, GoalError, GoalUnavailable, GoalUnsupported, goal_activation, goal_identity, normalize_goal_result, normalize_ui_locale, goal_command_fingerprint, goal_state_confirms_command, native_goal_absent, normalize_goal, plan_goal_command, read_native_goal
-from bridge.features.workspace.uploads import Uploads, image_type
+from bridge.features.workspace.uploads import MAX_FILE, Uploads, image_type
 from bridge.clients.codex.remote import upload_file
 
 
@@ -4128,6 +4128,52 @@ class Bridge:
             return any(session.desktop_restart_recommended and not session.connected
                        for session in self.live.values())
 
+    def _describe_actions(self, session, meta):
+        if self.host == 'local' and (meta.get('access') or {}).get('source') == 'desktop':
+            with session.condition:
+                flags = actions.describe(meta, session.control_scope, session.connection_epoch)
+                meta['actions'] = flags
+            # A saved conversation says nothing about the desktop transport.
+            # This is a diagnostic hint only, never an activation or write grant.
+            if meta.get('connected') is False and isinstance(self.ipc, DesktopIPC):
+                with self.ipc.lock:
+                    if not self.ipc.socket or not self.ipc.client_id:
+                        flags['desktopLink'] = 'disconnected'
+
+    @operation
+    def attach_history(self, thread_id, epoch):
+        """Compare a passive projection under the account/host gate before explicit activation."""
+        if self.host != 'local' or not isinstance(epoch, str) or not re.fullmatch('[0-9a-f]{64}', epoch):
+            raise ValueError('原会话连接请求无效')
+
+        def check():
+            row = self.store.get(thread_id)
+            view = self.view(thread_id, attach=False, background=True)
+            if (row.get('origin') != 'desktop' or row.get('archived') or row.get('temporary') or
+                    row.get('cwd') != view.get('cwd') or view.get('id') != thread_id or
+                    row.get('model_provider') and row['model_provider'] != view.get('provider')):
+                raise ValueError('会话归属已变化，请重新核验')
+            return view
+
+        before = check()
+        allowed = before.get('actions') or {}
+        if not allowed.get('attach') or allowed['epoch'] != epoch or self.ipc.endpoint_changed():
+            raise ValueError('会话状态已变化，请重新核验')
+        current = self.session(thread_id, attach=False, background=True)
+        with current.condition:
+            state = current.state or {}
+            if (current.connected or current.pending_requests() or current.activating or current.connecting or
+                    current.origin != 'desktop' or current.attached_parent or
+                    any(t.get('status') == 'inProgress' for t in ordered_turns(state)) or
+                    actions.describe(before, current.control_scope, current.connection_epoch)['epoch'] != epoch):
+                raise ValueError('原会话尚未空闲')
+        live = self.activate(thread_id)
+        after = check()
+        if (live is not current or not live.connected or not live.owner or live.runtime != 'desktop' or
+                actions.identity(before) != actions.identity(after) or not (after.get('actions') or {}).get('send')):
+            raise ValueError('原会话连接结果待核对，请刷新')
+        return live
+
     def reconnect_session(self, thread_id, *, rebuild=False):
         # Join duplicate phone reconnects before they queue behind the host gate.
         # Only connection reads are shared; writes keep their existing receipts.
@@ -4165,6 +4211,8 @@ class Bridge:
                     followed.retry_at = 0
 
     def _recover_desktop_transport(self):
+        if self.local and self.accounts is not None and getattr(self, 'desktop_sessions', None) is not None:
+            self.desktop_sessions.observe_codex_runtime()
         if not self.ipc.endpoint_changed():
             return
         gate = self.accounts.gate if self.accounts is not None else None
@@ -4783,6 +4831,7 @@ class Bridge:
         view['files'] = visualization_files(source or {}, host_file_links(source or {}, view['files']))
         self._overlay_native_goal(session, thread_id, view)
         self._submission_meta(session, view)
+        self._describe_actions(session, view)
         view["forkedFrom"] = self._fork_origin(thread_id)
         return view
 
@@ -5067,19 +5116,42 @@ class Bridge:
                 if attachment.get('type') not in ('localImage', 'image') or not isinstance(path, str):
                     continue
                 resolved = str(Path(path).resolve())
-                upload = by_path.get(resolved)
+                upload = by_path.get(os.path.normcase(resolved))
                 if upload and upload.get('image'):
                     attachment['uploadId'] = upload['id']
                     attachment['mime'] = upload['image']
                     attachment['thumb'] = upload.get('thumb')
                     attachment['name'] = upload.get('name') or attachment.get('name')
                 elif self.local:
-                    attachment['desktopId'] = hashlib.sha256(resolved.encode('utf-8')).hexdigest()
+                    attachment['desktopId'] = hashlib.sha256(os.path.normcase(resolved).encode('utf-8')).hexdigest()
                 if not attachment.get('name'):
                     attachment['name'] = Path(path).name
                 # Preview metadata is enough for the browser. The private upload
                 # path must never cross the authenticated web API boundary.
                 attachment.pop('path', None)
+
+    @staticmethod
+    def _desktop_image_evidence(session):
+        """Capture only trusted image references under the session lock."""
+        paths = []
+        source = (session.state if session.connected else session.history_state or session.state) or {}
+        for turn in ordered_turns(source):
+            for item in items_array(turn.get('items', [])):
+                if item.get('type') not in ('userMessage', 'steeringUserMessage'):
+                    continue
+                content = item.get('content') or item.get('input') or []
+                if not isinstance(content, list):
+                    continue
+                for attachment in content:
+                    if not isinstance(attachment, dict) or attachment.get('type') != 'localImage':
+                        continue
+                    path = attachment.get('path')
+                    if isinstance(path, str) and path:
+                        paths.append(Path(path))
+        paths.extend(referenced_model_images(source, image_views_only=True))
+        scope = (session.control_scope, session.connection_epoch, session.connected,
+                 session.owner, session.runtime, source.get('modelProvider'), source.get('cwd'))
+        return scope, paths
 
     def desktop_image_preview(self, thread_id, image_id):
         """Serve an image evidenced by this thread, without activating its owner."""
@@ -5094,29 +5166,31 @@ class Bridge:
             if raw is not None and session.tool_image(image_id) == attachment:
                 return {'previewBytes': raw, 'previewMime': attachment['mime'],
                         'previewSha256': image_id, 'name': attachment['name']}, 'tool'
-        paths = []
         with session.condition:
-            source = (session.state if session.connected else session.history_state or session.state) or {}
-            for turn in ordered_turns(source):
-                for item in items_array(turn.get('items', [])):
-                    if item.get('type') not in ('userMessage', 'steeringUserMessage'):
-                        continue
-                    content = item.get('content') or item.get('input') or []
-                    if not isinstance(content, list):
-                        continue
-                    for attachment in content:
-                        if not isinstance(attachment, dict) or attachment.get('type') != 'localImage':
-                            continue
-                        path = attachment.get('path')
-                        if isinstance(path, str) and path:
-                            paths.append(Path(path))
-            paths.extend(referenced_model_images(source, image_views_only=True))
+            revision = session.sequence
+            scope, paths = self._desktop_image_evidence(session)
         for path in paths:
             try:
                 resolved = path.resolve()
-                if hashlib.sha256(str(resolved).encode('utf-8')).hexdigest() != image_id or not resolved.is_file():
+                names = {str(resolved), os.path.normcase(str(resolved))}
+                if not any(hashlib.sha256(name.encode('utf-8')).hexdigest() == image_id for name in names):
                     continue
-                data = resolved.read_bytes()
+                if not resolved.is_file() or path.is_symlink() or getattr(path.lstat(), 'st_file_attributes', 0) & 0x400:
+                    continue
+                with resolved.open('rb') as stream:
+                    data = stream.read(MAX_FILE + 1)
+                    if not os.path.samestat(os.fstat(stream.fileno()), resolved.stat()):
+                        continue
+                if len(data) > MAX_FILE:
+                    raise ValueError('原图超过 20 MiB')
+                with session.condition:
+                    if revision != session.sequence:
+                        # Metadata refreshes and streaming edits also advance the
+                        # sequence. Revalidate the trusted path and owner instead
+                        # of revoking every image on an unrelated update.
+                        current_scope, current_paths = self._desktop_image_evidence(session)
+                        if scope != current_scope or path not in current_paths or path.resolve() != resolved:
+                            raise ValueError('图片来源已变化，请重新核对')
             except OSError:
                 continue
             mime = image_type(data)
@@ -5530,6 +5604,8 @@ class Bridge:
         result['files'] = visualization_files(file_state, host_file_links(file_state, result['files']))
         if not detail and sync_mode != 'process':
             self._submission_meta(session, result['meta'])
+            if not passive:
+                self._describe_actions(session, result['meta'])
             result['meta']['forkedFrom'] = self._fork_origin(thread_id)
         return result
 

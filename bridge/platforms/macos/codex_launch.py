@@ -9,7 +9,6 @@ from pathlib import Path
 
 KEY = 'CODEX_CLI_PATH'
 LABEL = 'io.github.try2love.codexmobilebridge.codex-launch'
-REGISTRATION_INTERVAL = 30
 
 
 def get_environment():
@@ -67,7 +66,7 @@ def _login_service(target, root):
 
 def _sync_login_environment(target, launcher, service):
     domain = f'gui/{os.getuid()}'
-    if service and service == {'program': str(launcher), 'interval': REGISTRATION_INTERVAL}:
+    if service and service == {'program': str(launcher), 'interval': None}:
         return
     if service:
         subprocess.run(['/bin/launchctl', 'bootout', domain + '/' + LABEL], check=True,
@@ -75,7 +74,7 @@ def _sync_login_environment(target, launcher, service):
     subprocess.run(['/bin/launchctl', 'bootstrap', domain, str(target)], check=True,
                    capture_output=True, timeout=5)
     loaded = _login_service(target, Path(launcher).parent.parent.parent)
-    if loaded != {'program': str(launcher), 'interval': REGISTRATION_INTERVAL}:
+    if loaded != {'program': str(launcher), 'interval': None}:
         raise ValueError('Codex 登录登记任务尚未加载，请重试')
 
 
@@ -118,7 +117,7 @@ def install_login_environment(launcher):
         raise ValueError('无法核验 Codex 登录启动配置目录')
     target = directory/(LABEL+'.plist')
     value = {'Label': LABEL, 'ProgramArguments': [str(launcher), '--register-environment'],
-             'RunAtLoad': True, 'StartInterval': REGISTRATION_INTERVAL,
+             'RunAtLoad': True,
              'LimitLoadToSessionType': 'Aqua', 'ProcessType': 'Background'}
     root = Path(launcher).parent.parent.parent
     service = _login_service(target, root)

@@ -1,3 +1,4 @@
+import 'provider_quota.dart';
 import 'release_page.dart';
 import 'ui_timing.dart';
 import 'draft_usage.dart';
@@ -81,9 +82,13 @@ class _SettingsPageState extends State<SettingsPage> {
     super.initState();
     originalScope = w.scope;
     w.addListener(resumeSettings);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) loadQuota();
+    });
   }
 
   void resumeSettings() {
+    if (!valid || w.suspended || quotaOwner != quotaKey) clearQuota();
     if (w.suspended && !returning) {
       returning = true;
       revision++;
@@ -205,6 +210,71 @@ class _SettingsPageState extends State<SettingsPage> {
     if (next == Section.apps) loadApps();
     if (next == Section.storage) refresh();
     if (next == Section.notifications) loadDelivery();
+  }
+
+  String quota = '';
+  int quotaRevision = 0;
+  bool quotaBusy = false;
+  Object? quotaOwner;
+  Object get quotaKey => (
+    w.scope,
+    w.connection,
+    w.generation,
+    w.entry?.id,
+    w.view?.account,
+    w.view?.binding,
+  );
+
+  void clearQuota() {
+    quotaRevision++;
+    quotaBusy = false;
+    quotaOwner = null;
+    quota = '';
+  }
+
+  Future<void> loadQuota() async {
+    final entry = w.entry;
+    if (quotaBusy || !valid || entry == null || w.suspended) return;
+    if (!w.api.supportsQuota) {
+      setState(() {
+        quotaOwner = quotaKey;
+        quota = '当前网关不支持额度查询';
+      });
+      return;
+    }
+    final ticket = ++quotaRevision;
+    final key = quotaKey;
+    bool current() =>
+        mounted &&
+        ticket == quotaRevision &&
+        valid &&
+        !w.suspended &&
+        key == quotaKey;
+    setState(() {
+      quotaOwner = key;
+      quotaBusy = true;
+      quota = '';
+    });
+    var next = '暂时无法读取额度';
+    try {
+      final enabled = await w.api.authenticate();
+      if (!current() || !enabled.contains(entry.id) || !w.api.supportsQuota) {
+        return;
+      }
+      final wire = await w.io.request(
+        '/api/account/quota?client=${Uri.encodeQueryComponent(entry.id)}',
+      );
+      if (current()) next = quotaSummary(wire);
+    } catch (_) {
+      // A failed optional read cannot change the current conversation.
+    } finally {
+      if (current()) {
+        setState(() {
+          quota = next;
+          quotaBusy = false;
+        });
+      }
+    }
   }
 
   bool deliveryBusy = false;
@@ -959,6 +1029,27 @@ class _SettingsPageState extends State<SettingsPage> {
               trailing: wide ? null : const Icon(Icons.chevron_right),
               onTap: () => selectSection(page),
             ),
+          const Divider(),
+          ListTile(
+            leading: const Icon(Icons.data_usage_outlined),
+            title: const Text('服务商额度'),
+            subtitle: Text(
+              quotaBusy
+                  ? '正在读取额度'
+                  : quota.isNotEmpty
+                  ? quota
+                  : w.entry == null
+                  ? '请选择接入'
+                  : '请刷新额度',
+            ),
+            trailing: IconButton(
+              onPressed: quotaBusy || w.entry == null || !valid
+                  ? null
+                  : loadQuota,
+              tooltip: '刷新额度',
+              icon: const Icon(Icons.refresh),
+            ),
+          ),
           if (w.preferencesInvalid)
             const ListTile(
               title: Text('本机偏好需要重新读取'),

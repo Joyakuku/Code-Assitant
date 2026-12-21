@@ -1135,7 +1135,8 @@ class Notifications:
             base = next((o for o in origins if urlsplit(o).hostname not in ('127.0.0.1', 'localhost')), '')
         if base and config.get('mobileAppLinks'):
             return 'codexbridge://open?origin=' + quote(base.rstrip('/'), safe='') + '&thread=' + thread_id + '&host=' + quote(host, safe='')
-        return base.rstrip('/') + '/#' + thread_id + '~' + quote(host, safe='') if base else ''
+        # Retired browser bookmarks no longer resolve. Keep explicit native opt-in only.
+        return ''
 
     @staticmethod
     def _answer_preview(turn):

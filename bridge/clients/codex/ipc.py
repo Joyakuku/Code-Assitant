@@ -138,6 +138,9 @@ class DesktopIPC:
 
     def endpoint_changed(self):
         """Report a replacement, without interrupting any pending operation."""
+        with self.lock:
+            if self.socket is None or not self.client_id:
+                return False
         if self.codex_home is not None:
             from bridge.clients.codex.desktop_runtime import hosted_endpoint
             try:
@@ -153,7 +156,7 @@ class DesktopIPC:
             return bool(self.socket and self.endpoint_identity is not None and
                         current is not None and current != self.endpoint_identity)
 
-    def connect(self, *, deadline=None):
+    def connect(self, *, deadline=None, observe_hosted=None):
         with self.connect_lock:
             if self.client_id and self.socket:
                 return
@@ -166,7 +169,13 @@ class DesktopIPC:
                     hosted = hosted_endpoint(self.codex_home)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     raise IPCError('原生桌面连接身份无法核验，请在账号管理中检查连接状态。') from exc
+                # A background observer is limited to the registered App.
+                # Losing its publication must never select the old router.
+                if observe_hosted and (not hosted or not observe_hosted(hosted['record']['app']['image'])):
+                    raise IPCError('原生桌面连接尚未就绪')
                 self.path = hosted['path'] if hosted else self.original_path
+            elif observe_hosted:
+                raise IPCError('原生桌面连接未登记')
             self.hosted = hosted is not None
             self.hosted_generation = hosted['generation'] if hosted else None
             try:
@@ -199,7 +208,8 @@ class DesktopIPC:
                 if hosted:
                     params.update({key: hosted[key] for key in ('generation', 'controlToken')})
                 result = self.request("initialize", params, timeout=5, deadline=deadline)
-                if hosted and hosted_endpoint(self.codex_home) != hosted:
+                if hosted and (hosted_endpoint(self.codex_home) != hosted or
+                               observe_hosted and not observe_hosted(hosted['record']['app']['image'])):
                     raise IPCError('原生桌面连接在握手期间已变化。')
                 with self.lock:
                     if (generation != self.generation or self.socket is not sock or

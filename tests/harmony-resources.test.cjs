@@ -44,7 +44,7 @@ test('Harmony removes old documents and packages only terminal, icons, licensed 
   assert.equal(math.response(ReadingShell.FRAME,'GET').status,403);
   assert(diagram.navigation(ReadingShell.FRAME,false));
   const frame=diagram.response(ReadingShell.FRAME,'GET');
-  assert.equal(frame.status,200);assert.deepEqual(Buffer.from(frame.bytes),fs.readFileSync('web/shared/mermaid-render-shell.html'));
+  assert.equal(frame.status,200);assert.deepEqual(Buffer.from(frame.bytes),fs.readFileSync('mobile/shared/mermaid-render-shell.html'));
   assert.match(frame.headers.find(row=>row.headerKey==='Content-Security-Policy').headerValue,/sandbox allow-scripts;/);
  }finally{fs.rmSync(temporary,{recursive:true,force:true});}
 });

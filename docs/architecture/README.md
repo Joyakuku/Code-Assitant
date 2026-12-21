@@ -4,6 +4,8 @@
 
 ## 先定位功能
 
+**实施中**　[网关可靠性与三平台分支迁移计划](gateway-reliability-and-branch-migration-plan.md)覆盖八条 Issue、Linux 桌面接管故障，以及只保留 Android 和鸿蒙客户端的迁移步骤。[托盘操作与平台组装](../gateway-hosts.md)列出了本机命令和候选验收路径。
+
 | 需求 | 代码入口 | 配套资料 |
 | --- | --- | --- |
 | 版本更新 | [签名清单](../../bridge/features/releases/manifest.py) · [私网接口](../../bridge/api/releases.py) · [电脑管理](../../manage.py) · [发布工作流](../../.github/workflows/release.yml) | [设备授权](../private-releases.md) · [迁移和回退](../gateway-upgrade.md) · [发布](../mobile-release.md) |
@@ -17,7 +19,7 @@
 | Codex、Claude、DeepSeek 等客户端协议 | `bridge/clients/` | [CLI](../codex-cli.md) · [DSH](../deepseek-harness.md) |
 | 文件、Git、终端、通知 | `bridge/features/` 下的 workspace、terminals、notifications | [文件与用量](file-actions-and-client-usage.md) |
 | 原生系统操作与窗口捕获 | `bridge/platforms/` | [平台边界](../../bridge/platforms/README.md) |
-| 浏览器与预览资源 | `web/`、`bridge/api/assets.py` | [Web 模块](../../web/README.md) |
+| 移动端离线预览 | [本地资源](../../mobile/shared/README.md) | [完整性检查](../../tests/mobile-assets.test.cjs) |
 | Android 入口、状态、设备存储与传输 | `mobile/flutter/lib/`、`mobile/flutter/android/` | [构建与验证](../../mobile/flutter/README.md) |
 | 鸿蒙工作台、阅读、归档与流媒体 | `mobile/harmony/entry/src/main/` | [ArkUI 开发入口](harmony-arkts-visual-handoff.md) · [草图与串流](harmony-sketch-stream.md) |
 | 两端内嵌私网 | `mobile/harmony/tsnet/`、`mobile/flutter/tool/build_tsnet.sh` | [私网链路](private-link.md) |
@@ -26,7 +28,7 @@
 
 共享业务在 features，客户端协议在 clients，平台实现只负责系统操作。平台不能反向导入业务、客户端或应用组装模块。新增依赖要通过[模块检查](../../scripts/check-boundaries.py)，不得扩大[历史例外](dependency-exceptions.json)掩盖问题。
 
-浏览器的宿主适配和窗口宽度独立。资源变更保持公开 URL、脚本顺序、固定白名单及 [Web 资源清单](../../web/assets.json) 一致。SSH 端注入的源码应能脱离本机包独立执行，核对[网关资源清单](../../scripts/gateway-resources.json)。
+网关不提供网页。移动端渲染资源限本地白名单。SSH 端注入的源码应能脱离本机包独立执行，核对[网关资源清单](../../scripts/gateway-resources.json)。
 
 鸿蒙界面先读[前端规范](../frontend-maintenance.md)。[功能矩阵](harmony-native-coverage.md)、[真机对照](harmony-visual-progress.md)和[串流记录](harmony-workbench-polish.md)按测试批次阅读。
 

@@ -101,3 +101,32 @@ def install(root, executable, private_directory):
     # Prior generations remain intact: this function never stops their owners
     # or removes archives that a running adapter can still load lazily.
     return target / executable.name
+
+
+def install_source(root, source, private_directory):
+    """Retain only importable bridge sources and the macOS supervisor.
+
+    A checkout includes local SDKs and account data. Never copy it wholesale.
+    The retained role uses the base interpreter, not a deletable project venv.
+    """
+    stage = private_directory(root / ('.stage-' + uuid.uuid4().hex))
+    try:
+        items = [source / 'desktop.py', *sorted((source / 'bridge').rglob('*.py'))]
+        if os.sys.platform == 'darwin':
+            items.append(source / 'bridge/platforms/macos/codex-supervisor.cjs')
+        for path in items:
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise ValueError('共享运行时源码路径无法核验')
+            copy = stage / path.relative_to(source)
+            copy.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            copy.write_bytes(path.read_bytes())
+            copy.chmod(0o600)
+            if copy.read_bytes() != path.read_bytes():
+                raise ValueError('共享运行时源码正在变化，请重试')
+        target = root / _digest(stage, _signature(stage))
+        if not target.exists() and not target.is_symlink():
+            stage.rename(target)
+        return verify(root, target / 'desktop.py', private_directory)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)

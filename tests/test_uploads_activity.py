@@ -77,6 +77,41 @@ class UploadActivityTests(unittest.TestCase):
                 changed, _ = original(THREAD, identifier)
             self.assertEqual(changed['previewSha256'], hashlib.sha256(PNG + b'replaced').hexdigest())
 
+    def test_desktop_preview_rechecks_evidence_and_owner_during_stream_updates(self):
+        image = self.root / 'live.png'
+        image.write_bytes(PNG)
+        identifier = hashlib.sha256(str(image.resolve()).encode()).hexdigest()
+        session = self.bridge.session(THREAD)
+        original = Path.open
+        for change in ('title', 'revoke', 'owner'):
+            with self.subTest(change=change), session.condition:
+                session.state = {'turns': [{'turnId': 'photo', 'items': [
+                    {'type': 'imageView', 'path': str(image)}]}]}
+                session.changed()
+
+                def open_during_change(path, *args, **kwargs):
+                    handle = original(path, *args, **kwargs)
+                    if path == image.resolve():
+                        if change == 'title':
+                            session.state['title'] = 'renamed'
+                        elif change == 'revoke':
+                            session.state['turns'][0]['items'] = [
+                                {'type': 'agentMessage', 'text': f'![image]({image})'}]
+                        else:
+                            session.connection_epoch += 1
+                        session.changed()
+                    return handle
+
+                with patch.object(self.bridge, 'session', return_value=session), \
+                        patch.object(Path, 'open', new=open_during_change):
+                    if change == 'title':
+                        preview, _ = self.bridge.desktop_image_preview(THREAD, identifier)
+                        self.assertEqual(preview['previewBytes'], PNG)
+                        self.assertEqual(session.state['title'], 'renamed')
+                    else:
+                        with self.assertRaisesRegex(ValueError, '图片来源已变化'):
+                            self.bridge.desktop_image_preview(THREAD, identifier)
+
     def test_tool_images_are_thread_scoped_and_read_without_owner_activation(self):
         session = self.bridge.session(THREAD)
         with session.condition:
@@ -510,7 +545,7 @@ class UploadHttpTests(unittest.TestCase):
             def preview_bridge(thread, identifier, variant='thumb'):
                 if identifier != image_id:
                     raise KeyError('preview is image-only')
-                return {'id':image_id,'name':'photo.png','image':'image/png','localPath':str(image_path),'previewPath':str(image_path),'previewMime':'image/png','previewSha256':'png'}, 'original'
+                return {'id':image_id,'name':'photo.png','image':'image/png','localPath':str(image_path),'previewPath':str(image_path),'previewMime':'image/png','previewSha256':hashlib.sha256(PNG).hexdigest()}, 'original'
             self.server.bridge.upload_preview=preview_bridge
             path='/api/sessions/'+THREAD+'/uploads/'
             credentials=self.login()
@@ -529,7 +564,7 @@ class UploadHttpTests(unittest.TestCase):
             image_id=hashlib.sha256(str(image_path.resolve()).encode()).hexdigest()
             def preview_bridge(thread,identifier):
                 if identifier != image_id:raise KeyError('missing desktop image')
-                return {'name':'desktop.png','previewPath':str(image_path),'previewMime':'image/png','previewSha256':'png'},'desktop'
+                return {'name':'desktop.png','previewPath':str(image_path),'previewMime':'image/png','previewSha256':hashlib.sha256(PNG).hexdigest()},'desktop'
             self.server.bridge.desktop_image_preview=preview_bridge
             path='/api/sessions/'+THREAD+'/desktop-images/'+image_id
             credentials=self.login()
@@ -568,13 +603,13 @@ class UploadHttpTests(unittest.TestCase):
             self.server.bridge.upload_thumb=lambda *args: {'id':args[1],'thumb':'image/webp','thumbWidth':args[3],'thumbHeight':args[4]}
             def fallback_bridge(thread,identifier,variant='thumb'):
                 if identifier != image_id:raise KeyError('preview is image-only')
-                return {'id':image_id,'name':'photo.png','image':'image/png','previewPath':str(image_path),'previewMime':'image/png','previewSha256':'original'}, 'fallback-original'
+                return {'id':image_id,'name':'photo.png','image':'image/png','previewPath':str(image_path),'previewMime':'image/png','previewSha256':hashlib.sha256(PNG).hexdigest()}, 'fallback-original'
             def preview_bridge(thread,identifier,variant='thumb'):
                 if identifier != image_id:
                     raise KeyError('preview is image-only')
                 if variant == 'original':
-                    return {'id':image_id,'name':'photo.png','image':'image/png','previewPath':str(image_path),'previewMime':'image/png','previewSha256':'original'}, 'original'
-                return {'id':image_id,'name':'photo.png','image':'image/png','previewPath':str(thumb_path),'previewMime':'image/webp','previewSha256':'thumb'}, 'thumb'
+                    return {'id':image_id,'name':'photo.png','image':'image/png','previewPath':str(image_path),'previewMime':'image/png','previewSha256':hashlib.sha256(PNG).hexdigest()}, 'original'
+                return {'id':image_id,'name':'photo.png','image':'image/png','previewPath':str(thumb_path),'previewMime':'image/webp','previewSha256':hashlib.sha256(thumb).hexdigest()}, 'thumb'
             self.server.bridge.upload_preview=preview_bridge
             thumb=b'RIFF\x24\x00\x00\x00WEBPVP8 \x14\x00\x00\x00'+b'0'*12
             path='/api/sessions/'+THREAD+'/uploads/'+image_id+'/thumb?width=6&height=4'

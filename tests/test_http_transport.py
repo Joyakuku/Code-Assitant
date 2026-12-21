@@ -17,7 +17,7 @@ class TransportTests(unittest.TestCase):
     request = test_bridge.HttpTests.request
     login = test_bridge.HttpTests.login
 
-    def test_fast_cloudflare_asset_keeps_id_without_routine_info_records(self):
+    def test_retired_asset_never_receives_session_or_routine_info_records(self):
         headers = {'CF-Ray': 'abcdef0123456789-SIN'}
         conn = self.private_connection(3)
         self.addCleanup(conn.close)
@@ -26,8 +26,9 @@ class TransportTests(unittest.TestCase):
             logging.getLogger('bridge.api.httpd').info('capture started')
             conn.request('GET', '/style.css', headers=headers)
             response = conn.getresponse()
-            self.assertEqual(response.status, 200)
-            self.assertRegex(response.getheader('X-Bridge-Request-Id'), r'^[a-f0-9]{16}$')
+            self.assertEqual(response.status, 404)
+            self.assertIsNone(response.getheader('Set-Cookie'))
+            self.assertIsNone(response.getheader('X-Bridge-Request-Id'))
             self.assertTrue(response.read())
         self.assertEqual([record.getMessage() for record in captured.records], ['capture started'])
 

@@ -14,7 +14,7 @@ from bridge.features.releases import launcher
 
 MAX_UNPACKED = 512 * 1024 * 1024
 REQUIRED = {'run.py', 'manage.py', 'gateway-version.json', 'bridge/app/lifecycle.py',
-            'web/assets.json', 'bridge/features/releases/launcher.py'}
+            'desktop.py', 'bridge/api/httpd.py', 'scripts/gateway-resources.json', 'bridge/features/releases/launcher.py'}
 
 
 def version_number(tag):
@@ -77,6 +77,17 @@ def stage(base, release):
         if meta.get('tag') != release['tag'] or type(meta.get('dataSchema')) is not int or meta['dataSchema'] != 1:
             raise ValueError('版本或数据格式不兼容，无法安全回退')
         version = {'tag': meta['tag'], 'dataSchema': 1, 'sha256': sha, 'tree': launcher.tree_digest(temporary)}
+        if release.get('channel') == 'native':
+            from bridge.platforms.host import verify
+            host = verify(temporary)
+            if not host or any(host[key] != release[key] for key in ('host', 'arch', 'source', 'core')):
+                raise ValueError('原生包与签名来源不符')
+            binary = temporary / 'native' / ('codex-mobile-gateway.exe' if os.name == 'nt' else 'codex-mobile-gateway')
+            if not binary.is_file():
+                raise ValueError('原生运行组件缺失')
+            version.update(build=release['build'], host=host['host'], arch=host['arch'])
+        elif (temporary / 'gateway-host.json').exists():
+            raise ValueError('独立平台包必须从原生渠道安装')
         if not final.exists():
             temporary.rename(final)
         launcher.checked_root(base, version)

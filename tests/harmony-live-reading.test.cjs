@@ -21,7 +21,7 @@ const answer = '第一句立刻出现。这里有一组👨‍👩‍👦和中�
 
 test('A07 live paragraphs paint once per burst, flush boundaries and cancel detached work',()=>{
   const src=read('pages/ReadingMessage');
-  const section=src.slice(src.indexOf('  private paintTimer:'),src.indexOf('  private partOpen('));
+  const section=src.slice(src.indexOf('  followState:'),src.indexOf('  private partOpen('));
   let now=1000, paints=0, seq=0;
   const timers=new Map();
   const view=runInNewContext(stripTypeScriptTypes('new (class View {\n'+section+'})()'),{
@@ -29,19 +29,21 @@ test('A07 live paragraphs paint once per burst, flush boundaries and cancel deta
     clearTimeout:id=>timers.delete(id)
   });
   const first=row('## 标题\n\n开头').displayTail();
-  Object.assign(view,{item:first,ownsRow:()=>true,copyId:0});
+  Object.assign(view,{item:first,ownsRow:()=>true,followState:()=>2,copyId:0});
   const publish=view.publish.bind(view);view.publish=blocks=>{paints++;publish(blocks);};
   view.aboutToAppear();const heading=view.blocks[0];assert.equal(paints,1);
   for(let i=0;i<60;i++){ now++;assert.ok(first.appendTail(row(first.text+'字'))); }
   assert.equal(first.text.length,'## 标题\n\n开头'.length+60);
-  assert.equal(paints,1);assert.equal(timers.size,1);
-  const queued=[...timers.values()][0];assert.equal(queued.at,1080);now=1080;timers.clear();queued.fn();
-  assert.equal(paints,2);assert.equal(view.blocks[0],heading);assert.equal(view.blocks.at(-1).text,'开头'+'字'.repeat(60));
-  first.appendTail(row(first.text+'下一句'));const stale=[...timers.values()][0];
-  first.appendTail(row(first.text+'\n\n新段落'));assert.equal(paints,3);stale.fn();assert.equal(paints,3);
-  first.appendTail(row(first.text+'后续'));const late=[...timers.values()][0];
-  view.aboutToDisappear();late.fn();assert.equal(paints,3);assert.equal(timers.size,0);
+  assert.equal(paints,1);assert.equal(timers.size,0);
+  now+=5000;
+  first.appendTail(row(first.text+'下一句'));assert.equal(paints,1);
+  first.appendTail(row(first.text+'\n\n新段落'));assert.equal(paints,2);
+  assert.equal(view.blocks[0],heading);assert.equal(view.blocks.at(-1).text,'开头'+'字'.repeat(60)+'下一句');
+  first.appendTail(row(first.text+'后续'));assert.equal(paints,2);
+  view.aboutToDisappear();assert.equal(timers.size,0);
   assert.equal(first.presentation().at(-1).text,'新段落后续');
+  const code=row('~~~md\n\n尚未完成').displayTail();assert.equal(code.sealedLength(),0);
+  code.appendTail(row(code.text+'\n~~~\n正文'));assert.equal(code.text.slice(code.sealedLength()),'正文');
 });
 test('A07 history, finished replies and replacements display their full body immediately',()=>{
   for(const flags of [{turnId:'history'},{role:'user'},{turnStatus:'failed'},{truncated:true},{turnStatus:'completed'}]){
@@ -208,7 +210,7 @@ test('directory subscription stops once throughout viewing and stays closed unti
   let created=0,stops=0,opened=0,filtered=0;
   class Feed { constructor(){created++;}stop(){stops++;}open(){opened++;} }
   const C=runInNewContext(stripTypeScriptTypes('class Page { '+code+' }\nPage'),{DirectoryFeed:Feed});
-  const p=new C();Object.assign(p,{catalog:{entry:'codex'},online:{},model:{clearActivity(){}},filter:()=>filtered++,
+  const p=new C();Object.assign(p,{clearQuota(){},catalog:{entry:'codex'},online:{},model:{clearActivity(){}},filter:()=>filtered++,
     foreground:true,sessionsVisible:()=>true});
   p.syncRail();p.streamFocused=true;for(let i=0;i<5000;i++)p.syncRail();
   assert.deepEqual([created,opened,stops,filtered],[1,1,1,1]);

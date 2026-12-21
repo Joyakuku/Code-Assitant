@@ -101,7 +101,10 @@ class Cache:
             try:
                 raw, etag = read_small(LATEST + 'update.json', manifest.LIMIT, current[3] if current else '')
                 if raw is not None:
-                    sig, _ = read_small(LATEST + 'update.json.sig', 64)
+                    # Use only the strictly validated tag to locate the detached
+                    # signature. Never follow an unsigned manifest's asset URL.
+                    tag = manifest.validate(raw)['tag']
+                    sig, _ = read_small(manifest.ROOT + tag + '/update.json.sig', 64)
                     current = self.accept(raw, sig, etag)
             except Exception:
                 self.retry = min(3600, (self.retry or 30) * 2)

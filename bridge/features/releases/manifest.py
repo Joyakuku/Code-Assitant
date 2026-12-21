@@ -29,7 +29,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def verify(raw, signature):
+def authenticate(raw, signature):
     if not 0 < len(raw) <= LIMIT or len(signature) != 64:
         raise ValueError('更新清单或签名长度无效')
     key = base64.b64decode(PUBLIC_KEY, validate=True)
@@ -56,6 +56,10 @@ def verify(raw, signature):
             Ed25519PublicKey.from_public_bytes(key).verify(signature, raw)
         except InvalidSignature:
             raise ValueError('更新签名不符') from None
+
+
+def verify(raw, signature):
+    authenticate(raw, signature)
     return validate(raw)
 
 

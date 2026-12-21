@@ -53,7 +53,7 @@ class PlatformArchitectureTests(unittest.TestCase):
     def test_ipc_uses_only_selected_native_transport(self):
         for platform in ('nt', 'posix'):
             with self.subTest(platform=platform), patch.object(transport.os, 'name', platform), \
-                    patch.object(transport.WindowsPipe, 'connect') as pipe, \
+                    patch('bridge.platforms.windows.transport.WindowsPipe.connect') as pipe, \
                     patch.object(transport, 'connect_unix_stream') as unix:
                 result = transport.connect_stream('fixture-endpoint', timeout=3)
                 selected, other = (pipe, unix) if platform == 'nt' else (unix, pipe)

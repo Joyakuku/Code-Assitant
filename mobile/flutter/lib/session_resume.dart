@@ -157,15 +157,41 @@ extension SessionResume on Workbench {
     }
 
     mark(Stage.resumeRead);
-    final result = await _whenReady(
+    var result = await _whenReady(
       target,
       await read(),
-      (r) => r['status'] != 'preparing',
+      (r) => r['status'] != 'preparing' || r['reason'] == 'reload',
       read,
       current,
     );
     if (!current()) throw StateError('恢复已取消');
-    if (result['status'] == 'missing') return null;
+    final recheck =
+        result['status'] == 'missing' ||
+        result['status'] == 'preparing' && result['reason'] == 'reload';
+    if (recheck) {
+      switch (result['reason']) {
+        case 'deleted':
+          return null;
+        case 'revoked':
+        case 'conflict':
+          throw ReadingRevoked();
+        case null:
+        case 'absent':
+        case 'reload':
+          break;
+        default:
+          throw ReadingRevoked();
+      }
+      // Legacy missing conflated a delayed directory and a rejected delta.
+      // Require fresh positive evidence for this exact member and full page.
+      final member = await api.member(target.entry, target.id);
+      if (!current()) throw StateError('恢复已取消');
+      if (member == null) throw TimeoutException('目录仍在核对');
+      if (member.key != target.key) throw ReadingRevoked();
+      final page = await api.page(member, 'mode=recent&limit=50');
+      result = {'member': member.row, 'page': page};
+      if (!current()) throw StateError('恢复已取消');
+    }
     final row = obj(result['member']);
     final chat = api
         .decodeDirectory(target.entry, {
@@ -179,13 +205,14 @@ extension SessionResume on Workbench {
     mark(Stage.authenticated);
     mark(Stage.listed);
     Snapshot verify(Json wire) {
-      if (wire['rows'] is! List ||
-          wire['pending'] == true ||
-          wire['reset'] == true) {
-        throw ReadingRevoked();
+      if (wire['pending'] == true || wire['reset'] == true) {
+        throw TimeoutException('历史仍在准备');
       }
+      if (wire['rows'] is! List) throw ReadingRevoked();
       final fresh = Snapshot(chat, wire);
-      if (fresh.binding != binding ||
+      if (!fresh.actionAllowed('read') ||
+          fresh.binding != binding &&
+              !fresh._desktopReadingTransition(binding) ||
           fresh.meta['id'] != chat.id ||
           fresh.meta['loadingHistory'] == true ||
           fresh.meta['available'] == false ||
@@ -204,6 +231,17 @@ extension SessionResume on Workbench {
     }
 
     final fresh = verify(obj(result['page']));
+    if (recheck) {
+      return RecentDelta.resume(fresh, const {}) ?? (throw ReadingRevoked());
+    }
+    if (fresh.binding != binding) {
+      // A runtime transition never inherits an old delta or editor scope.
+      final full = await api.page(chat, 'mode=recent&limit=50');
+      if (!current()) throw StateError('恢复已取消');
+      final replaced = verify(full);
+      if (fresh.binding != replaced.binding) throw ReadingRevoked();
+      return RecentDelta.resume(replaced, const {}) ?? (throw ReadingRevoked());
+    }
     final merged = RecentDelta.resume(fresh, held);
     if (merged != null) {
       timing.network.recordResume(

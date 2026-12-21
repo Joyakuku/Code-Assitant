@@ -85,7 +85,7 @@ class TransportChecks(unittest.TestCase):
 
     def test_reject_non_loopback_backend(self):
         with self.assertRaises(ValueError):
-            GatewayServer(('0.0.0.0', 0), None, CONFIG, '.', serve_tcp=True)
+            GatewayServer(('0.0.0.0', 0), None, CONFIG, serve_tcp=True)
 
     @unittest.skipUnless(hasattr(socket, 'AF_UNIX'), 'Unix identity gate')
     def test_mac_requires_root_and_matching_control_peer(self):
@@ -157,7 +157,7 @@ with socket.socket(socket.AF_UNIX) as client:
 
 class NativeGateway(unittest.TestCase):
     def listen(self, address, **options):
-        server = GatewayServer(address, None, CONFIG, 'web', **options)
+        server = GatewayServer(address, None, CONFIG, **options)
         self.addCleanup(server.server_close)
         worker = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
         worker.start()

@@ -1,6 +1,6 @@
 import { accessibility } from '@kit.AccessibilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { AnimatorResult } from '@kit.ArkUI';
+import { AnimatorResult, FrameCallback } from '@kit.ArkUI';
 
 export function reducedMotion(): boolean {
   try { return deviceInfo.sdkApiVersion >= 23 && accessibility.isAnimationReduceEnabledSync(); }
@@ -60,5 +60,42 @@ export struct ActivityPulse {
         Row().width(4).height(4).borderRadius(2).backgroundColor($r('app.color.accent')).opacity(i === 1 ? 1.72 - this.opacityValue : this.opacityValue)
       })
     }.height(20).accessibilityLevel('no').onVisibleAreaChange([0], (visible: boolean) => this.visible(visible))
+  }
+}
+
+
+// Wait for actual layout and the list's own follow motion. A detached or
+// stalled list never holds a callback indefinitely.
+class ParagraphFrame extends FrameCallback {
+  step: () => void = () => {};
+  onFrame(_nanos: number): void { this.step(); }
+}
+
+@Component
+export struct ParagraphArrival {
+  state: () => number = () => 0;
+  entering: boolean = false;
+  @BuilderParam content: () => void;
+  @State private paragraphOpacity: number = 1;
+  private frame: ParagraphFrame = new ParagraphFrame();
+  aboutToAppear(): void {
+    if (!this.entering || reducedMotion() || !this.state()) { return; }
+    this.paragraphOpacity = 0.64;
+    let frames = 0, settled = 0;
+    const context = this.getUIContext();
+    this.frame.step = () => {
+      const state = this.state();
+      if (!state || ++frames > 120) { this.paragraphOpacity = 1; return; }
+      settled = state === 2 ? settled + 1 : 0;
+      try {
+        if (settled < 2) { context.postFrameCallback(this.frame); return; }
+        context.animateTo({ duration: 165, curve: Curve.EaseOut }, () => { this.paragraphOpacity = 1; });
+      } catch { this.paragraphOpacity = 1; }
+    };
+    try { context.postFrameCallback(this.frame); } catch { this.paragraphOpacity = 1; }
+  }
+  aboutToDisappear(): void { this.frame.step = () => {}; }
+  build() {
+    Column() { this.content() }.alignItems(HorizontalAlign.Start).width('100%').opacity(this.paragraphOpacity)
   }
 }

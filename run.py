@@ -2,6 +2,7 @@
 """Run the desktop bridge with Python 3.9+; no package installation required."""
 import argparse
 import os
+import json
 import signal
 import socket
 import sys
@@ -17,7 +18,9 @@ from bridge.app.service import Bridge
 from bridge.features.notifications.channels import Notifications
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = (Path(sys.executable).resolve().parent.parent if getattr(sys, 'frozen', False)
+        else Path(__file__).resolve().parent)
+BOOTSTRAP_PYTHON = sys.executable
 
 
 def inherited_listener():
@@ -61,6 +64,8 @@ def launch_args(args):
 
 
 def main():
+    from bridge.platforms.host import verify
+    verify(ROOT)
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     parser = runtime_parser()
@@ -93,7 +98,7 @@ def start_gateway(args, parser, listener):
     config = {'auth': {'mode': 'tailscale'}, 'origins': [origin]}
     bridge = Bridge(args.codex_home, directory, ipc_path=args.ipc_path, codex_bin=args.codex_bin,
                     desktop_account_events=True)
-    server = GatewayServer(('127.0.0.1', args.port), bridge, config, ROOT / 'web', directory)
+    server = GatewayServer(('127.0.0.1', args.port), bridge, config, directory)
     try:
         windows = sys.platform == 'win32'
         path = None if windows else directory / 'serve.sock'
@@ -107,17 +112,26 @@ def start_gateway(args, parser, listener):
                 else:
                     raise RuntimeError('已有私网网关运行')
         address = ('127.0.0.1', args.serve_port) if windows else str(path)
-        private = GatewayServer(address, bridge, config, ROOT / 'web', directory,
+        private = GatewayServer(address, bridge, config, directory,
                                 shared=server, listener=listener, serve_tcp=windows)
         try:
-            startup = {'root': str(ROOT), 'python': sys.executable, 'cwd': str(Path.cwd()),
+            try:
+                version = json.loads((ROOT / 'gateway-version.json').read_text(encoding='utf-8'))['tag']
+            except (OSError, KeyError, ValueError, TypeError):
+                version = ''
+            startup = {'version': version,
+                       'root': str(ROOT), 'python': BOOTSTRAP_PYTHON, 'cwd': str(Path.cwd()),
                        'argv': launch_args(args), 'port': args.port, 'servePort': getattr(args, 'serve_port', None),
                        'origin': origin, 'socketActivation': listener is not None,
                        'systemd': bool(os.environ.get('INVOCATION_ID'))}
             trial = os.environ.pop('CODE_ASSITANT_GATEWAY_TRIAL', '')
             # The loopback listener serves only health, including the trial
             # probe. Block new work solely on the private business listener.
-            private.upgrade_gate = UpgradeGate(server, startup, trial)
+            from bridge.resources import gateway_resources_ready
+            resources_ready = gateway_resources_ready(ROOT)
+            private.upgrade_gate = UpgradeGate(
+                server, startup, trial,
+                ready=lambda: resources_ready and private.private_ready(server, origin))
             try:
                 from bridge.features.releases.service import Releases
                 private.releases = Releases(directory)
@@ -180,4 +194,9 @@ def serve(directory, origin, bridge, server, private):
 
 
 if __name__ == "__main__":
+    from bridge.resources import native_gateway_command
+    native = native_gateway_command(ROOT)
+    if native:
+        import subprocess
+        sys.exit(subprocess.call([*native, *sys.argv[1:]]))
     main()

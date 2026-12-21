@@ -105,6 +105,128 @@ class LinuxDesktopTests(unittest.TestCase):
         retained = runtime.settings(self.home)['command'][0]
         self.assertIn('if [ ! -x ' + shlex.quote(retained) + ' ]', script)
 
+    def test_release_restores_existing_user_file_byte_for_byte_and_keeps_its_mode(self):
+        target = self.user/'applications/codex.desktop'
+        target.parent.mkdir(parents=True)
+        original = ('# local customizations\r\n'+self.original.replace(' %U', ' --custom %U')+
+                    'DBusActivatable=true\nX-Owner=fixture\n').encode()
+        target.write_bytes(original)
+        target.chmod(0o750)
+        launcher = self.home/'launcher'
+        codex_launch.install(self.app, self.home, launcher)
+        self.assertIn('DBusActivatable=false', target.read_text())
+        codex_launch.install(self.app, self.home, launcher)
+        self.assertTrue(codex_launch.release(self.app, self.home, launcher))
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o750)
+        self.assertFalse(codex_launch.release(self.app, self.home, launcher))
+
+    def test_linux_release_persists_opt_out_before_any_cleanup_and_never_touches_writer(self):
+        root = runtime.private_directory(runtime.directory(self.home))
+        settings = {'version':1, 'application':str(self.app), 'home':str(self.home), 'cli':str(self.cli)}
+        runtime._write(root/'settings.json', json.dumps(settings))
+        active = root/'active.json'
+        active.write_bytes(b'live')
+        target = self.user/'applications/codex.desktop'
+        with patch.object(runtime.sys, 'platform', 'linux'):
+            self.assertTrue(runtime.enable_ordinary_launch(self.home, self.app))
+            self.assertTrue(target.exists())
+            def check(paths):
+                self.assertTrue(runtime.takeover_disabled(self.home))
+                self.assertFalse(target.exists())
+            result = runtime.release_takeover(self.home, clean_overrides=check)
+            self.assertTrue(result['environmentRestored'])
+            self.assertFalse(runtime.enable_ordinary_launch(self.home, self.app))
+            self.assertFalse(runtime.release_takeover(self.home)['environmentRestored'])
+        self.assertFalse(target.exists())
+        self.assertEqual(active.read_bytes(), b'live')
+        self.assertEqual(self.entry.read_text(), self.original)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'real Linux source inputs')
+    def test_cli_override_drift_fails_preflight_and_legacy_toml_cleanup_is_exact(self):
+        root = runtime.private_directory(runtime.directory(self.home))
+        command = [sys.executable, str(self.home/'missing'/'desktop.py')]
+        config = {'version':1, 'home':str(self.home), 'application':str(self.app),
+                  'cli':str(self.cli), 'command':command}
+        runtime._write(root/'settings.json', json.dumps(config))
+        wrapper = root/'codex-cli'
+        runtime._write(wrapper, runtime._legacy_launcher(self.home, config), 0o700)
+        original = runtime.launch_inputs(self.home, self.app, self.cli)
+        self.assertEqual(original, runtime.launch_inputs(self.home, self.app, self.cli))
+        texts = ['[mcp_servers.'+name+'.env]\nCODEX_CLI_PATH='+json.dumps(str(wrapper))+'\nKEY="extra"\n'
+                 for name in ('node_repl', 'cua_repl', 'custom')]
+        cleaned = runtime.remove_owned_cli_overrides(''.join(texts),
+            lambda path: runtime.owned_cli_override(self.home, path, set()))
+        self.assertEqual(cleaned.count('CODEX_CLI_PATH'), 1)
+        self.assertTrue(cleaned.endswith(texts[-1]))
+        self.assertEqual(cleaned.count('KEY="extra"'), 3)
+        wrapper.write_text('# external')
+        with self.assertRaisesRegex(ValueError, '已被修改'):
+            runtime.launch_inputs(self.home, self.app, self.cli)
+        self.assertEqual(wrapper.read_text(), '# external')
+
+    def test_external_edit_or_symlink_after_registration_is_never_replaced(self):
+        launcher = self.home/'launcher'
+        target = self.user/'applications/codex.desktop'
+        codex_launch.install(self.app, self.home, launcher)
+        target.write_text('# external edit\n')
+        with self.assertRaisesRegex(ValueError, '外部修改'):
+            codex_launch.release(self.app, self.home, launcher)
+        self.assertEqual(target.read_text(), '# external edit\n')
+        target.unlink()
+        target.symlink_to(self.entry)
+        with self.assertRaisesRegex(ValueError, '身份'):
+            codex_launch.release(self.app, self.home, launcher)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(self.entry.read_text(), self.original)
+
+    def test_legacy_release_requires_exact_home_app_and_command(self):
+        launcher = self.home/'launcher'
+        target = self.user/'applications/codex.desktop'
+        codex_launch.install(self.app, self.home, launcher)
+        (runtime.directory(self.home)/'desktop-entry.json').unlink()
+        before = target.read_bytes()
+        with self.assertRaisesRegex(ValueError, '保留'):
+            codex_launch.release(self.app, self.home, self.home/'other')
+        self.assertEqual(target.read_bytes(), before)
+        self.assertTrue(codex_launch.release(self.app, self.home, launcher))
+        self.assertEqual(target.read_text(), self.original+'\n')  # old serializer's trailing blank line
+
+    def test_registration_receipt_precedes_entry_and_is_retryable_after_publish_failure(self):
+        launcher = self.home/'launcher'
+        target = self.user/'applications/codex.desktop'
+        replace = os.replace
+        def fail(source, destination):
+            if destination == target:
+                self.assertTrue((runtime.directory(self.home)/'desktop-entry.json').is_file())
+                raise PermissionError()
+            replace(source, destination)
+        with patch.object(os, 'replace', side_effect=fail), self.assertRaises(PermissionError):
+            codex_launch.install(self.app, self.home, launcher)
+        self.assertFalse(target.exists())
+        codex_launch.install(self.app, self.home, launcher)
+        self.assertTrue(codex_launch.release(self.app, self.home, launcher))
+
+    def test_runtime_write_failure_restores_only_files_still_owned(self):
+        root = runtime.private_directory(runtime.directory(self.home))
+        launcher = root/'codex-cli'
+        runtime._write(launcher, 'prior', 0o700)
+        write = runtime._write
+        for external in (False, True):
+            def fail(path, *args):
+                if path == root/'settings.json':
+                    if external:
+                        launcher.write_text('external')
+                    raise OSError('injected')
+                write(path, *args)
+            with self.subTest(external=external), patch.object(runtime, '_write', side_effect=fail), \
+                    self.assertRaises(ValueError if external else OSError):
+                runtime._publish_launch(root, {'home': str(self.home), 'application': str(self.app)},
+                                        {'codex-cli': ('new', 0o700), 'settings.json': ('{}', 0o600)})
+            self.assertEqual(launcher.read_text(), 'external' if external else 'prior')
+            self.assertEqual(launcher.stat().st_mode & 0o777, 0o700)
+            self.assertFalse((root/'settings.json').exists())
+
     def test_linux_utility_host_uses_same_verified_application_ancestry(self):
         app = {'pid': 1, 'parent': 99, 'image': str(self.app)}
         host = {'pid': 2, 'parent': 1, 'image': str(self.app)}

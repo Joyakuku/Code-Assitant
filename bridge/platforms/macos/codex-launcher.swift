@@ -53,7 +53,7 @@ if privateFile(root, directory: true) {
     configuration = privateRecord(recordPath)
 }
 if CommandLine.arguments.dropFirst() == ["--register-environment"] {
-    // launchd runs this without the gateway, at login and on its short interval.
+    // launchd runs this without the gateway, once at login.
     // Serialize with release/update, then re-read: an old job cannot reinstall
     // a superseded generation or undo a completed opt-out.
     guard privateFile(root, directory: true) else { exit(0) }
@@ -122,7 +122,10 @@ if let record = configuration,
    let selectedBundle = bundle(application),
    selectedBundle == parentBundle, canonical(cli) == canonical(original),
    parent == canonical(application) || parent.hasPrefix(selectedBundle + "/Contents/Frameworks/"),
-   access(command[0], X_OK) == 0 {
+   access(command[0], X_OK) == 0,
+   command.count > 1,
+   command[1] == "codex-desktop-runtime" ||
+        (command.count > 2 && command[2] == "codex-desktop-runtime" && access(command[1], R_OK) == 0) {
     let environment = ProcessInfo.processInfo.environment
     let userHome = environment["HOME"] ?? NSHomeDirectory()
     let currentHome = environment["CODEX_HOME"] ?? userHome + "/.codex"

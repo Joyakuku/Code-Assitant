@@ -29,12 +29,14 @@ def version():
 
 
 def archive(out):
-    files = subprocess.check_output(['git', 'ls-files', '-z', '--', 'bridge', 'web', 'run.py', 'manage.py', 'stop.py', 'requirements-optional.txt',
+    files = subprocess.check_output(['git', 'ls-files', '-z', '--', 'bridge', 'desktop.py', 'run.py', 'manage.py', 'stop.py', 'requirements-optional.txt', 'requirements-tray.txt',
                                      'gateway-version.json', 'LICENSE', 'NOTICE', 'scripts/gateway-resources.json'],
                                     cwd=ROOT).decode().split('\0')[:-1]
-    if not {'run.py', 'manage.py', 'web/assets.json', 'gateway-version.json', 'bridge/app/lifecycle.py'} <= set(files):
+    if not {'run.py', 'manage.py', 'desktop.py', 'gateway-version.json', 'bridge/app/lifecycle.py'} <= set(files):
         raise ValueError('Incomplete gateway archive')
     with zipfile.ZipFile(out / m.ASSETS['gateway', 'public'], 'w') as z:
+        # v0.11.0 requires this filename during staging. It is never served.
+        z.writestr(zipfile.ZipInfo('web/assets.json'), b'{}\n')
         for name in sorted(files):
             path = ROOT / name
             if path.is_symlink() or not path.is_file():

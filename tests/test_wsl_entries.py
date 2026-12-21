@@ -377,6 +377,7 @@ class WslSessionTests(unittest.TestCase):
                 exec(source, {'__name__': 'wsl_fixture_payload'})
             return json.loads(output.getvalue())
         handler = Handler.__new__(Handler)
+        handler.command = 'POST'
         handler.path = '/api/sessions/' + self.identifier + '/workspace/upload?host=' + self.entry.host + '&path=late.txt'
         handler.headers = Message()
         for name, value in PROXY_HEADERS.items():

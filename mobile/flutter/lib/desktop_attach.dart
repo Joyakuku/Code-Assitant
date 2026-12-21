@@ -77,6 +77,7 @@ extension AttachmentIdentity on Snapshot {
     return jsonEncode(other) == prior;
   }
 
+  String get attachEpoch => str(obj(meta['actions'])['epoch']);
   bool get canAttachSession =>
       attachmentIdentity != null &&
       meta['connected'] == false &&
@@ -95,9 +96,16 @@ extension AttachmentIdentity on Snapshot {
                   meta['queue'],
                   meta['queued'],
                 ].every((q) => q == null || q is List && q.isEmpty)
-          : access['canSend'] == true) &&
-      (meta['status'] == 'idle' ||
-          chat.entry.wsl && meta['status'] == 'notLoaded') &&
+          : (!meta.containsKey('actions')
+                    ? access['canSend'] == true
+                    : actionAllowed('attach') && attachEpoch.isNotEmpty) &&
+                meta['notFullyIdle'] != true &&
+                !['active', 'awaiting'].contains(meta['connectionState']) &&
+                [
+                  meta['queue'],
+                  meta['queued'],
+                ].every((q) => q == null || q is List && q.isEmpty)) &&
+      ['idle', 'notLoaded'].contains(meta['status']) &&
       meta['requests'] is List &&
       (meta['requests'] as List).isEmpty &&
       chat.row['running'] != true &&
@@ -144,6 +152,7 @@ extension SessionAttach on Workbench {
         pending.isEmpty &&
         view?.binding == original.binding &&
         view?.canAttachSession == true &&
+        view?.attachEpoch == original.attachEpoch &&
         view?.attachmentIdentity == original.attachmentIdentity;
     void check(bool ok) {
       if (!ok || !current()) throw StateError('原会话或权限已变化，请刷新后再试');
@@ -166,7 +175,9 @@ extension SessionAttach on Workbench {
       check(await io.read('pending:$draftKey') == null);
       final fresh = await verifyTarget(original, ticket, writable: false);
       check(
-        fresh.canAttachSession && fresh.attachmentIdentity == originalBinding,
+        fresh.canAttachSession &&
+            fresh.attachEpoch == original.attachEpoch &&
+            fresh.attachmentIdentity == originalBinding,
       );
       await io.save(key, marker);
       marked = true;
@@ -174,12 +185,15 @@ extension SessionAttach on Workbench {
       final finalView = await verifyTarget(original, ticket, writable: false);
       check(
         finalView.canAttachSession &&
+            finalView.attachEpoch == original.attachEpoch &&
             finalView.attachmentIdentity == originalBinding,
       );
       check((await api.authenticate()).contains(original.chat.entry.id));
       sent = true;
       final receipt = await io.request(original.chat.route('reconnect'), {
         'activate': true,
+        if (!original.chat.entry.wsl && original.attachEpoch.isNotEmpty)
+          'epoch': original.attachEpoch,
       });
       check(receipt['ok'] == true && receipt['connected'] == true);
       check((await api.authenticate()).contains(original.chat.entry.id));

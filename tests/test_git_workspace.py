@@ -367,8 +367,8 @@ class GitHttpTests(WorkspaceEndpoint):
         self.assertEqual(self.request('POST', self.path + 'git-diff', {}, auth)[0], 405)
         self.assertEqual(self.request('GET', self.path + 'git-status?host=wrong', headers=auth)[0], 404)
         status, _, script = self.exchange('GET', '/git-panel.js')
-        self.assertEqual(status, 200)
-        self.assertIn(b'class GitPanel', script)
+        self.assertEqual(status, 404)
+        self.assertNotIn(b'class GitPanel', script)
 
     def test_status_paging_contract_is_forwarded_without_changing_legacy_calls(self):
         auth = self.login()

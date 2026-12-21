@@ -16,7 +16,7 @@ def confirm(message, expected):
     print(message, expected)
     if not sys.stdin.isatty():
         raise ValueError('请在本机交互终端确认')
-    if input('输入目标版本号或 recover 确认，直接回车取消 > ').strip() != expected:
+    if input('输入上方确认值，直接回车取消 > ').strip() != expected:
         raise ValueError('已取消，网关保持原状')
 
 
@@ -35,28 +35,52 @@ def prepare(directory):
 
 def run(argv=None):
     parser = argparse.ArgumentParser(description='私网网关本机管理', allow_abbrev=False)
+    parser.add_argument('--native', action='store_true', help='选择本机系统和架构的已签名独立发行')
     parser.add_argument('--config', type=Path, default=Path(__file__).resolve().parent / '.local/config.json')
     parser.add_argument('--service', help='迁移已运行的 Linux 用户服务，例如 bridge-private.service')
     parser.add_argument('--from-stopped', type=Path, help='已完整停止且没有升级命令的旧源码目录')
-    parser.add_argument('action', choices=('status', 'devices', 'check', 'download', 'preflight',
+    parser.add_argument('action', choices=('tray', 'release-desktop', 'start', 'stop', 'restart', 'status', 'devices', 'check', 'download', 'preflight',
                                            'migrate', 'install', 'rollback', 'recover'))
     parser.add_argument('args', nargs=argparse.REMAINDER, help='设备授权子命令')
     args = parser.parse_args(argv)
     action = args.action
+    if args.native and action not in ('check', 'download', 'install'):
+        parser.error('--native 仅用于托管版检查、下载或安装')
     manager = Coordinator(args.config)
     directory = manager.directory
     if args.from_stopped and action not in ('preflight', 'migrate'):
         parser.error('--from-stopped 仅用于首次迁移和预检')
     if args.args and action != 'devices' and not args.from_stopped:
         parser.error('请将 --config 和 --service 放在操作名之前')
+    if action == 'tray':
+        try:
+            from bridge.app.tray import run as run_tray
+        except ImportError as exc:
+            raise ValueError('请在独立 Python 环境安装 PySide6-Essentials') from exc
+        return run_tray(manager)
     if action != 'status':
         prepare(directory)
+    if action in ('start', 'stop', 'restart'):
+        from bridge.app.console import lifecycle
+        lifecycle(manager, action, confirm, args.service)
+        print('已完成', action)
+        return 0
+    if action == 'release-desktop':
+        from bridge.app.lifecycle import read_record, request_pairing
+        record = read_record(manager.record) or {}
+        if not record.get('accountsManagement') or manager.inspect()['instance'] != record.get('instanceId'):
+            raise ValueError('请先核对已启动的本机网关与原配置目录')
+        confirm('只解除本机 Codex 桌面接管。保留应用、任务和已保存账号', action)
+        request_pairing(directory, {'action': 'accounts', 'value': {
+            'action': 'releaseDesktopRuntime', 'confirmed': True}}, timeout=140, expected=record)
+        print('已停用接管。请在任务安全结束后正常退出并重新打开桌面应用。')
+        return 0
     if action == 'devices':
         from bridge.features.releases.desktop import devices
         return devices(directory, args.args)
     if action in ('check', 'download', 'install', 'migrate'):
         from bridge.features.releases.desktop import gateway_release
-        release = gateway_release(directory, download=action != 'check')
+        release = gateway_release(directory, download=action != 'check', native_host=args.native)
         if action in ('check', 'download'):
             print(release['tag'], release['size'], 'bytes', release['sha256'])
             if action == 'download':

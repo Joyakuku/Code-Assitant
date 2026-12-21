@@ -1,5 +1,5 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'gateway.dart';
 import 'transport.dart';
 
@@ -122,7 +122,6 @@ class StreamingProse extends StatefulWidget {
 }
 
 class _StreamingProseState extends State<StreamingProse> {
-  Timer? timer;
   String? pendingDisplay;
   String? selected;
   String get visible => pendingDisplay ?? widget.text;
@@ -132,43 +131,59 @@ class _StreamingProseState extends State<StreamingProse> {
   }
 
   bool enabled = false;
+  int _line = 0, _scanned = 0, _sealed = 0;
+  String _fence = '';
   void finish() {
-    timer?.cancel();
-    timer = null;
     pendingDisplay = null;
+    _line = _scanned = _sealed = 0;
+    _fence = '';
   }
 
-  // Preserve every update in the source. Publish the current suffix together
-  // at the first deadline, even if new fragments never stop arriving.
-  static final _boundary = RegExp(
-    r'\r?\n[ \t]*\r?\n|^(?:```|~~~)[ \t]*\r?\n',
-    multiLine: true,
-  );
+  // Only complete lines participate in the scanner. A partial line can be
+  // revised into a fence, list item or table header by the next fragment.
+  static final opening = RegExp(r'^ {0,3}([\x60]{3,}|~{3,})');
+  static final closing = RegExp(r'^ {0,3}([\x60]+|~+)[ \t]*$');
 
   void append(String previous) {
-    final from = previous.length;
-    if (!enabled ||
-        widget.row['turnStatus'] != 'inProgress' ||
-        _boundary
-            .allMatches(widget.text, (from - 6).clamp(0, from))
-            .any((match) => match.end > from)) {
+    if (!enabled || widget.row['turnStatus'] != 'inProgress') {
       finish();
       return;
     }
-    pendingDisplay ??= previous;
-    timer ??= Timer(const Duration(milliseconds: 80), () {
-      if (mounted) setState(finish);
-    });
+    final text = widget.text;
+    for (
+      var end = text.indexOf('\n', _scanned);
+      end >= 0;
+      end = text.indexOf('\n', _line)
+    ) {
+      final line = text.substring(_line, end).trimRight();
+      _line = end + 1;
+      if (_fence.isNotEmpty) {
+        final match = closing.firstMatch(line)?[1];
+        if (match != null &&
+            match[0] == _fence[0] &&
+            match.length >= _fence.length) {
+          _fence = '';
+          _sealed = _line;
+        }
+      } else if (line.isEmpty) {
+        _sealed = _line;
+      } else {
+        _fence = opening.firstMatch(line)?[1] ?? '';
+      }
+    }
+    _scanned = text.length;
+    final retained = pendingDisplay ?? previous;
+    pendingDisplay = _sealed > retained.length
+        ? text.substring(0, _sealed)
+        : retained;
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     enabled =
-        !MediaQuery.disableAnimationsOf(context) &&
-        !MediaQuery.accessibleNavigationOf(context) &&
-        TickerMode.of(context) &&
-        (ModalRoute.isCurrentOf(context) ?? true);
+        TickerMode.of(context) && (ModalRoute.isCurrentOf(context) ?? true);
+    if (enabled && widget.arrival && widget.follow && _scanned == 0) append('');
     if (!enabled) {
       selected = null;
       finish();
@@ -276,4 +291,75 @@ class ReadingSelection extends Notification {
       ).dispatch(context);
     }
   }
+}
+
+// Layout reserves the real paragraph height before the follow physics runs.
+// A ticker only samples the nearest viewport while an arrival is pending.
+class ParagraphReveal extends StatefulWidget {
+  const ParagraphReveal({super.key, required this.child, required this.order});
+  final Widget child;
+  final int order;
+  @override
+  State<ParagraphReveal> createState() => _ParagraphRevealState();
+}
+
+class _ParagraphRevealState extends State<ParagraphReveal>
+    with SingleTickerProviderStateMixin {
+  late final animation = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 160),
+  );
+  int frames = 0;
+  bool started = false;
+  Duration? settled;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context) ||
+        MediaQuery.accessibleNavigationOf(context) ||
+        !TickerMode.of(context) ||
+        !(ModalRoute.isCurrentOf(context) ?? true)) {
+      animation.value = 1;
+    } else if (!started) {
+      started = true;
+      WidgetsBinding.instance.addPostFrameCallback(waitForLayout);
+    }
+  }
+
+  void waitForLayout(Duration time) {
+    if (!mounted || animation.isCompleted) return;
+    final position = Scrollable.maybeOf(context)?.position;
+    if (position == null ||
+        ++frames > 120 ||
+        position.userScrollDirection != ScrollDirection.idle) {
+      animation.value = 1;
+      return;
+    }
+    if (!position.hasContentDimensions ||
+        position.extentAfter > 0.5 ||
+        position.isScrollingNotifier.value) {
+      settled = null;
+    } else {
+      settled ??= time;
+      if (time - settled! >=
+          Duration(milliseconds: widget.order.clamp(0, 5) * 80)) {
+        animation.forward();
+        return;
+      }
+    }
+    WidgetsBinding.instance.addPostFrameCallback(waitForLayout);
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  @override
+  void dispose() {
+    animation.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: animation.drive(Tween(begin: .64, end: 1.0)),
+    child: widget.child,
+  );
 }

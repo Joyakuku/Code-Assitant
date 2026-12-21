@@ -26,9 +26,10 @@
 | [电脑网关](docs/tailscale.md) | 连接本机开发工具，统一处理会话、审批、项目文件和终端 | Windows、macOS 或 Linux，Python 和系统 Tailscale Serve |
 | [Android](mobile/flutter/README.md) | 手机上追踪进度、搜索消息、引用代码，离线整理草稿与待发内容 | Flutter，Android 8.0+，ARM64 或 x86_64 |
 | [HarmonyOS](mobile/harmony/README.md) | 平板上连续阅读、管理主侧聊、审阅代码，按需用草图回答 | ArkTS / ArkUI，ARM64，主要适配 8.8 英寸 MatePad Mini |
-| [浏览器](web/README.md) | 在获准设备上直接打开工作台，浏览项目、对照文件和会话 | 浏览器所在设备已能访问同一私网 |
 
-Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。Android 提供已签名安装包。鸿蒙需[自行签名并安装](mobile/harmony/INSTALL.md)。浏览器使用所在设备的私网连接。
+Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。Android 提供已签名安装包。鸿蒙需[自行签名并安装](mobile/harmony/INSTALL.md)。
+
+**从旧版本升级前**，请在旧浏览器工作台自行保存草稿及书签信息。本版只提供私网 API，旧网址不再显示网页。应用不会读取、迁移或删除浏览器本地数据。
 
 ## 从一段对话开始
 
@@ -37,13 +38,13 @@ Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。And
 - **[回到刚才的对话](docs/getting-started.md#7-切回应用或断线后继续工作)**　切回应用或短暂断网时，本机核验通过后可接着阅读，在允许编辑的输入框里继续写。发送和审批要等原账号、会话和权限核验通过。发送结果不明时，先查原会话，应用不会自动重发。
 - **平板上的实验功能**　鸿蒙支持[草图回答与单应用串流](docs/architecture/harmony-sketch-stream.md)。串流需要兼容的 Linux 图形环境、已登记应用和平板端明确授权。性能目标和真机待验项见[验收记录](docs/architecture/harmony-workbench-polish.md)。
 
-| 能力 | Android | HarmonyOS | 浏览器 |
-| --- | :---: | :---: | :---: |
-| 会话、审批、文件、Git、终端 | ✓ | ✓ | ✓ |
-| 内嵌 tsnet、设备端离线归档 | ✓ | ✓ | — |
-| 重连期间在原会话继续编辑 | 本机核验通过后 | 需能核对原稿归属 | 依赖页面状态 |
-| 应用重启后的草稿与待发 | 核验后恢复已保存草稿，本机待发需手动处理 | 普通输入仅在内存中，退出前请另存 | 依赖浏览器存储 |
-| 双向草图、单应用串流 | — | 实验性 | — |
+| 能力 | Android | HarmonyOS |
+| --- | :---: | :---: |
+| 会话、审批、文件、Git、终端 | ✓ | ✓ |
+| 内嵌 tsnet、设备端离线归档 | ✓ | ✓ |
+| 重连期间在原会话继续编辑 | 本机核验通过后 | 需能核对原稿归属 |
+| 应用重启后的草稿与待发 | 核验后恢复已保存草稿，本机待发需手动处理 | 普通输入仅在内存中，退出前请另存 |
+| 双向草图、单应用串流 | — | 实验性 |
 
 功能表描述源码覆盖。侧聊、审批和写操作仍以实际客户端能力为准，具体测试范围见[验证记录](VERIFICATION.md)。
 
@@ -54,7 +55,7 @@ Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。And
 1. [准备电脑网关](docs/getting-started.md#1-在电脑上准备网关)，[注册 Tailscale 并添加电脑](docs/getting-started.md#2-注册-tailscale-并添加电脑)，开启 MagicDNS 和 HTTPS，限制私网访问权限。
 2. [启动网关并配置 Serve](docs/getting-started.md#3-启动网关并配置-serve)，按系统选择转发目标。[Windows](docs/getting-started.md#windows-启动) 使用 `127.0.0.1:8788`，[macOS](docs/getting-started.md#macos-安装) 使用 Homebrew 开源版 tailscaled，与 [Linux](docs/getting-started.md#linux-安装) 一样转发到 `.local/serve.sock`。`8787` 仅用于本机健康检查。
 3. 在电脑运行 `tailscale serve status`，[复制电脑设备网址](docs/getting-started.md#4-获取电脑设备网址)，格式如 `https://workpc.example.ts.net`。
-4. [下载应用](docs/getting-started.md#5-下载和安装应用)，填入网址并[完成设备授权](docs/getting-started.md#6-连接设备并核对会话)。也可以直接在已获准的私网浏览器中打开该网址。
+4. [下载应用](docs/getting-started.md#5-下载和安装应用)，填入网址并[完成设备授权](docs/getting-started.md#6-连接设备并核对会话)。
 
 [网关自启与排查](docs/tailscale.md) · [Codex CLI](docs/codex-cli.md) · [DeepSeek Harness](docs/deepseek-harness.md) · [移动端发布流程](docs/mobile-release.md)
 
@@ -65,7 +66,6 @@ flowchart LR
   A[Android · Flutter] --> T[内嵌 tsnet]
   H[HarmonyOS · ArkUI] --> T
   T -->|HTTPS 443| S[系统 Tailscale Serve]
-  W[私网浏览器] -->|HTTPS 443| S
   S -->|核验本机进程| G[Windows · macOS · Linux 网关]
   G --> C[原桌面客户端与 CLI]
   G --> F[项目文件 · Git · 终端]

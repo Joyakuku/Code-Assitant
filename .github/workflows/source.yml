@@ -24,8 +24,10 @@ jobs:
           python3 -B scripts/test-backend.py --source-only -p test_resource_layout.py
           python3 -B scripts/test-backend.py --source-only -p test_mobile_harmony_build.py
           python3 -B scripts/build-mobile-harmony.py --source-only --output-dir .tmp/harmony
-      - name: Web and HarmonyOS source checks
-        run: node --test tests/frontend-assets.test.cjs tests/layouts.test.cjs tests/harmony-resources.test.cjs tests/harmony-private-network.test.cjs
+      - name: Mobile resources and private API checks
+        run: |
+          python3 -B scripts/test-backend.py --source-only -p test_mobile_only_gateway.py
+          node --test tests/mobile-assets.test.cjs tests/process-icons.test.cjs tests/xterm-dom-grid.test.cjs tests/harmony-resources.test.cjs tests/harmony-private-network.test.cjs
 
   gateway:
     strategy:
@@ -50,3 +52,7 @@ jobs:
           python -m pip install -r requirements-test.txt
           python -B scripts/test-backend.py -p test_managed_gateway.py
           python -B scripts/test-backend.py -p test_release_manifest.py
+          python -B scripts/test-backend.py -p test_release_native.py
+          python -B scripts/test-backend.py -p test_gateway_console.py
+          python -B scripts/test-backend.py -p test_gateway_contract.py
+          python -B scripts/test-backend.py -p test_session_resume.py

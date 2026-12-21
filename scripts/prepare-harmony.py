@@ -25,12 +25,12 @@ def prepare(destination):
     icons = destination / 'client-icons'
     icons.mkdir(exist_ok=True)
     for name in ICONS:
-        shutil.copyfile(ROOT / f'web/client-icons/{name}.png', icons / f'{name}.png')
+        shutil.copyfile(ROOT / f'mobile/shared/client-icons/{name}.png', icons / f'{name}.png')
     terminal = destination / 'terminal'
     terminal.mkdir(exist_ok=True)
     for name in ('xterm.js', 'xterm.css', 'addon-fit.js', 'LICENSE-xterm', 'LICENSE-fit'):
-        shutil.copyfile(ROOT / 'web/vendor/xterm' / name, terminal / name)
-    shutil.copyfile(ROOT / 'web/shared/mermaid-render-shell.html', destination / 'mermaid-render-shell.html')
+        shutil.copyfile(ROOT / 'mobile/shared/vendor/xterm' / name, terminal / name)
+    shutil.copyfile(ROOT / 'mobile/shared/mermaid-render-shell.html', destination / 'mermaid-render-shell.html')
     licenses = destination / 'licenses'
     licenses.mkdir(exist_ok=True)
     for source, name in (('LICENSE', 'LICENSE'), ('mobile/harmony/tsnet/LICENSE.tailscale', 'LICENSE.tailscale'), ('NOTICE', 'NOTICE'),
@@ -41,10 +41,10 @@ def prepare(destination):
         vendor = preview / 'vendor' / package
         vendor.mkdir(parents=True, exist_ok=True)
         for name in ('LICENSE', f'{package}.min.js'):
-            shutil.copyfile(ROOT / 'web/vendor' / package / name, vendor / name)
+            shutil.copyfile(ROOT / 'mobile/shared/vendor' / package / name, vendor / name)
     for name in ('mermaid-renderer.js', 'mermaid-render-frame.js'):
-        shutil.copyfile(ROOT / 'web/shared' / name, preview / name)
-    katex = ROOT / 'web/vendor/katex'
+        shutil.copyfile(ROOT / 'mobile/shared' / name, preview / name)
+    katex = ROOT / 'mobile/shared/vendor/katex'
     fonts = preview / 'vendor/katex/fonts'
     fonts.mkdir(exist_ok=True)
     mapping = {}

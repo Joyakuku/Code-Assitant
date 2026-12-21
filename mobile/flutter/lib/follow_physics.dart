@@ -56,7 +56,9 @@ class _FollowActivity extends ScrollActivity {
   }
   late final Ticker _ticker;
   late double _from, _end, _seconds, _slope;
-  Duration _since = Duration.zero, _last = Duration.zero;
+  Duration _since = Duration.zero,
+      _last = Duration.zero,
+      _clock = Duration.zero;
   @override
   double velocity = 0;
   @override
@@ -83,8 +85,12 @@ class _FollowActivity extends ScrollActivity {
       return;
     }
     if (_end != p.maxScrollExtent) _target(p, _last);
-    _last = elapsed;
-    final t = ((elapsed - _since).inMicroseconds / 1000000 / _seconds).clamp(
+    // A missed display interval is not a painted frame. A busy renderer
+    // must not consume an entire paragraph glide in its first visible tick.
+    final dt = (elapsed - _clock).inMicroseconds.clamp(0, 34000);
+    _clock = elapsed;
+    _last += Duration(microseconds: dt);
+    final t = ((_last - _since).inMicroseconds / 1000000 / _seconds).clamp(
       0.0,
       1.0,
     );

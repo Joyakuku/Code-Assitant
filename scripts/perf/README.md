@@ -30,15 +30,13 @@ overhead 使用后端测试套件的临时 Unix 套接字和合成身份，每�
 
 ## 同一基线的全链路复测
 
-比较 6bc90e5 与当前工作区时，使用上面的私有输出目录 `d` 和全新源码目录 `origin`，在解压前设置 `BASE=6bc90e5`。Web 需要 Playwright 的 Chromium，可用 `CHROMIUM_EXECUTABLE_PATH` 指向本机已有的浏览器。Flutter 使用已准备本地依赖的 SDK。以下步骤不会安装客户端，也不会连接设备。
+比较历史版本与当前工作区时，使用上面的私有输出目录 d 和全新源码目录 origin。
 
 ```bash
-git archive "$BASE" web tests/browser/bootstrap-fixture.py | tar -xf - -C "$origin"
 bench="$PWD/scripts/perf/gateway.py"
 (cd "$origin" && python3 -B "$bench") > "$d/gateway-before.jsonl"
 python3 -B "$bench" > "$d/gateway-after.jsonl"
 python3 -B scripts/perf/ipc.py "$origin" > "$d/ipc.jsonl"
-node scripts/perf/web-startup.cjs "$origin" > "$d/web.jsonl"
 node scripts/perf/send.cjs "$origin" 20 > "$d/send.jsonl"
 args=(--points=1048576 --delay-ms=30 --samples=20 --normal-only --check)
 (cd "$origin" && node "$driver" "${args[@]}") > "$d/million-before.jsonl"
@@ -48,7 +46,6 @@ node "$driver" "${args[@]}" --codec-cost > "$d/million-after.jsonl"
 
 - `gateway.py` 在 Linux 上测试规范化后的 50、500、1200 行会话，预热三轮，每次追加末行并校验近期页只返回一个变化行。目录生成一万份合成空文件，固定修改时间，分开统计首屏与连续偏移。每组至少二十次。时间线更新和近期页共享同一个进程 RSS 差值，不能相加。字节为序列化大小，未发 HTTP。
 - Flutter 微测交替比较同版的同步计算和后台计算。每组预热两次，记录二十次有效样本。`inputSize` 对图片为字节，对正文为 UTF-16 代码单元。`firstTickUs` 是先排入的零延时任务获调度的时间，`elapsedUs` 是得到校验结果的时间。二者都不代表设备渲染帧。对旧版做独立对照时使用旧版的 `messagePaths` 和 `FileIndex.bind`，图片只计算一次同步 SHA-256。
-- `web-startup.cjs` 在同一浏览器中为每次导航新建页面和上下文，每个宽度交替运行二十对。只统计启动夹具就绪时的脚本和样式，拒绝重复路径或脚本错误。不同版本均由各自源码的回环夹具提供。传入基线时 0 为旧版，1 为工作区。
 - `--codec-cost` 在正文读取计时结束后单独模拟压缩和解压，按网关 1024 字节门槛及级别 5 计算，排除认证响应。记录编码后字节和进程 CPU 微秒。正文特意使用重复模板，结果不能外推到真实聊天、系统 RCP 解压或无线网络。
 - 普通发送比较两版客户端在同一个支持合并预检的模拟服务下的请求次序。隔离 HTTP 的 `delivery.cjs` 默认校验新流程，复跑需要独立预检的旧组合时在场景参数后加 `--legacy-lookup`。回执丢失仍须按原编号单独核对，所有场景只允许一次提交。
 
@@ -193,7 +190,7 @@ SEND1 保存序号、固定等待、丢回执标志、结算状态（1 已受理
 
 运行 `node scripts/perf/startup.cjs [源码目录]`。每轮重开合成 SQLite 库，记录初始化和读取调用数并逐行验证内容。有操作系统缓存，未使用设备加密，不能把耗时换算成 ArkUI 帧。用 `node --test --test-name-pattern='persistent preview|cache migrations|bound launch projection' tests/harmony-offline-archive.test.cjs` 在隔离库验证缺索引、损坏块、撤权、清理、回滚和失败中的事务。普通包回退保留同一加密库，旧代码忽略两张附加表，清理触发器保留。禁止在用户库手工删表、删除归档或执行测试 SQL。
 
-一次性导出工程后运行 `python3 -B scripts/perf/device/image.py "$project" --second`。省略 --second 为第一张样图。构建脚本只接受这两个内置 PNG。先核对设备空闲和同签名，在运行耗时页点重开样图，首次完成后再重复 20 次。滑出样图至 PICOFF 再返回三次。切换样本再切回，重开，前后台恢复后重开，确认可安全覆盖后以同一测量包重启并连开两次。确认进程确实更换，恢复同签名普通包。PIC1 依次为操作序号、合成范围、成功标记、首轮核验结束、HTTP 状态、图片正文字节、接收结束、再核验结束、摘要结束、解码结束、Image 加载完成。时间为相对触发的毫秒。只采集数字和样本阶段，写入 matepad-wifi/image-ui.jsonl。不得记录真实路径、界面树、凭据或图片。静态图片每次独立走已选主机，只在测试工程按固定强标签与已知摘要处理。与真实聊天资源路径分列。
+旧站点样图路径已退役。请使用隔离网关和有明确授权的合成聊天附件对照首次读取、304、缓存损坏、撤权与重新解码。禁止使用真实聊天做性能采样。
 
 ### 加密首屏与末段帧
 

@@ -793,12 +793,11 @@ class AntigravitySafetyTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertEqual(start.call_count, 1)
 
-    def test_notifications_relay_and_public_icon_use_shared_boundaries(self):
-        from bridge.api.assets import STATIC
+    def test_notifications_relay_and_bundled_icon_use_shared_boundaries(self):
         from bridge.features.notifications.providers import desktop_provider
         from bridge.features.notifications.push import payload
         from relay.protocol import validate
-        self.assertIn('/client-icons/antigravity.png', STATIC)
+        self.assertTrue((ROOT/'mobile/shared/client-icons/antigravity.png').is_file())
         self.assertEqual(desktop_provider('desktop:antigravity'), 'antigravity')
         event = {'host': 'desktop:antigravity', 'threadId': CID, 'kind': 'completion', 'sequence': 1}
         self.assertEqual(payload({'kind': 'apns', 'origin': 'https://gateway'}, event)['provider'], 'antigravity')

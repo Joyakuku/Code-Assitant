@@ -10,7 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from bridge.api.assets import served_asset_bytes
 from bridge.api.httpd import GatewayServer
 from private_workspace_http import PrivateConnection, private_socket
 from test_private_gateway import HOST, ORIGIN
@@ -29,7 +28,7 @@ class ProxyHTTPTests(unittest.TestCase):
         proxy.start()
         self.addCleanup(proxy.stop)
         self.server = GatewayServer(directory.name + '/serve.sock', SimpleNamespace(accounts=SimpleNamespace()),
-                                    {'auth': {'mode': 'tailscale'}, 'origins': [ORIGIN]}, ROOT / 'web')
+                                    {'auth': {'mode': 'tailscale'}, 'origins': [ORIGIN]})
         self.thread = None
         self.connections = []
 
@@ -50,7 +49,7 @@ class ProxyHTTPTests(unittest.TestCase):
         self.connections.append(connection)
         return connection
 
-    def request(self, connection, headers='', body=b'', method='GET', path='/wsl-accounts.js'):
+    def request(self, connection, headers='', body=b'', method='GET', path='/api/auth'):
         connection.sendall((f'{method} {path} HTTP/1.1\r\n{FORWARD}'
                             + headers + '\r\n').encode('ascii') + body)
         response = http.client.HTTPResponse(connection)
@@ -58,15 +57,14 @@ class ProxyHTTPTests(unittest.TestCase):
         payload = response.read()
         return response, payload
 
-    def test_listen_queue_absorbs_a_full_startup_resource_burst(self):
-        # Hold accept until the proxy has queued a cold page's scripts and styles.
+    def test_listen_queue_absorbs_a_full_mobile_login_burst(self):
+        # Hold accept until the proxy has queued a burst of parallel mobile logins.
         connections = [self.connect() for _ in range(38)]
         self.start()
-        expected = served_asset_bytes(ROOT / 'web', '/wsl-accounts.js')
         for connection in connections:
             response, payload = self.request(connection, 'Connection: close\r\n')
             self.assertEqual(response.status, 200)
-            self.assertEqual(payload, expected)
+            self.assertTrue(json.loads(payload)['authenticated'])
 
     def test_larger_listen_queue_preserves_the_active_connection_limit(self):
         requests = [MagicMock() for _ in range(49)]
@@ -80,7 +78,6 @@ class ProxyHTTPTests(unittest.TestCase):
 
     def test_unread_get_body_does_not_become_a_second_http_request(self):
         self.start()
-        expected = served_asset_bytes(ROOT / 'web', '/wsl-accounts.js')
         for headers, body in [
                 ('Transfer-Encoding: chunked\r\n', b'0\r\n\r\n'),
                 ('Content-Length: 1\r\n', b'x'),
@@ -91,7 +88,7 @@ class ProxyHTTPTests(unittest.TestCase):
                 connection = self.connect()
                 response, payload = self.request(connection, headers, body)
                 self.assertEqual(response.status, 200)
-                self.assertEqual(payload, expected)
+                self.assertTrue(json.loads(payload)['authenticated'])
                 self.assertEqual(response.getheader('Connection'), 'close')
                 self.assertEqual(connection.recv(1), b'')
 

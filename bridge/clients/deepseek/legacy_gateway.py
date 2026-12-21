@@ -96,7 +96,7 @@ class Harness:
             if self.process and self.process.poll() is not None and self.phase != 'stopped':
                 self.phase = 'failed'
                 self.cookie = ''
-            result = {'state': self.phase, 'running': self.phase == 'running', 'url': PREFIX}
+            result = {'state': self.phase, 'running': self.phase == 'running'}
             if private:
                 result.update(config=configuration(self.data_dir), logs=list(self.logs))
             return result

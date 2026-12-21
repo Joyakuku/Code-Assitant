@@ -93,14 +93,14 @@ void main() {
     '联系人 user@mail.test',
   ].indexed) {
     testWidgets(
-      'structured or tiny content ${text.$1} goes straight to the reader',
+      'structured or tiny content ${text.$1} in a historical snapshot goes straight to the reader',
       (t) async {
-        await t.pumpWidget(host(text.$2, arrival: true));
+        await t.pumpWidget(host(text.$2, arrival: false));
         expect(find.text(text.$2), findsOneWidget);
       },
     );
   }
-  testWidgets('a burst commits the latest complete text within 80 ms', (
+  testWidgets('a long paragraph is never split by a presentation deadline', (
     t,
   ) async {
     await t.pumpWidget(host(prefix));
@@ -109,8 +109,10 @@ void main() {
     await t.pump(const Duration(milliseconds: 60));
     await t.pumpWidget(host(sample + tail));
     expect(find.text(prefix), findsOneWidget);
-    await t.pump(const Duration(milliseconds: 20));
-    expect(find.text(sample + tail), findsOneWidget);
+    await t.pump(const Duration(seconds: 5));
+    expect(find.text(prefix), findsOneWidget);
+    await t.pumpWidget(host('$sample$tail\n\n未完'));
+    expect(find.text('$sample$tail\n\n'), findsOneWidget);
     await t.pumpWidget(host('改写后的另一条消息'));
     expect(find.text('改写后的另一条消息'), findsOneWidget);
   });
@@ -118,11 +120,14 @@ void main() {
     'paragraph, closed fence and final text publish without playback',
     (t) async {
       await t.pumpWidget(host(sample, arrival: true));
-      expect(find.text(sample), findsOneWidget);
+      expect(find.text(sample), findsNothing);
       for (final end in ['\n\n正文', '\n```dart\nreturn 1;\n```\n']) {
         await t.pumpWidget(host(sample));
         await t.pumpWidget(host(sample + end));
-        expect(find.text(sample + end), findsOneWidget);
+        expect(
+          find.text(end.endsWith('正文') ? '$sample\n\n' : sample + end),
+          findsOneWidget,
+        );
       }
       final full = sample + '👨‍👩‍👧‍👦🇨🇳é👍🏽🌙' * 60;
       await t.pumpWidget(host(sample));
@@ -149,11 +154,11 @@ void main() {
     await show(prefix);
     final first = find.byType(MarkdownBody).first;
     final initial = t.widget(first), state = t.state(first);
-    await show('$prefix\n\n$tail');
+    await show('$prefix\n\n$tail\n\n');
     expect(find.byType(MarkdownBody), findsNWidgets(2));
     expect(t.state(first), same(state));
     expect(t.widget(first), same(initial));
-    await show('$prefix\n\n$tail$tail');
+    await show('$prefix\n\n$tail\n\n$tail$tail\n\n');
     await t.pump(const Duration(milliseconds: 80));
     expect(t.widget(first), same(initial));
     expect(find.text(tail + tail, findRichText: true), findsWidgets);
@@ -188,9 +193,12 @@ void main() {
             },
           ),
         );
-        expect(find.text(sample), findsOneWidget);
+        final visible = ['reduced', 'accessibility'].contains(reason)
+            ? prefix
+            : sample;
+        expect(find.text(visible), findsOneWidget);
         await t.pump(const Duration(milliseconds: 400));
-        expect(find.text(sample), findsOneWidget);
+        expect(find.text(visible), findsOneWidget);
       },
     );
   }
@@ -299,6 +307,9 @@ void main() {
       expect(find.byTooltip('引用到草稿'), findsNothing);
       expect(find.byTooltip('复制'), findsNothing);
       await t.pump(const Duration(milliseconds: 400));
+      expect(find.text(updated, findRichText: true), findsNothing);
+      io.messages.last = message('$updated\n\n');
+      await w.refresh();
       await t.pumpAndSettle();
       expect(find.text(updated, findRichText: true), findsWidgets);
       final scroll = t
@@ -394,10 +405,10 @@ void main() {
       final y = t.getTopLeft(last).dy;
       final composer = find.byType(TextField).last;
       final rect = t.getRect(composer);
-      io.sent.add({...message(tail * 4), 'turnId': io.turn});
+      io.sent.add({...message('${tail * 4}\n\n'), 'turnId': io.turn});
       await t.pump(const Duration(seconds: 3));
       await t.pump();
-      expect(reader.messages.last['text'], tail * 4);
+      expect(reader.messages.last['text'], '${tail * 4}\n\n');
       expect(t.getTopLeft(last).dy, closeTo(y, .01));
       expect(position.extentAfter, greaterThan(1));
       await t.pump();

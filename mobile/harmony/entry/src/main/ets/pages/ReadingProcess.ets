@@ -1,5 +1,5 @@
 import { Motion } from './Motion';
-import { ProcessChoices, ReadingRow, ReadingChange, ProcessStepGroup, groupProcessSteps, processSummary } from '../services/ArchiveReader';
+import { ProcessChoices, ReadingRow, ReadingChange, ProcessStepGroup, groupProcessSteps, processSummary, visibleProcessSteps } from '../services/ArchiveReader';
 import { ActionButton } from './ActionButton';
 import { TypeScale, PageMetrics } from './TypeScale';
 import { ReadingMessage } from './ReadingMessage';
@@ -7,6 +7,46 @@ import { ReadingMessage } from './ReadingMessage';
 @Component
 export struct ReadingProcess {
   item: ReadingRow = new ReadingRow({});
+  section: boolean = false;
+  @BuilderParam sectionContent: (part: ReadingRow, owner: ReadingRow) => void;
+  @State sectionKeys: string[] = [];
+  watch: (listener: (row: ReadingRow) => void) => () => void = () => () => {};
+  private stopWatching: () => void = () => {};
+  private parts: Map<string, ReadingRow> = new Map();
+  private project(): void {
+    const owner = this.item;
+    this.parts.clear();
+    const pending = !!owner.pendingSections.length;
+    for (const part of pending ? owner.pendingSections : owner.sections) {
+      // Only a disclosure can be rebound. Text, attachments and the cursor
+      // button must belong to the current page, including after a correction.
+      const header = part.role === 'process' && (pending || !!part.inlineSteps.length);
+      const key = header ? JSON.stringify([part.role, part.key, part.alert]) :
+        JSON.stringify([part.role, part.key, pending, owner.version, part.version]);
+      this.parts.set(key, part);
+    }
+    this.sectionKeys = Array.from(this.parts.keys());
+  }
+  private rebind(owner: ReadingRow): void {
+    if (this.section) {
+      const key = this.item.key;
+      const part = (owner.pendingSections.length ? owner.pendingSections : owner.sections)
+        .find((row: ReadingRow) => row.role === 'process' && row.key === key);
+      if (!part || part === this.item) { return; }
+      this.item = part;
+      if (this.revealed || this.steps.length || this.waiting) { this.discard(); }
+      this.summaryLabel = part.activityLabel;
+      if (this.revealed && part.inlineSteps.length) { this.load(); }
+      return;
+    }
+    if (this.item === owner) {
+      if (owner.sections.length) { this.project(); }
+      return;
+    }
+    this.discard(); this.inspected = false; this.retries = 0;
+    this.item = owner; this.project();
+    if (this.visible) { this.load(); }
+  }
   session: string = '';
   online: boolean = false;
   choices: ProcessChoices = new ProcessChoices();
@@ -41,6 +81,9 @@ export struct ReadingProcess {
   private revision: number = 0;
   private cancel: () => void = () => {};
   aboutToAppear(): void {
+    this.project();
+    this.summaryLabel = this.item.activityLabel;
+    this.stopWatching = this.watch((owner: ReadingRow) => this.rebind(owner));
     this.revealed = this.choices.part(this.session, this.online, this.item, 'activity') === true;
     this.expanded = this.revealed || this.turnOpen || this.choices.expanded(this.session, this.online, this.item, this.processDefault);
   }
@@ -51,7 +94,7 @@ export struct ReadingProcess {
     if (open) { this.load(); } else { this.discard(); }
   }
   aboutToDisappear(): void {
-    this.visible = false; this.discard();
+    this.stopWatching(); this.visible = false; this.discard();
   }
   private discard(): void {
     if (this.pending !== -1) { clearTimeout(this.pending); this.pending = -1; }
@@ -80,6 +123,7 @@ export struct ReadingProcess {
   }
   private inspected: boolean = false;
   private async load(): Promise<void> {
+    if (this.item.sections.length || (this.section && (!this.item.inlineSteps.length || !this.revealed))) { return; }
     const local = this.item.inlineSteps;
     if (!this.revealed && !this.manual && this.item.count > 0 && this.item.count === this.item.reasoningCount) { return; }
     const mixed = !this.inspected && this.item.count > 0 && this.item.count !== this.item.reasoningCount && !local?.length;
@@ -106,8 +150,7 @@ export struct ReadingProcess {
       // Bound the inline view. The independent full reader keeps both cursors,
       // attachment previews, body chunks and the original source ordering.
       const end = !this.item.ended && this.online;
-      const visible = rows.filter((row: ReadingRow) => !!row.text.trim() || row.attachments.length > 0 || !!row.changes?.length ||
-        (row.bodyRole || row.role) === 'error' || !!row.alert || !!this.status(row));
+      const visible = visibleProcessSteps(rows);
       this.filtered = !!rows.length && !visible.length;
       this.steps = end ? visible.slice(-6) : visible.slice(0, 6);
       const groups = groupProcessSteps(visible);
@@ -146,32 +189,10 @@ export struct ReadingProcess {
   }
   build() {
     Column({ space: PageMetrics.pair }) {
-      if (this.item.pendingSections.length) {
-        ForEach(this.item.pendingSections, (part: ReadingRow) => {
-          if (part.role === 'process') {
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: PageMetrics.pair }) {
-                Image(part.activityLabel === '思考摘要' ? $r('app.media.activity_pause') : $r('app.media.activity_command'))
-                  .width(TypeScale.inlineIcon).height(TypeScale.inlineIcon)
-                  .fillColor($r('app.color.activity_text')).accessibilityLevel('no')
-                Text(part.activityLabel).fontSize(this.bodySize).lineHeight(String(this.bodySize * this.leading) + 'fp')
-                  .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-                  .fontColor($r('app.color.activity_text'))
-                SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(TypeScale.caption)
-                  .fontColor([$r('app.color.subtle')]).accessibilityLevel('no')
-              }.width('100%').justifyContent(FlexAlign.Start)
-            }.width('100%').constraintSize({ minHeight: PageMetrics.touch }).backgroundColor(Color.Transparent)
-              .accessibilityText('查看' + part.activityLabel).onClick(() => {
-                this.protectSelection(); this.show(this.item);
-              })
-          } else {
-            Row() {
-              ReadingMessage({ item: part, previewOnly: true, bodySize: this.bodySize, codeSize: this.codeSize,
-                codeWrap: this.codeWrap, leading: this.leading, protectSelection: this.protectSelection })
-            }.width('100%').justifyContent(part.response ? FlexAlign.End : FlexAlign.Start)
-              .padding({ top: part.response ? PageMetrics.pair : 0, bottom: part.response ? PageMetrics.group : 0 })
-          }
-        }, (part: ReadingRow) => JSON.stringify([part.role, part.key]))
+      if (this.sectionKeys.length) {
+        ForEach(this.sectionKeys, (key: string) => {
+          this.sectionContent(this.parts.get(key)!, this.item)
+        }, (key: string) => key)
         if (this.unavailable && this.pending === -1) {
           StepLink({ label: '重新读取', show: () => this.retry() })
         }

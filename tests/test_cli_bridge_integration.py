@@ -1147,7 +1147,7 @@ class CliDiagnosticsHttpTests(CliBridgeFixture):
         self.addCleanup(proxy.stop)
         self.path = str(self.home / 'serve.sock')
         config = {'auth': {'mode': 'tailscale'}, 'origins': [ORIGIN]}
-        self.server = GatewayServer(self.path, self.bridge, config, ROOT / 'web')
+        self.server = GatewayServer(self.path, self.bridge, config)
         self.worker = threading.Thread(target=self.server.serve_forever, args=(.02,), daemon=True)
         self.worker.start()
 

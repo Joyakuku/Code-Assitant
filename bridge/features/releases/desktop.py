@@ -13,9 +13,13 @@ from .cache import Cache
 from .manifest import digest
 
 
-def gateway_release(directory: Path, download: bool) -> dict:
+def gateway_release(directory: Path, download: bool, *, native_host=False) -> dict:
     cache = Cache(directory)
-    item = cache.entry('gateway', 'public', True, True)
+    if native_host:
+        from .native import entry
+        item = entry(cache)
+    else:
+        item = cache.entry('gateway', 'public', True, True)
     if not item['compatible']:
         raise ValueError('需要先手动升级管理工具')
     if download:

@@ -13,7 +13,7 @@ void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   for (final history in [false, true]) {
     testWidgets('paragraph arrival on device, history=$history', (t) async {
-      final io = Fixture();
+      final io = Fixture()..active = true;
       io.messages
         ..clear()
         ..addAll([
@@ -24,6 +24,8 @@ void main() {
             'version': '1',
             'role': 'assistant',
             'phase': 'final_answer',
+            'turnId': 't',
+            'turnStatus': 'inProgress',
             'text': '第一段。',
           },
         ]);
@@ -74,10 +76,26 @@ void main() {
 
       WidgetsBinding.instance.addPostFrameCallback(sample);
       try {
+        if (!history) {
+          for (final fragment in ['第', '二', '段', '。']) {
+            io.messages.last = {
+              ...io.messages.last,
+              'version': 'part-$fragment',
+              'text':
+                  io.messages.last['text'] +
+                  (fragment == '第' ? '\n\n' : '') +
+                  fragment,
+            };
+            await w.refresh(directory: false);
+            await t.pump(const Duration(milliseconds: 100));
+            expect(find.text('第二段。', findRichText: true), findsNothing);
+            expect(top(old), closeTo(origin, .01));
+          }
+        }
         io.messages.last = {
           ...io.messages.last,
           'version': '2',
-          'text': '第一段。\n\n第二段。\n\n第三段。\n\n第四段。\n\n第五段。',
+          'text': '第一段。\n\n第二段。\n\n第三段。\n\n第四段。\n\n第五段。\n\n',
         };
         await w.refresh(directory: false);
         await t.pump();

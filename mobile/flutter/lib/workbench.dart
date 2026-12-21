@@ -742,7 +742,7 @@ class Workbench extends ChangeNotifier {
     );
   }
 
-  void _accessDenied() {
+  void _accessDenied([AuthFailure? reason]) {
     // A single stream can cover both directory and selected history.
     // Invalidate both immediately, without forgetting saved credentials.
     _forgetScreen(host);
@@ -757,7 +757,13 @@ class Workbench extends ChangeNotifier {
         notifyListeners();
       }),
     );
-    error = '访问已失效，请重新连接电脑';
+    error = switch (reason) {
+      AuthFailure.protocol => '网关协议不兼容，已锁定访问，请核对电脑版本',
+      AuthFailure.incomplete => '网关身份信息不完整，已锁定访问，请重新连接电脑',
+      AuthFailure.expired => '登录已过期，访问已失效，请重新连接电脑',
+      AuthFailure.entry => '原接入已停用，访问已失效，请重新连接电脑',
+      _ => '访问已失效，请重新连接电脑',
+    };
     notifyListeners();
   }
 
@@ -1219,7 +1225,9 @@ class Workbench extends ChangeNotifier {
       _connecting = null;
       if (failure is GatewayIdentityRejected ||
           failure is GatewayHttpFailure && failure.denied) {
-        _accessDenied();
+        _accessDenied(
+          failure is GatewayIdentityRejected ? failure.reason : null,
+        );
         return;
       }
       final invalid =

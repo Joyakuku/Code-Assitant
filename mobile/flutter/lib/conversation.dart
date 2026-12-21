@@ -1108,7 +1108,7 @@ class Message extends StatelessWidget {
             ),
           )
         : Arrival(
-            animate: arrival,
+            animate: arrival && !liveCandidate(item),
             child: ChatBody(
               row: item,
               text: value,
@@ -1233,7 +1233,8 @@ class ChatBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final live = liveCandidate(row);
-    Widget render(String visible) => _Prose(visible, fontSize, openFile, live);
+    Widget render(String visible) =>
+        _Prose(visible, fontSize, openFile, live, follow && live, arrival);
     if (!live) return render(text);
     return StreamingProse(
       key: ValueKey((row['turnId'], row['key'], row['phase'])),
@@ -1249,7 +1250,15 @@ class ChatBody extends StatelessWidget {
 // Keep only the current visible cell. With explicit file callbacks, always
 // rebuild so that an old access grant cannot be retained by this cache.
 class _Prose extends StatefulWidget {
-  const _Prose(this.text, this.fontSize, this.openFile, this.live);
+  const _Prose(
+    this.text,
+    this.fontSize,
+    this.openFile,
+    this.live,
+    this.follow,
+    this.arrival,
+  );
+  final bool follow, arrival;
   final bool live;
   final String text;
   final double fontSize;
@@ -1260,6 +1269,13 @@ class _Prose extends StatefulWidget {
 
 class _ProseState extends State<_Prose> {
   Widget? _cached;
+  int? enteringFrom;
+  @override
+  void initState() {
+    super.initState();
+    if (widget.follow && widget.arrival) enteringFrom = 0;
+  }
+
   final _prefix = <(String, Widget)>[];
   @override
   void didChangeDependencies() {
@@ -1271,6 +1287,13 @@ class _ProseState extends State<_Prose> {
   @override
   void didUpdateWidget(_Prose oldWidget) {
     super.didUpdateWidget(oldWidget);
+    enteringFrom =
+        widget.follow &&
+            oldWidget.follow &&
+            widget.text.length > oldWidget.text.length &&
+            widget.text.startsWith(oldWidget.text)
+        ? oldWidget.text.length
+        : null;
     if (widget.live != oldWidget.live ||
         widget.fontSize != oldWidget.fontSize ||
         widget.openFile != null ||
@@ -1288,7 +1311,7 @@ class _ProseState extends State<_Prose> {
   List<Widget> _blocks() {
     final text = widget.text;
     final children = <Widget>[];
-    int start = 0, count = 0;
+    int start = 0, count = 0, order = 0;
     if (widget.live && widget.openFile == null) {
       while (start < text.length && count < 128) {
         final boundary = text.indexOf('\n\n', start);
@@ -1305,7 +1328,14 @@ class _ProseState extends State<_Prose> {
             part,
             fontSize: widget.fontSize,
           ).single;
-          _prefix.add((part, _spaced(body, count)));
+          final fresh = enteringFrom != null && start >= enteringFrom!;
+          _prefix.add((
+            part,
+            _spaced(
+              fresh ? ParagraphReveal(order: order++, child: body) : body,
+              count,
+            ),
+          ));
         }
         children.add(_prefix[count++].$2);
         start = boundary < 0 ? end : end + 2;

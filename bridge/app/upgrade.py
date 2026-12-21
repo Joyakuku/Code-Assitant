@@ -195,10 +195,11 @@ class Coordinator:
         info = self.inspect()
         version = state['pending']['target'] if trial else state.get('current')
         expected = str(launcher.checked_root(self.base, version)) if version else state['source']
-        if (info['trial'] != trial or info['gateway'] != state['gateway'] or info['root'] != expected
-                or info['origin'] != state['origin'] or info['argv'] != state['args']
-                or info['python'] != state['python']):
-            raise ValueError('新实例、私网来源、配置或运行目录不匹配')
+        fields = dict(trial=trial, gateway=state['gateway'], root=expected, origin=state['origin'],
+                      argv=state['args'], python=state['python'])
+        changed = [key for key, value in fields.items() if info[key] != value]
+        if changed:
+            raise ValueError('新实例、私网来源、配置或运行目录不匹配（' + '、'.join(changed) + '）')
         if self.service:
             self.service.check(info['pid'])
         check_mapping(info, self.directory)

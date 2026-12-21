@@ -54,7 +54,7 @@ def set_environment(value, *, kind=None):
 
 def restore_environment(expected, original):
     current = capture_environment()
-    if current is None or current['value'] != expected:
+    if current is None or current['value'] != expected or current['kind'] != 1:  # REG_SZ written here
         return False
     if original is None:
         set_environment(None)

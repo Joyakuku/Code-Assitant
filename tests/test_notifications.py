@@ -717,7 +717,7 @@ class NotificationTests(unittest.TestCase):
             config, title, body, click = send.call_args.args
             self.assertNotIn('secret command', body)
             self.assertNotIn('Private project', body)
-            self.assertEqual(click, 'https://example.com/#'+self.thread+'~remote')
+            self.assertEqual(click, '')
             other = Notifications(self.source, self.directory)
             other.scan()
             self.assertEqual(send.call_count, 1)
@@ -809,7 +809,7 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual(send.call_count, 1)
             self.assertNotIn('Private project', send.call_args.args[2])
             self.assertIn('1 次运行', send.call_args.args[2])
-            self.assertTrue(send.call_args.args[3].endswith('~remote'))
+            self.assertEqual(send.call_args.args[3], '')
             other = Notifications(self.source, self.directory)
             other.scan();self.assertEqual(send.call_count, 1)
             other.close()
@@ -920,7 +920,7 @@ class NotificationTests(unittest.TestCase):
             self.assertFalse(ntfy.called)
             self.assertEqual([c.args[1] for c in bark.call_args_list], ['Codex 需要你的确认', 'Codex 运行已完成'])
             self.assertNotIn('Private project', bark.call_args.args[2])
-            self.assertTrue(bark.call_args.args[3].endswith('~remote'))
+            self.assertEqual(bark.call_args.args[3], '')
 
     def test_pushplus_only_subscription_sends_requests_and_opt_in_completion(self):
         self.manager.watch(self.thread, 'remote', False)
@@ -935,7 +935,7 @@ class NotificationTests(unittest.TestCase):
             self.assertFalse(ntfy.called)
             self.assertEqual([c.args[1] for c in bark.call_args_list], ['Codex 需要你的确认', 'Codex 运行已完成'])
             self.assertNotIn('Private project', bark.call_args.args[2])
-            self.assertTrue(bark.call_args.args[3].endswith('~remote'))
+            self.assertEqual(bark.call_args.args[3], '')
 
     def test_channels_retry_independently_after_restart(self):
         save_settings(self.directory, {'barkEnabled': True, 'barkKey': 'device-key'})

@@ -103,15 +103,15 @@ class TransferAccounts(unittest.TestCase):
     def test_listeners_release_only_their_owned_usage(self):
         address = ('127.0.0.1', 0)
         config = {'auth': {'mode': 'none'}, 'origins': []}
-        with GatewayServer(address, SimpleNamespace(), config, '.') as gateway:
+        with GatewayServer(address, SimpleNamespace(), config) as gateway:
             auth = gateway.auth
             token, _ = auth.new_session()
             entry = ('codex', 'local', 'thread', 'title', 7)
             auth.record_transfer(auth.key(token), *entry)
             db = auth.usage.db
-            with GatewayServer(address, None, config, '.', shared=gateway) as listener:
+            with GatewayServer(address, None, config, shared=gateway) as listener:
                 self.assertIs(listener.auth, auth)
-            with GatewayServer(address, None, config, '.', transfer_usage=auth.usage) as listener:
+            with GatewayServer(address, None, config, transfer_usage=auth.usage) as listener:
                 relay_auth = listener.auth
                 relay_token, _ = relay_auth.new_session()
                 relay_auth.record_transfer(relay_auth.key(relay_token), *entry)

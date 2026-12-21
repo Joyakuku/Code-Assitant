@@ -7,7 +7,7 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parents[1]
 files = set(subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0')) - {''}
 required = {
-    'LICENSE', 'NOTICE', 'README.md', 'README_EN.md', 'run.py', 'web/assets.json',
+    'LICENSE', 'NOTICE', 'README.md', 'README_EN.md', 'run.py', 'desktop.py', 'mobile/shared/sha256.json',
     'mobile/flutter/pubspec.lock', 'mobile/flutter/THIRD_PARTY_NOTICES.md',
     'mobile/flutter/lib/main.dart', 'mobile/flutter/tool/build_tsnet.sh',
     'mobile/harmony/AppScope/app.json5', 'mobile/harmony/tsnet/go.sum',
@@ -15,6 +15,8 @@ required = {
     'mobile/harmony/entry/src/main/ets/pages/Index.ets',
 }
 errors = [f'Missing {n}' for n in sorted(required - files)]
+if any(name.startswith('web/') for name in files):
+    errors.append('The retired Web workspace must not be included in source archives.')
 blocked = {'.local', '.tmp', '.env', 'node_modules', 'build', 'oh_modules', '.gradle', '.hvigor',
            'local.properties', 'key.properties', '.dart_tool', 'signing', 'google-services.json'}
 suffixes = {'.apk', '.hap', '.aab', '.so', '.jks', '.keystore', '.p12', '.pfx', '.p7b', '.pem',

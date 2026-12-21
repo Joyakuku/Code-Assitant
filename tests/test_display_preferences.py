@@ -41,7 +41,7 @@ class DisplayPreferencesTests(unittest.TestCase):
         with patch('bridge.api.httpd.Auth') as auth:
             with self.assertRaisesRegex(ValueError, '必须为对象'):
                 GatewayServer(('127.0.0.1', 0), None,
-                    {'auth': {'mode': 'password'}, 'origins': []}, ROOT / 'web', self.directory)
+                    {'auth': {'mode': 'password'}, 'origins': []}, self.directory)
         auth.assert_not_called()
 
     def test_independent_memory_and_gateway_stores(self):

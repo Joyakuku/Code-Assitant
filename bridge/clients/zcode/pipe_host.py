@@ -324,7 +324,8 @@ class PipeHostClient:
         try:
             private_dir(self.profile)
             if inventory:
-                return bool(getattr(sys, 'frozen', False) and Path(sys.executable).name == 'codex-mobile-gateway')
+                starter = zcode_pipe.starter_path()
+                return bool(starter and starter.is_dir())
             if not self._verified_starter:
                 self._signing().verify_starter(zcode_pipe.starter_path())
                 self._verified_starter = True

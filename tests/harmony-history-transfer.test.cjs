@@ -107,9 +107,9 @@ test('Harmony offline export acknowledges the picker promptly and rechecks clear
   assert.equal(copies,0);assert.equal(files.size,0,'the temporary export is removed after the picker completes');
  }finally{f.close();}
 });
-test('the shared history transfer task completes against the production Harmony protocol and SQLite archive',async()=>{
+test('the private transfer protocol commits records and attachments to the Harmony SQLite archive',async()=>{
  const f=await fixture();try{
-  const HistoryTransferTask=require('../web/features/chat/history-transfer-task.js'),r=record('Shared pipeline 中文😀'.repeat(5000));
+  const r=record('Shared pipeline 中文😀'.repeat(5000));
   const attachment=Buffer.from('attachment from the common transfer task'),session={title:'Shared fixture'};
   const recordItem={...r.event,cacheSessionId:r.event.sessionId,id:'a'.repeat(64),session,mime:'application/json',chunkBytes:524288};
   const attachmentItem={...r.event,cacheSessionId:r.event.sessionId,id:'b'.repeat(64),kind:'attachment',attachmentKey:'attached-file',version:hash(attachment),bytes:attachment.length,mime:'text/plain',session,chunkBytes:524288};
@@ -118,17 +118,15 @@ test('the shared history transfer task completes against the production Harmony 
    const offset=Number(query.get('offset')),length=Number(query.get('length')),part=data.subarray(offset,offset+length);
    return {status:206,headers:{'Content-Range':'bytes '+offset+'-'+(offset+length-1)+'/'+data.length,ETag:'"sha256-'+hash(data)+'"','X-Chunk-SHA256':hash(part)},data:new Uint8Array(part)};
   };
-  const manager=new HistoryTransferTask({request:async()=>({status:'ready',items:[recordItem,attachmentItem]}),delay:async()=>{},native:async(type,event={})=>{
-   if(type==='transferChunkFetch')return f.transfer.fetch(f.account,event,'https://gateway.example','fixture-cookie',()=>true);
-   if(type==='transferRecordCommit'||type==='transferAttachmentCommit')return f.transfer.commit(f.account,event,type==='transferAttachmentCommit',()=>true);
-   return f.command(type,event);
-  }});
-  await manager.start({id:'c'.repeat(32),capturedAt:200,requestedAt:200,downloadBytes:r.data.length+attachment.length,fullBytes:r.data.length+attachment.length,reusedBytes:0});
-  for(let turn=0;manager.running&&turn<200;turn++)await new Promise(setImmediate);
-  assert.equal(manager.task.state,'completed',manager.task.error);assert.equal(manager.task.completedItems,2);
+  for(const item of [recordItem,attachmentItem]){
+   const event={...item,mediaType:item.mime,title:session.title,index:0,offset:0,
+    url:'/api/history-transfer/content?id='+'c'.repeat(32)+'&item='+item.id+'&offset=0&length='+item.bytes};
+   assert.equal((await f.transfer.fetch(f.account,event,'https://gateway.example','fixture-cookie',()=>true)).saved,true);
+   assert.equal((await f.transfer.commit(f.account,event,item.kind==='attachment',()=>true)).saved,true);
+  }
+  assert.equal((await f.command('transferSessionComplete',recordItem)).complete,true);
   const page=await f.archive.page(f.account,r.event.sessionId,{});assert.equal(page.title,'Shared fixture');assert.equal(page.gaps,false);
   const meta=await f.command('transferAttachment',{sessionId:r.event.sessionId,turnId:r.event.turnId,attachmentKey:'attached-file'});assert.equal(meta.version,attachmentItem.version);
-  await manager.dismiss();assert.equal((await f.command('transferTaskLoad',{})).task.dismissed,true);
  }finally{f.close();}
 });
 

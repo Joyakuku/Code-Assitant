@@ -269,6 +269,8 @@ def stop_deepseek(descriptor, adapter, *, state):
     app = _app(descriptor)
     command = None
     if status.get('nativeQuit') is not True:
+        if sys.platform != 'win32':
+            raise ValueError('当前 Harness 未提供可验证的后台退出通道，请更新桌面端后重试')
         from bridge.platforms.windows.dsh_quit import installer_quit_command, send_installer_quit
         command = installer_quit_command(app, current, _commands(app, current['pids']))
         runtime = adapter.call('lifecycle')

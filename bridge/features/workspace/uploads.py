@@ -1,6 +1,8 @@
 """Private, immutable uploads scoped to a host and an existing chat."""
 import hashlib
 import json
+import os
+import stat
 import re
 import shutil
 import threading
@@ -10,6 +12,7 @@ from pathlib import Path
 
 MAX_FILE = 20 * 1024 * 1024
 MAX_FILES = 10
+MAX_INLINE = 5 * 1024 * 1024
 MAX_TOTAL = 100 * 1024 * 1024
 
 
@@ -17,6 +20,22 @@ def file_name(value):
     if not isinstance(value, str) or not value or len(value.encode('utf-8')) > 200 or value in ('.', '..') or re.search(r'[\\/\x00-\x1f\x7f]', value):
         raise ValueError('文件名无效')
     return value
+
+
+def preview_data(artifact, download):
+    limit = MAX_FILE if download else MAX_INLINE
+    data = artifact.get('previewBytes')
+    if data is None:
+        path = Path(artifact['previewPath'])
+        if _link(path) or not path.is_file():
+            raise ValueError('图片路径已变化')
+        with path.open('rb') as stream:
+            data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('原图超过 20 MiB' if download else '预览超过 5 MiB，请点开原图')
+    if hashlib.sha256(data).hexdigest() != artifact['previewSha256']:
+        raise ValueError('图片内容已变化，请重新核对')
+    return data
 
 
 def image_type(data):
@@ -35,7 +54,13 @@ def _stored_suffix(name, mime=None):
     return suffix if re.fullmatch(r'\.[a-z0-9]{1,16}', suffix) else '.bin'
 
 
+def _link(path):
+    return path.is_symlink() or (path.exists() and getattr(path.lstat(), 'st_file_attributes', 0) & 0x400)
+
+
 def _internal_dir(folder, root):
+    if any(_link(p) for p in (root, folder.parent, folder, folder/'internal')):
+        raise ValueError('附件路径无效')
     upload_dir = folder.resolve()
     upload_dir.relative_to(Path(root).resolve())
     directory = folder / 'internal'
@@ -63,6 +88,8 @@ class Uploads:
                 if row['sha256'] != digest or row['name'] != name:
                     raise ValueError('同一附件标识不能用于不同文件')
                 return self.public(row)
+            if any(_link(p) for p in (self.root, folder.parent, folder)):
+                raise ValueError('附件目录无效')
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             image = image_type(data)
             internal = _internal_dir(folder, self.root)
@@ -71,7 +98,8 @@ class Uploads:
                 raise ValueError('附件路径无效')
             temporary = internal/'original.part'
             # Uploaded names never become executable commands or overwrite project files.
-            with temporary.open('wb') as stream:
+            temporary.unlink(missing_ok=True)
+            with temporary.open('xb') as stream:
                 stream.write(data)
             temporary.chmod(0o600)
             temporary.replace(path)
@@ -81,6 +109,7 @@ class Uploads:
             row = {'id': identifier, 'name': name, 'size': len(data), 'sha256': digest, 'createdAt': time.time(),
                    'image': image, 'path': target, 'localPath': str(path.resolve())}
             tmp_meta = meta.with_suffix('.tmp')
+            tmp_meta.unlink(missing_ok=True)
             tmp_meta.write_text(json.dumps(row, ensure_ascii=False), encoding='utf-8')
             tmp_meta.chmod(0o600);tmp_meta.replace(meta)
             return self.public(row)
@@ -110,7 +139,8 @@ class Uploads:
             if folder.is_symlink() or internal.is_symlink():
                 raise ValueError('缩略图路径无效')
             temporary = internal/'thumb.part'
-            with temporary.open('wb') as stream:
+            temporary.unlink(missing_ok=True)
+            with temporary.open('xb') as stream:
                 stream.write(data)
             temporary.chmod(0o600)
             temporary.replace(path)
@@ -118,6 +148,7 @@ class Uploads:
                    'thumbSha256': hashlib.sha256(data).hexdigest(), 'thumbWidth': width, 'thumbHeight': height}
             meta = folder.with_suffix('.json')
             temporary_meta = meta.with_suffix('.tmp')
+            temporary_meta.unlink(missing_ok=True)
             temporary_meta.write_text(json.dumps(row, ensure_ascii=False), encoding='utf-8')
             temporary_meta.chmod(0o600);temporary_meta.replace(meta)
             return self.public(row)
@@ -144,14 +175,14 @@ class Uploads:
             folder = self.root/thread/identifier
             upload_dir = folder.resolve()
             upload_dir.relative_to(self.root.resolve())
-            if any(part.is_symlink() for part in (self.root/thread, folder, folder/'internal', meta)):
+            if any(_link(part) for part in (self.root, self.root/thread, folder, folder/'internal', meta)):
                 raise ValueError('附件路径无效')
             resolved = path.resolve()
             try:
                 resolved.relative_to(upload_dir)
             except ValueError:
                 raise ValueError('附件路径无效')
-            if path.is_symlink() or not path.is_file():
+            if _link(path) or not path.is_file():
                 raise ValueError('附件已不可用，请重新上传')
             return row
         except (OSError, KeyError):
@@ -160,7 +191,7 @@ class Uploads:
     def by_path(self, thread, paths):
         """Map exact attachment paths to metadata for safe phone previews."""
         uuid.UUID(thread)
-        wanted = {str(Path(value).resolve()) for value in paths if isinstance(value, str) and value}
+        wanted = {os.path.normcase(str(Path(value).resolve())) for value in paths if isinstance(value, str) and value}
         rows = {}
         if not wanted:
             return rows
@@ -176,8 +207,8 @@ class Uploads:
                 continue
             for key in ('path', 'localPath'):
                 value = row.get(key)
-                if isinstance(value, str) and str(Path(value).resolve()) in wanted:
-                    rows[str(Path(value).resolve())] = row
+                if isinstance(value, str) and os.path.normcase(str(Path(value).resolve())) in wanted:
+                    rows[os.path.normcase(str(Path(value).resolve()))] = row
         return rows
 
     def collect(self, retention=7 * 24 * 60 * 60, protected=(), now=None):
@@ -212,4 +243,15 @@ class Uploads:
         rows = [self.get(thread, value) for value in identifiers]
         if sum(row['size'] for row in rows) > MAX_TOTAL:
             raise ValueError('每条消息的附件总计不能超过 100 MB')
+        for row in rows:
+            path = Path(row['localPath'])
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode) or before.st_size != row['size'] or before.st_size > MAX_FILE:
+                raise ValueError('附件大小已变化，请重新上传')
+            with path.open('rb') as stream:
+                opened = os.fstat(stream.fileno())
+                if not os.path.samestat(before, opened) or hashlib.sha256(stream.read(MAX_FILE + 1)).hexdigest() != row['sha256']:
+                    raise ValueError('附件内容已变化，请重新上传')
+            if not os.path.samestat(before, path.lstat()) or (not self.remote and row['path'] != row['localPath']):
+                raise ValueError('附件路径已变化，请重新上传')
         return rows

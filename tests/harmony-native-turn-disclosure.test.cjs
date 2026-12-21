@@ -8,7 +8,7 @@ const read = file => fs.readFileSync('mobile/harmony/entry/src/main/ets/' + file
 const src = read('services/ArchiveReader').replace(/^import .*;$/gm, '').replaceAll('export ', '');
 const view = read('pages/ReadingProcess');
 const segment = view.slice(view.indexOf('export struct ReadingProcess'), view.indexOf('  build() {'))
-  .replace('export struct', 'class').replace(/@Watch\('[a-zA-Z]+'\) /g, '').replace(/@(State|Prop) /g, '') + '}';
+  .replace('export struct', 'class').replaceAll('@BuilderParam ', '').replace(/@Watch\('[a-zA-Z]+'\) /g, '').replace(/@(State|Prop) /g, '') + '}';
 const api = vm.runInNewContext(stripTypeScriptTypes(src + '\n' + segment) +
   '\n({ReadingRow,ReadingWindow,ReadingPage,ReadingRoute,ProcessChoices,groupProcessSteps,foldReadingTurns,ReadingProcess})',
   { clearTimeout, setTimeout });
@@ -314,7 +314,7 @@ for (const session of ['main','side']) {
     }
     assert(old.splitProcess([...original,...['d','e','f','h'].map(command)]));assert(!old.pendingSections.length);
     assert.equal(old.sections.length,7);assert.equal(old.sections.at(-1).inlineSteps.length,5);
-    assert.match(view,/if \(this\.item\.pendingSections\.length\)[\s\S]*?ForEach\(this\.item\.pendingSections/);
+    assert.match(view,/ForEach\(this\.sectionKeys/);
   });
   test('A07 ' + session + ' a command-only activity keeps its count until a fresh summary arrives',async()=>{
     const first=new ReadingRow({role:'process',key:'g',turnId:'t',version:'1',processCount:2});
@@ -325,5 +325,41 @@ for (const session of ['main','side']) {
     const panel=Object.assign(new api.ReadingProcess(),{item:next,session,visible:true,online:true,read:async()=>[...rows,rows[0]]});
     panel.aboutToAppear();assert.equal(panel.summary(),'运行了 2 条命令');assert(!JSON.stringify(next).includes('private output'));
     await panel.load();assert.equal(panel.summary(),'运行了 3 条命令');panel.aboutToDisappear();
+  });
+}
+
+for (const session of ['main','side']) {
+  test('A07 '+session+' appending a tool step leaves mounted historical disclosure keys and labels intact', async()=>{
+    const source=read('pages/ReadingPage');
+    const Source=vm.runInNewContext(stripTypeScriptTypes(source.slice(source.indexOf('class ReadingSource'),source.indexOf('@Component')))+'\nReadingSource');
+    const list=new Source(), events=[];
+    const make=n=>new ReadingRow({role:'process',key:'g',turnId:'t',version:'v'+n,processCount:n,turnStatus:'inProgress'});
+    const step=k=>new ReadingRow({role:'activity',key:k,turnId:'t',kind:'tool',text:'private '+k,status:'completed'});
+    const msg=k=>new ReadingRow({...note,key:k,turnId:'t'});
+    const first=make(6),rows=[step('1'),step('2'),msg('a'),step('3'),msg('b'),step('4')];
+    list.load([first]);assert(list.partition(first,rows));
+    const id=first.renderId;
+    assert.equal(first.sections[0].activityLabel,'执行了 2 项操作');
+    list.registerDataChangeListener({onDataChange:i=>events.push(i),onDataReloaded:()=>events.push('reload')});
+    const bind=f=>list.watchProcess(id,f);
+    const mounted=Object.assign(new api.ReadingProcess(),{session,item:first,watch:bind});
+    mounted.aboutToAppear();
+    const keys=mounted.sectionKeys.slice();
+    const child=Object.assign(new api.ReadingProcess(),{session,item:first.sections[0],watch:bind,section:true});
+    child.aboutToAppear();
+    let previous=first;
+    for(let n=7;n<11;n++){
+      const fresh=make(n);list.retainProcesses([fresh]);list.update([fresh],true,true);
+      assert.equal(fresh.renderId,id);assert.equal(mounted.item,fresh);
+      assert(!list.contains(previous.sections[0]));assert(!child.item.inlineSteps.length);
+      assert.equal(child.summary(),'执行了 2 项操作');assert.equal(mounted.sectionKeys[0],keys[0]);
+      rows.push(step(String(n)));assert(list.partition(fresh,rows));
+      assert.equal(mounted.sectionKeys[0],keys[0]);assert.equal(mounted.sectionKeys[2],keys[2]);
+      assert.equal(child.item,fresh.sections[0]);assert.equal(child.summary(),'执行了 2 项操作');
+      assert.equal(child.item.version,fresh.version);assert(!list.takeArrival(fresh));previous=fresh;
+    }
+    assert.deepEqual(events,[]);child.aboutToDisappear();mounted.aboutToDisappear();
+    const other=make(12);other.turn='other';list.retainProcesses([other]);list.update([other]);
+    assert.notEqual(other.renderId,id);assert.deepEqual(events,[0]);
   });
 }

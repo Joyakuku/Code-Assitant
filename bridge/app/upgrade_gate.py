@@ -5,7 +5,8 @@ import time
 
 
 class UpgradeGate:
-    def __init__(self, server, startup, trial=''):
+    def __init__(self, server, startup, trial='', *, ready=None):
+        self.ready = ready
         self.server = server
         self.startup = startup
         self.lock = threading.Lock()
@@ -67,9 +68,9 @@ class UpgradeGate:
             raise ValueError('网关实例已变化')
         action = payload.get('action')
         if action == 'upgrade-status':
-            return dict(self.startup, gateway=server.auth.gateway_id, trial=self.trial,
-                        ready=bool(server.notifications and server.auth.config.get('mode') == 'tailscale'
-                                   and (server.web_dir / 'assets.json').is_file()))
+            entries = server.desktop_sessions.navigation_clients() if getattr(server, "desktop_sessions", None) else None
+            return dict(self.startup, enabledCount=len(entries) if isinstance(entries, list) else None, gateway=server.auth.gateway_id, trial=self.trial,
+                        ready=bool(self.ready and self.ready()))
         if action == 'upgrade-impact':
             return self.impact()
         if action in ('upgrade-activate', 'upgrade-abort'):

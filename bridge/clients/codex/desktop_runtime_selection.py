@@ -4,10 +4,12 @@ from pathlib import Path
 
 def record_stamp(home):
     from .desktop_runtime import directory
+    root = directory(home)
     result = []
-    for name in ('settings.json', 'active.json', 'takeover.json'):
+    files = ('settings.json', 'active.json', 'takeover.json')
+    for name in files:
         try:
-            info = (directory(home) / name).stat()
+            info = (root / name).lstat()
             result.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
         except FileNotFoundError:
             result.append(None)

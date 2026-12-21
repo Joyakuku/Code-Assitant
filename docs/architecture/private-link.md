@@ -42,8 +42,6 @@
 | 页面建连 | 同时最多 8 个拨号，单次 CONNECT 等待上限 15 秒。页面取消或节点关闭时取消拨号。 | [tunnel.go](../../mobile/harmony/tsnet/tunnel.go) |
 | 鸿蒙原生会话 | 建连准备限 15 秒，首次等待首帧 6 秒，重连首帧与后续有效帧间隔限 18 秒。只在原目标仍有效时处理，拒绝、失效和断流按状态分别处理。 | [SessionSubscription](../../mobile/harmony/entry/src/main/ets/services/SessionSubscription.ets) |
 | Android 原生会话 | 本机核验后恢复阅读与允许的编辑。在线核验后按当前目标恢复订阅。主聊的接续凭据只用于复核首次变化。 | [生命周期](../../mobile/flutter/lib/session_runtime.dart) · [恢复读取](../../mobile/flutter/lib/session_resume.dart) · [正文订阅](../../mobile/flutter/lib/root_feed.dart) |
-| 浏览器页面恢复 | 目标与页面一致后，通知网页重建订阅并复核身份。 | [读取生命周期](../../web/shared/page-lifecycle.js) · [离线恢复](../../web/features/chat/offline-reader/hot-offline.js) |
-| Web 更新流 | 聊天首帧前两次等待各 6 秒，连续失败后放宽到 18 秒。聊天流正常静默上限 18 秒，无聊天订阅时为 40 秒。只有完整有效的帧能续期。 | [updates.js](../../web/shared/updates.js) |
 | 网关接入 | 普通请求共 48 个名额。慢身份核验占用一个工作线程。终端升级成功后归还普通名额，保留独立的 8 条终端上限。 | [httpd.py](../../bridge/api/httpd.py) · [终端](../../bridge/api/terminal_ws.py) |
 | 远端历史 | 压缩远端执行源码。同一远端存储、同一会话只合并同时进行的版本查询，完成即清除。 | [remote.py](../../bridge/clients/codex/remote.py) |
 

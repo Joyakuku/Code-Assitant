@@ -1,5 +1,12 @@
 # Code Assitant 验证入口
 
+## 三平台网关与移动端回归
+
+使用 [平台构建流程](../docs/gateway-hosts.md)测试锁定组合。Linux 上运行 `python3 -B scripts/test-gateway-restarts.py --count 100` 启动独立的临时目录和测试监听。安装可选 Qt 依赖后运行 `python3 -B scripts/test-tray.py --seconds 90` 测离屏窗口。禁止把离屏和模拟链路的数据记作真实面板或功耗验收。
+
+`node --test tests/harmony-native-turn-disclosure.test.cjs tests/harmony-offline-archive.test.cjs` 覆盖摘要首帧、连续追加、详情返回、同一授权刷新和原生通道失效。用 `python3 -B scripts/test-backend.py --source-only` 复验服务端。真机不得用真实发送试探连接。具体结果见[验证记录](../VERIFICATION.md)。
+
+
 ## 正文窗口与段落滚动
 
 从仓库根目录运行以下隔离检查。共享输入见[窗口事件表](fixtures/mobile-timeline.json)，完整行为和负例见[验收矩阵](../docs/architecture/mobile-timeline-plan.md#9-怎样证明改造有效)。
@@ -113,22 +120,14 @@ python3 -B scripts/check-source.py
 
 后端默认发现 `tests/test_*.py`。加 `-p 'test_private_gateway.py'` 可定向核对 Unix 对端、私网会话、CSRF、退出和本机健康检查。`--source-only` 跳过特定原生编译与运行夹具。跳过项须单列。
 
-`npm test` 与兼容命令 `npm run test:desktop` 自动发现 tests 目录中的 Node 测试。历史宿主交互保留少量[隔离夹具](fixtures/legacy/)，不参与移动端构建。
+`npm test` 与兼容命令 `npm run test:desktop` 自动发现 tests 目录中的 Node 测试，保留私网、会话、ArkTS、上游客户端与本地渲染验证。
 
-## 浏览器
+## 网页退役与移动端资源
 
-复核移动端接续协议对旧 Web 消费者的影响，使用合成网关分别检查宽窄窗口下的聊天预取、阅读、侧聊、发送反馈和离线草稿。浏览器二进制按本机环境选择，报告注明实际版本与未启动的项目。
-
-```sh
-npm run test:browser -- chat-prefetch.spec.cjs chat-reading.spec.cjs native-side-chat.spec.cjs send-feedback.spec.cjs offline-composer.spec.cjs
-```
-
-```sh
-PLAYWRIGHT_BROWSERS_PATH="$PWD/.local/tools/playwright" npx playwright install chromium webkit
-npm run test:browser -- --project=chromium-wide --project=chromium-narrow
-```
-
-Playwright 启动本机合成网关，默认使用 18279 端口。测试结果在 `.tmp/browser-results`。完整配置还包含 WebKit，具体运行范围见[验证记录](../VERIFICATION.md)。独立脚本的检查方式见[浏览器说明](browser/README.md)。
+- 旧网站、布局、注入宿主、Playwright 和脚本拼接不再发行。替代检查覆盖[私网入口拒绝](test_mobile_only_gateway.py)、[代理与请求边界](test_http_proxy.py)、[设备认证](test_private_gateway.py)、Git、终端与文件权限。
+- 运行 `node --test tests/mobile-assets.test.cjs tests/process-icons.test.cjs tests/xterm-dom-grid.test.cjs tests/harmony-resources.test.cjs` 核验离线资源摘要、许可与入口。鸿蒙原生归档、输入、分块传输和撤权由 `harmony-offline-archive`、`harmony-history-transfer` 和 `harmony-native-bridge` 等用例覆盖。
+- 运行 `python3 -B scripts/test-backend.py --source-only -p test_managed_gateway.py` 检查新包与过渡安装。兼容 ZIP 只生成一个无执行内容的旧清单。源码与新网关均不读取它。
+- 从旧版升级前请自行保存浏览器本地草稿、待发和书签。设备上另验离线公式、图表、终端、应用授权、原会话继续阅读和已撤销授权拒绝访问。不要把 404 或 API 健康检查当作会话可写的证据。
 
 ## 原生端
 

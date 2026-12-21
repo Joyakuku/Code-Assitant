@@ -217,6 +217,9 @@ class DesktopSessions:
         self.startup_thread = None
         self.runtime_preparation_thread = None
         self.runtime_preparation_cancel = threading.Event()
+        self.runtime_probe_lock = threading.Lock()
+        self.runtime_probe = None
+        self.runtime_failure = None
         self.client_lock = threading.RLock()
         self.client_cache = None
         self.client_snapshot = None
@@ -2934,7 +2937,7 @@ class DesktopSessions:
             self.startup_thread = threading.Thread(target=self.start_enabled, daemon=True)
             self.startup_thread.start()
 
-    def _prepare_codex_runtime(self, descriptor, *, allow_cold_start=True):
+    def _prepare_codex_runtime(self, descriptor):
         if (self.runtime_preparation_thread and self.runtime_preparation_thread.is_alive()
                 and not self.runtime_preparation_cancel.is_set()):
             return
@@ -2942,20 +2945,89 @@ class DesktopSessions:
         from bridge.clients.desktop_app import DesktopApp
         app = DesktopApp(descriptor['executable'], descriptor['dataDirectory'])
         def prepare():
-            cold_start = allow_cold_start
-            while not self.closed.is_set() and not cancelled.is_set():
-                with self.client_lock:
-                    if not self.config.get('enabled', {}).get('codex', True):
-                        return
-                self.bridge.accounts.prepare_desktop_runtime(app,
-                    cancelled=lambda: self.closed.is_set() or cancelled.is_set(), allow_cold_start=cold_start)
-                # Continue observing after success, including a later ordinary
-                # App launch. Only gateway startup may open a stopped App.
-                cold_start = False
-                if cancelled.wait(30):
+            with self.client_lock:
+                if not self.config.get('enabled', {}).get('codex', True):
                     return
+            self.bridge.accounts.prepare_desktop_runtime(app,
+                cancelled=lambda: self.closed.is_set() or cancelled.is_set())
+            if not cancelled.is_set():
+                self.observe_codex_runtime()
         self.runtime_preparation_thread = threading.Thread(target=prepare, daemon=True, name='native-side-chat-preparation')
         self.runtime_preparation_thread.start()
+
+    def observe_codex_runtime(self):
+        """Join an already authorized App after either side starts or reconnects.
+
+        The host maintenance tick and client status refresh share a single
+        handshake. Never start the App, select a chat or replace a live socket.
+        """
+        from bridge.clients.codex.desktop_runtime_selection import record_stamp
+        from bridge.clients.codex.ipc import DesktopIPC
+        ipc = getattr(self.bridge, 'ipc', None)
+        cancelled = self.runtime_preparation_cancel
+        if (not self.gateway_running or self.instance is not None or self.settings_unavailable
+                or self.closed.is_set() or cancelled.is_set() or not self.native_enabled('codex')
+                or not isinstance(ipc, DesktopIPC) or ipc.codex_home is None
+                or self.bridge.host != 'local' or self.bridge.closed.is_set() or ipc.socket is not None):
+            return
+        with self.runtime_probe_lock:
+            if self.closed.is_set() or cancelled.is_set() or self.runtime_probe and self.runtime_probe.is_alive():
+                return
+            try:
+                stamp = record_stamp(ipc.codex_home)
+            except (OSError, RuntimeError):
+                return
+            settings, active, _ = stamp
+            if not settings or not active:
+                return
+            attempts = 0
+            if self.runtime_failure and self.runtime_failure[0] == stamp:
+                _, attempts, after = self.runtime_failure
+                if attempts >= 3 or time.monotonic() < after:
+                    return
+            self.runtime_probe = threading.Thread(target=self._observe_codex_runtime,
+                args=(ipc, cancelled, stamp, attempts), daemon=True, name='codex-desktop-observer')
+            self.runtime_probe.start()
+
+    def _observe_codex_runtime(self, ipc, cancelled, stamp, attempts):
+        from bridge.clients.codex.ipc import IPCError
+        accounts = self.bridge.accounts
+        if not accounts.gate.acquire(timeout=0):
+            return  # A live operation wins. The next maintenance tick can try.
+        try:
+            def enabled():
+                return (not self.closed.is_set() and not self.bridge.closed.is_set() and
+                        not cancelled.is_set() and self.native_enabled('codex') and
+                        self.bridge.ipc is ipc and self.bridge.accounts is accounts)
+
+            if not enabled() or ipc.socket is not None:
+                return
+            try:
+                accounts.check_ready()
+            except ValueError:
+                return  # Account transitions do not consume the native retry budget.
+            # Preparation is a receipt for a previous operation. Only the
+            # current verified App and private endpoint establish a live link.
+            if Path(ipc.codex_home).resolve() != accounts.home.resolve():
+                return
+            selected = self._codex_executable(accounts)
+            if not selected:
+                raise IPCError('尚未确认已登记的桌面程序')
+            application = os.path.normcase(str(Path(selected).resolve()))
+
+            def authorized(image):
+                return enabled() and image == application
+
+            ipc.connect(deadline=time.monotonic() + 2, observe_hosted=authorized)
+            with self.runtime_probe_lock:
+                self.runtime_failure = None
+            self.client_cache = None
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, IPCError):
+            # A new native publication bypasses the old generation's budget.
+            with self.runtime_probe_lock:
+                self.runtime_failure = (stamp, attempts + 1, time.monotonic() + (3 if not attempts else 15))
+        finally:
+            accounts.gate.release()
 
     def _descriptor(self, provider, *, inventory=False):
         if getattr(self, 'instance', None) is not None:
@@ -3784,12 +3856,20 @@ class DesktopSessions:
                     operation = operation if isinstance(operation, dict) else {}
                     preparing = (operation.get('operation') == 'desktopRuntime' and
                                  operation.get('phase') in ('preparing', 'stopping', 'applying', 'starting', 'verifying'))
+                    observing = bool(not row['connected'] and row['enabled'] and self.runtime_probe and
+                                     self.runtime_probe.is_alive() and not self.runtime_preparation_cancel.is_set())
                     row['canInitializeDesktop'] = bool(runtime_status.get('supported') and row['installed']
-                        and row['enabled'] and self.gateway_running and not preparing)
+                        and row['enabled'] and self.gateway_running and not preparing and not observing)
                     row['confirmTaskState'] = bool(preparation.get('taskStateUnavailable') or
                         operation.get('operation') == 'desktopRuntime' and operation.get('taskStateUnavailable'))
                     if preparing:
                         row.update(connectionState='connecting', reason='正在初始化 Codex 连接')
+                    elif observing:
+                        row.update(connectionState='connecting', reason='正在核对已登记的 Codex 连接')
+                    elif (row['canInitializeDesktop'] and not row['running'] and native and not native.get('unknown')
+                          and runtime_status.get('configured') and not runtime_status.get('disabled')
+                          and preparation.get('state') in ('configured', 'ready')):
+                        row.update(connectionState='idle', reason='打开已登记的 Codex 桌面入口后将自动连接')
                     elif row['canInitializeDesktop'] and not row['connected']:
                         row.update(setupStatus='needs-initialization', reason=preparation.get('reason') or
                                    operation.get('error') or 'Codex 尚未建立原生连接，可初始化连接。')
@@ -3896,6 +3976,7 @@ class DesktopSessions:
     def _refresh_clients_status(self):
         try:
             if not self.closed.is_set():
+                self.observe_codex_runtime()
                 if not self._refresh_installation_inventory():
                     self.clients(refresh=True)
         except Exception:
@@ -4266,7 +4347,7 @@ class DesktopSessions:
             self._save_client_settings(self.config)
             if (enabled and not startup and provider == 'codex' and accounts and descriptor['installed']
                     and sys.platform in ('darwin', 'win32', 'linux') and getattr(self.bridge, 'host', 'local') == 'local'):
-                self._prepare_codex_runtime(descriptor, allow_cold_start=False)
+                self._prepare_codex_runtime(descriptor)
             if not enabled and hasattr(self, 'terminals'):
                 identifiers = {str(uuid.uuid5(uuid.NAMESPACE_URL, p + ':' + sid)) for p, sid in self.workspace_roots if p == provider}
                 with self.terminals.lock:
@@ -4812,6 +4893,10 @@ class DesktopSessions:
             self.startup_thread.join(timeout=5)
         if self.runtime_preparation_thread:
             self.runtime_preparation_thread.join(timeout=5)
+        with self.runtime_probe_lock:
+            probe = self.runtime_probe
+        if probe:
+            probe.join(timeout=3)
         if self.bridge is not None and getattr(self.bridge.accounts, 'require_client_enabled', None) is self._codex_guard:
             del self.bridge.accounts.require_client_enabled
         if hasattr(self, 'terminals'):

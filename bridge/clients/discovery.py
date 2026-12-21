@@ -6,7 +6,6 @@ from pathlib import Path
 
 from bridge.clients.claude.setup import claude_data_home
 from bridge.platforms import discovery as native_discovery
-from bridge.platforms.windows.discovery_ext import windows_installations
 from bridge.platforms.antigravity import installation as antigravity_installation
 
 DISCOVERY_REVISION = 1
@@ -16,6 +15,11 @@ BUNDLE_IDS = {'codex': 'com.openai.codex', 'claude': 'com.anthropic.claudefordes
               'deepseek': 'com.deepseek.dsh', 'zcode': 'dev.zcode.app'}
 APP_NAMES = {'codex': ('Codex', 'ChatGPT'), 'claude': ('Claude', 'Claude Desktop'),
              'deepseek': ('DSH Desktop', 'DeepSeek Harness', 'DeepSeekHarness', 'deepseek-harness'), 'zcode': ('ZCode',)}
+
+
+def windows_installations():
+    from bridge.platforms.windows.discovery_ext import windows_installations as inventory
+    return inventory()
 
 
 def inventory_preferences(preferences):

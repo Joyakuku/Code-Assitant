@@ -41,7 +41,8 @@ class LoginEnvironmentTests(unittest.TestCase):
                 output = ('fixture = {\n\tpath = ' + str(self.target) + '\n\tprogram = ' +
                     self.loaded['ProgramArguments'][0] + '\n\targuments = {\n' +
                     ''.join('\t\t' + arg + '\n' for arg in self.loaded['ProgramArguments']) +
-                    '\t}\n\trun interval = ' + str(self.loaded.get('StartInterval', 0)) + ' seconds\n}')
+                    '\t}\n' + ('\trun interval = ' + str(self.loaded['StartInterval']) + ' seconds\n'
+                               if 'StartInterval' in self.loaded else '') + '}')
         elif action == 'bootstrap':
             if self.fail_bootstrap:
                 code = 5
@@ -59,7 +60,7 @@ class LoginEnvironmentTests(unittest.TestCase):
     def test_job_is_loaded_now_and_recreated_after_service_loss(self):
         codex_launch.install_login_environment(self.launcher)
         self.assertIsNotNone(self.loaded)
-        self.assertEqual(self.loaded['StartInterval'], 30)
+        self.assertNotIn('StartInterval', self.loaded)
         self.assertTrue(self.loaded['RunAtLoad'])
         before = self.target.stat().st_mtime_ns
         self.calls.clear()

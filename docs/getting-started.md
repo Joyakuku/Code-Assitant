@@ -1,6 +1,6 @@
 # Code Assitant 操作说明
 
-把网关装在平时运行开发工具的 **Windows、macOS 或 Linux 电脑**上，手机、平板和浏览器都用同一个私网网址接续工作。已经部署好网关的用户可以直接[复制电脑网址](#4-获取电脑设备网址)，再[下载应用](#5-下载和安装应用)或[用浏览器连接](#6-连接设备并核对会话)。
+在 Windows、macOS 或 Linux 电脑运行网关，再用 Android 或鸿蒙应用[连接设备](#6-连接设备并核对会话)。升级前先保存浏览器工作台的本地草稿和书签。私网网址只供应用连接，浏览器访问根路径会返回 404。
 
 [准备网关](#1-在电脑上准备网关) · [注册 Tailscale](#2-注册-tailscale-并添加电脑) · [启动服务](#3-启动网关并配置-serve) · [获取网址](#4-获取电脑设备网址) · [下载应用](#5-下载和安装应用) · [连接设备](#6-连接设备并核对会话) · [断线后继续工作](#7-切回应用或断线后继续工作) · [排查问题](#连接不上时)
 
@@ -146,7 +146,6 @@ https://workpc.example.ts.net (tailnet only)
 | --- | --- |
 | Android 8.0 及以上，ARM64 或 x86_64 | [下载已签名 APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk)。在手机上打开下载的 APK，核对来源后按系统提示安装。若临时允许浏览器或文件管理器安装应用，完成后可关闭该权限。 |
 | HarmonyOS ARM64，兼容 API 21 | [下载未签名 HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap)。需在电脑上用自己的证书和适用于目标设备的描述文件[签名并安装](../mobile/harmony/INSTALL.md)。未签名文件不能直接点开安装。 |
-| 浏览器 | 无需安装 Code Assitant。在支持的设备上[下载 Tailscale](https://tailscale.com/download)，登录同一私网并连接。已接入私网的设备可以直接打开电脑网址。 |
 
 如需校验，将安装包和同一版本的 [SHA256SUMS](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/SHA256SUMS) 保存到同一目录。Windows PowerShell 运行 `Get-FileHash .\Code-Assitant-Android.apk -Algorithm SHA256`，macOS 运行 `shasum -a 256 Code-Assitant-Android.apk`，Linux 运行 `sha256sum --check --ignore-missing SHA256SUMS`。按所下载的文件替换文件名，对照校验文件中的同名行。鸿蒙请在自行签名前校验。
 
@@ -156,7 +155,6 @@ https://workpc.example.ts.net (tailnet only)
 | --- | --- |
 | Android | 打开 Code Assitant，在「电脑的 Serve 地址」粘贴第 4 步的网址，点「连接电脑」。应用会打开浏览器。 |
 | HarmonyOS | 点「连接电脑」，在「电脑的私网 HTTPS 地址」粘贴网址，点「连接」→「在浏览器中授权」。已有电脑时可从「切换电脑」→「添加电脑」进入。 |
-| 浏览器 | 在已联网且获准访问的设备上直接打开第 4 步的网址，跳过下面的应用授权。 |
 
 **原生应用首次授权**时，在浏览器登录电脑所在的 Tailscale 私网，核对账号、私网和本次新增的设备，再确认连接。Android 与鸿蒙会各自注册一个节点，默认名分别为 `android-bridge` 和 `harmony-bridge`，重名时可能带后缀。如果启用了设备审批，请管理员在 [Machines](https://login.tailscale.com/admin/machines) 核对并批准刚才的节点。即使手机系统已登录 Tailscale，应用仍需单独授权。
 
@@ -196,11 +194,11 @@ Android 需要支持后台同步的电脑网关。保持期间读取当前主聊
 | 回到应用后显示未连接主机 | 先看电脑列表里是否仍有原电脑。若还在，保留已有配置，按[连接恢复与排查](tailscale.md#连接恢复与排查)检查电脑是否在线，再重试。仅凭连接状态无法判断账号是否已移除。 |
 | 启动时报 MagicDNS 错误 | 确认电脑已登录、DNS 设置已生效，检查 `tailscale status` 能否运行。 |
 | Windows 出现私有目录权限错误 | 使用原 Windows 用户。新部署请在个人目录解压，让网关首次运行时自行创建 `.local`。保留已有数据，不要放宽目录权限。 |
-| Windows 网关健康但浏览器显示 502 | 确认 PowerShell 转发仍在运行、端口与 `--serve-port` 一致且系统 Tailscale 为当前正式版。检查 `Get-Service Tailscale`，不要改用代理软件中转。 |
+| Windows 网关健康但应用报告 502 | 确认 PowerShell 转发仍在运行、端口与 `--serve-port` 一致且系统 Tailscale 为当前正式版。检查 `Get-Service Tailscale`，不要改用代理软件中转。 |
 | macOS 或 Linux 不认识 `unix:`、找不到套接字 | 核对系统 Tailscale 版本和转发路径。Mac 确认使用 Homebrew 的开源守护进程并能看到 `/var/run/tailscaled.socket`。路径过长时改用较短的仓库目录。 |
 | 健康检查成功，打开网址却失败 | 检查终端一是否还在运行、电脑是否休眠，以及 Serve 根路径是否指向同一仓库。保留证书校验，保持 Funnel 关闭。 |
 | 浏览器能打开，应用找不到电脑 | 检查授权时选中的私网和应用自己的节点，确认它已获准访问电脑的 443 端口。授权超时后回应用重试。 |
-| 应用能打开，手机浏览器打不开 | 内嵌节点仅供应用访问所选电脑。浏览器需要所在设备自己的私网连接。 |
+| 浏览器访问私网根网址显示 404 | 网关已停止提供网页。把网址粘贴到 Android 或鸿蒙应用连接电脑。 |
 | 能进工作台却找不到会话 | 核对运行网关的系统用户、原客户端账号和项目目录，参见 [Codex CLI](codex-cli.md) 或 [DeepSeek Harness](deepseek-harness.md)。 |
 | 更新时提示签名冲突 | 先保留原应用和未发内容，核对包名与签名。Android 本地调试包与公开 APK 使用不同签名。鸿蒙覆盖升级需沿用原签名。 |
 

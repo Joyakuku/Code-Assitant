@@ -198,9 +198,11 @@ def private_json(path, value):
         temporary.unlink(missing_ok=True)
 
 
-def request_pairing(data_dir, payload, timeout=5):
+def request_pairing(data_dir, payload, timeout=5, *, expected=None):
     path = Path(data_dir) / 'gateway-control.json'
     record = read_record(path)
+    if expected is not None and record != expected:
+        raise ValueError('本机实例已变化，未执行操作')
     name = record.get('pairingDir', '') if isinstance(record, dict) else ''
     if not re.fullmatch(r'\.pairing-[a-zA-Z0-9_-]+', name):
         raise ValueError('请重新启动网关以启用扫码登录')

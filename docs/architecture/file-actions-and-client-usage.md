@@ -20,17 +20,12 @@
 | HTTP/本机 IPC | `bridge/api/httpd.py` 的 `/api/file-transfer`；`bridge/app/desktop.py` 的 `transfer_settings` |
 | 下载、ZIP、受控路径及快照 | `bridge/features/workspace/workspace.py` |
 | 受控聊天文件链接 | `bridge/features/workspace/files.py`；`bridge/clients/manager.py` |
-| 选择弹窗、长按、设置表单 | `web/features/workspace/file-actions.js` |
-| 目录定位、文件标签 | `web/features/workspace/workbench.js` |
-| 浏览器下载暂存 | `web/features/workspace/downloads.js` |
-| 原生磁盘下载 | Android `ArtifactDownload.java`；iOS `DownloadManager.swift` |
-| 权限按钮、上下文圆环 | `web/features/clients/desktop-sessions.js`、`desktop-session-controls.css` |
+| 原生磁盘下载 | [Android](../../mobile/flutter/lib/download_cache.dart) 与 [鸿蒙](../../mobile/harmony/entry/src/main/ets/services/AttachmentDownload.ets) |
 | Claude 用量接口 | `bridge/clients/claude/connector.js`、`adapter.py` |
 | DSH 权限及用量 | `bridge/clients/deepseek/host.mjs` |
 
 文件相关 API 仍验证登录、Origin/CSRF（修改设置）、会话归属和工作区路径。`explicit=1` 是用户界面的下载方式选择，并非新增身份权限；它只跳过普通点击的大小阈值。
 
-浏览器通过 IndexedDB 保存分块，避免把整个大文件保留为 JS 字节数组；浏览器存储不可用时，原 50 MiB 内存兜底仍在，并提示改用原生 App。取消和正常离开页面清理暂存；浏览器进程崩溃仍可能留下 IndexedDB 数据，受浏览器站点存储清理约束。
 
 本机大文件和目录最多保留两个私有磁盘快照，空闲 30 分钟后释放，进程正常退出也释放。大文件每次请求重新验证路径、类型和源文件版本；文件夹快照表示下载开始时的内容，后续源文件变化不会拼入下载。快照过期/被替换后，原校验值不一致会要求重新下载。SSH 源码以独立进程运行，不能复用本机的进程内快照缓存；大目录打包仍可能较慢，仍受现有 SSH 子进程 60 秒超时约束。
 
@@ -40,4 +35,4 @@
 
 ## 验证要点
 
-在临时工作区检查小文件、大文件、目录下载、版本变化、阈值变更、续传、越界路径和重定向。分别验证 Android、iOS 的磁盘保存和浏览器暂存，按[测试说明](../../tests/README.md)记录实际平台与未覆盖情况。
+在临时工作区检查小文件、大文件、目录下载、版本变化、阈值变更、续传、越界路径和重定向。分别验证 Android、鸿蒙的磁盘保存和断点续传，按[测试说明](../../tests/README.md)记录实际平台与未覆盖情况。

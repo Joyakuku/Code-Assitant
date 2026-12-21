@@ -34,5 +34,5 @@
 - 本机预览的编辑归属只保存带版本的比较摘要。旧记录仍可阅读，须在线核验并重存后才可在预览中编辑。原稿非空、有附件或需要核对时，冲突文字暂留当前窗口的“下一条”，不能据此提交、替换原稿或清除待核对发送。
 
 - 原整页宿主已移出本仓库。普通对话由 ArkUI 渲染。局部 Web 入口为 `pages/ReadingPreview.ets` 和 `pages/TerminalPanel.ets`。不得接入整页在线工作台、完整离线网页或通用原生桥。
-- [资源准备](../../scripts/prepare-harmony.py)和[构建检查](../../scripts/build-mobile-harmony.py)共同约束资源与许可。核验干净工程、HAP 清单和编译后的入口，排除旧页面及遗留产物。其他端继续维护各自的 Web 资源。
+- [资源准备](../../scripts/prepare-harmony.py)和[构建检查](../../scripts/build-mobile-harmony.py)共同约束资源与许可。核验干净工程、HAP 清单和编译后的入口，排除旧页面及遗留产物。Android 与鸿蒙共享[离线预览源文件](../../mobile/shared/README.md)。
 - [使用与覆盖安装](../../mobile/harmony/README.md) · [验收矩阵](harmony-native-coverage.md) · [逐项实测](harmony-visual-progress.md) · [测试入口](../../tests/README.md)。区分本机内容可见、通道可用、在线身份核验、正文更新和允许发送的时间点。

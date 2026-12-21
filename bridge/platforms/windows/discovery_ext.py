@@ -167,17 +167,24 @@ def _package_entries(folder, binaries):
             return
         manifest = ET.fromstring(content)
         names = {name.casefold() for name in binaries}
+        entries = {}
         for app in manifest.findall('{*}Applications/{*}Application'):
             visual = app.find('{*}VisualElements')
-            if visual is None or visual.get('AppListEntry', '').casefold() == 'none':
+            if (visual is None or any(v.casefold() == 'none' for element in (app, visual)
+                    for k, v in element.attrib.items() if k.split('}')[-1] == 'AppListEntry')
+                    or any(v.strip() for k, v in app.attrib.items() if k.split('}')[-1] in ('Parameters', 'Arguments'))):
                 continue
             relative = PureWindowsPath(app.get('Executable', ''))
             if (relative.drive or relative.root or '..' in relative.parts or
                     relative.name.casefold() not in names):
                 continue
             candidate = folder.joinpath(*relative.parts)
-            if _electron(candidate):
-                yield candidate, app.get('Id', '')
+            if (candidate.is_file() and candidate.resolve().is_relative_to(folder.resolve())
+                    and _electron(candidate)):
+                entries.setdefault(candidate, []).append(app.get('Id', ''))
+        for candidate, identifiers in entries.items():
+            # Never let discovery order decide which application receives a launch.
+            yield candidate, identifiers[0] if len(identifiers) == 1 else ''
     except (OSError, ValueError, ET.ParseError):
         return
 

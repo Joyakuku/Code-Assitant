@@ -73,6 +73,28 @@ class WindowsDiscoveryTests(unittest.TestCase):
         self.assertEqual(rows['codex']['applicationUserModelId'], 'OpenAI.Codex_fixture!App')
         self.assertNotEqual(rows['codex']['executable'], str(helper))
 
+    def test_store_protocol_helper_with_same_exe_cannot_be_default_or_hide_ambiguity(self):
+        from bridge.platforms.windows import discovery_ext as discovery
+        gui = self.executable('Store/App/app/ChatGPT.exe')
+        root = gui.parent.parent
+        inventory = {'packages': [{'Name': 'OpenAI.Codex', 'InstallLocation': str(root),
+                                   'PackageFamilyName': 'OpenAI.Codex_fixture'}]}
+        for extra, expected in [('uap10:Parameters="--open-skydive"', 'OpenAI.Codex_fixture!App'),
+                                ('Parameters="--open-skydive"', 'OpenAI.Codex_fixture!App'),
+                                ('Arguments="--skydive"', 'OpenAI.Codex_fixture!App'),
+                                ('uap:Arguments="--skydive"', 'OpenAI.Codex_fixture!App'),
+                                ('', '')]:
+            with self.subTest(extra=extra), patch.object(discovery, 'windows_installations', return_value=inventory):
+                (root/'AppxManifest.xml').write_text(
+                    '<Package xmlns:uap="urn:uap" xmlns:uap10="urn:uap10"><Applications>'
+                    '<Application Id="Skydive" Executable="app/ChatGPT.exe" '+extra+'>'
+                    '<uap:VisualElements/></Application>'
+                    '<Application Id="App" Executable="app/ChatGPT.exe"><uap:VisualElements/></Application>'
+                    '</Applications></Package>')
+                self.assertEqual(discovery.application_user_model_id(gui), expected)
+                found = self.scan(inventory)['codex']
+                self.assertEqual(found.get('applicationUserModelId', ''), expected)
+
     def test_aumid_requires_valid_family_and_visible_manifest_identifier(self):
         gui = self.executable('Store/App/app/ChatGPT.exe')
         manifest = gui.parent.parent/'AppxManifest.xml'

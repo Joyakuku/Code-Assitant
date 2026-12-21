@@ -1,3 +1,4 @@
+import { ParagraphArrival } from './MessageArrival';
 import { Motion } from './Motion';
 import { CodePart, languageName } from '../services/ReadingCode';
 import { ReadingThumbnail } from './ReadingThumbnail';
@@ -170,15 +171,15 @@ export struct ReadingMessage {
   private selection(text: string, start: number, end: number): void {
     this.selecting = start >= 0 && end > start && end <= text.length;
     if (this.selecting) { this.protectSelection(); }
+    if (!this.selecting && this.item.text.length > this.shownLength && !this.preset) { this.paint(); }
     this.selected = this.selecting && this.allowQuote && this.item.role === 'assistant' ? text.slice(start, end) : '';
   }
   preset: ReadingBlock | null = null;
   ownsRow: () => boolean = () => true;
   @State private blocks: ReadingBlock[] = [];
-  private paintTimer: number = -1;
-  private paintEpoch: number = 0;
+  followState: () => number = () => 0;
+  private firstNewBlock: number = -1;
   private shownLength: number = 0;
-  private lastPaint: number = 0;
   private priorBlocks: ReadingBlock[] = [];
   private blockKeys: number[] = [];
   private generation: number = 0;
@@ -194,29 +195,21 @@ export struct ReadingMessage {
     this.blocks = blocks;
   }
   private paint(): void {
-    this.paintEpoch++;
-    if (this.paintTimer !== -1) { clearTimeout(this.paintTimer); this.paintTimer = -1; }
-    this.lastPaint = Date.now(); this.shownLength = this.item.text.length;
+    this.firstNewBlock = -1;
+    this.shownLength = this.item.text.length;
     this.publish(this.item.presentation());
   }
   private appended: () => void = () => {
-    if (!this.ownsRow()) { return; }
-    const age = Date.now() - this.lastPaint;
-    // A non-sliding deadline keeps continuous input from starving the view.
-    if (!this.shownLength || age < 0 || age >= 80 ||
-        /\n\s*\n|(?:^|\n)(?:```|~~~)[^\n]*\n/.test(this.item.text.slice(Math.max(0, this.shownLength - 1)))) {
-      this.paint(); return;
-    }
-    if (this.paintTimer !== -1) { return; }
-    const epoch = this.paintEpoch;
-    this.paintTimer = setTimeout(() => {
-      if (epoch !== this.paintEpoch) { return; }
-      this.paintTimer = -1;
-      if (this.ownsRow()) { this.paint(); }
-    }, 80 - age);
+    if (!this.ownsRow() || this.selecting) { return; }
+    if (this.followState() === 0) { this.paint(); return; }
+    const end = this.item.sealedLength();
+    if (end <= this.shownLength) { return; }
+    this.shownLength = end;
+    const blocks = this.item.sealedBlocks(end);
+    this.firstNewBlock = this.priorBlocks.length;
+    this.publish(blocks);
   };
   aboutToDisappear(): void {
-    this.paintEpoch++; clearTimeout(this.paintTimer); this.paintTimer = -1;
     clearTimeout(this.copyTimer); this.copyId++;
     if (this.item.role === 'assistant') { this.item.unwatchAppend(this.appended); }
   }
@@ -224,7 +217,8 @@ export struct ReadingMessage {
     if (this.preset) { this.publish([this.preset]); }
     else if (!this.item.response) {
       if (this.item.role === 'assistant' && !this.item.completed) { this.item.watchAppend(this.appended); }
-      this.paint();
+      if (this.item.takeReply() && this.followState() !== 0) { this.appended(); }
+      else { this.paint(); }
     }
     if (this.item.split && this.choices) {
       this.inputChoice = this.choices.part(this.session, this.online, this.item, 'input');
@@ -405,7 +399,10 @@ export struct ReadingMessage {
               Column() { this.prose(block) }.width('100%').alignItems(HorizontalAlign.Start)
                 .padding({ top: block === this.blocks[0] ? 0 : PageMetrics.pair })
             } else {
-              this.prose(block)
+              ParagraphArrival({ state: this.followState,
+                entering: this.firstNewBlock >= 0 && this.blocks.indexOf(block) >= this.firstNewBlock }) {
+                this.prose(block)
+              }
             }
           }, (_block: ReadingBlock, index: number) => String(index) + ':' + this.blockKeys[index])
         }

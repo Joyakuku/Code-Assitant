@@ -108,81 +108,16 @@ test('Harmony lists attachment-, Skill-, and work-mode-only drafts without chat 
  }finally{f.close();}
 });
 
-function bridgeFixture(f,base='https://gateway.example.ts.net'){
- const replies=[];
+function privateReaderContext(f){
  f.context.Digest={sha256:async value=>crypto.createHash('sha256').update(value).digest('hex')};
  f.context.url={URL:{parseURL:value=>new URL(value)}};
- f.context.webview={WebCookieManager:{fetchCookieSync:()=> 'session=fixture'}};
  f.context.DeviceBinding={cookies:()=> 'session=fixture',capture:async()=>{},clear:async()=>{}};
- for(const name of ['GatewayUrl','DocumentGuard','GatewayHttp','OfflineBridge']){
-  const text=fs.readFileSync((name==='OfflineBridge'?'tests/fixtures/legacy/':'mobile/harmony/entry/src/main/ets/services/')+name+'.ets','utf8').replace(/^import .*;\r?\n/gm,'').replaceAll('export class','class').replaceAll('export interface','interface');
+ for(const name of ['GatewayUrl','DocumentGuard','GatewayHttp']){
+  const text=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/'+name+'.ets','utf8')
+   .replace(/^import .*;\r?\n/gm,'').replaceAll('export class','class').replaceAll('export interface','interface');
   vm.runInContext(stripTypeScriptTypes(text)+'\nglobalThis.'+name+'='+name+';',f.context);
  }
- const guard=new f.context.DocumentGuard();guard.navigate(base);
- f.context.window={CodexBridgeNativeOffline:{receive:(_token,value)=>replies.push(value)}};
- const bridge=new f.context.OfflineBridge(f.archive,guard,{getUrl:()=>base+'/',runJavaScript:async script=>vm.runInContext(script,f.context)},'fixture-token');
- const proof={authenticated:true,sessionSync:{version:1,gatewayId:'a'.repeat(32),identity:'b'.repeat(64)}};
- bridge.http.json=async()=>proof;
- const send=value=>bridge.enqueue(JSON.stringify({requestId:String(replies.length+1),gatewayId:'a'.repeat(32),identity:'b'.repeat(64),...value}));
- return {bridge,replies,proof,send,guard};
 }
-test('Harmony archive requires independent gateway proof and rejects page-supplied account identities',async()=>{
- const f=await fixture();try{
-  const b=bridgeFixture(f);b.send({type:'auth',status:'valid',identity:'c'.repeat(64)});await new Promise(setImmediate);
-  assert.equal(b.replies[0].ok,false);assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM accounts').get().n,1);
-  b.send({type:'auth',status:'valid'});await new Promise(setImmediate);assert.equal(b.replies[1].ok,true);
-  b.send({type:'merge',identity:'c'.repeat(64),sessionId:f.session,clearRevision:'0',syncedAt:200,turns:[]});await new Promise(setImmediate);
-  assert.equal(b.replies[2].ok,false);assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM sessions').get().n,0);
- }finally{f.close();}
-});
-test('a verified Harmony online request reads and updates the same local composer record',async()=>{
- const f=await fixture();try{
-  const b=bridgeFixture(f),sessionId=f.session;
-  const value={draft:{text:'Draft from offline'},outbox:[{id:'queued'}]};
-  await f.archive.serial(()=>f.archive.composer(f.account,'composerWrite',{sessionId,revision:0,value}));
-  b.send({type:'composerRead',sessionId});await new Promise(setImmediate);
-  assert.equal(b.replies[0].value.value.draft.text,'Draft from offline');
-  b.send({type:'composerPending',identity:'c'.repeat(64)});await new Promise(setImmediate);
-  assert.equal(b.replies[1].ok,false);
-  b.send({type:'composerWrite',sessionId,revision:1,value:{draft:null,outbox:[]}});await new Promise(setImmediate);
-  assert.equal(b.replies[2].value.applied,true);
-  const pending=await f.archive.serial(()=>f.archive.composer(f.account,'composerPending',{}));
-  assert.equal(pending.sessions.length,0);
- }finally{f.close();}
-});
-test('a late Harmony authentication proof cannot reauthorize an account after logout',async()=>{
- const f=await fixture();try{
-  const b=bridgeFixture(f);let release;
-  b.bridge.http.json=()=>new Promise(resolve=>{release=resolve;});
-  b.send({type:'auth',status:'valid'});await new Promise(setImmediate);
-  b.send({requestId:'2',type:'auth',status:'loggedOut'});await new Promise(setImmediate);
-  release(b.proof);await new Promise(setImmediate);
-  assert.equal(f.sql.prepare('SELECT status FROM accounts').get().status,'loggedOut');
-  assert(b.replies.some(reply=>reply.ok===false));assert.equal(b.bridge.account,null);
- }finally{f.close();}
-});
-
-test('Legacy archives remain on disk and a loopback page cannot read or mutate them',async()=>{
- const f=await fixture();try{
-  const address='https://'+'a'.repeat(64)+'.cloud.codexbridge.invalid',account=await f.archive.bind(address,'Cloud','cloud:'+'a'.repeat(64),'b'.repeat(64));
-  await f.archive.merge(account,{sessionId:f.session,title:'Saved cloud chat',source:'live',syncedAt:100,clearRevision:account.revision,turns:[{id:'turn',questionTime:100,messages:[message('answer','Saved text',1)]}]});
-  const b=bridgeFixture(f);assert.throws(()=>b.guard.navigate('http://127.0.0.1:32123'));let calls=0;b.bridge.http.json=async()=>{calls++;};
-  for(const action of ['list','composerWrite'])b.send({type:'preview',action,sessionId:f.session,value:{draft:{text:'No'}}});
-  await new Promise(setImmediate);
-  assert.equal(calls,0);assert.equal(b.bridge.account,null);assert.deepEqual(b.replies.map(r=>r.ok),[false,false]);
-  assert.equal((await f.archive.list(account)).sessions[0].title,'Saved cloud chat');
- }finally{f.close();}
-});
-test('A different private host needs independent native proof before linking an archive',async()=>{
- const f=await fixture();try{
-  const target='https://other.example.ts.net',b=bridgeFixture(f,target);
-  b.bridge.http.json=async()=>({...b.proof,sessionSync:{...b.proof.sessionSync,identity:'c'.repeat(64)}});
-  b.send({type:'auth',status:'valid'});await new Promise(setImmediate);
-  assert.equal(b.replies[0].ok,false);assert.equal(await f.archive.forAddress(target),null);
-  b.bridge.http.json=async()=>b.proof;b.send({type:'auth',status:'valid'});await new Promise(setImmediate);
-  assert.equal(b.replies[1].ok,true);assert.equal((await f.archive.forAddress(target)).id,f.account.id);
- }finally{f.close();}
-});
 
 function nativeReader(f) {
  if(!f.context.reading){
@@ -264,50 +199,6 @@ test('Native reader discards delayed selections, cancelled reads, clear revision
  }finally{f.close();}
 });
 
-test('A06 permits warm reading only with an unlocked matching device, live document and unmodified binding',async()=>{
- const f=await fixture();
- try {
-  const {bridge,guard,send,proof}=bridgeFixture(f),base=guard.base,gen=guard.generation;
-  f.context.DeviceBinding.load=async()=>({name:'session',token:'fixture'});
-  f.context.DeviceBinding.credential=()=>({token:'fixture'});
-  assert.equal(await bridge.readable(base,gen),false);
-  send({type:'auth',status:'valid'});await new Promise(setImmediate);
-  assert.equal(await bridge.readable(base,gen),true);
-  f.context.GatewayHttp.prototype.json=async()=>proof;
-  assert.equal(await bridge.verifyResume(base,gen),true);
-  f.context.GatewayHttp.prototype.json=async()=>({...proof,sessionSync:{...proof.sessionSync,identity:'c'.repeat(64)}});
-  assert.equal(await bridge.verifyResume(base,gen),false);
-  assert.equal(await bridge.readable(base,gen),false);
-  send({type:'auth',status:'valid'});await new Promise(setImmediate);
-  assert.equal(await bridge.readable(base,gen),true);
-  f.context.DeviceBinding.load=async()=>null;
-  assert.equal(await bridge.readable(base,gen),false);
-  f.context.DeviceBinding.load=async()=>({name:'session',token:'other'});
-  assert.equal(await bridge.readable(base,gen),false);
-  f.context.DeviceBinding.load=async()=>({name:'session',token:'fixture'});
-  await f.archive.clear(await f.archive.forAddress(base),0,500);
-  assert.equal(await bridge.readable(base,gen),false);
-  guard.navigate(base);assert.equal(await bridge.verifyResume(base,gen),false);
- }finally{f.close();}
-});
-
-test('Archive preparation cannot release a stale document or accept writes when storage fails',async()=>{
- const f=await fixture();
- try {
-  const {bridge,guard,send,replies}=bridgeFixture(f);
-  let release;
-  bridge.ready=new Promise(done=>{release=done;});
-  send({type:'auth',status:'valid'});guard.navigate(guard.base);release(true);
-  await new Promise(setImmediate);
-  assert.equal(bridge.account,null);assert.equal(replies.length,0);
-  bridge.ready=Promise.resolve(false);
-  send({type:'composerWrite',sessionId:f.session,revision:0,value:{draft:{text:'unsaved'}}});
-  await new Promise(setImmediate);
-  assert.equal(replies.at(-1).ok,false);
-  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM composer').get().n,0);
- }finally{f.close();}
-});
-
 test('Native back navigation follows message keys across insertions and a surviving neighbor after removal',async()=>{
  const f=await fixture();
  try{
@@ -342,67 +233,6 @@ test('A02 native startup preference does not invent a recent choice and preserve
   await f.archive.unlinkRoute(base);
   assert.equal(f.sql.prepare('SELECT count(*) AS n FROM startup_preferences').get().n,0);
  }finally{f.close();}
-});
-
-test('A02 native preference bridge requires the current independently verified account',async()=>{
- const f=await fixture();
- try{
-  const b=bridgeFixture(f);
-  b.send({type:'startupMode',mode:'recent',explicit:true,identity:'c'.repeat(64)});
-  await new Promise(setImmediate);assert.equal(b.replies[0].ok,false);
-  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM startup_preferences').get().n,0);
-  b.send({type:'startupMode',mode:'empty',explicit:true});
-  await new Promise(setImmediate);assert.equal(b.replies[1].value.mode,'empty');
-  b.send({type:'auth',status:'loggedOut'});await new Promise(setImmediate);
-  await assert.rejects(f.archive.startupMode(f.account,'https://gateway.example.ts.net','recent',true));
- }finally{f.close();}
-});
-
-test('Logout immediately retires an auth request queued behind a slow database and clears binding despite failure',async()=>{
- for(const available of [true,false]){
-  const f=await fixture();
-  try{
-   const {bridge,send}=bridgeFixture(f);
-   let release,clears=0;
-   f.context.DeviceBinding.clear=async()=>{clears++;};
-   bridge.ready=new Promise(resolve=>{release=resolve;});
-   send({type:'auth',status:'valid'});
-   send({type:'auth',status:'loggedOut',requestId:'2'});
-   assert.equal(clears,1);
-   release(available);await new Promise(setImmediate);
-   assert.equal(bridge.account,null);
-   if(available)assert.equal((await f.archive.account(f.account.id)).status,'loggedOut');
-  }finally{f.close();}
- }
-});
-
-test('A06 unbound, cleared, unlinked and newly denied documents cannot resume online actions',async()=>{
- for(const mode of ['unknown','clear','unlink','denied','switch','logout']){
-  const f=await fixture();
-  try{
-   const {bridge,send,proof,guard}=bridgeFixture(f),base=guard.base;
-   let release;
-   bridge.resumeHttp.json=()=>new Promise(resolve=>{release=resolve;});
-   if(mode==='unknown'){
-    assert.equal(await bridge.verifyResume(base,guard.generation),false);
-    assert.equal(release,undefined);continue;
-   }
-   send({type:'auth',status:'valid'});await new Promise(setImmediate);
-   const pending=bridge.verifyResume(base,guard.generation);
-   if(mode==='clear')await f.archive.clear(f.account,0,500);
-   if(mode==='unlink')await f.archive.unlinkRoute(base);
-   if(mode==='switch'){
-    bridge.http.json=async()=>({...proof,sessionSync:{...proof.sessionSync,identity:'c'.repeat(64)}});
-    send({type:'auth',status:'valid',identity:'c'.repeat(64)});await new Promise(setImmediate);
-   }
-   if(mode==='logout'){send({type:'auth',status:'loggedOut'});await new Promise(setImmediate);}
-   release(['denied','switch','logout'].includes(mode)?{authenticated:false}:proof);
-   assert.equal(await pending,false);
-   if(mode==='denied')assert.equal((await f.archive.forAddress(base)).status,'unknownRejected');
-   if(mode==='switch')assert.equal((await f.archive.forAddress(base)).status,'valid');
-   if(mode==='logout')assert.equal((await f.archive.forAddress(base)).status,'loggedOut');
-  }finally{f.close();}
- }
 });
 
 test('A04 removing an alias forgets its preference and retains records and drafts until explicit clear',async()=>{
@@ -492,7 +322,7 @@ function assertPlainRead(args) {
 
 function snapshotFixture(f){
  nativeReader(f);
- const b=bridgeFixture(f),requests=[];
+ privateReaderContext(f);const requests=[];
  const deliveryCode=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/DeliverySettings.ets','utf8')
   .replace(/^import .*;$/gm,'').replaceAll('export ','');
  vm.runInContext(stripTypeScriptTypes(deliveryCode),f.context);
@@ -507,9 +337,9 @@ function snapshotFixture(f){
  vm.runInContext(stripTypeScriptTypes(code)+'\nglobalThis.online={OnlineReader,SessionTarget}',f.context);
  f.context.DeviceBinding.load=async()=>({name:'session',token:'fixture'});
  f.context.DeviceBinding.credential=()=>({token:'fixture'});
- const id='12345678-1234-4234-9234-123456789011',base=b.guard.base;
+ const id='12345678-1234-4234-9234-123456789011',base='https://gateway.example.ts.net';
  const target=(provider='codex',host='local',key=id)=>JSON.stringify([provider,host,key]);
- const auth={...b.proof,enabledClients:['codex']};
+ const auth={authenticated:true,sessionSync:{version:1,gatewayId:'a'.repeat(32),identity:'b'.repeat(64)},enabledClients:['codex']};
  const meta={id,host:'local',title:'read only',status:'active',liveActivity:{phase:'thinking'},access:{canSend:true}};
  const catalog={sessions:[{...meta}],complete:true,remoteHosts:[],unavailableHosts:[]};
  const rows=[{key:'q',version:'v1',role:'user',turnId:'t',text:'Q'},{key:'a',version:'v1',role:'assistant',turnId:'t',text:'A'}];
@@ -599,20 +429,6 @@ test('A03 A06 a delayed A → B → A read or a cleanup during online verificati
   const a2=reader.recent(target());await new Promise(setImmediate);
   wait[0](wire);assert.equal(await a,null);
   await f.archive.clear(f.account,0,1);wait[1](wire);assert.equal((await a2).denied,true);
- }finally{f.close();}
-});
-
-test('A06 resume distinguishes an explicit HTTP denial from an unreachable computer',async()=>{
- const f=await fixture();
- try{
-  const {bridge,guard,send}=bridgeFixture(f),base=guard.base,gen=guard.generation;
-  send({type:'auth',status:'valid'});await new Promise(setImmediate);
-  bridge.resumeHttp.json=async()=>{throw Error('timeout');};
-  await assert.rejects(bridge.verifyResume(base,gen));
-  assert.equal((await f.archive.forAddress(base)).status,'valid');
-  bridge.resumeHttp.json=async()=>{throw Error('网关请求失败 403');};
-  assert.equal(await bridge.verifyResume(base,gen),false);
-  assert.equal(bridge.account,null);assert.equal((await f.archive.forAddress(base)).status,'unknownRejected');
  }finally{f.close();}
 });
 
@@ -925,37 +741,6 @@ test('A07 fetching a 40-row page reads only its budgeted bodies in a single orde
   assert.equal(f.queries.filter(sql=>/SELECT .*content FROM records/.test(sql)).length,1);
   assert.equal(f.queries.filter(sql=>sql.includes('key IN (')).length,1);
  }finally{f.close();}
-});
-
-test('A02 A04 bridge shows a warmed root only while the verified automatic opening is still pending',async()=>{
- for(const scenario of ['match','disabled','settled','blank','wrong-entry','different-session','clear','old-document']){
-  const f=await fixture();
-  try{
-   const {warm,prepare,session,base}=await warmFixture(f);
-   const guard=new f.context.DocumentGuard();guard.navigate(base);
-   const bridge=new f.context.OfflineBridge(f.archive,guard,{getUrl:()=>base+'/'},'test');
-   const visible=[];
-   bridge.startup=warm;bridge.showStartup=page=>visible.push(page?.session||null);
-   const sync={gatewayId:f.account.gateway,identity:f.account.identity};
-   bridge.http.json=async()=>({authenticated:true,enabledClients:['codex'],sessionSync:{version:1,...sync}});
-   const request=(type,extra={})=>bridge.handle({type,...sync,...extra},guard.generation,'session=fixture');
-   assert.equal(await prepare(),true);
-   bridge.detach(true);
-   await request('auth',{status:'valid'});
-   if(scenario==='disabled'){
-    bridge.previewEnabled=false;bridge.network={available:true,route:'test',epoch:1};
-    assert.equal(await request('startupCandidate',{sessionId:session,client:'codex'}),null);
-    assert.equal(bridge.startupUsed,false);
-   }
-   if(scenario==='settled')await request('startupSettled');
-   if(scenario==='clear')await f.archive.clear(f.account,0,200);
-   if(scenario==='old-document')bridge.detach();
-   await request('startupMode',{explicit:false,mode:scenario==='blank'?'empty':'recent',
-    sessionId:scenario==='different-session'?session+' ':session,client:scenario==='wrong-entry'?'claude':'codex'});
-   assert.deepEqual(visible.filter(Boolean),scenario==='match'?[session]:[],scenario);
-   await request('startupSettled');assert.equal(visible.at(-1),null);
-  }finally{f.close();}
- }
 });
 
 function directoryFixture(f){
@@ -1779,21 +1564,12 @@ async function nativeDraftFixture(f){
   view.type=text=>{view.text=model.fields.text=text;view.changed();};
   view.aboutToAppear();return view;
  };
- const online=api=>{
-  const window=new EventTarget(),document=new EventTarget();
-  window.CodexBridgeNativeOffline={request:fields=>f.archive.serial(()=>f.archive.composer(f.account,fields.type,fields))};
-  vm.runInNewContext(fs.readFileSync('web/features/chat/offline-reader/composer-store.js','utf8'),
-   {window,document,CustomEvent,URLSearchParams,crypto:crypto.webcrypto,setTimeout:()=>0,clearTimeout(){}});
-  const check={...auth,draftIdentity:gateway};
-  window.BridgeOfflineComposer.bind(check,(path,body)=>path==='/api/auth'?check:api(path,body));
-  return window.BridgeOfflineComposer;
- };
- return {session,account,gateway,read,write,seed,open,mount,online,target,snapshot};
+ return {session,account,gateway,read,write,seed,open,mount,target,snapshot};
 }
 
-test('A08 native enqueue and two web reconnects deliver only A, preserving a later native draft and quote selection',async()=>{
+test('A08 native enqueue preserves an independent draft and quote selection',async()=>{
  const f=await fixture();try{
-  const {seed,open,mount,online,read,account,session}=await nativeDraftFixture(f);
+  const {seed,open,mount,read,write}=await nativeDraftFixture(f);
   await seed({draft:{text:'A😀',selectionStart:1,selectionEnd:3}});
   const model=await open(),panel=mount(model);
   panel.focus();await new Promise(done=>setTimeout(done,5));assert.deepEqual(panel.controller.range,[1,3]);
@@ -1804,35 +1580,20 @@ test('A08 native enqueue and two web reconnects deliver only A, preserving a lat
   const [item]=queued.outbox;
   assert.equal(item.body.text,'> 第一行\n> 第二行\n\nA😀');assert.equal(item.body.workMode,'default');
   assert.equal(item.state,'pending');assert.equal(queued.context.usage,42);
-  let complete,started;const waiting=new Promise(done=>{started=done;}),posts=[];
-  const api=async(path,body)=>{
-   assert.match(path,/\/delivery\?/);
-   if(!body)return {deliveryVersion:1,account,ready:true,status:'notFound'};
-   posts.push(body);started();return new Promise(done=>{complete=done;});
-  };
-  const first=online(api),second=online(api);
-  const draining=Promise.all([first.flush(),first.flush(),second.flush()]);
-  await waiting;
-  assert.equal((await read()).value.outbox[0].state,'checking');
-  panel.type('B');assert.equal(await panel.save(),true);assert.equal(panel.ready,false);
-  complete({id:item.id,status:'accepted'});await draining;
-  assert.equal(posts.length,1);assert.equal(posts[0].id,item.id);assert.equal(posts[0].sessionId,JSON.parse(session)[2]);
-  const saved=(await read()).value;assert.equal(saved.draft.text,'B');assert.equal(saved.outbox.length,0);
+  await write({...queued,outbox:[{...item,state:'checking'}]});
+  panel.type('B');assert.equal(await panel.save(),true);
+  const saved=(await read()).value;assert.equal(saved.draft.text,'B');assert.equal(saved.outbox[0].state,'checking');
   panel.aboutToDisappear();
  }finally{f.close();}
 });
 
 test('A08 native outbox never replays a checking message when gateway lost its response',async()=>{
  const f=await fixture();try{
-  const {seed,open,online,account,read}=await nativeDraftFixture(f);
+  const {seed,open,write,read}=await nativeDraftFixture(f);
   await seed();const editor=await open();await editor.store(true);
-  let posts=0;
-  const api=async(path,body)=>{
-   if(body){posts++;throw Error('lost response');}
-   return {deliveryVersion:1,account,ready:true,status:'notFound'};
-  };
-  await online(api).flush();await online(api).flush();
-  const reopened=await open();assert.equal(posts,1);assert.equal(reopened.canQueue(),false);
+  const queued=(await read()).value;
+  await write({...queued,outbox:[{...queued.outbox[0],state:'checking'}]});
+  const reopened=await open();assert.equal(reopened.canQueue(),false);
   reopened.fields.text='下一条';await reopened.store();await assert.rejects(reopened.store(true));
   assert.equal((await read()).value.outbox[0].state,'checking');
  }finally{f.close();}
@@ -2935,7 +2696,7 @@ test('A15 editing the first final segment rebinds the last row even with an unch
 
 function processComponent(f){
  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingProcess.ets','utf8')
-   .split('  build() {')[0].split('@Component')[1].replace('export struct ReadingProcess','class Segment').replace(/@Watch\('[a-zA-Z]+'\) /g,'').replace(/@(State|Prop) /g,'')+'}';
+   .split('  build() {')[0].split('@Component')[1].replace('export struct ReadingProcess','class Segment').replaceAll('@BuilderParam ', '').replace(/@Watch\('[a-zA-Z]+'\) /g,'').replace(/@(State|Prop) /g,'')+'}';
  return vm.runInContext(stripTypeScriptTypes(src)+'\nSegment',f.context);
 }
 
@@ -3076,7 +2837,7 @@ test('A07 A10 a rapid stream of process versions shares one preview budget and e
   let reads=0;
   const make=version=>{
     const panel=new Segment();Object.assign(panel,{online:true,session:'one',choices,visible:true,
-      item:{key:'s',turn:'t',version,ended:false},read:async()=>{reads++;return [{text:'ok'}];}});
+      item:new (vm.runInContext('ReadingRow',f.context))({role:'process',key:'s',turnId:'t',version,processCount:1}),read:async()=>{reads++;return [{text:'ok'}];}});
     panel.aboutToAppear();return panel;
   };
   const active=make('v1');await active.load();assert.equal(reads,1);active.aboutToDisappear();
@@ -4354,14 +4115,17 @@ test('A07 A11 A13 native width belongs to each reading area and changes style wi
  }
 });
 
-test('A07 rotation keeps a verified bottom in either reader until the user or a new route takes over',async()=>{
+test('A07 rotation keeps a verified bottom in either reader until the user or a new route takes over',async t=>{
  for(const side of [false,true]){
   const f=await fixture();try{
    const {reader,target}=snapshotFixture(f);
    f.context.ScrollSource={SCROLLER:1,SCROLLER_ANIMATION:2,EDGE_EFFECT:3,DRAG:4};
-   const page=nativeLivePage(f,reader,await reader.recent(target()));page.side=side;
-   const settle=()=>new Promise(resolve=>setTimeout(resolve,5));
-   await settle();
+   const proof=await reader.recent(target());
+   // Three nested 80 ms checks must not race a busy CI worker's real clock.
+   t.mock.timers.enable({apis:['setTimeout']});
+   const page=nativeLivePage(f,reader,proof);page.side=side;
+   const settle=()=>t.mock.timers.tick(5);
+   settle();
    const narrow=side?360:674,wide=side?360:1078;
    let edges=0,atEnd=true;
    page.scroll.isAtEnd=()=>atEnd;
@@ -4374,27 +4138,27 @@ test('A07 rotation keeps a verified bottom in either reader until the user or a 
    page.measureReading(narrow,950);page.trackEnd();atEnd=false;
    let scale=1;
    page.getUIContext=()=>({px2vp:value=>value,fp2px:value=>value*scale});
-   page.checkFontScale();scale=1.4;page.checkFontScale();await settle();assert.equal(edges,1);
-   page.display={fontSize:'20'};page.styleChanged();await settle();assert.equal(edges,2);
-   await new Promise(resolve=>setTimeout(resolve,320));assert.equal(edges,5);
-   await new Promise(resolve=>setTimeout(resolve,100));assert.equal(edges,5);
-   page.keepEnd(true);await settle();assert.equal(edges,6);
+   page.checkFontScale();scale=1.4;page.checkFontScale();settle();assert.equal(edges,1);
+   page.display={fontSize:'20'};page.styleChanged();settle();assert.equal(edges,2);
+   for(const count of [3,4,5]){t.mock.timers.tick(80);assert.equal(edges,count);}
+   t.mock.timers.tick(100);assert.equal(edges,5);
+   page.keepEnd(true);settle();assert.equal(edges,6);
    page.scrollStarted(-20,4);page.scrollFinished();
-   await new Promise(resolve=>setTimeout(resolve,105));assert.equal(edges,6);
+   t.mock.timers.tick(105);assert.equal(edges,6);
    atEnd=true;page.trackEnd();atEnd=false;
    assert.deepEqual(anchors,[]);edges=0;
-   page.measureReading(wide,546);await settle();assert.equal(edges,1);
-   page.measureReading(narrow,950);page.scrollStarted(-20,4);page.scrollFinished();await settle();
+   page.measureReading(wide,546);settle();assert.equal(edges,1);
+   page.measureReading(narrow,950);page.scrollStarted(-20,4);page.scrollFinished();settle();
    assert.equal(edges,1);assert.equal(page.endRoute,null);
-   page.measureReading(wide,546);await settle();assert.equal(edges,1);
+   page.measureReading(wide,546);settle();assert.equal(edges,1);
    assert.deepEqual(anchors,side?[]:[page.first]);
-   atEnd=true;page.trackEnd();page.measureReading(narrow,950);page.beginFind();await settle();
+   atEnd=true;page.trackEnd();page.measureReading(narrow,950);page.beginFind();settle();
    assert.equal(edges,1);page.endFind(true);clearTimeout(page.liveTimer);
-   page.trackEnd();page.measureReading(wide,546);page.approvals=[{}];await settle();assert.equal(edges,1);
+   page.trackEnd();page.measureReading(wide,546);page.approvals=[{}];settle();assert.equal(edges,1);
    page.approvals=[];page.measureReading(narrow,950);page.route=page.route.advance('next');
-   await settle();assert.equal(edges,1);
-   page.trackEnd();page.measureReading(wide,546);page.aboutToDisappear();await settle();assert.equal(edges,1);
-  }finally{f.close();}
+   settle();assert.equal(edges,1);
+   page.trackEnd();page.measureReading(wide,546);page.aboutToDisappear();settle();assert.equal(edges,1);
+  }finally{t.mock.timers.reset();f.close();}
  }
 });
 
@@ -4414,7 +4178,7 @@ test('A07 A15 A16 command disclosure is scoped, survives lazy eviction, and neve
   m.togglePart(true);m.togglePart(false);item.version='updated';const restored=mount();
   assert.equal(restored.partOpen(true),true);assert.equal(restored.partOpen(false),false);
   assert.equal(restored.item.input,'命😀');assert.equal(restored.item.output,'1\n2');assert.equal(restored.item.text,'命😀\n\n1\n2');
-  for(const patch of [{session:'side'},{online:false},{item:{...item,turn:'t2',presentation:()=>[]}}]){
+  for(const patch of [{session:'side'},{online:false},{item:{...item,turn:'t2',takeReply:()=>false,presentation:()=>[]}}]){
    const other=mount(patch);assert.equal(other.partOpen(true),false);assert.equal(other.partOpen(false),true);
   }
   const Segment=processComponent(f),seg=new Segment();Object.assign(seg,{item:new Row({key:'group',role:'process'}),choices,session:'main',processDefault:'closed'});
@@ -5814,9 +5578,9 @@ test('A07 A15 a folded mixed group restores prose before and after tool pages wi
     calls.push(route.cursor);return {page:{session:target(),rows:route.cursor?[first,tool]:[last],next:''},previous:route.cursor?'':'<last'};
   }});
   const Segment=processComponent(f),seg=new Segment();
-  Object.assign(seg,{item,session:target(),visible:true,online:true,read:(r,register)=>page.readSegment(r,register)});
+  Object.assign(seg,{item,session:target(),visible:true,online:true,watch:fn=>page.source.watchProcess(item.renderId,fn),read:(r,register)=>page.readSegment(r,register)});
   seg.aboutToAppear();assert(!seg.expanded);await seg.load();
-  assert.deepEqual(calls,['','<last']);assert.deepEqual(events,[1]);assert.equal(page.source.totalCount(),3);
+  assert.deepEqual(calls,['','<last']);assert.deepEqual(events,[]);assert.equal(seg.sectionKeys.length,3);assert.equal(page.source.totalCount(),3);
   assert.equal(page.source.getData(1).key,key);assert.equal(item.sections[0],first);assert.equal(item.sections[2],last);
   assert(page.source.contains(first));assert(!page.source.contains(tool));assert(!first.answer&&!last.answer);
   page.source.load([]);assert(!page.source.contains(first));seg.aboutToDisappear();page.aboutToDisappear();
@@ -7919,4 +7683,171 @@ test('T12 offline giant Unicode answer uses the stored variable-width neighbours
   await f.archive.clear(f.account,0,101);
   await assert.rejects(reader.savedChunk(recent.detail(owner).advance('0')));
  }finally{f.close();}
+});
+
+test('P2 desktop notLoaded separates actions, binds confirmation to the same application epoch',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,wire,auth,respond,target,catalog}=snapshotFixture(f);
+  auth.draftIdentity='a'.repeat(64);auth.csrf='s'.repeat(43);
+  catalog.sessions[0].cwd='/work';
+  Object.assign(wire.meta,{cwd:'/work',status:'notLoaded',requests:[],connected:false,draftAccountIdentity:'b'.repeat(64),
+    access:{source:'desktop',canSend:false,canReconnect:true,readOnly:false},
+    actions:{read:true,send:false,attach:true,epoch:'1'.repeat(64)}});
+  let posts=0;
+  reader.http.json=async(...args)=>{
+   if(!args[3])return respond(...args);
+   assert.deepEqual(JSON.parse(args[3]),{activate:true,epoch:'1'.repeat(64)});posts++;return {ok:true,connected:true};
+  };
+  const proof=await reader.recent(target());
+  assert(proof.canConnectDesktop&&!proof.canCompose);assert.equal(posts,0);
+  wire.meta.actions.epoch='2'.repeat(64);assert.equal(await reader.connectDesktop(proof,()=>true),false);
+  wire.meta.actions.epoch='1'.repeat(64);wire.meta.queued=[{id:'q'}];
+  assert.equal(await reader.connectDesktop(proof,()=>true),false);assert.equal(posts,0);
+  wire.meta.queued=[];assert.equal(await reader.connectDesktop(proof,()=>true),true);assert.equal(posts,1);
+  assert(!proof.canCompose);
+ }finally{f.close();}
+});
+
+test('P5 quota reads only the current client and drops results after closing settings',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,auth,respond}=snapshotFixture(f);
+  auth.draftIdentity='a'.repeat(64);
+  let visible=true,close=false,reads=0,status='ok';
+  const quota=()=>reader.quota('codex',()=>visible,()=>assert.fail('unexpected rejection'));
+  reader.http.json=async(...args)=>{
+    if(args[1]==='/api/auth')return respond(...args);
+    assert.equal(args[1],'/api/account/quota?client=codex');assertPlainRead(args);reads++;
+    if(close)visible=false;
+    return {binding:'a'.repeat(64),source:'OpenAI',status,updatedAt:1810000000,
+      windows:[{remaining:status==='exhausted'?0:30,unit:'%',label:'5 小时',resetAt:1810000600}]};
+  };
+  assert.match(await quota(),/剩余 30 %/);
+  status='exhausted';assert.match(await quota(),/已用尽/);
+  status='unsupported';assert.match(await quota(),/不支持/);
+  status='unavailable';assert.match(await quota(),/暂时/);
+  close=true;status='ok';assert.equal(await quota(),'');assert.equal(reads,5);
+ }finally{f.close();}
+});
+
+test('A07 A10 back from command restores the verified process locally after a live update or disconnect',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,wire,respond,target}=snapshotFixture(f),v='a'.repeat(24),key='process-'+v;
+  const group={role:'activity',kind:'processPage',key,processCursor:key,turnId:'t',version:v,order:1,processCount:2};
+  wire.sourceVersion=v;wire.rows=[{...wire.rows[0],order:0},group];wire.index=structuredClone(wire.rows);
+  const rows=[1,2].map(order=>({role:'activity',kind:'commandExecution',turnId:'t',version:v,order,
+   key:v+'-'+order,text:'cmd '+order,truncated:true,detailCursor:v+'-'+order}));
+  let stamp=v,reads=0;
+  reader.http.json=async(...args)=>{
+   const q=new URL(args[1],'https://fixture.invalid').searchParams;reads++;
+   if(q.get('mode')==='watch')return {version:stamp};
+   if(q.get('mode')==='process')return {version:v,rows,index:structuredClone(rows),hasMore:true,next:rows[1].key,
+    previous:rows[0].key,hasEarlier:true};
+   if(q.get('mode')==='body')return {version:v,key:rows[1].key,offset:0,next:null,text:'command output'};
+   return respond(...args);
+  };
+  const root=await reader.recent(target());page=nativeLivePage(f,reader,root);
+  const toasts=[],scroll=[];let closed=0;
+  page.getUIContext=()=>({getPromptAction:()=>({showToast:t=>toasts.push(t.message)})});page.close=()=>closed++;
+  page.scroll.scrollToIndex=(i,_,align,opts)=>scroll.push([i,opts.extraOffset]);
+  for(const offline of [false,true]){
+   stamp=v;
+   await page.detailPage(page.route.detail(page.source.getData(1)),'open');
+   assert.equal(page.route.mode,'process',toasts.join());
+   const process=page.route,step=page.source.getData(1);page.first=1;
+   await page.detailPage(page.route.detail(step),'open');
+   assert.equal(page.route.mode,'body',toasts.join());
+   stamp='c'.repeat(24);if(offline)page.signal(false);
+   const before=reads;page.back();await new Promise(resolve=>setTimeout(resolve,8));
+   assert.equal(page.route,process);assert.equal(page.source.getData(1),step);assert.equal(page.first,1);
+   assert.equal(page.previousStep,'<'+rows[0].key);assert.equal(page.more,'>'+rows[1].key);
+   assert.deepEqual(scroll.at(-1),[1,8]);assert.equal(reads,before);assert.deepEqual(toasts,[]);
+   page.back();assert.equal(page.route.mode,'recent');assert.equal(page.proof,root);assert.equal(page.first,0);
+   assert.equal(page.parents.length,0);assert.equal(page.interrupted,offline);
+  }
+  page.back();assert.equal(closed,1);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('A07 A10 retained detail parents cannot cross revocation, a replaced proof, or a cancelled late read',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,target,wire}=snapshotFixture(f),v='b'.repeat(24),group='process-'+v;
+  wire.sourceVersion=v;wire.rows=[{...wire.rows[0],order:0},{key:group,processCursor:group,version:v,
+   kind:'processPage',turnId:'t',role:'activity',processCount:1,order:1}];wire.index=structuredClone(wire.rows);
+  const load=reader.read.bind(reader);
+  for(const mode of ['revoke','replace','deny','cancel']){
+   reader.read=load;
+   const proof=await reader.recent(target()),replacement=await reader.recent(target());
+   const page=nativeLivePage(f,reader,proof),events=[];
+   page.reject=()=>events.push('identity');page.unavailable=()=>events.push('access');
+   try{
+    const step=proof.page.rows[0],process=page.route.detail(page.source.getData(1));
+    reader.read=async()=>({page:{session:target(),title:'执行详情',rows:[step],next:''},previous:''});
+    await page.detailPage(process,'open');assert.equal(page.parents.length,1);
+    if(mode==='cancel'){
+     let finish;reader.read=()=>new Promise(resolve=>{finish=resolve;});
+     const pending=page.detailPage(process.detail(step),'open');
+     page.back();assert.equal(page.checking,false);page.back();assert.equal(page.route.mode,'recent');
+     finish({denied:true,identityRejected:true});await pending;
+     assert.deepEqual(events,[]);assert.equal(page.proof,proof);assert.equal(page.parents.length,0);
+     continue;
+    }
+    if(mode==='deny'){
+     reader.read=async()=>({denied:true});await page.detailPage(process.detail(step),'open');
+    }else{
+     if(mode==='revoke')proof.deny(true);else page.proof=replacement;
+     page.back();
+    }
+    assert.deepEqual(events,[mode==='revoke'?'identity':'access']);
+    assert.equal(page.parents.length,0);assert.equal(page.source.totalCount(),0);
+    assert.equal(page.proof,null);assert.equal(page.timeline,null);
+   }finally{page.aboutToDisappear();}
+  }
+ }finally{f.close();}
+});
+
+test('P2 Harmony one explicit desktop tap survives an equivalent live proof but not a changed owner',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,wire,auth,respond,target,catalog}=snapshotFixture(f);
+  auth.draftIdentity='a'.repeat(64);auth.csrf='s'.repeat(43);catalog.sessions[0].cwd='/work';
+  Object.assign(wire.meta,{cwd:'/work',status:'notLoaded',requests:[],connected:false,draftAccountIdentity:'b'.repeat(64),
+    access:{source:'desktop',canSend:true,canReconnect:true,readOnly:false}});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+  const equivalent=await reader.recent(target());assert.notEqual(equivalent,proof);
+  const child=reader.projectReader();let posts=0,swap=equivalent;
+  page.online.projectReader=()=>child;
+  child.http.json=async(...args)=>{
+   if(!args[3]){page.proof=swap;return respond(...args);}
+   posts++;assert.deepEqual(JSON.parse(args[3]),{activate:true});return {ok:true,connected:true};
+  };
+  let checks=0;page.hint=()=>{checks++};
+  assert(page.connectAvailable);await page.recoverInput();
+  assert.equal(posts,1);assert.equal(checks,1);assert(!page.composeReady);
+  const changed=await reader.recent(target());changed.draftAccount='c'.repeat(64);swap=changed;
+  await page.recoverInput();assert.equal(posts,1);assert(!page.composeReady);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('P2 disconnected desktop and a rejected attachment stay readable, show a cause and never retry a post',async()=>{
+ const f=await fixture();let page;
+ try {
+  const {reader,wire,auth,respond,target,catalog}=snapshotFixture(f);
+  auth.draftIdentity='a'.repeat(64);auth.csrf='s'.repeat(43);catalog.sessions[0].cwd='/work';
+  Object.assign(wire.meta,{cwd:'/work',status:'idle',requests:[],connected:false,draftAccountIdentity:'b'.repeat(64),
+    access:{source:'desktop',canSend:true,canReconnect:true,readOnly:false},
+    actions:{read:true,attach:true,send:false,epoch:'1'.repeat(64),desktopLink:'disconnected'}});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+  assert.match(page.desktopLink,/电脑网关尚未连接 Codex/);
+  const child=reader.projectReader();let posts=0;
+  child.http.json=async(...args)=>{if(!args[3])return respond(...args);posts++;throw Error('网关请求失败 409');};
+  page.online.projectReader=()=>child;page.hint=()=>{};
+  await page.recoverInput();assert.equal(posts,1);assert.match(page.connectionIssue,/检查 Codex 接入/);
+  assert(page.source.totalCount()>0);assert(!page.composeReady);
+  page.setComposer(proof);assert.match(page.connectionIssue,/检查 Codex 接入/);assert.equal(posts,1);
+  page.setComposer(null);assert.equal(page.connectionIssue,'');assert.equal(page.desktopLink,'');
+ } finally {page?.aboutToDisappear();f.close();}
 });

@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
 
-from bridge.api.assets import FONT_ROUTE, PDF_CMAP_ROUTE, PDF_FONT_ROUTE, STATIC
 from bridge.clients.codex.remote import RemoteCatalog, RemoteCliModels
 from bridge.clients.claude.remote import worker_source as claude_worker_source
 from bridge.features.auth import tls
@@ -16,27 +15,6 @@ from bridge.resources import project_root, source_text
 
 
 ROOT = Path(__file__).resolve().parents[1]
-# Public URLs from the pre-layout source snapshot (21ae09f). Physical directories
-# may change. Explicit host/layout/bootstrap entrypoints are added; physical
-# directories and manifest entries must not become public URLs.
-PUBLIC_URLS = set('''
-/ /bootstrap.js /host.js /cloud-web.js /layout.js /permissions.js /downloads.js /downloads.css
-/client-icons/codex.png /client-icons/claude.png /client-icons/deepseek.png /client-icons/zcode.png /client-icons/antigravity.png
-/client-navigation.js /client-navigation.css /client-lifecycle.js /client-lifecycle.css /desktop-sessions.js
-/client-accounts.js /cli-access.js /wsl-accounts.js /desktop-sessions.css /vendor/xterm/xterm.js
-/vendor/xterm/addon-fit.js /vendor/xterm/xterm.css /command-terminal-panel.js
-/list-sync.js /agents-panel.js /side-chat.js /terminal-panel.js /floating-panel.js /project-picker.js
-/git-panel.js /file-actions.js /code-syntax.js /workbench.js /source-view.js /pdf-preview.js /html-preview.js /vendor/pdfjs/pdf.min.mjs /vendor/pdfjs/pdf.worker.min.mjs /vendor/prism/source-view.min.js /image-viewer.js /workbench.css /i18n.js /app.js
-/composer-toolbar-editor.css /composer-toolbar-editor.js /modes.js /attachments.js /activity.js /fast-mode.js /accounts.js /account.js
-/account.css /history-transfer.js /presentation.js /presentation.css /markdown.js /message-actions.js
-/timeline.js /vendor/markdown-it.min.js /vendor/texmath.js
-/mermaid-renderer.js /mermaid-render-frame.js /vendor/mermaid/mermaid.min.js
-/mermaid-viewer.js /mermaid-viewer.css /mermaid-cards.js /mermaid-cards.css
-/vendor/katex/katex.min.js /vendor/katex/katex.min.css /style.css
-/manifest.webmanifest /icon.png /icon-ui.png /icon-favicon.png /icon-touch.png /icon-192.png
-/manifest-dark.webmanifest /icon-dark.png /icon-ui-dark.png /icon-favicon-dark.png /icon-touch-dark.png /icon-192-dark.png
-'''.split())
-
 SSH_SOURCES = {
     'bridge/clients/claude/history.py': ['image_event'],
     'bridge/clients/claude/remote_worker.py': ['profile', 'command', 'resume'],
@@ -112,46 +90,55 @@ def path_expression(node, names):
 
 
 class ResourceLayoutTests(unittest.TestCase):
-    def test_static_urls_stay_fixed_and_resolve_inside_web(self):
-        self.assertEqual(set(STATIC), PUBLIC_URLS)
-        layout = json.loads((ROOT/'web/assets.json').read_text())
-        web = (ROOT/'web').resolve()
-        for url, (relative, mime) in STATIC.items():
-            with self.subTest(url=url):
-                configured = layout.get(url, relative)
-                self.assertEqual(relative, tuple(configured) if isinstance(configured, list) else configured)
-                for item in (relative,) if isinstance(relative, str) else relative:
-                    target = (web/item).resolve()
-                    target.relative_to(web)
-                    self.assertTrue(target.is_file(), item)
-                self.assertTrue(mime)
-        # Directory relocation and manifest metadata do not become HTTP routes.
-        for url in ('/index.html', '/assets.json', '/shell/app.js',
-                    '/features/chat/permissions.js', '/../package.json',
-                    '/vendor/katex/fonts/../../package.json', '/vendor/katex/fonts/KaTeX_Main.js'):
-            self.assertNotIn(url, STATIC)
-            self.assertIsNone(FONT_ROUTE.fullmatch(url))
-        fonts = ROOT/'web/vendor/katex/fonts'
-        for path in fonts.iterdir():
-            if path.suffix in ('.woff', '.woff2', '.ttf'):
-                self.assertIsNotNone(FONT_ROUTE.fullmatch('/vendor/katex/fonts/'+path.name))
-        for path in (ROOT/'web/vendor/pdfjs/cmaps').iterdir():
-            if path.suffix == '.bcmap':
-                self.assertIsNotNone(PDF_CMAP_ROUTE.fullmatch('/vendor/pdfjs/cmaps/'+path.name))
-        for path in (ROOT/'web/vendor/pdfjs/standard_fonts').iterdir():
-            if path.suffix in ('.pfb', '.ttf'):
-                self.assertIsNotNone(PDF_FONT_ROUTE.fullmatch('/vendor/pdfjs/standard_fonts/'+path.name))
-        for url in ('/vendor/pdfjs/cmaps/../LICENSE', '/vendor/pdfjs/cmaps/sample.js',
-                    '/vendor/pdfjs/standard_fonts/../LICENSE', '/vendor/pdfjs/standard_fonts/sample.js'):
-            self.assertIsNone(PDF_CMAP_ROUTE.fullmatch(url))
-            self.assertIsNone(PDF_FONT_ROUTE.fullmatch(url))
+    def test_readiness_requires_complete_confined_resources(self):
+        from bridge.resources import gateway_resources_ready
+        self.assertTrue(gateway_resources_ready(ROOT))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            manifest = root / 'scripts/gateway-resources.json'
+            manifest.parent.mkdir()
+            names = ['desktop.py', 'bridge/features/sessions/store.py']
+            for name in [*names, 'run.py', 'bridge/api/httpd.py']:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text('# fixture')
+            for entries in ([], {}, names[:1], names * 2, names + ['web/index.html'],
+                            names + ['bridge/../run.py'], names + ['bridge/missing.py']):
+                manifest.write_text(json.dumps(entries))
+                self.assertFalse(gateway_resources_ready(root))
+            manifest.write_text(json.dumps(names))
+            self.assertTrue(gateway_resources_ready(root))
+            (root / 'desktop.py').write_text('')
+            self.assertFalse(gateway_resources_ready(root))
+
+    def test_v1_archive_retains_only_inert_installer_marker(self):
+        import runpy
+        from unittest.mock import patch
+        import zipfile
+        # Exercise the real archiver against a fixed Git inventory even in a
+        # partially staged checkout. The previous installer requires this name.
+        archive = runpy.run_path(str(ROOT / 'scripts/release.py'))['archive']
+        files = ['desktop.py', 'run.py', 'manage.py', 'gateway-version.json', 'bridge/app/lifecycle.py',
+                 'bridge/api/httpd.py', 'bridge/features/releases/launcher.py', 'scripts/gateway-resources.json']
+        with tempfile.TemporaryDirectory() as directory:
+            with patch('subprocess.check_output', return_value=('\0'.join(files) + '\0').encode()) as git:
+                archive(Path(directory))
+            self.assertNotIn('web', git.call_args.args[0])
+            with zipfile.ZipFile(Path(directory) / 'Code-Assitant-Gateway.zip') as bundle:
+                self.assertEqual(set(bundle.namelist()), set(files) | {'web/assets.json'})
+                self.assertEqual(json.loads(bundle.read('web/assets.json')), {})
+                self.assertEqual(bundle.getinfo('web/assets.json').external_attr >> 16 & 0o111, 0)
+
+    def test_gateway_is_api_only_and_has_no_mobile_assets(self):
+        manifest = json.loads((ROOT / 'scripts/gateway-resources.json').read_text())
+        self.assertFalse(any(name.startswith(('web/', 'mobile/')) for name in manifest))
+        self.assertFalse((ROOT / 'web').exists())
 
     def test_gateway_manifest_contains_all_remote_sources_and_client_assets(self):
         manifest = json.loads((ROOT/'scripts/gateway-resources.json').read_text())
         self.assertEqual(len(manifest), len(set(manifest)))
         self.assertEqual({name for name in manifest if name.endswith('.py')},
                          set(SSH_SOURCES) | PLATFORM_SOURCES | WSL_ACCOUNT_SOURCES |
-                         {'bridge/clients/websocket.py', 'bridge/features/workspace/visualize.py',
+                         {'desktop.py', 'bridge/clients/websocket.py', 'bridge/features/workspace/visualize.py',
                           'bridge/features/sessions/index_archive.py'})
         self.assertTrue(CONNECTORS <= set(manifest))
         self.assertIn('bridge/clients/LICENSE.coding-mobile', manifest)

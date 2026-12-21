@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl
 
-from bridge.resources import project_root
+from bridge.resources import native_gateway_command, project_root
 
 from bridge.features.auth.auth import Auth, session_file_lock
 from bridge.app.lifecycle import read_record, request_stop, request_pairing
@@ -242,8 +242,14 @@ class Desktop:
                 if exc.errno == errno.EADDRINUSE or getattr(exc, 'winerror', None) == 10048:
                     raise FieldError('端口已被占用，请更换监听端口后重试', 'port') from exc
                 raise ValueError('无法监听本机健康检查端口') from exc
-        command = [sys.executable] if getattr(sys, 'frozen', False) else [sys.executable, str(project_root()/'desktop.py')]
-        command += ['serve', '--data-dir', str(self.data_dir)]
+        command = native_gateway_command(project_root())
+        if command:
+            command.extend(self.argv())
+        else:
+            command = [sys.executable]
+            if not getattr(sys, 'frozen', False):
+                command.extend(['-B', str(project_root()/'desktop.py')])
+            command.extend(['serve', '--data-dir', str(self.data_dir)])
         kwargs = {'creationflags': subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {'start_new_session': True}
         # Frozen children run as independent applications, not multiprocessing workers.
         environment = {**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'}
@@ -301,7 +307,7 @@ class Desktop:
             save(self.data_dir, value.get('config', {}))
         elif action not in ('status', 'detect'):
             raise ValueError('请先启动网关')
-        result = {'state': 'stopped', 'running': False, 'config': configuration(self.data_dir), 'logs': [], 'url': '/harness/'}
+        result = {'state': 'stopped', 'running': False, 'config': configuration(self.data_dir), 'logs': []}
         if action == 'detect':
             result['detected'] = detect()
         return result

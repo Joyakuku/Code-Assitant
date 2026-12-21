@@ -89,7 +89,7 @@ def resume(handler, body):
     verify()
     target = {'entry': entry, 'host': host}
     missing = {**target, 'status': 'missing'}
-    preparing = {**target, 'status': 'preparing'}
+    preparing = {**target, 'status': 'preparing', 'reason': 'directory'}
     if deep:
         adapter = manager.resolve_instance('deepseek', entry, require_enabled=True) if ':' in entry else manager
         adapter.require_enabled('deepseek')
@@ -129,7 +129,9 @@ def resume(handler, body):
             return bridge.timeline_read(sid, 'sync', sync_mode='recent', **options)
         notification_host = host
     if len(members) != 1 or not _readable(members[0]):
-        return missing
+        verify()
+        # A bounded member window cannot prove deletion.
+        return {**missing, 'reason': 'revoked' if len(members) == 1 else 'absent'}
     member = members[0]
     if not deep and member.get('host', host) != host:
         raise PermissionError('会话主机已变化')
@@ -138,13 +140,18 @@ def resume(handler, body):
     try:
         fetch = lambda: handler.notification_page(read, notification_host, sid)
         page = observed_page(handler, sid, fetch) if observe and entry == 'codex' else fetch()
-    except KeyError:
-        return missing
+    except PermissionError:
+        raise
+    except (KeyError, OSError):
+        verify()
+        return {**preparing, 'reason': 'unavailable'}
     verify()
     if page.get('pending') or page.get('scan'):
         return preparing
-    if page.get('reset') or page.get('readable') is False:
-        return missing
+    if page.get('readable') is False:
+        return {**missing, 'reason': 'revoked'}
+    if page.get('reset'):
+        return {**preparing, 'reason': 'reload'}
     meta = dict(page.get('meta') or {})
     if deep:
         meta.update(page.get('session') or {})
@@ -155,9 +162,19 @@ def resume(handler, body):
     if (meta.get('id') != sid or not _readable(meta) or
             member.get('cwd') is not None and member['cwd'] != meta.get('cwd') or
             not deep and meta.get('host', host) != host or
-            not _DIGEST.fullmatch(meta.get('draftAccountIdentity') or '') or
-            binding_digest(entry, host, sid, meta) != body['binding']):
-        return missing
+            not _DIGEST.fullmatch(meta.get('draftAccountIdentity') or '')):
+        return {**missing, 'reason': 'conflict'}
+    if binding_digest(entry, host, sid, meta) != body['binding']:
+        access = meta.get('access') or {}
+        runtime = access.get('runtime')
+        if (entry == 'codex' and access.get('source') == 'desktop' and runtime in (None, 'desktop') and
+                meta.get('connected') is (runtime == 'desktop') and member.get('cwd') == meta.get('cwd') and
+                meta.get('cwd') and meta.get('provider')):
+            other = {**meta, 'access': {**access, 'runtime': None if runtime else 'desktop'}}
+            if binding_digest(entry, host, sid, other) == body['binding']:
+                # Force a fresh read. Never transfer the old delta, ticket or authority.
+                return {**preparing, 'reason': 'reload'}
+        return {**missing, 'reason': 'conflict'}
     if meta.get('loadingHistory'):
         return preparing
     anchor = body['anchor']

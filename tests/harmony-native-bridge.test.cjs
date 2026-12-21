@@ -3,18 +3,9 @@ const test=require('node:test'),assert=require('node:assert/strict'),vm=require(
 const {stripTypeScriptTypes}=require('node:module');
 const root='mobile/harmony/entry/src/main/ets/services/';
 function load(name,context){
- const source=fs.readFileSync((name==='NativeBridge'?'tests/fixtures/legacy/':root)+name+'.ets','utf8').replace(/^import .*;\r?\n/gm,'').replaceAll('export class','class');
+ const source=fs.readFileSync(root+name+'.ets','utf8').replace(/^import .*;\r?\n/gm,'').replaceAll('export class','class');
  vm.runInContext(stripTypeScriptTypes(source)+'\nglobalThis.'+name+'='+name+';',context);
  return context[name];
-}
-function fixture(){
- const copied=[],saved=new Map(),scripts=[],base='https://gateway.example.ts.net';let current=base+'/';
- let gateway='a'.repeat(32),authWait=null,cookie='fixture-cookie';
- const context=vm.createContext({DeviceBinding:{cookies:()=>cookie},GatewayHttp:class {async json(){if(authWait)await authWait;return {authenticated:true,displayPreferences:{version:1,gatewayId:gateway}};}},url:{URL:{parseURL:value=>new URL(value)}},pasteboard:{MIMETYPE_TEXT_PLAIN:'text/plain',createData:(_type,value)=>value,getSystemPasteboard:()=>({setDataSync:value=>copied.push(value)})}});
- load('GatewayUrl',context);const Guard=load('DocumentGuard',context),guard=new Guard();guard.navigate(base);
- const Bridge=load('NativeBridge',context),prefs={read:(key,scope)=>saved.get(scope+':'+key)||'',save:async(key,value,scope)=>saved.set(scope+':'+key,value)};
- const bridge=new Bridge({getUrl:()=>current,runJavaScript:async value=>scripts.push(value)},guard,prefs,'fixture-secret');
- return {bridge,guard,base,copied,saved,scripts,current:value=>current=value,gateway:value=>gateway=value,delay:value=>authWait=value,cookie:value=>cookie=value};
 }
 test('Harmony preferences keep gateway styles isolated and preserve legacy bytes',async()=>{
  const stored=new Map([['appearance','{"fontSize":30}']]);let flushes=0;
@@ -31,43 +22,6 @@ test('Harmony preferences keep gateway styles isolated and preserve legacy bytes
  await prefs.save('theme','dark');assert.equal(prefs.read('theme'),'dark');
  assert.equal(flushes,3);
 });
-test('Harmony native copy requires current origin, private token and one real touch',()=>{
- const f=fixture(),copy=(url=f.base,token='fixture-secret')=>f.bridge.prompt(url,'codexbridge-copy:'+token,'private text');
- assert.equal(copy(),null);f.guard.touch();assert.equal(copy('https://other.example.ts.net'),null);
- assert.equal(copy(f.base,'wrong'),null);assert.equal(copy(),'copied');assert.deepEqual(f.copied,['private text']);assert.equal(copy(),null);
- f.guard.touch();f.current('https://other.example.ts.net');assert.equal(copy(),null);
- f.current(f.base+'/');f.guard.foreground=false;assert.equal(copy(),null);
-});
-test('Harmony native preferences use shared display replies and discard old document results',async()=>{
- const f=fixture(),command={id:'1',op:'write',key:'appearance',value:{theme:'dark',fontSize:18,listFontSize:16,listDensity:'compact',listSessionGap:5,listHeaderGap:8}};
- assert.equal(f.bridge.prompt(f.base,'codexbridge-display:fixture-secret',JSON.stringify(command)),'queued');
- await new Promise(setImmediate);assert.deepEqual(JSON.parse(f.saved.get('gateway:'+ 'a'.repeat(32)+':appearance')),command.value);assert.match(f.scripts[0],/BridgeMobileStorage/);
- f.scripts.length=0;
- assert.equal(f.bridge.prompt(f.base,'codexbridge-display:fixture-secret',JSON.stringify({...command,id:'2'})),'queued');
- f.guard.navigate('https://another.example.ts.net');await new Promise(setImmediate);assert.equal(f.scripts.length,0);
- assert.equal(f.bridge.prompt('https://another.example.ts.net','codexbridge-display:fixture-secret',JSON.stringify({...command,key:'password'})),null);
-});
-test('Harmony shares private hosts’ display cache only after native gateway verification',async()=>{
- const f=fixture(),prompt=(op,value)=>f.bridge.prompt(f.guard.base,'codexbridge-display:fixture-secret',JSON.stringify({id:'1',op,key:'appearance',value}));
- prompt('write',{fontSize:18});await new Promise(setImmediate);
- const second='https://second.example.ts.net';f.guard.navigate(second);f.current(second+'/');prompt('read');await new Promise(setImmediate);
- assert.match(f.scripts.at(-1),/fontSize.*18/);
- f.gateway('b'.repeat(32));f.guard.navigate(second);prompt('read');await new Promise(setImmediate);assert.match(f.scripts.at(-1),/"value":null/);
- let resolve;f.delay(new Promise(r=>resolve=r));f.guard.navigate(second);prompt('write',{fontSize:30});f.cookie('replaced');resolve();await new Promise(setImmediate);
- assert.equal(f.saved.size,1,'An old authentication response cannot write either gateway cache');
-});
-test('Harmony touch expires and navigation invalidates every prior document generation',()=>{
- const f=fixture(),generation=f.guard.generation;
- f.guard.touch(100);assert.equal(f.guard.consumeTouch(10101),false);assert.equal(f.guard.consumeTouch(10102),false);
- f.guard.touch(100);f.guard.navigate(f.base);assert.equal(f.guard.accepts(f.base,f.base,generation),false);assert.equal(f.guard.consumeTouch(101),false);
-});
-test('Harmony native system colors accept only bounded colors and recheck the active document',()=>{
- const f=fixture(),calls=[];f.bridge.systemBars=(top,bottom,current)=>calls.push({top,bottom,current});
- assert.equal(f.bridge.prompt(f.base,'codexbridge-system-bars:fixture-secret',JSON.stringify({top:'#ffffff',bottom:'#111111'})),'saved');
- assert.equal(calls[0].current(),true);f.guard.navigate(f.base);assert.equal(calls[0].current(),false);
- assert.equal(f.bridge.prompt(f.base,'codexbridge-system-bars:fixture-secret',JSON.stringify({top:'red',bottom:'#111111'})),null);
-});
-
 function httpFixture({status=200,effectiveUrl,headers={},parts=[Buffer.from('{"ok":true}')]}={}){
  const requests=[],sessions=[];
  const context=vm.createContext({PrivateNetwork:{endpoint:base=>{assert.equal(base,'https://gateway.example.ts.net');return 'http://127.0.0.1:23456';}},Uint8Array,MobileIdentity:{userAgent:()=> 'BridgeMobile/fixture-HarmonyOS'},url:{URL:{parseURL:value=>new URL(value)}},util:{TextDecoder:{create:()=>({decodeToString:data=>new TextDecoder().decode(data)})}},rcp:{

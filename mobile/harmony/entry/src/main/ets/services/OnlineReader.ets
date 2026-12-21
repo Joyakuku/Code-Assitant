@@ -349,6 +349,17 @@ export class ReaderSnapshot {
   draftAccount: string = '';
   canCompose: boolean = false;
   canConnectDesktop: boolean = false;
+  attachEpoch: string = '';
+  desktopLink: string = '';
+  sameAttachment(other: ReaderSnapshot | null): boolean {
+    return !!other && !this.denied && !other.denied && !!this.binding && this.binding === other.binding &&
+      this.canConnectDesktop && other.canConnectDesktop && !!this.verifiedSession &&
+      this.verifiedSession === other.verifiedSession && other.page?.session === this.verifiedSession &&
+      this.page?.session === this.verifiedSession && this.directory === other.directory &&
+      this.draftGateway === other.draftGateway && this.draftAccount === other.draftAccount &&
+      this.writerScope === other.writerScope && this.attachEpoch === other.attachEpoch &&
+      this.webVersion === other.webVersion && !other.sideParent && !other.temporary;
+  }
   webVersion: string = '';
   webQueue: ArchiveObject[] = [];
   webGoal: ArchiveObject | null = null;
@@ -702,7 +713,12 @@ export class OnlineReader {
   readonly isolatedDrafts: boolean;
   allowsEditor(): boolean { return this.composeEnabled; }
   allowsStream(proof: ReaderSnapshot): boolean {
-    if (!this.deltaEnabled || proof.denied || proof.binding !== this.binding ||
+    return this.deltaEnabled && this.ownsReading(proof);
+  }
+  // A retained read can be restored without a connection. This grants no
+  // access to new content or actions, both of which require a live check.
+  ownsReading(proof: ReaderSnapshot): boolean {
+    if (this.account.status !== 'valid' || proof.denied || proof.binding !== this.binding ||
         !proof.verifiedSession || proof.page?.session !== proof.verifiedSession) { return false; }
     const thread = this.side, parent = this.sideRoot;
     if (!thread) { return !proof.sideParent && !proof.temporary; }
@@ -835,6 +851,38 @@ export class OnlineReader {
   releaseScope(): string {
     if (this.side || !this.selected() || this.account.status !== 'valid') { return ''; }
     return this.account.gateway + ':' + this.account.identity;
+  }
+  async quota(entry: string, visible: () => boolean, reject: () => void): Promise<string> {
+    const ticket = this.generation, cookie = DeviceBinding.cookies(this.base), proof = new ReaderSnapshot();
+    const current = (): boolean => ticket === this.generation && !!this.releaseScope() && !!cookie &&
+      DeviceBinding.cookies(this.base) === cookie && visible();
+    if (!current()) { return ''; }
+    const enabled = await this.authenticate(cookie, async (path: string): Promise<ArchiveObject> => {
+      if (!current()) { throw new Error('expired'); }
+      return await this.http.json(this.base, path, cookie) as ArchiveObject;
+    }, proof);
+    if (!current()) { return ''; }
+    if (proof.identityRejected) { reject(); return ''; }
+    if (!enabled?.includes(entry) || !proof.draftGateway) { return '当前接入暂不可用'; }
+    const raw = await this.http.json(this.base, '/api/account/quota?client=' + encodeURIComponent(entry), cookie) as ArchiveObject;
+    if (!await this.bound() || !current()) { return ''; }
+    if (raw['status'] === 'unsupported') { return '当前服务商不支持额度查询'; }
+    const time = raw['updatedAt'], source = value(raw, 'source');
+    if (!value(raw, 'binding') || !source || typeof time !== 'number' || time <= 0 ||
+        !['ok','exhausted'].includes(value(raw, 'status')) || !Array.isArray(raw['windows'])) {
+      return '暂时无法读取额度';
+    }
+    const lines: string[] = [];
+    if (raw['status'] === 'exhausted') { lines.push('额度已用尽'); }
+    for (const item of raw['windows'] as ArchiveObject[]) {
+      const remaining = item['remaining'], unit = value(item, 'unit'), reset = item['resetAt'];
+      if (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || !unit) { continue; }
+      lines.push((value(item, 'label') || '额度') + ' 剩余 ' + remaining.toString() + ' ' + unit +
+        (typeof reset === 'number' && reset > 0 ? '\n重置于 ' + new Date(reset * 1000).toLocaleString() : ''));
+    }
+    if (!lines.length) { return '暂时无法读取额度'; }
+    lines.push(source + ' · 更新于 ' + new Date(time * 1000).toLocaleString());
+    return lines.join('\n');
   }
   async releaseRequest(action: string, fields: ArchiveObject, permitted: () => boolean,
     reject: () => void): Promise<ArchiveObject> {
@@ -1499,7 +1547,7 @@ export class OnlineReader {
         fresh.draftGateway !== proof.draftGateway || fresh.draftAccount !== proof.draftAccount ||
         fresh.directory !== proof.directory || fresh.sideParent || fresh.temporary) { return false; }
     if (fresh.canCompose) { return true; }
-    if (!fresh.canConnectDesktop) { return false; }
+    if (!proof.sameAttachment(fresh)) { return false; }
     const ticket = this.generation, cookie = DeviceBinding.cookies(this.base), identity = new ReaderSnapshot();
     const current = (): boolean => visible() && this.selected() && ticket === this.generation &&
       !!cookie && cookie === DeviceBinding.cookies(this.base);
@@ -1520,7 +1568,7 @@ export class OnlineReader {
       return current() && response['id'] === id && response['status'] === 'ready';
     }
     const result = await this.http.json(this.base, '/api/sessions/' + target.id + '/reconnect?host=local',
-      cookie, JSON.stringify({ 'activate': true }), { 'X-CSRF-Token': csrf }) as ArchiveObject;
+      cookie, JSON.stringify(fresh.attachEpoch ? { 'activate': true, 'epoch': fresh.attachEpoch } as ArchiveObject : { 'activate': true } as ArchiveObject), { 'X-CSRF-Token': csrf }) as ArchiveObject;
     return current() && result['ok'] === true && result['connected'] === true;
   }
   async commandAccess(proof: ReaderSnapshot, cookie: string, operation?: GatewayOperation,
@@ -2857,6 +2905,13 @@ export class OnlineReader {
           return snapshot;
         }
         const access = meta['access'] as ArchiveObject | null, capabilities = meta['capabilities'] as ArchiveObject | null;
+        const actions = meta['actions'] as ArchiveObject | undefined;
+        if (meta['actions'] !== undefined && actions?.['read'] !== true) { return snapshot.deny(); }
+        snapshot.attachEpoch = actions ? value(actions, 'epoch') : '';
+        if (target.provider === 'codex' && target.host === 'local' && access?.['source'] === 'desktop' &&
+            meta['connected'] === false && actions?.['desktopLink'] === 'disconnected') {
+          snapshot.desktopLink = '电脑网关尚未连接 Codex，请在电脑端检查接入';
+        }
         snapshot.draftAccount = value(meta, 'draftAccountIdentity');
         if (prior && ((prior.draftGateway && snapshot.draftGateway && prior.draftGateway !== snapshot.draftGateway) ||
             (prior.draftAccount && snapshot.draftAccount && prior.draftAccount !== snapshot.draftAccount))) {
@@ -2871,7 +2926,14 @@ export class OnlineReader {
           !!snapshot.page && !!snapshot.draftGateway && queueDigest.test(snapshot.draftAccount) && !!snapshot.directory &&
           meta['connected'] === false && !meta['activating'] && !meta['loadingHistory'] && !meta['preview'] &&
           !meta['temporary'] && !meta['attachedParent'] && !meta['archived'] && !meta['readOnly'] &&
-          access?.['source'] === 'desktop' && access['canReconnect'] === true && access['canSend'] === true && !access['readOnly'];
+          !meta['parentId'] && !meta['attachedParentId'] && !meta['sideChat'] && !meta['notFullyIdle'] &&
+          !['awaiting', 'active'].includes(value(meta, 'connectionState')) &&
+          ['idle', 'notLoaded'].includes(value(meta, 'status')) &&
+          Array.isArray(meta['requests']) && !(meta['requests'] as Object[]).length &&
+          ['queued', 'queue'].every((name: string) => meta[name] === undefined ||
+            (Array.isArray(meta[name]) && !(meta[name] as Object[]).length)) &&
+          access?.['source'] === 'desktop' && access['canReconnect'] === true && !access['readOnly'] &&
+          (actions ? actions['attach'] === true && !!snapshot.attachEpoch : access['canSend'] === true);
         if (snapshot.canCompose && target.provider === 'codex') {
           const usage = meta['contextUsage'] as ArchiveObject | null;
           const used = usage?.['usedTokens'], limit = usage?.['contextWindow'];
@@ -2902,7 +2964,7 @@ export class OnlineReader {
           access?.['canSelectSkills'] === true && capabilities?.['skills'] !== false;
         snapshot.canPlan = snapshot.canCompose && target.provider === 'codex' &&
           access?.['canUseModes'] === true && capabilities?.['plan'] !== false;
-        if (target.provider === 'codex' && snapshot.canCompose && access?.['canApprove'] === true) {
+        if (target.provider === 'codex' && snapshot.canCompose && (!actions || actions['approve'] === true) && access?.['canApprove'] === true) {
           snapshot.approvals = liveApprovals(meta);
         }
         if (snapshot.canPlan) { snapshot.workMode = value(meta, 'collaborationMode'); }
@@ -2924,7 +2986,7 @@ export class OnlineReader {
             snapshot.model = value(meta, 'model'); snapshot.effort = value(meta, 'effort');
           }
           const modes = capabilities?.['sendModes'] as ArchiveObject | null;
-          if (meta['status'] === 'idle' && modes?.['send'] !== false) { snapshot.modes.push('send'); }
+          if (meta['status'] === 'idle' && (!actions || actions['send'] === true) && modes?.['send'] !== false) { snapshot.modes.push('send'); }
           if (meta['status'] === 'active' && snapshot.page && activityLabel(meta, snapshot.page)) {
             snapshot.activeTurn = value(meta['liveActivity'] as ArchiveObject, 'turnId');
             for (const mode of ['queue', 'steer']) {
@@ -2933,7 +2995,7 @@ export class OnlineReader {
             }
           }
         }
-        if (target.provider === 'codex' && snapshot.activeTurn && access?.['canInterrupt'] === true &&
+        if (target.provider === 'codex' && snapshot.activeTurn && (!actions || actions['stop'] === true) && access?.['canInterrupt'] === true &&
             digestPattern.test(value(meta, 'stopVersion'))) { snapshot.stopVersion = value(meta, 'stopVersion'); }
         snapshot.sideChats = target.provider === 'codex' && (target.host === 'local' || target.host.startsWith('codex:')) &&
           access?.['canUseSideChat'] === true && capabilities?.['sideChat'] !== false && !!snapshot.draftGateway;

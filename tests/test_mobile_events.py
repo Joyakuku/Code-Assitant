@@ -117,7 +117,7 @@ class MobileEventTests(unittest.TestCase):
     def test_native_link_is_opt_in_and_encodes_origin_and_host(self):
         manager = Notifications(None, self.path, lambda: ['https://gateway.example'])
         config = save_settings(self.path, {})
-        self.assertTrue(manager.click_url(config, THREAD, 'remote').startswith('https://'))
+        self.assertEqual(manager.click_url(config, THREAD, 'remote'), '')
         config = save_settings(self.path, {'mobileAppLinks': True})
         link = manager.click_url(config, THREAD, 'host & other')
         self.assertIn('codexbridge://open?origin=https%3A%2F%2Fgateway.example', link)

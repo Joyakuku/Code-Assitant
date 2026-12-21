@@ -155,7 +155,7 @@ class DesktopNotificationTests(unittest.TestCase):
         sid = 'native/~ id'
         config = {'clickBase': 'https://example.com'}
         self.assertEqual(self.manager.click_url(config, sid, 'desktop:deepseek'),
-                         'https://example.com/#native%2F%7E%20id~desktop%3Adeepseek')
+                         '')
         config['mobileAppLinks'] = True
         self.assertIn('&thread=native%2F%7E%20id&host=desktop%3Adeepseek',
                       self.manager.click_url(config, sid, 'desktop:deepseek'))

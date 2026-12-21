@@ -513,7 +513,15 @@ void main() {
             await t.pumpAndSettle();
             expect(position.extentAfter, greaterThan(1));
           } else {
-            await t.pump(const Duration(milliseconds: 320));
+            // A single late tick must not jump to the target. Budget 320 ms
+            // of actual frames to settle and inspect every painted location.
+            var previous = position.pixels;
+            for (var frame = 0; frame < 20; frame++) {
+              await t.pump(const Duration(milliseconds: 16));
+              expect(position.pixels, greaterThanOrEqualTo(previous - .01));
+              expect(t.getRect(field), size);
+              previous = position.pixels;
+            }
             expect(position.extentAfter, lessThan(1));
           }
         }

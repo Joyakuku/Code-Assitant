@@ -100,7 +100,8 @@ void main() {
     await t.pump();
     for (
       var i = 0;
-      i < 30 && find.byType(InteractiveViewer).evaluate().isEmpty;
+      // Native decoding and digest isolates share CPU with parallel suites.
+      i < 300 && find.byType(InteractiveViewer).evaluate().isEmpty;
       i++
     ) {
       await t.runAsync(
@@ -122,17 +123,23 @@ void main() {
         w.replyFiles.files(row).single,
       );
       const mib = 1 << 20;
+      io.content = Uint8List(5 * mib - 1);
+      expect((await source.thumbnail(() => true)).length, 5 * mib - 1);
+      final exact = ReplySource(Reading(w, row), source.file);
       io.content = Uint8List(5 * mib);
-      expect((await source.thumbnail(() => true)).length, 5 * mib);
+      expect((await exact.thumbnail(() => true)).length, 5 * mib);
       io.content = Uint8List(5 * mib + 1);
       await expectLater(source.thumbnail(() => true), throwsStateError);
-      expect(io.reads, hasLength(1));
+      expect(io.reads, hasLength(2));
+      final below = ReplySource(Reading(w, row), source.file);
+      io.content = Uint8List(20 * mib - 1);
+      expect((await below.preview(await below.info())).length, 20 * mib - 1);
       final open = ReplySource(Reading(w, row), source.file);
       io.content = Uint8List(20 * mib);
       expect((await open.preview(await open.info())).length, 20 * mib);
       io.advertised = 20 * mib + 1;
       await expectLater(open.preview(await open.info()), throwsStateError);
-      expect(io.reads, hasLength(2));
+      expect(io.reads, hasLength(4));
     },
   );
 

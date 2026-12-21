@@ -4,7 +4,7 @@
 
 ## 从设备到电脑网关
 
-Android 使用 Flutter、Kotlin 和 JNI，HarmonyOS 使用 ArkUI、N-API 和 C++。两端从同一份 [Go 模块](mobile/harmony/tsnet/)构建独立的 tsnet 库。每台设备自行授权和保存私网身份。浏览器通过所在设备的私网连接访问网关。
+Android 使用 Flutter、Kotlin 和 JNI，HarmonyOS 使用 ArkUI、N-API 和 C++。两端从同一份 [Go 模块](mobile/harmony/tsnet/)构建独立的 tsnet 库。每台设备自行授权和保存私网身份。网关根路径和旧站点均返回 404。
 
 [run.py](run.py) 根据本机 Tailscale 的 MagicDNS 名称确定唯一 HTTPS 来源。默认端口 8787 只提供本机健康检查。Linux 和 [macOS](bridge/platforms/macos/serve.py) 通过 Unix 套接字接收 Serve 转发，与系统控制套接字核对进程和 root 身份。[Windows](bridge/platforms/windows/serve.py) 独占绑定 IPv4 回环端口，按客户端方向的 TCP 四元组与系统控制管道核对进程。详见[跨平台 Serve 核验](.agents/notes/implemented/architecture/2026-12-19-serve-hosts.md)。
 
@@ -42,6 +42,6 @@ Android 使用 Flutter、Kotlin 和 JNI，HarmonyOS 使用 ArkUI、N-API 和 C++
 
 ## 工作台与资源
 
-浏览器由固定资源白名单和有序资源清单提供页面。Flutter 与 ArkUI 直接实现聊天与导航，只在本地预览等场景复用渲染资源。鸿蒙串流还需应用清单、平板验证、窗口和操作级授权，详见[串流设计](docs/architecture/harmony-sketch-stream.md)。
+[移动端共享资源](mobile/shared/README.md)只随应用打包，在本机渲染。Flutter 与 ArkUI 直接实现聊天与导航，只在本地预览等场景复用渲染资源。鸿蒙串流还需应用清单、平板验证、窗口和操作级授权，详见[串流设计](docs/architecture/harmony-sketch-stream.md)。
 
 旧安装包更新路径已停用。原客户端自身的更新能力与消息订阅机制分别维护。独立仓库的迁移取舍见[迁移记录](.agents/notes/implemented/architecture/2026-12-18-independent-source.md)。

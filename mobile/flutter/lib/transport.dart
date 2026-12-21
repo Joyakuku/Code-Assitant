@@ -113,8 +113,12 @@ abstract interface class PreviewTransport {
   Future<BinaryResponse> previewImage(String path, String? validator);
 }
 
+enum AuthFailure { protocol, incomplete, expired, entry, changed }
+
 class GatewayIdentityRejected extends StateError {
-  GatewayIdentityRejected() : super('身份核验失败，请重新连接电脑');
+  final AuthFailure reason;
+  GatewayIdentityRejected([this.reason = AuthFailure.changed])
+    : super('身份核验失败，请重新连接电脑');
 }
 
 class GatewayHttpFailure extends HttpException {

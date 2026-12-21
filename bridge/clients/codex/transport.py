@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 
 from bridge.platforms.posix.transport import connect_stream as connect_unix_stream
-from bridge.platforms.windows.transport import WindowsPipe
 
 
 def ipc_endpoint(codex_home):
@@ -14,6 +13,7 @@ def ipc_endpoint(codex_home):
 
 def connect_stream(path, timeout=5):
     if os.name == 'nt':
+        from bridge.platforms.windows.transport import WindowsPipe
         return WindowsPipe.connect(str(path), timeout)
     return connect_unix_stream(path, timeout)
 

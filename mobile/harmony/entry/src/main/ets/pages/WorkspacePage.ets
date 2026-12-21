@@ -235,6 +235,7 @@ export struct WorkspacePage {
     if (!this.canNavigate()) { return; }
     this.clearMotion();
     this.category = -1; this.settings = true; this.settingsLayout();
+    this.showQuota();
     if (!this.values['theme']) { this.readOptions(); }
   }
   private settingsLayout(): void {
@@ -249,6 +250,29 @@ export struct WorkspacePage {
   private iconChanged(id: string, visible: boolean): void {
     this.loadingIcons?.set(id, visible);
     this.catalog.showIcon(id, visible);
+  }
+  @State quotaSummary: string = '';
+  @State quotaBusy: boolean = false;
+  private quotaTicket: number = 0;
+  private clearQuota(): void {
+    this.quotaTicket++; this.quotaSummary = ''; this.quotaBusy = false;
+  }
+  private async showQuota(): Promise<void> {
+    if (this.quotaBusy) { return; }
+    const online = this.online, entry = this.catalog.entry, host = this.catalog.host, ticket = ++this.quotaTicket;
+    if (host !== 'local' && host !== entry) { this.quotaSummary = '当前远程接入不支持额度查询'; return; }
+    const current = (): boolean => this.foreground && this.settings && !this.readingOnly &&
+      !this.awaitingConnection && ticket === this.quotaTicket && this.online === online && this.catalog.entry === entry && this.catalog.host === host;
+    if (!online || !entry || !current()) { this.quotaSummary = '请先连接电脑并选择接入'; return; }
+    this.quotaBusy = true; this.quotaSummary = '';
+    try {
+      const summary = await online.quota(entry, current, this.reject);
+      if (current()) { this.quotaSummary = summary || '暂时无法读取额度'; }
+    } catch {
+      if (current()) { this.quotaSummary = '暂时无法读取额度'; }
+    } finally {
+      if (this.quotaTicket === ticket) { this.quotaBusy = false; }
+    }
   }
   private pageIndex(): number { return Math.max(0, this.category); }
   private selectCategory(index: number): void {
@@ -595,6 +619,7 @@ export struct WorkspacePage {
   private feed: DirectoryFeed | null = null;
   private railActive = (active: boolean): void => { if (!active) { this.keepFrame(null); } this.foreground = active; this.syncRail(); };
   private syncRail(): void {
+    if (!this.foreground || this.readingOnly || !this.settings || this.awaitingConnection) { this.clearQuota(); }
     if (this.nativePreferences && (!this.foreground || this.readingOnly || !this.firstLoad)) { this.syncUpdates(); }
     if (this.streamFocused || !this.foreground || !this.sessionsVisible() || this.settings || this.transferring || this.readingOnly ||
         !this.online || this.directoryBusy || !this.catalog.entry) {
@@ -715,6 +740,7 @@ export struct WorkspacePage {
     const reader = this.selection ? this.online.projectReader() : this.online;
     this.directoryReader = reader;
     if (entry !== this.catalog.entry || host !== this.catalog.host) {
+      this.clearQuota();
       this.reset(); this.list.replace([]); this.empty = false;
       const blank = new DirectorySnapshot();
       blank.clients = this.catalog.clients; blank.authorized = this.catalog.authorized;
@@ -1285,6 +1311,16 @@ export struct WorkspacePage {
             .accessibilityText(name + (this.sideWidth && this.pageIndex() === index ? '，已选' : ''))
             .onClick(() => this.selectCategory(index))
         }, (name: string) => name)
+        Divider().color($r('app.color.separator'))
+        Column({ space: PageMetrics.small }) {
+          Text('服务商额度').fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine)
+            .fontWeight(TypeScale.bodyWeight).fontColor($r('app.color.ink'))
+          Text(this.quotaBusy ? '正在读取额度' : this.quotaSummary || '请刷新额度')
+            .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
+            .wordBreak(WordBreak.BREAK_WORD).width('100%')
+          ActionButton({ label: '刷新额度', secondary: true, available: !this.quotaBusy && !this.readingOnly,
+            action: () => { this.showQuota(); } })
+        }.alignItems(HorizontalAlign.Start).width('100%').padding(PageMetrics.control)
       }.width('100%').padding({ left: PageMetrics.pair, right: PageMetrics.pair })
     }.height('100%').align(Alignment.Top).width(this.sideWidth || '100%')
       .padding({ top: PageMetrics.control, bottom: PageMetrics.control })

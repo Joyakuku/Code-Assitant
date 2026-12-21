@@ -19,7 +19,6 @@ from unittest.mock import patch
 from bridge.features.auth.auth import Auth
 from bridge.features.workspace.files import artifact_paths
 from bridge.api.httpd import GatewayServer
-from bridge.api.assets import asset_bytes, served_asset_bytes
 from bridge.clients.codex.ipc import DesktopIPC, IPCError
 from bridge.features.sessions.model import apply_patches, normalize_state, normalize_request
 from bridge.app.service import Bridge, LiveSession, SubmissionRejected, validate_form
@@ -850,6 +849,44 @@ class IntegrationTests(unittest.TestCase):
             self.fixture.snapshot()
             with session.condition:
                 self.assertTrue(session.condition.wait_for(lambda: session.connected, timeout=2))
+
+    def test_saved_history_distinguishes_missing_transport_from_a_cold_thread(self):
+        session = self.bridge.session(THREAD, attach=False)
+        meta = dict(id=THREAD, cwd='/workspace', connected=False, provider='openai', requests=[],
+                    status='idle', draftAccountIdentity='a'*64,
+                    access=dict(source='desktop', canReconnect=True, canSend=True, readOnly=False))
+        with patch.object(self.bridge, 'ipc', DesktopIPC(self.fixture.path)) as idle:
+            self.bridge._describe_actions(session, meta)
+            first = meta['actions']
+            self.assertEqual(first['desktopLink'], 'disconnected')
+            self.assertIsNone(idle.socket)
+            with patch.object(idle, 'socket', object()), patch.object(idle, 'client_id', 'client'):
+                self.bridge._describe_actions(session, meta)
+                self.assertNotIn('desktopLink', meta['actions'])
+                self.assertEqual(meta['actions']['epoch'], first['epoch'])
+                self.assertFalse(meta['actions']['send'])
+        self.opened_desktop.assert_not_called()
+
+    def test_history_connection_requires_current_epoch_and_never_starts_a_turn(self):
+        self.fixture.loaded = False
+        self.bridge.store.history = lambda tid, **kwargs: state()
+        self.bridge._draft_account_identity = lambda view: 'a'*64
+        session = self.bridge.session(THREAD, attach=False)
+        with session.condition:
+            session.set_history(state())
+        page = self.bridge.timeline_read(THREAD, 'sync', sync_mode='recent', limit=50)
+        flags = page['meta']['actions']
+        self.assertTrue(flags['attach'], flags)
+        self.assertFalse(flags['send'])
+        with self.assertRaises(ValueError):
+            self.bridge.attach_history(THREAD, 'b'*64)
+        self.opened_desktop.assert_not_called()
+        self.opened_desktop.side_effect = lambda *args: setattr(self.fixture, 'loaded', True)
+        self.assertTrue(self.bridge.attach_history(THREAD, flags['epoch']).connected)
+        self.opened_desktop.assert_called_once_with(THREAD, 'local')
+        self.assertFalse(any(r['method'].startswith('thread-follower-') for r in self.fixture.requests))
+        with self.assertRaises(ValueError):
+            self.bridge.attach_history(THREAD, flags['epoch'])
 
     def test_explicit_activation_recovers_cold_chat_without_a_model_request(self):
         self.fixture.loaded = False
@@ -2162,29 +2199,11 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request('POST', path, payload, auth)[0], 200)
         ignore.assert_called_once_with(payload)
 
-    def test_cross_site_link_can_open_homepage_only(self):
-        navigation = {'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate',
-                      'Sec-Fetch-Dest': 'document', 'Sec-Fetch-User': '?1'}
-        for path in ['/', '/?source=link']:
-            with self.subTest(path=path):
-                conn = self.private_connection(3)
-                self.addCleanup(conn.close)
-                # A link from another site has Fetch Metadata but no Origin.
-                conn.request('GET', path, headers=navigation)
-                response = conn.getresponse()
-                self.assertEqual(response.status, 200)
-                self.assertTrue(response.getheader('Content-Type').startswith('text/html'))
-                body = response.read()
-                match = re.search(rb'<meta name="bridge-style-nonce" content="([A-Za-z0-9_-]{32})">', body)
-                self.assertIsNotNone(match)
-                self.assertIn("'nonce-" + match[1].decode() + "'", response.getheader('Content-Security-Policy'))
-                self.assertEqual(response.getheader('Cache-Control'), 'no-store')
-                self.assertEqual(body.replace(match[0], b'', 1), served_asset_bytes(ROOT / 'web', '/'))
-
     def test_cross_site_navigation_keeps_api_embedding_origin_and_host_guards(self):
         navigation = {'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'navigate',
                       'Sec-Fetch-Dest': 'document'}
         cases = [
+            ('GET', '/', navigation),
             ('GET', '/api/auth', navigation),
             ('GET', '/api/sessions', navigation),
             ('GET', '/app.js', navigation),
@@ -2443,17 +2462,6 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(catalog.call_args.kwargs['offset'], 0)
         self.assertEqual(self.request('GET', '/api/sessions/'+THREAD+'/catalog?kind=skills&offset=bad', headers=headers)[0], 400)
 
-    def test_web_appearance_assets_are_served_with_correct_types(self):
-        for name, content_type in [('presentation.js', 'text/javascript'), ('presentation.css', 'text/css'),
-                                   ('composer-toolbar-editor.css', 'text/css')]:
-            conn = self.private_connection(3)
-            self.addCleanup(conn.close)
-            conn.request('GET', '/' + name, headers={'Origin': self.origin})
-            response = conn.getresponse()
-            self.assertEqual(response.status, 200)
-            self.assertTrue(response.getheader('Content-Type').startswith(content_type))
-            self.assertEqual(response.read(), asset_bytes(ROOT / 'web', '/' + name))
-
     def test_saved_account_reset_route_requires_login_csrf_and_same_origin(self):
         from unittest.mock import Mock
         manager = Mock();manager.account.return_value = {'outcome':'reset','account':{'visible':True}}
@@ -2655,26 +2663,6 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '/api/sessions', headers=headers)[0], 200)
         self.assertEqual(self.request('GET', '/api/sessions', headers={**headers, 'Host': 'unconfigured.example'})[0], 403)
 
-    def test_page_scripts_are_served_with_same_origin_csp(self):
-        import re
-        conn = self.private_connection(3)
-        try:
-            conn.request('GET', '/')
-            response = conn.getresponse()
-            self.assertEqual(response.status, 200)
-            scripts = re.findall(r'<script (?:src|data-bridge-src)="([^"]+)"', response.read().decode())
-            self.assertEqual([script.split('?', 1)[0] for script in scripts], ['/bootstrap.js', '/host.js', '/layout.js', '/vendor/markdown-it.min.js', '/vendor/katex/katex.min.js',
-                                       '/vendor/texmath.js', '/message-actions.js', '/markdown.js', '/i18n.js', '/downloads.js', '/image-viewer.js', '/timeline.js', '/account.js', '/modes.js', '/composer-toolbar-editor.js', '/attachments.js', '/activity.js', '/fast-mode.js', '/accounts.js', '/client-accounts.js', '/cli-access.js', '/wsl-accounts.js', '/floating-panel.js', '/git-panel.js', '/vendor/xterm/xterm.js', '/vendor/xterm/addon-fit.js', '/command-terminal-panel.js', '/terminal-panel.js', '/permissions.js', '/side-chat.js', '/agents-panel.js', '/file-actions.js', '/code-syntax.js', '/vendor/prism/source-view.min.js', '/source-view.js', '/pdf-preview.js', '/html-preview.js', '/workbench.js', '/list-sync.js', '/client-lifecycle.js', '/project-picker.js', '/desktop-sessions.js', '/client-navigation.js', '/history-transfer.js', '/app.js', '/presentation.js'])
-            for script in scripts:
-                conn.request('GET', script)
-                response = conn.getresponse()
-                self.assertEqual(response.status, 200, script)
-                self.assertIn('text/javascript', response.getheader('Content-Type'))
-                self.assertIn("script-src 'self'", response.getheader('Content-Security-Policy'))
-                self.assertTrue(response.read(), script)
-        finally:
-            conn.close()
-
     def test_progressive_routes_require_auth_and_forward_page_and_detail_options(self):
         calls = []
         def timeline_read(thread_id, mode='page', **options):
@@ -2716,28 +2704,11 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request('POST', defaults, {'requests':False,'completion':True}, {'Cookie':auth['Cookie']})[0], 403)
         self.assertEqual(self.request('POST', defaults, {'requests':False,'completion':True}, auth)[0], 200)
 
-    def test_formula_css_fonts_and_path_boundary(self):
-        conn = self.private_connection(3)
-        try:
-            for path, mime in [('/vendor/katex/katex.min.css', 'text/css'),
-                               ('/vendor/katex/fonts/KaTeX_Main-Regular.woff2', 'font/woff2')]:
-                conn.request('GET', path)
-                response = conn.getresponse()
-                self.assertEqual(response.status, 200)
-                self.assertIn(mime, response.getheader('Content-Type'))
-                self.assertTrue(response.read())
-            conn.request('GET', '/vendor/katex/fonts/../../../../.local/config.json')
-            response = conn.getresponse()
-            self.assertNotEqual(response.status, 200)
-            response.read()
-        finally:
-            conn.close()
-
     def test_startup_does_not_require_reverse_dns(self):
         from unittest.mock import patch
         config = {'auth': {'mode': 'none'}, 'origins': []}
         with patch('socket.getfqdn', side_effect=AssertionError('Reverse DNS must not block startup')):
-            server = GatewayServer(('127.0.0.1', 0), self.server.bridge, config, ROOT / 'web')
+            server = GatewayServer(('127.0.0.1', 0), self.server.bridge, config)
         try:
             self.assertEqual(server.server_name, '127.0.0.1')
             self.assertEqual(server.server_port, server.server_address[1])

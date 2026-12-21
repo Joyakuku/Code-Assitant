@@ -104,6 +104,10 @@ class TakeoverReleaseTests(unittest.TestCase):
              patch.object(windows,'set_environment') as write:
             self.assertTrue(windows.restore_environment('dispatcher.exe',original))
         write.assert_called_once_with(original['value'],kind=2)
+        with patch.object(windows,'capture_environment',return_value={'value':'dispatcher.exe','kind':2}), \
+             patch.object(windows,'set_environment') as write:
+            self.assertFalse(windows.restore_environment('dispatcher.exe',original))
+            write.assert_not_called()
         with patch.object(windows,'capture_environment',return_value={'value':'other.exe','kind':1}), \
              patch.object(windows,'set_environment') as write:
             self.assertFalse(windows.restore_environment('dispatcher.exe',original))

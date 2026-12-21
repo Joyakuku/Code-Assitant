@@ -518,12 +518,49 @@ export class ReadingRow {
     return this.turnStatus === 'inProgress' && !this.answer && !this.completed && this.plainReply() &&
       !this.text.startsWith('<proposed_plan>') && (!this.kind || this.kind === 'agentMessage');
   }
-  displayTail(): ReadingRow {
+  private lineStart: number = 0;
+  private scanned: number = 0;
+  private fence: string = '';
+  private boundary: number = 0;
+  // Inspect each complete line once. A blank line inside a fenced example
+  // belongs to the example, not to the containing answer.
+  sealedLength(): number {
+    let end = this.text.indexOf('\n', this.scanned);
+    while (end >= 0) {
+      const line = this.text.slice(this.lineStart, end).replace(/\r$/, '');
+      this.lineStart = end + 1;
+      if (this.fence) {
+        const closing = /^ {0,3}([~]+|[\x60]+)[ \t]*$/.exec(line);
+        if (closing && closing[1][0] === this.fence[0] && closing[1].length >= this.fence.length) {
+          this.fence = ''; this.boundary = this.lineStart;
+        }
+      } else {
+        const opening = /^ {0,3}([~]{3,}|[\x60]{3,})/.exec(line);
+        if (opening) { this.fence = opening[1]; }
+        else if (!line.trim()) { this.boundary = this.lineStart; }
+      }
+      end = this.text.indexOf('\n', this.lineStart);
+    }
+    this.scanned = this.text.length;
+    return this.boundary;
+  }
+  sealedBlocks(end: number): ReadingBlock[] {
+    this.markup = this.markup || new ReadingMarkup();
+    this.pendingMarkup = end !== this.text.length;
+    return this.markup.update(this.text.slice(0, end), false);
+  }
+  private enteringReply: boolean = false;
+  takeReply(): boolean {
+    const enter = this.enteringReply;
+    this.enteringReply = false;
+    return enter;
+  }
+  displayTail(entering: boolean = false): ReadingRow {
     if (this.liveDisplay || !this.streaming()) { return this; }
     const view = new ReadingRow({ 'key': this.key, 'turnId': this.turn, 'version': this.version, 'role': this.role,
       'text': this.text, 'order': this.order, 'phase': this.phase, 'kind': this.kind, 'turnStatus': this.turnStatus,
       'turnCompletionKnown': this.completionKnown, 'status': this.status } as ArchiveObject);
-    view.liveDisplay = true;
+    view.liveDisplay = true; view.enteringReply = entering;
     view.messageTime = this.messageTime; view.turnOpen = this.turnOpen;
     view.turnStartedAt = this.turnStartedAt; view.turnCompletedAt = this.turnCompletedAt;
     return view;
@@ -576,6 +613,8 @@ export class ReadingRow {
       if (!part.key || (part.response ? part.responseTurn : part.turn) !== this.turn) { continue; }
       if (part.role === 'process') {
         const display = new ReadingRow({ 'key': part.key, 'turnId': this.turn } as ArchiveObject, 'process');
+        display.alert = part.alert; display.ended = part.ended;
+        display.count = part.count; display.reasoningCount = part.reasoningCount;
         display.activityLabel = part.alert === 'failed' ? '执行记录 · 有失败步骤' : part.alert === 'approval' ? '审批记录' :
           part.activityLabel || processSummary(groupProcessSteps(part.inlineSteps), part.ended);
         this.pendingSections.push(display);
@@ -601,6 +640,8 @@ export class ReadingRow {
       part.alert = steps.some((row: ReadingRow) => ['pendingApproval', 'waitingForApproval'].includes(row.status)) ?
         'approval' : steps.some((row: ReadingRow) => ['failed', 'error', 'errored'].includes(row.status)) ? 'failed' : '';
       part.inlineSteps = steps;
+      const groups = groupProcessSteps(visibleProcessSteps(steps));
+      if (groups.length) { part.activityLabel = processSummary(groups, part.ended); }
       sections.push(part); steps = [];
     };
     for (const row of rows) {
@@ -1045,6 +1086,12 @@ export class ProcessStepGroup {
     }
     return this.rows.length > 1 ? '运行了 ' + this.rows.length + ' 条命令' : '运行了命令';
   }
+}
+
+export function visibleProcessSteps(rows: ReadingRow[]): ReadingRow[] {
+  return rows.filter((row: ReadingRow) => !!row.text.trim() || row.attachments.length > 0 || !!row.changes?.length ||
+    (row.bodyRole || row.role) === 'error' || !!row.alert ||
+    ['failed', 'error', 'errored', 'pendingApproval', 'waitingForApproval'].includes(row.status));
 }
 
 export function processSummary(groups: ProcessStepGroup[], ended: boolean): string {

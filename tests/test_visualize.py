@@ -14,7 +14,6 @@ from bridge.app.service import Bridge, LiveSession
 from bridge.clients.codex.remote import RemoteStore
 from bridge.features.workspace.files import visualization_files, visualization_paths
 from bridge.features.workspace.visualize import MARKER, END, identifier, read_source
-from bridge.api.visualize import SHELL_CSP, shell_bytes
 from relay.protocol import validate
 
 
@@ -153,21 +152,12 @@ class VisualizeHttpTests(unittest.TestCase):
             return response.status, dict(response.getheaders()), response.read()
         finally: conn.close()
 
-    def test_authenticated_fixed_shell_and_json_source(self):
+    def test_authenticated_json_source_without_shell(self):
         url = '/api/sessions/' + support.THREAD + '/visualizations/' + 'a' * 64
-        self.assertEqual(self.raw('/visualize-shell')[0], 401)
+        self.assertEqual(self.raw('/visualize-shell')[0], 404)
         self.assertEqual(self.raw(url)[0], 401)
         login = self.login()
-        status, headers, body = self.raw('/visualize-shell', login)
-        self.assertEqual(status, 200)
-        self.assertEqual(body, shell_bytes(support.ROOT / 'web'))
-        self.assertEqual(headers['Content-Security-Policy'], SHELL_CSP)
-        self.assertIn("connect-src 'none'", SHELL_CSP)
-        self.assertNotIn('allow-same-origin', SHELL_CSP)
-        self.assertEqual(self.raw('/visualize-shell?path=private', login)[0], 405)
-        status, headers, _ = self.raw('/', login)
-        self.assertIn(self.origin + '/visualize-shell', headers['Content-Security-Policy'])
-        self.assertIn("script-src 'self';", headers['Content-Security-Policy'])
+        self.assertEqual(self.raw('/visualize-shell', login)[0], 404)
         calls = []
         self.server.bridge.visualization = lambda thread, key: calls.append((thread, key)) or {'text': '<script>1</script>', 'revision': 'b' * 64}
         status, headers, body = self.raw(url, login)

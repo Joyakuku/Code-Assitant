@@ -66,7 +66,7 @@ class PrivateGateway(unittest.TestCase):
         self.server = self.listen(self.path)
 
     def listen(self, address):
-        server = GatewayServer(address, None, self.config, Path('web'))
+        server = GatewayServer(address, None, self.config)
         self.addCleanup(server.server_close)
         thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
         thread.start()
@@ -145,7 +145,7 @@ class PrivateGateway(unittest.TestCase):
                 client = serve_connection(path)
                 self.addCleanup(client.close)
                 client.request('GET', '/api/auth', headers=PROXY_HEADERS)
-                with GatewayServer(path, None, self.config, Path('web'), shared=self.server,
+                with GatewayServer(path, None, self.config, shared=self.server,
                                    listener=listener) as server, patch('bridge.api.tailnet.verify_proxy') as verify:
                     server.timeout = 2
                     server.handle_request()
@@ -165,10 +165,10 @@ class PrivateGateway(unittest.TestCase):
             tcp.listen()
             for name, listener in [(path, unix), (path, tcp)]:
                 with self.assertRaises(ValueError):
-                    GatewayServer(name, None, self.config, Path('web'), shared=self.server, listener=listener)
+                    GatewayServer(name, None, self.config, shared=self.server, listener=listener)
             unix.listen()
             with self.assertRaises(ValueError):
-                GatewayServer(self.path, None, self.config, Path('web'), shared=self.server, listener=unix)
+                GatewayServer(self.path, None, self.config, shared=self.server, listener=unix)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux systemd listener')
     def test_only_current_process_may_take_systemd_descriptor(self):

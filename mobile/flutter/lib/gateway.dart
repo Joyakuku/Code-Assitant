@@ -243,6 +243,8 @@ class Snapshot {
 
   bool get active => meta['status'] == 'active';
   bool get deep => chat.entry.deep;
+  bool actionAllowed(String key) =>
+      !meta.containsKey('actions') || obj(meta['actions'])[key] == true;
   bool get writable =>
       RegExp(r'^[a-f0-9]{64}$').hasMatch(account) &&
       !chat.readOnly &&
@@ -277,8 +279,10 @@ class Snapshot {
       rows(meta['queued']).isEmpty &&
       meta['requests'] is List &&
       rows(meta['requests']).isEmpty;
-  bool get canSend => idle && obj(caps['sendModes'])['send'] != false;
+  bool get canSend =>
+      actionAllowed('send') && idle && obj(caps['sendModes'])['send'] != false;
   bool get canStop =>
+      actionAllowed('stop') &&
       writable &&
       active &&
       rows(meta['requests']).isEmpty &&
@@ -305,6 +309,7 @@ class Snapshot {
   ]);
   String get proof => jsonEncode([
     binding,
+    if (meta.containsKey('actions')) meta['actions'],
     turn,
     meta['status'],
     meta['stopVersion'],
@@ -343,7 +348,11 @@ class Snapshot {
     caps['plan'],
   ]);
   List<Json> get cards {
-    if (!writable || (!deep && access['canApprove'] != true)) return [];
+    if (!actionAllowed('approve') ||
+        !writable ||
+        (!deep && access['canApprove'] != true)) {
+      return [];
+    }
     return approvalCards(rows(meta['approvalVersions']));
   }
 
@@ -440,7 +449,8 @@ class Gateway {
   final ({String? entry, void Function() reject}) Function()? authScope;
   String identity = '', gatewayId = '';
   List<Entry> entries = [];
-  bool supportsReleases = false,
+  bool supportsQuota = false,
+      supportsReleases = false,
       supportsResume = false,
       supportsContinuity = false,
       supportsBackground = false;
@@ -457,20 +467,30 @@ class Gateway {
     final sync = obj(a['sessionSync']);
     final enabled = a['enabledClients'];
     final next = jsonEncode([sync['gatewayId'], sync['identity']]);
+    Never reject(AuthFailure reason) {
+      scope?.reject();
+      throw GatewayIdentityRejected(reason);
+    }
+
+    if (a['authenticated'] == false) reject(AuthFailure.expired);
     if (a['authenticated'] != true ||
         enabled is! List ||
         enabled.any((id) => id is! String || id.isEmpty) ||
-        scope?.entry != null && !enabled.contains(scope?.entry) ||
+        enabled.toSet().length != enabled.length ||
         sync['version'] != 1 ||
-        str(sync['gatewayId']).isEmpty ||
-        str(sync['identity']).isEmpty ||
-        identity.isNotEmpty && identity != next ||
         a.containsKey('sessionResume') &&
             (a['sessionResume'] is! int ||
                 !const [0, 1].contains(a['sessionResume']))) {
-      scope?.reject();
-      throw GatewayIdentityRejected();
+      reject(AuthFailure.protocol);
     }
+    if (str(sync['gatewayId']).isEmpty || str(sync['identity']).isEmpty) {
+      reject(AuthFailure.incomplete);
+    }
+    if (identity.isNotEmpty && identity != next) reject(AuthFailure.changed);
+    if (scope?.entry != null && !enabled.contains(scope?.entry)) {
+      reject(AuthFailure.entry);
+    }
+    supportsQuota = a['online'] != false && a['accountQuota'] == 1;
     supportsReleases =
         a['online'] != false && a['releases'] is int && a['releases'] == 1;
     supportsResume = a['sessionResume'] == 1;

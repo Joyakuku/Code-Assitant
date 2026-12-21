@@ -44,6 +44,16 @@ class _Gateway extends ResumeFixture {
           throw GatewayHttpFailure(503);
         case '404':
           throw GatewayHttpFailure(404);
+        case 'reload':
+        case 'absent':
+        case 'revoked':
+        case 'conflict':
+          return {
+            'entry': 'codex',
+            'host': 'local',
+            'status': problem == 'reload' ? 'preparing' : 'missing',
+            'reason': problem,
+          };
         case 'preparing':
         case 'missing':
           return {'entry': 'codex', 'host': 'local', 'status': problem};
@@ -301,6 +311,58 @@ void main() {
     w.dispose();
     await io.events.close();
   });
+  testWidgets(
+    '500 isolated recoveries keep the scoped target, text and reverse selection',
+    (t) async {
+      const selection = TextSelection(baseOffset: 3, extentOffset: 1);
+      for (final scenario in [
+        'short',
+        'long',
+        'rapid',
+        'offline',
+        'recreated',
+      ]) {
+        for (int i = 0; i < 100; i++) {
+          if (scenario == 'recreated') {
+            w.dispose();
+            w = Workbench(io);
+            await w.startSavedComputer(() => true);
+          } else {
+            await w.disconnect(pause: true);
+            expect(w.canSubmit, isFalse);
+            await t.pump(switch (scenario) {
+              'short' => const Duration(seconds: 1),
+              'long' => const Duration(hours: 4),
+              _ => Duration.zero,
+            });
+            if (scenario == 'offline') {
+              io.problem = 'unavailable';
+              await w.resumeSession();
+              expect(w.displayReading, isNotNull);
+              expect(w.canSubmit, isFalse);
+              io.problem = null;
+              await w.retryReading();
+            } else {
+              if (scenario == 'rapid') {
+                final gate = io.resumeGate = Completer();
+                final stale = w.resumeSession();
+                await t.pump();
+                await w.disconnect(pause: true);
+                gate.complete();
+                await stale;
+              }
+              await w.resumeSession();
+            }
+          }
+          expect(w.view?.chat.id, first, reason: '$scenario $i');
+          expect(w.draft, '保留文字', reason: '$scenario $i');
+          expect(w.cursor, selection, reason: '$scenario $i');
+          expect(io.writes, isEmpty);
+        }
+      }
+      await w.disconnect();
+    },
+  );
   test(
     'only public scalar text is reusable and new grants replace old grants',
     () async {
@@ -358,6 +420,8 @@ void main() {
     '404',
     'cross',
     'account',
+    'revoked',
+    'conflict',
     'forged',
     'broken',
   ]) {
@@ -390,18 +454,17 @@ void main() {
       expect(w.timing.events.any((e) => e.stage == Stage.deltaRepair), isTrue);
     },
   );
-  test(
-    'missing member returns to the verified directory with no auto-open',
-    () async {
+  for (final reason in ['missing', 'absent', 'reload']) {
+    test('$reason rechecks original member before rejoining', () async {
       await w.disconnect(pause: true);
-      io.problem = 'missing';
+      io.problem = reason;
       await w.resumeSession();
       expect(w.launchReading, isNull);
-      expect(w.view, isNull);
+      expect(w.view?.chat.id, first);
       expect(w.chats, isNotEmpty);
-      expect(io.requests.where((p) => p.endsWith('/sync')), isEmpty);
-    },
-  );
+      expect(io.requests.where((p) => p.endsWith('/sync')), isNotEmpty);
+    });
+  }
   test(
     'offline retry retains input and rejects a late session response',
     () async {

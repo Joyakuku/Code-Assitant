@@ -256,9 +256,19 @@ def worker(app, pin, identity, generation, codec, level, rate, *, geometry=False
     # deliver the identity. A terminal, file or shell pipeline cannot.
     parent, child = socket.socketpair()
     with parent, child:
-        proc = subprocess.Popen([sys.executable, '-B', '-m', 'bridge.platforms.linux.window_video'],
-            stdin=child, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-            cwd=Path(__file__).resolve().parents[3])
+        # The PipeWire worker needs the host's GI bindings. A frozen program
+        # cannot interpret -m, so launch the shipped source with system Python.
+        frozen = getattr(sys, 'frozen', False)
+        root = Path(sys.executable).resolve().parent.parent if frozen else Path(__file__).resolve().parents[3]
+        environment = dict(os.environ)
+        if frozen:
+            for key in ('PYTHONHOME', 'PYTHONPATH', 'LD_LIBRARY_PATH'):
+                environment.pop(key, None)
+            if 'LD_LIBRARY_PATH_ORIG' in environment:
+                environment['LD_LIBRARY_PATH'] = environment['LD_LIBRARY_PATH_ORIG']
+        proc = subprocess.Popen(['/usr/bin/python3' if frozen else sys.executable,
+                                 '-B', '-m', 'bridge.platforms.linux.window_video'],
+            stdin=child, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, cwd=root, env=environment)
         try:
             proc.stdin = parent.makefile('wb', buffering=0)
             proc.window_feedback = bytearray()

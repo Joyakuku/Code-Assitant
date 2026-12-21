@@ -356,7 +356,7 @@ class Accounts:
             try:
                 result['disabled'] = takeover_disabled(self.home)
                 result['configured'] = settings(self.home) is not None
-                result['releaseSupported'] = sys.platform in ('darwin','win32')
+                result['releaseSupported'] = True
             except (OSError, ValueError, TypeError, KeyError):
                 result['error'] = '共享接入配置无法读取，请重新初始化连接'
             if sys.platform == 'darwin':
@@ -1067,13 +1067,14 @@ class Accounts:
             return self.public()
 
     def release_desktop_runtime(self, value):
-        if (sys.platform not in ('darwin','win32') or getattr(self.bridge,'host','local') != 'local'
+        if (sys.platform not in ('darwin','win32','linux') or getattr(self.bridge,'host','local') != 'local'
                 or set(value) != {'action','confirmed'} or value.get('confirmed') is not True):
             raise ValueError('请确认解除本机 Codex 桌面 App 接管')
         from bridge.clients.codex.desktop_runtime import release_takeover
         with self.gate, self.bridge.account.lock, self.lock:
             self.assert_editable()
-            result = release_takeover(self.home)
+            result = (release_takeover(self.home, clean_overrides=self.repair_native_cli_environment)
+                      if sys.platform == 'linux' else release_takeover(self.home))
             self.launch_registration = None
             self.desktop_preparation = {'state':'disabled', **result}
             self.state = {'operation':'desktopRuntimeRelease','phase':'complete','error':None}
@@ -1113,62 +1114,48 @@ class Accounts:
                 executable = DesktopApp.scan(self.runtime, self.home)
             app = DesktopApp(executable, self.home)
             app.validate(self.runtime)
-            from bridge.clients.codex.desktop_runtime import validate_runtime, launcher_settings
-            validate_runtime(self.runtime)
+            from bridge.clients.codex.desktop_runtime import validate_runtime, launcher_settings, launch_inputs
             launcher_settings(app.executable)
+            inputs = launch_inputs(self.home, app.executable, self.runtime)
+            validate_runtime(self.runtime)
             self.state = {'phase': 'preparing', 'operation': 'desktopRuntime', 'requestId': request_id, 'error': None}
             self.phase('preparing')
-            self.thread = threading.Thread(target=self._initialize_desktop_runtime, args=(app, acknowledged), daemon=True)
+            self.thread = threading.Thread(target=self._initialize_desktop_runtime, args=(app, inputs, acknowledged), daemon=True)
             self.thread.start()
             return self.public()
 
-    def prepare_desktop_runtime(self, app, *, cancelled=lambda: False, allow_cold_start=True):
-        """Startup preparation; return True only when a passive retry is safe.
-
-        Waiting does not change account state or hold a gate between attempts.
-        Once a lifecycle write starts, a failure requires explicit recovery.
-        """
-        if sys.platform not in ('darwin', 'win32', 'linux') or getattr(self.bridge, 'host', 'local') != 'local':
+    def prepare_desktop_runtime(self, app, *, cancelled=lambda: False):
+        """Read existing evidence once. Only explicit initialization may change a launch."""
+        if (sys.platform not in ('darwin', 'win32', 'linux') or getattr(self.bridge, 'host', 'local') != 'local'
+                or self.bridge.closed.is_set() or cancelled()):
             return False
-        if self.bridge.closed.is_set() or cancelled():
-            return False
-        from bridge.clients.codex.desktop_runtime import takeover_disabled
-        if takeover_disabled(self.home):
-            self.launch_registration = None
-            self.desktop_preparation = {'state':'disabled'}
-            return False
-        if sys.platform == 'darwin':
-            from bridge.clients.codex.desktop_runtime import repair_ordinary_launch, DesktopRuntimeBusy
-            try:
-                # Future launches do not touch the current writer. In particular,
-                # an account operation or unknown task must not block registration.
-                registration = repair_ordinary_launch(self.home, app.executable, self.runtime,
-                    cancelled=lambda: self.bridge.closed.is_set() or cancelled())
-                self.launch_registration = registration
-            except DesktopRuntimeBusy:
-                self.launch_registration = {'state': 'waiting'}
-            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-                self.launch_registration = {'state': 'failed', 'error': str(exc)}
-        if not self.gate.acquire(timeout=0):
-            self.desktop_preparation = {'state': 'waiting', 'reason': '等待当前操作结束后自动准备原生侧聊'}
-            return True
+        from bridge.clients.codex.desktop_runtime import preparation, settings, takeover_disabled
         try:
-            if self.bridge.closed.is_set() or cancelled():
-                return False
-            self.assert_editable()
-            return self._initialize_desktop_runtime(app, automatic=True, cancelled=cancelled,
-                                                    allow_cold_start=allow_cold_start)
-        except ValueError as exc:
-            self.desktop_preparation = {'state': 'waiting', 'reason': str(exc)}
-            return True
-        finally:
-            self.gate.release()
+            if takeover_disabled(self.home):
+                result = {'state': 'disabled'}
+            elif (preparation(self.home) or {}).get('state') == 'pending':
+                result = {'state': 'failed', 'reason': '上次初始化结果待核对，不会自动重试'}
+            else:
+                existing = settings(self.home)
+                if existing is None:
+                    result = {'state': 'idle'}
+                elif existing['application'] != os.path.normcase(str(Path(app.executable).resolve())):
+                    result = {'state': 'failed', 'reason': '桌面程序已变化，请重新初始化连接'}
+                elif any(not Path(item).is_file() for item in existing.get('command', [])):
+                    result = {'state': 'failed', 'reason': '启动组件缺失，请解除或重新初始化连接'}
+                else:
+                    result = {'state': 'configured'}
+        except (OSError, ValueError, KeyError, TypeError):
+            result = {'state': 'failed', 'reason': '无法核对已有原生连接，请检查后手动初始化'}
+        with self.lock:
+            if (not self.bridge.closed.is_set() and not cancelled() and
+                    self.desktop_preparation.get('state') == 'idle' and self.state.get('operation') != 'desktopRuntime'):
+                self.desktop_preparation = result
+        return False
 
-    def _initialize_desktop_runtime(self, app, acknowledged=False, *, automatic=False, cancelled=lambda: False,
-                                    allow_cold_start=True):
-        from bridge.clients.codex.desktop_runtime import configure, connect, initialization_lock, process_identity, DesktopRuntimeBusy
-        from bridge.clients.codex.desktop_runtime import preparation, record_preparation, settings
-        from bridge.clients.codex.app_server import AppServerUnavailable
+    def _initialize_desktop_runtime(self, app, inputs, acknowledged=False):
+        from bridge.clients.codex.desktop_runtime import configure, initialization_lock, process_identity
+        from bridge.clients.codex.desktop_runtime import prepare_command, record_preparation, launch_inputs
         from bridge.clients.codex.quit_confirmation import assert_no_pending_quit
         from bridge.clients.lifecycle import inspect_client, stop_client
         if sys.platform == 'win32':
@@ -1231,79 +1218,30 @@ class Accounts:
         try:
             with self.gate, self.bridge.account.lock, initialization_lock(self.home):
                 assert_no_pending_quit(self.home)
-                preparation_error = None
-                if automatic:
-                    from bridge.clients.codex.desktop_runtime import takeover_disabled
-                    if takeover_disabled(self.home):
-                        self.desktop_preparation = {'state':'disabled'}
-                        return False
-                    self.desktop_preparation = {'state': 'checking'}
-                    # Recheck under the shared initialization lock: another
-                    # gateway may have prepared this same App in the meantime.
-                    try:
-                        client = connect(self.home, self.runtime)
-                    except (OSError, ValueError, AppServerUnavailable):
-                        client = None
-                    if client is not None:
-                        client.close()
-                        prior = preparation(self.home)
-                        if prior and prior['state'] == 'pending':
-                            record_preparation(self.home, prior['requestId'], complete=True)
-                        self.desktop_preparation = {'state': 'ready', **ordinary_launch()}
-                        return False
-                    prior = preparation(self.home)
-                    if prior and prior['state'] == 'pending':
-                        self.desktop_preparation = {'state': 'failed', 'reason': '上次原生连接准备结果待核对，请在账号管理中重新准备；不会自动重复重启'}
-                        return False
-                    app.validate(self.runtime)
-                    from bridge.clients.codex.desktop_runtime import validate_runtime, launcher_settings
-                    try:
-                        validate_runtime(self.runtime)
-                        launcher_settings(app.executable)
-                    except ValueError as exc:
-                        # An unsupported shared transport must not prevent an
-                        # ordinary cold App launch. Existing shared settings or
-                        # an uncertain launch never use this fallback.
-                        if settings(self.home) is not None:
-                            raise
-                        preparation_error = exc
+                def require_target():
+                    if inputs != launch_inputs(self.home, app.executable, self.runtime):
+                        raise ValueError('桌面应用、运行时或接管选择已变化，请重新确认')
+                require_target()
+                prepared = prepare_command(self.home, self.runtime)
                 state, identities = observed()
-                if automatic and not state['running'] and not allow_cold_start:
-                    self.desktop_preparation = {'state': 'waiting', 'reason': '等待 Codex 启动后自动恢复原生连接'}
-                    return True
-                if preparation_error and state['running']:
-                    raise preparation_error
                 try:
                     self.bridge.assert_desktop_idle(allow_stopped_app=not state['running'], desktop_only=True,
-                        desktop_executable=app.executable,
-                        **({'timeout': 3} if automatic else {}))
+                        desktop_executable=app.executable)
                 except (TaskStateUnavailable, TaskAuditIncomplete) as exc:
-                    if automatic:
-                        self.desktop_preparation = {'state': 'waiting', 'reason': str(exc), 'taskStateUnavailable': True}
-                        return True
                     if not acknowledged:
                         self.phase('failed', error=str(exc), taskStateUnavailable=True)
                         return
                     # Consent covers unknown tasks, never a new queued/unknown
                     # write or a known busy owner found by the fresh audit.
                     self.idle(pending_only=True)
-                except ValueError as exc:
-                    if not automatic:
-                        raise
-                    self.desktop_preparation = {'state': 'waiting', 'reason': str(exc)}
-                    return True
                 current, current_identities = observed()
                 if identities != current_identities or set(state['pids']) != set(current['pids']):
                     raise ValueError('Codex 桌面进程已变化，请重新初始化连接')
                 from bridge.clients.codex.desktop_runtime import legacy_cli_paths
-                prior_cli_paths = legacy_cli_paths(self.home, app.executable) if not automatic else ()
-                if automatic:
-                    if self.bridge.closed.is_set() or cancelled():
-                        return False
-                    self.state = {'phase': 'preparing', 'operation': 'desktopRuntime', 'automatic': True,
-                                  'requestId': str(uuid.uuid4()), 'error': None}
-                    self.phase('preparing')
-                    self.desktop_preparation = {'state': 'preparing'}
+                prior_cli_paths = legacy_cli_paths(self.home, app.executable)
+                require_target()
+                if self.bridge.closed.is_set():
+                    raise ValueError('网关已停止，未初始化连接')
                 # This receipt must precede stop/configure/start and live beside
                 # the shared lock, not in a gateway-specific account directory.
                 record_preparation(self.home, self.state['requestId'])
@@ -1314,39 +1252,30 @@ class Accounts:
                 self.invalidate()
                 if observed()[0]['running']:
                     raise ValueError('Codex 桌面已被重新启动，请重新初始化连接')
-                if automatic and (self.bridge.closed.is_set() or cancelled()):
-                    raise ValueError('网关已停止准备，原生连接尚未完成；请在账号管理中重新准备')
-                if not preparation_error:
-                    self.phase('applying')
-                    configure(self.home, app.executable, self.runtime)
-                    if not automatic:
-                        self.repair_native_cli_environment(prior_cli_paths)
-                if automatic and (self.bridge.closed.is_set() or cancelled()):
-                    raise ValueError('网关已停止准备，尚未启动 Codex；请在账号管理中重新准备')
+                if self.bridge.closed.is_set():
+                    raise ValueError('网关已停止，未更改启动器')
+                require_target()
+                self.phase('applying')
+                configure(self.home, app.executable, self.runtime, prepared=prepared)
+                self.repair_native_cli_environment(prior_cli_paths)
+                if self.bridge.closed.is_set():
+                    raise ValueError('网关已停止，尚未启动 Codex')
                 self.phase('starting')
                 app.start()
                 self.phase('verifying')
-                self.wait_ready(app, native_runtime=not preparation_error)
+                self.wait_ready(app, native_runtime=True)
                 record_preparation(self.home, self.state['requestId'], complete=True)
                 self.phase('complete', error=None)
-                self.desktop_preparation = ({'state': 'failed', 'reason': str(preparation_error)}
-                                            if preparation_error else {'state': 'ready', **ordinary_launch()})
-                return False
+                self.desktop_preparation = {'state': 'ready', **ordinary_launch()}
         except Exception as exc:
-            # Keep a successfully saved configuration available for an explicit
-            # retry. Never force-stop or automatically start the App a second time.
-            if automatic and isinstance(exc, DesktopRuntimeBusy) and self.desktop_preparation.get('state') != 'preparing':
-                self.desktop_preparation = {'state': 'waiting', 'reason': str(exc)}
-                return True
-            if not automatic or self.desktop_preparation.get('state') == 'preparing':
-                self.phase('failed', error=str(exc))
+            # Never repeat a stop or launch whose result may be unknown.
+            self.phase('failed', error=str(exc))
             self.desktop_preparation = {'state': 'failed', 'reason': str(exc)}
-            return False
 
     def repair_native_cli_environment(self, prior_paths):
         from bridge.clients.codex.desktop_runtime import remove_owned_cli_overrides, owned_cli_override
         path = self.home/'config.toml'
-        if not path.exists():
+        if not path.exists() and not path.is_symlink():
             return
         if path.is_symlink():
             raise ValueError('原生工具配置不能是符号链接，已保留原文件')
@@ -1355,7 +1284,7 @@ class Accounts:
         updated = remove_owned_cli_overrides(original.decode('utf-8'),
             lambda value: owned_cli_override(self.home, value, prior_paths)).encode('utf-8')
         if updated != original:
-            current = path.stat()
+            current = path.lstat()
             # Reading this file can update NTFS access time without an edit.
             fields = ('st_dev','st_ino','st_mode','st_nlink','st_uid','st_gid','st_size','st_mtime_ns','st_ctime_ns')
             if any(getattr(current,key) != getattr(identity,key) for key in fields) or path.read_bytes() != original:

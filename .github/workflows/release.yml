@@ -31,11 +31,15 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
           gh release view "$TAG" --json isDraft,assets,body > draft.json
-          jq -e '.isDraft and ([.assets[].name]|sort == ["Code-Assitant-Android-unsigned.apk","Code-Assitant-Android.apk","Code-Assitant-Gateway.zip","Code-Assitant-HarmonyOS-arm64-unsigned.hap","SHA256SUMS"])' draft.json
+          jq -e --slurpfile approved scripts/gateway-candidates.json '
+            .isDraft and (([.assets[].name]|sort) ==
+            (["Code-Assitant-Android-unsigned.apk","Code-Assitant-Android.apk","Code-Assitant-Gateway.zip","Code-Assitant-HarmonyOS-arm64-unsigned.hap","SHA256SUMS"]
+              + [$approved[0][] | "Code-Assitant-Gateway-\(.host)-\(.arch).zip"] | sort))' draft.json
           jq -jr .body draft.json > notes.txt
           gh release download "$TAG" --dir artifacts
           test "$(cat artifacts/SHA256SUMS notes.txt | sha256sum | cut -d' ' -f1)" = "$INVENTORY"
           python3 -B scripts/release.py manifest artifacts --commit "$GITHUB_SHA" --tag "$TAG" --notes notes.txt
+          python3 -B scripts/native_inventory.py generate artifacts
       - name: Sign only the verified inventory
         env:
           UPDATE_MANIFEST_KEY: ${{ secrets.UPDATE_MANIFEST_KEY }}
@@ -47,6 +51,7 @@ jobs:
           printf '%s\n' "$UPDATE_MANIFEST_KEY" > "$key"
           unset UPDATE_MANIFEST_KEY
           openssl pkeyutl -sign -rawin -inkey "$key" -in artifacts/update.json -out artifacts/update.json.sig
+          openssl pkeyutl -sign -rawin -inkey "$key" -in artifacts/update-v2.json -out artifacts/update-v2.json.sig
       - name: Verify signature before attaching to draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,5 +59,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B scripts/release.py verify artifacts --commit "$GITHUB_SHA" --tag "$TAG" --notes notes.txt
+          python3 -B scripts/native_inventory.py verify artifacts
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
-          gh release upload "$TAG" artifacts/update.json artifacts/update.json.sig
+          gh release upload "$TAG" artifacts/update.json artifacts/update.json.sig artifacts/update-v2.json artifacts/update-v2.json.sig

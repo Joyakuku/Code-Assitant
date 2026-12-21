@@ -4,6 +4,8 @@
 
 使用启动网关的普通用户和 Python 环境。先确认系统 Tailscale 已联网、HTTPS 根地址和目标正确，Funnel 关闭。清单验签需要 Python 的 `cryptography` 或 OpenSSL 3。命令示例在含 `manage.py` 的目录运行，Windows 将 `python3` 换成 `py -3`。
 
+双端移动程序继续读取兼容渠道。电脑端的独立平台包、可选托盘、启动与解除方式见[维护电脑网关](gateway-hosts.md)。未完成首次原生接入时，仅能读取历史并不能证明电脑控制通道可用。
+
 ## 一次性迁移
 
 先核对[进程、任务和 Serve](tailscale.md#前台维护)。保留原源码和启动参数，备份私有数据。所有命令使用原来的 `--config` 路径。默认是运行目录的 `.local/config.json`，即使文件不存在也由其父目录定位原身份和数据。不要提供一个新的空目录。

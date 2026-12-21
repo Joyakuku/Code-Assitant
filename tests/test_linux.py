@@ -244,19 +244,15 @@ class LinuxTests(unittest.TestCase):
                 f'[Desktop Entry]\nType=Application\nName=Codex 中文名称\nExec="{app}" %U\n',
                 encoding='utf-8',
             )
-            real_fdopen = codex_launch.os.fdopen
-            fdopen_encodings = []
-
-            def spy_fdopen(fd, mode='r', *args, **kwargs):
-                fdopen_encodings.append(kwargs.get('encoding'))
-                return real_fdopen(fd, mode, *args, **kwargs)
-
-            with patch.dict(os.environ, {'XDG_DATA_HOME': str(data_home), 'XDG_DATA_DIRS': str(root/'empty')}), \
-                    patch.object(codex_launch.os, 'fdopen', side_effect=spy_fdopen):
+            (root/'home').mkdir(mode=0o700)
+            with patch.dict(os.environ, {'XDG_DATA_HOME': str(data_home), 'XDG_DATA_DIRS': str(root/'empty')}):
                 codex_launch.install(app, root/'home', launcher)
-                # Second call exercises the target.read_text(encoding='utf-8') == content idempotency check.
+                installed = entry_path.read_bytes()
+                self.assertIn('Codex 中文名称'.encode('utf-8'), installed)
+                inode = entry_path.stat().st_ino
                 codex_launch.install(app, root/'home', launcher)
-            self.assertEqual(fdopen_encodings, ['utf-8'])
+                self.assertEqual(installed, entry_path.read_bytes())
+                self.assertEqual(inode, entry_path.stat().st_ino)
             written = entry_path.read_text(encoding='utf-8')
             self.assertIn('Codex 中文名称', written)
             self.assertIn('/usr/bin/env ', written)
