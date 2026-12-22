@@ -160,6 +160,9 @@ def run(argv=None):
 
 
 if __name__ == '__main__':
+    # Redirected streams can default to a legacy Windows code page.
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
     os.umask(0o077)
     try:
         sys.exit(run())

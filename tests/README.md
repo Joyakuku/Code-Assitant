@@ -131,10 +131,10 @@ node --test tests/harmony-session-runtime.test.cjs tests/harmony-native-ownershi
 
 ```sh
 python -B scripts/test-backend.py -p test_gateway_platforms.py
-python -B -m unittest discover -s tests -p test_platform.py -k test_gateway_process_start_auth_and_graceful_stop -v
+python -B -m unittest discover -s tests -p test_platform.py -k LifecycleTests -v
 ```
 
-Windows 测试使用临时命名管道和跨进程 TCP，macOS 读取两个进程的 Unix 凭据。仅在对应系统执行原生用例。启停用例使用合成 MagicDNS 名称与空数据目录。实际 Serve 访问需另行按[操作说明](../docs/getting-started.md)在获准设备检查。
+Windows 测试使用临时命名管道和跨进程 TCP，macOS 读取两个进程的 Unix 凭据。仅在对应系统执行原生用例。启停用例使用合成 MagicDNS 名称与空数据目录，检查控制记录清理和停止确认后的进程退出。Windows 另在临时目录中模拟失效的 `py`，用 `python` 逐一调用运行、管理和停止入口的帮助，并核对 cp1252 重定向下的 UTF-8 输出。实际 Serve 访问需另行按[操作说明](../docs/getting-started.md)在获准设备检查。
 
 ## 源码回归
 

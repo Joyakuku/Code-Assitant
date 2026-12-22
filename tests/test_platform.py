@@ -132,24 +132,30 @@ class PlatformDataTests(unittest.TestCase):
 class LifecycleTests(unittest.TestCase):
     def test_help_supports_redirected_non_utf8_output(self):
         env = dict(os.environ, PYTHONIOENCODING='cp1252')
-        result = subprocess.run([sys.executable, '-B', str(ROOT / 'run.py'), '--help'],
-                                env=env, capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('Tailscale Serve', result.stdout.decode('utf-8'))
+        for script, expected in [('run.py', 'Tailscale Serve'), ('manage.py', '已完整停止'), ('stop.py', '--config')]:
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable, '-B', str(ROOT / script), '--help'],
+                                        env=env, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout.decode('utf-8'))
 
     @unittest.skipUnless(os.name == 'nt', 'Windows command launchers')
-    def test_launchers_fall_back_when_py_has_no_interpreter(self):
+    def test_documented_python_entrypoints_when_py_has_no_interpreter(self):
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp', prefix='launcher ') as folder:
             root = Path(folder)
             (root / 'py.cmd').write_text('@exit /b 1\n', encoding='ascii')
-            (root / 'python.cmd').write_text('@"' + sys.executable + '" %*\n', encoding='utf-8')
-            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ.get('PATH', os.defpath))
-            for script in ('stop.cmd',):
+            path = os.pathsep.join((str(root), str(Path(sys.executable).parent), os.environ.get('PATH', os.defpath)))
+            env = dict(os.environ, PATH=path, PYTHONIOENCODING='cp1252')
+            cmd = ['cmd.exe', '/d', '/c']
+            unavailable = subprocess.run([*cmd, 'py', '-3', '--version'], cwd=root, env=env,
+                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            self.assertEqual(unavailable.returncode, 1)
+            for script in ('run.py', 'manage.py', 'stop.py'):
                 with self.subTest(script=script):
-                    result = subprocess.run(['cmd.exe', '/d', '/c', str(ROOT / script), '--help'],
-                        cwd=ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                    result = subprocess.run([*cmd, 'python', '-B', str(ROOT / script), '--help'],
+                        cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(b'--config', result.stdout)
+                    self.assertIn('--config', result.stdout.decode('utf-8'))
 
     def test_stale_record_never_signals_a_process(self):
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as folder:
