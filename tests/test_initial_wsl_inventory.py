@@ -64,6 +64,21 @@ class InitialWslInventoryTests(unittest.TestCase):
         self.assertFalse(self.manager.claude_wsl.path.exists())
         self.launch.assert_not_called()
 
+    def test_shutdown_during_startup_scan_keeps_saved_installations(self):
+        self.manager.gateway_running = True
+        original = copy.deepcopy(self.manager.config)
+
+        def interrupted(preferences, *, cancel):
+            self.assertIs(cancel, self.manager.closed)
+            cancel.set()
+            return {}
+
+        self.discover.side_effect = interrupted
+        self.manager.start_enabled()
+        self.discover.assert_called_once()
+        self.assertEqual(self.manager.config, original)
+        self.launch.assert_not_called()
+
     def test_first_inventory_discovers_both_running_targets_and_later_views_reuse_candidates(self):
         self.assert_targets(self.inventory())
         self.assertEqual(self.process.call_count, 2)

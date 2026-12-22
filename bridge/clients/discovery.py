@@ -17,9 +17,9 @@ APP_NAMES = {'codex': ('Codex', 'ChatGPT'), 'claude': ('Claude', 'Claude Desktop
              'deepseek': ('DSH Desktop', 'DeepSeek Harness', 'DeepSeekHarness', 'deepseek-harness'), 'zcode': ('ZCode',)}
 
 
-def windows_installations():
+def windows_installations(*, cancel=None):
     from bridge.platforms.windows.discovery_ext import windows_installations as inventory
-    return inventory()
+    return inventory(cancel=cancel)
 
 
 def inventory_preferences(preferences):
@@ -136,7 +136,8 @@ def _runtime(executable, platform):
     return ''
 
 
-def discover_clients(preferences=None, *, platform=None, home=None, env=None, applications=None, windows_inventory=None):
+def discover_clients(preferences=None, *, platform=None, home=None, env=None, applications=None,
+                     windows_inventory=None, cancel=None):
     """Return safe installation metadata; absence never creates a new data home.
 
     ``applications`` overrides macOS application roots for packaged smoke tests.
@@ -151,7 +152,9 @@ def discover_clients(preferences=None, *, platform=None, home=None, env=None, ap
              'deepseek': _path(preferences.get('deepseekHome') or env.get('DSH_HOME'), home) or home/'.dsh'}
     native = native_discovery(platform)
     if platform == 'win32' and windows_inventory is None:
-        windows_inventory = windows_installations() if native_windows else {}
+        windows_inventory = windows_installations(cancel=cancel) if native_windows else {}
+        if cancel is not None and cancel.is_set():
+            return {}
     homes['zcode'] = home/'.zcode/v2'
     homes['claude'] = native.claude_home(home, env)
     result = {}
