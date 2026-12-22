@@ -46,7 +46,7 @@ jobs:
       - name: Native Serve identity and access policy
         run: python -B scripts/test-backend.py -p test_gateway_platforms.py
       - name: Isolated gateway startup and shutdown
-        run: python -B -m unittest discover -s tests -p test_platform.py -k test_gateway_process_start_auth_and_graceful_stop -v
+        run: python -B -m unittest discover -s tests -p test_platform.py -k LifecycleTests -v
       - name: Isolated managed gateway and release checks
         run: |
           python -m pip install -r requirements-test.txt

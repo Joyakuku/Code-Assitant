@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 28
     env:
       PYTHONUTF8: '1'
-      RC_CORE: fa4f0e1f849298e026405515d25a198eb7fe42de
+      RC_CORE: 4169c1417164e2a7eff6f931558d1cbce9178b9c
     steps:
       - uses: actions/checkout@v4
         with:
