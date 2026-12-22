@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -112,7 +113,16 @@ def assemble(host, source, dest, core=None):
 
 
 def contract(folder):
-    """Run the pinned tests against the assembled tree, never the main checkout."""
+    """Keep lifecycle sockets within the native byte limit, even in deep worktrees."""
+    probe = folder.resolve()/'.tmp'/('中 ' + 'x'*8)/'serve.sock'
+    if sys.platform != 'win32' and len(os.fsencode(probe)) >= (104 if sys.platform == 'darwin' else 108):
+        # The private short-lived copy contains only assembled inputs, never user state.
+        with tempfile.TemporaryDirectory(prefix='gw-',dir='/tmp') as tmp:
+            return _contract(shutil.copytree(folder, Path(tmp)/'.tmp'/'s'))
+    return _contract(folder)
+
+
+def _contract(folder):
     core = json.loads((folder / 'gateway-host.json').read_bytes())['core']
     cases = ['test_gateway_contract', 'test_platform', 'test_bridge', 'test_private_gateway',
              'private_workspace_http', 'pipe_fixture', 'test_session_resume', 'test_codex_runtime_observation', 'test_gateway_console']

@@ -1,6 +1,6 @@
 """Offline branch routing, assembly and redaction checks."""
 from pathlib import Path
-from unittest import TestCase, mock
+from unittest import TestCase, mock, skipIf
 import json
 import os
 import sys
@@ -71,7 +71,7 @@ class Coordination(TestCase):
             (dest/'bridge/platforms/linux').mkdir(parents=True)
             (dest/'bridge/platforms/linux/old.py').write_bytes(b'old')
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             (root/'bridge/platforms/linux').mkdir(parents=True)
             (root/'bridge/platforms/linux/new.py').write_bytes(b'edit')
             (root/'gateway-version.json').write_bytes(b'{}')
@@ -84,6 +84,20 @@ class Coordination(TestCase):
                 self.assertFalse((dest/'bridge/platforms/linux/old.py').exists())
                 self.assertFalse((dest/'bridge/platforms/windows/a.py').exists())
                 self.assertTrue((dest/'DEBUG-ONLY').exists())
+
+    @skipIf(os.name == 'nt','POSIX socket length')
+    def test_long_checkout_keeps_real_socket_limit(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(repo.ga,'_contract') as run:
+            source = Path(d)/('长'*36)
+            source.mkdir()
+            (source/'run.py').write_bytes(b'fixture')
+            def check(actual):
+                self.assertNotEqual(actual,source)
+                self.assertEqual((actual/'run.py').read_bytes(),b'fixture')
+                self.assertLess(len(os.fsencode(actual.resolve())),70)
+            run.side_effect = check
+            repo.ga.contract(source)
+            run.assert_called_once()
 
     def test_manifest_scope(self):
         config = json.loads((repo.ROOT/sync.MANIFEST).read_bytes())
