@@ -22,3 +22,7 @@ python -B scripts/test-host-package.py .tmp/package --zip .tmp/candidate.zip
 ## 平台版本
 
 本分支使用独立的 `gateway-version.json`，当前宿主版本为 `v0.13.1`。平台标签格式为 `linux-vX.Y.Z`。共享源码来自锁定的 `v0.13.1` 提交。更新其他平台或主线发布批次不会自动提高本分支版本。候选构建不代表正式发布。
+
+## 三条开发线
+
+先使用 [project-coordinator](.agents/skills/project-coordinator/SKILL.md)，运行 python -B scripts/repo.py status 和 python -B scripts/repo.py issues。使用 prepare 调试当前工作区，test 执行隔离契约。正式组装仍从已提交对象读取。公共规则和核心分别使用 sync --apply SHA --part rules 与 sync --apply SHA --part core 更新，干净目录中核对变更后再提交。完整说明见主线 docs/architecture/coordination.md。
