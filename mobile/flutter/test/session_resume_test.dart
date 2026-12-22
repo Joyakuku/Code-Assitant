@@ -506,6 +506,36 @@ void main() {
     expect(w.view?.chat.id, first);
     await w.disconnect();
   });
+  testWidgets('changes during a pending resume wake one trailing read', (
+    t,
+  ) async {
+    await w.disconnect(pause: true);
+    io.problem = 'preparing';
+    final running = w.resumeSession();
+    await t.pump();
+    final local = w.displayReading!;
+    final gate = io.resumeGate = Completer();
+    io.events.add(null);
+    await t.pump();
+    expect(io.resumes, 2);
+    for (var i = 0; i < 50; i++) {
+      io.events.add(null);
+    }
+    await t.pump();
+    expect(io.resumes, 2);
+    gate.complete();
+    await t.pump();
+    expect(io.resumes, 3);
+    expect(w.displayReading, same(local));
+    io.problem = null;
+    io.events.add(null);
+    await t.pump();
+    await running;
+    expect(w.view?.chat.id, first);
+    expect(w.draft, '保留文字');
+    expect(io.writes, isEmpty);
+    await w.disconnect();
+  });
   test('a pending send stays locked until explicitly reconciled', () async {
     final key = w.draftKey;
     io.vault['pending:$key'] = 'unconfirmed';

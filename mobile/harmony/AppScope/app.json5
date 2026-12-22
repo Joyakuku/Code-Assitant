@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "io.github.try2love.codexbridge.harmony.experimental",
     "vendor": "Code Assitant",
-    "versionCode": 148,
-    "versionName": "2.5.0",
+    "versionCode": 149,
+    "versionName": "2.6.0",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

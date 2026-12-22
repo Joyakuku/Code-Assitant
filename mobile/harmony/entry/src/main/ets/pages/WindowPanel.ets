@@ -293,6 +293,13 @@ export struct WindowPanel {
     // unsent commands without revoking an already confirmed mouse lease.
     this.pending = []; this.cancelPad();
   }
+  private surfaceClick(source: SourceType): void {
+    if (this.controls || this.confirming) { return; }
+    // API 21 reports keyboard and accessibility activations as Unknown.
+    // Reserve pointer events for the touchpad even on newer runtimes.
+    if (this.mouse && (source === SourceType.Mouse || source === SourceType.TouchScreen)) { return; }
+    this.showControls(true);
+  }
   private showControls(open: boolean): void {
     if (!this.playing) { return; }
     this.intercept(); this.gestureBlocked = true;
@@ -955,11 +962,7 @@ export struct WindowPanel {
         .accessibilityText(this.mouse ? '电脑触控板，双指轻点打开本次控制' : '轻点打开本次控制')
         .accessibilityLevel(this.controls ? 'no' : 'yes')
         .onTouch((event: TouchEvent) => this.pad(event))
-        .onClick((event: ClickEvent) => {
-          if (!this.controls && !this.confirming && (!this.mouse || event.source === SourceType.KEY || event.source === SourceType.Unknown)) {
-            this.showControls(true);
-          }
-        })
+        .onClick((event: ClickEvent) => { this.surfaceClick(event.source); })
         .parallelGesture(TapGesture({ count: 1, fingers: 2 }).onAction(() => {
           if (this.mouse && !this.confirming && !this.controls && !this.resizing) { this.showControls(true); }
         }))

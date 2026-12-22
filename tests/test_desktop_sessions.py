@@ -570,14 +570,14 @@ class HttpAdapters(unittest.TestCase):
         self.assertEqual(response[0], 400)
         manager.call.assert_not_called()
 
-    def test_client_get_uses_nonblocking_status_path(self):
+    def test_client_get_uses_bounded_status_wait(self):
         manager = self.server.desktop_sessions = Mock()
         manager.clients_status.return_value = {'clients': [], 'pending': True}
         headers = self.login()
         response = self.request('GET', '/api/clients', headers=headers)
         self.assertEqual(response[0], 200)
         self.assertEqual(response[2], {'clients': [], 'pending': True})
-        manager.clients_status.assert_called_once_with()
+        manager.clients_status.assert_called_once_with(wait=.8)
         manager.clients.assert_not_called()
 
     def test_model_catalog_http_distinguishes_open_from_explicit_refresh(self):

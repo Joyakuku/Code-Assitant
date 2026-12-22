@@ -1,6 +1,5 @@
 import { util } from '@kit.ArkTS';
 import { OfflineArchive, ArchiveAccount } from './OfflineArchive';
-import { BusinessError } from '@kit.BasicServicesKit';
 import { GatewayHttp, GatewayResponse } from './GatewayHttp';
 import { DocumentGuard } from './DocumentGuard';
 import { DeviceBinding } from './DeviceBinding';
@@ -37,7 +36,7 @@ export class NativeIdentity {
     this.unauthorized?.();
     const revision = DeviceBinding.revision;
     const saved = await DeviceBinding.load(base);
-    if (!saved || !valid() || revision !== DeviceBinding.revision || DeviceBinding.cookies(base) !== cookie ||
+    if (!saved || !valid() || revision !== DeviceBinding.revision ||
         DeviceBinding.credential(cookie, saved.name)?.token !== saved.token) { return; }
     await DeviceBinding.clear(base).catch(() => {});
   }
@@ -46,53 +45,57 @@ export class NativeIdentity {
     const valid = (): boolean => revision === this.authorizationRevision && selected() &&
       this.guard.accepts(base, this.guard.base, generation);
     if (!valid()) { throw new Error('电脑已切换'); }
-    await DeviceBinding.restore(base, valid);
-    if (!valid()) { throw new Error('登录已变化'); }
+    let bindingRevision = DeviceBinding.revision;
     let cookie = DeviceBinding.cookies(base);
+    const current = (): boolean => valid() && bindingRevision === DeviceBinding.revision &&
+      this.current(generation, cookie);
+    // A saved token is only a candidate. Send it on the one full identity
+    // request, without installing it or publishing any account in advance.
+    const savedToken = /(?:^|;\s*)codex_mobile_session(?:_[a-f0-9]{24})?=/.test(cookie) ?
+      null : await DeviceBinding.load(base);
+    if (!current()) { throw new Error('登录已变化'); }
+    const candidate = savedToken ? savedToken.name + '=' + savedToken.token : cookie;
     // Only a temporary loss of transport can defer proof. An invalid
     // credential, redirect or certificate must still fail closed.
     let response: GatewayResponse;
-    try { response = await this.http.request(base, '/api/auth', cookie, 2097152); }
+    try { response = await this.http.request(base, '/api/auth', candidate, 2097152); }
     catch (error) {
-      const code = (error as BusinessError).code;
-      if (valid() && this.current(generation, cookie) &&
-          [1007900005, 1007900006, 1007900007, 1007900028, 1007900052, 1007900055, 1007900056].includes(code)) {
-        return false;
-      }
+      if (current() && GatewayHttp.temporary(error as Error)) { return false; }
       throw error as Error;
     }
-    if (!valid() || !this.current(generation, cookie)) { throw new Error('登录已变化'); }
+    if (!current()) { throw new Error('登录已变化'); }
     if ([408, 502, 503, 504].includes(response.status)) { return false; }
-    if (response.status === 401 || response.status === 403) { await this.rejectBinding(base, cookie, valid); }
+    if (response.status === 401 || response.status === 403) { await this.rejectBinding(base, candidate, current); }
     if (response.status !== 200) { throw new Error('无法核对连接'); }
     const auth = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(response.data)) as AuthProof;
     const sync = auth.sessionSync, name = auth.cookieName || 'codex_mobile_session';
-    if (auth.authenticated === false) { await this.rejectBinding(base, cookie, valid); }
-    if (auth.authenticated !== true || sync?.version !== 1 || !sync.gatewayId || !sync.identity) {
+    if (auth.authenticated === false) { await this.rejectBinding(base, candidate, current); }
+    if (auth.authenticated !== true || sync?.version !== 1 || !/^[a-f0-9]{32}$/.test(sync.gatewayId) ||
+        !/^[a-f0-9]{64}$/.test(sync.identity)) {
       throw new Error('无法确认电脑身份');
     }
     const keys = Object.keys(response.headers).filter((key: string) => key.toLowerCase() === 'set-cookie');
+    if (keys.length > 1 || (savedToken && keys.length !== 1)) { throw new Error('无法核对设备绑定'); }
     if (keys.length === 1) {
       const raw = String(response.headers[keys[0]]);
-      const issued = DeviceBinding.credential(raw.split(';')[0], name);
-      if (!issued || /[\r\n]/.test(raw) || !/;\s*Secure(?:;|$)/i.test(raw) || !/;\s*HttpOnly(?:;|$)/i.test(raw)) {
-        throw new Error('无法核对设备绑定');
-      }
+      const issued = DeviceBinding.issued(raw, name);
+      if (!issued) { throw new Error('无法核对设备绑定'); }
       if (DeviceBinding.credential(cookie, name)?.token !== issued.token) {
         await DeviceBinding.install(base, issued);
-        if (!valid()) { throw new Error('连接已切换'); }
+        if (!valid() || bindingRevision !== DeviceBinding.revision) { throw new Error('连接已切换'); }
         cookie = DeviceBinding.cookies(base);
         if (DeviceBinding.credential(cookie, name)?.token !== issued.token) { throw new Error('设备身份未保存'); }
       }
     }
     if (!DeviceBinding.credential(cookie, name)) { throw new Error('请重新连接电脑'); }
-    const current = (): boolean => valid() && this.current(generation, cookie);
     const account = await this.archive.serial(() => {
       if (!current()) { throw new Error('登录已变化'); }
       return this.archive.bind(base, auth.computer?.name || base, sync.gatewayId, sync.identity);
     }) as ArchiveAccount;
     if (!current()) { throw new Error('登录已变化'); }
-    await DeviceBinding.capture(base, cookie, name);
+    const capture = DeviceBinding.capture(base, cookie, name);
+    bindingRevision = DeviceBinding.revision;
+    await capture;
     if (!current()) { throw new Error('连接已切换'); }
     const saved = await DeviceBinding.load(base);
     if (!current() || !saved || saved.name !== name || saved.token !== DeviceBinding.credential(cookie, name)?.token) {

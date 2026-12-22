@@ -3,6 +3,7 @@ import { QuotaShortcut, QuotaPanel } from './QuotaPanel';
 import { ReleaseFlow, ReleaseView } from '../services/ReleaseFlow';
 import { ReleasePanel } from './ReleasePanel';
 import { NativePreferences } from '../services/NativePreferences';
+import { NetworkProbe } from '../services/NetworkProbe';
 import { patchRows } from '../services/RowUpdates';
 import { Motion } from './Motion';
 import { WindowBackdrop } from './WindowBackdrop';
@@ -103,7 +104,7 @@ export struct WorkspacePage {
   connectedReader: () => OnlineReader | null = () => null;
   connectedOptions: () => WorkspacePreferences | null = () => null;
   private connectionChanged(): void {
-    if (this.awaitingConnection) { this.clearQuota(); return; }
+    if (this.awaitingConnection) { this.cancelNetworkTest(); this.clearQuota(); return; }
     if (this.online) { return; }
     this.online = this.connectedReader();
     this.displayOptions = this.connectedOptions();
@@ -297,6 +298,7 @@ export struct WorkspacePage {
   private pageIndex(): number { return Math.max(0, this.category); }
   private selectCategory(index: number): void {
     if (this.writing || this.savingDelivery || this.category === index) { return; }
+    this.cancelNetworkTest();
     this.cancelUsage();
     this.fromQuota = false;
     this.getUIContext().animateTo(Motion.timing(Motion.reveal), () => { this.category = index; });
@@ -304,6 +306,33 @@ export struct WorkspacePage {
     else if (this.quotaBusy) { this.clearQuota(); }
     if (index === WorkspacePreferences.storageIndex) { this.refreshUsage(); }
     if (this.sideWidth) { this.settingsScroll.scrollEdge(Edge.Top); }
+  }
+  @State networkStep: number = 0;
+  @State networkSummary: string = '';
+  private probe: NetworkProbe | null = null;
+  private cancelNetworkTest(): void {
+    this.probe?.cancel(); this.probe = null;
+    this.networkStep = 0; this.networkSummary = '';
+  }
+  private async testNetwork(): Promise<void> {
+    const reader = this.online;
+    const visible = (): boolean => this.settings && this.pageIndex() === 2 && this.online === reader &&
+      this.foreground && !this.readingOnly && !this.awaitingConnection;
+    if (!reader || this.probe || !visible()) { return; }
+    const probe = new NetworkProbe();
+    this.probe = probe; this.networkSummary = ''; this.networkStep = 1;
+    const current = (): boolean => this.probe === probe && visible();
+    try {
+      const result = await reader.testNetwork(probe, current, (step: number) => {
+        if (current()) { this.networkStep = step; }
+      });
+      if (current() && probe.sameRoute()) { this.networkSummary = result; }
+    } catch {
+      if (current() && probe.sameRoute()) { this.networkSummary = '无法核对当前连接，请重新连接电脑'; }
+    } finally {
+      probe.cancel();
+      if (this.probe === probe) { this.probe = null; this.networkStep = 0; }
+    }
   }
   @State archiveSummary: string = '';
   @State siteSummary: string = '';
@@ -643,6 +672,9 @@ export struct WorkspacePage {
   private feed: DirectoryFeed | null = null;
   private railActive = (active: boolean): void => { if (!active) { this.keepFrame(null); } this.foreground = active; this.syncRail(); };
   private syncRail(): void {
+    if ((this.probe || this.networkSummary) && (!this.foreground || this.readingOnly || this.awaitingConnection || !this.settings)) {
+      this.cancelNetworkTest();
+    }
     if (!this.foreground || this.readingOnly || this.awaitingConnection || this.viewing ||
         (this.quotaBusy && !this.settings && !this.sessionsVisible())) { this.clearQuota(); }
     if (this.nativePreferences && (!this.foreground || this.readingOnly || !this.firstLoad)) { this.syncUpdates(); }
@@ -706,6 +738,7 @@ export struct WorkspacePage {
     if (this.section) { this.section = ''; this.content = ''; return; }
     if (this.settings) {
       if (this.writing || this.savingDelivery) { return; }
+      this.cancelNetworkTest();
       this.cancelUsage();
       if (!this.sideWidth && this.category >= 0 && !this.fromQuota) {
         if (this.quotaBusy) { this.clearQuota(); }
@@ -1265,6 +1298,16 @@ export struct WorkspacePage {
     } else if (this.pageIndex() === 2) {
       PreferenceRow({ label: '电脑管理', detail: this.computer,
         action: () => this.choose() })
+      this.subheading('网络质量')
+      Text('测试本机到当前电脑的私网往返延迟和波动，不测 Wi-Fi 信号格数或带宽。')
+        .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
+      ActionButton({ label: this.networkStep ? '正在测试 ' + this.networkStep + '/5' : '测试当前网络',
+        secondary: true, available: !this.networkStep && !!this.online && !this.readingOnly && !this.awaitingConnection,
+        action: () => { this.testNetwork(); } })
+      if (this.networkSummary) {
+        Text(this.networkSummary).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.ink'))
+          .width('100%').wordBreak(WordBreak.BREAK_ALL)
+      }
     } else if (this.pageIndex() === 3) {
       ApplicationPanel({ online: this.online, preferences: this.displayOptions, saving: $writing,
         reconcile: (id: string, visible: boolean) => this.iconChanged(id, visible),

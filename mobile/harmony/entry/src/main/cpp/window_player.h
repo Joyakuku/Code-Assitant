@@ -286,7 +286,7 @@ struct Player {
   }
   void run(std::array<std::string, 9> args) {
     uint32_t err = 0;
-    const std::string url = args[0] + "/api/app-stream/media";
+    const std::string url = args[0] + "/api/v2/app-stream/media";
     auto req = HMS_Rcp_CreateRequest(url.c_str());
     Rcp_Configuration config{};
     config.proxyConfiguration.proxyType = RCP_PROXY_CUSTOM;

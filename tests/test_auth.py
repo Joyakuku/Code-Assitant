@@ -62,6 +62,22 @@ class AuthTests(unittest.TestCase):
         self.assertNotEqual(changed.draft_identity, draft)
         self.assertNotEqual(Auth(self.config).gateway_id, identity)
 
+    def test_bound_login_cannot_renew_or_move_a_foreign_session(self):
+        auth = self.auth()
+        peer = {'ip': '100.90.0.2', 'peer': '127.0.0.1', 'source': 'tailscale'}
+        token, original = auth.new_session(peer['ip'], 'Safari', peer)
+        before = dict(original)
+        with patch.object(auth, 'persist') as save:
+            for client in (None, {**peer, 'ip': '100.90.0.3'}, {**peer, 'source': 'direct'}):
+                self.assertIsNone(auth.get(token, client, 'BridgeMobile/0.1-Android', require_binding=True))
+            auth.policy['blocklist'].append(peer['ip'])
+            self.assertIsNone(auth.get(token, peer, 'BridgeMobile/0.1-Android', require_binding=True))
+            self.assertEqual(original, before)
+            save.assert_not_called()
+            auth.policy['blocklist'].clear()
+            self.assertTrue(auth.get(token, peer, 'BridgeMobile/0.1-Android', require_binding=True)['trustedDevice'])
+            save.assert_called_once()
+
     def test_finite_deadline_does_not_slide_on_visit_or_restart(self):
         self.config['sessionHours'] = 2
         with patch('bridge.features.auth.auth.time.time', return_value=1000):

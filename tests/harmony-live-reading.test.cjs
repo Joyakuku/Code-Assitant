@@ -7,6 +7,38 @@ const {runInNewContext} = require('node:vm');
 const read = name => readFileSync('mobile/harmony/entry/src/main/ets/' + name + '.ets','utf8')
   .replace(/^import .*;$/gm, '').replaceAll('export ', '');
 const online = read('services/OnlineReader');
+test('API 21 avoids newer motion settings and API 23 honors reduced motion or a failed preference read',()=>{
+  const adapter=readFileSync('mobile/harmony/entry/src/main/ets/pages/MotionPreference.ts','utf8')
+    .replace(/^import .*;$/gm, '').replaceAll('export ', '');
+  const code=adapter+'\n'+read('pages/MessageArrival').split('@Component')[0];
+  const deviceInfo={sdkApiVersion:21},accessibility={};
+  const reduced=runInNewContext(stripTypeScriptTypes(code)+'\nreducedMotion',{deviceInfo,accessibility});
+  assert.equal(reduced(),false);
+  deviceInfo.sdkApiVersion=23;
+  assert.equal(reduced(),true);
+  for(const enabled of [false,true]){
+    accessibility.isAnimationReduceEnabledSync=()=>enabled;
+    assert.equal(reduced(),enabled);
+  }
+  accessibility.isAnimationReduceEnabledSync=()=>{throw new Error('unavailable');};
+  assert.equal(reduced(),true);
+});
+test('API 21 stream surface keeps keyboard and assistive clicks separate from touchpad input',()=>{
+  const src=read('pages/WindowPanel');
+  const code=src.slice(src.indexOf('  private surfaceClick('),src.indexOf('  private showControls('));
+  const SourceType={Unknown:0,Mouse:1,TouchScreen:2};
+  const panel=runInNewContext(stripTypeScriptTypes('new (class Panel {'+code+'})()'),{SourceType});
+  const calls=[];panel.showControls=open=>calls.push(open);panel.mouse=true;
+  panel.surfaceClick(SourceType.Mouse);panel.surfaceClick(SourceType.TouchScreen);
+  assert.deepEqual(calls,[]);
+  panel.surfaceClick(SourceType.Unknown);panel.surfaceClick(3);
+  assert.deepEqual(calls,[true,true]);
+  panel.mouse=false;panel.surfaceClick(SourceType.TouchScreen);
+  panel.confirming=true;panel.surfaceClick(SourceType.Unknown);
+  panel.confirming=false;panel.controls=true;panel.surfaceClick(3);
+  assert.deepEqual(calls,[true,true,true]);
+  assert.match(src,/\.onClick\(\(event: ClickEvent\) => \{ this\.surfaceClick\(event\.source\); \}\)/);
+});
 const code = [read('services/ArchiveReader'), online.slice(0,online.indexOf('const pageRows')),
   read('services/SessionFrames'), read('services/WorkspaceCatalog'), read('services/DirectoryFeed'),
   read('services/RowUpdates'),read('pages/WorkspacePage').split('@Component')[0],

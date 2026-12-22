@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:code_assistant/answers.dart';
 import 'package:code_assistant/gateway.dart';
 import 'package:code_assistant/inline_process.dart';
@@ -48,7 +47,7 @@ void main() {
   test(
     'baseline timeline authorizes the segment and its exact elapsed time',
     () async {
-      final result = await Process.run('python3', [
+      final result = await gatewayProjection([
         '-B',
         '-c',
         r'''
@@ -68,7 +67,7 @@ key=p['rows'][1]['processCursor']
 mode,options=sync.parse_query({'mode':['process'],'key':[key],'limit':['20']})
 print(json.dumps([p,sync.read(t,mode,**options)]))
 ''',
-      ], workingDirectory: '../..');
+      ]);
       expect(result.exitCode, 0, reason: result.stderr.toString());
       final pages = rows(jsonDecode(result.stdout));
       final s = Snapshot(w.view!.chat, pages.first);
@@ -223,7 +222,7 @@ print(json.dumps([p,sync.read(t,mode,**options)]))
     },
   );
   test('a mobile submission receipt is not a pending approval', () async {
-    final result = await Process.run('python3', [
+    final result = await gatewayProjection([
       '-B',
       '-c',
       r'''
@@ -242,7 +241,7 @@ t.update(dict(id='11111111-1111-4111-8111-111111111111',sequence=1,requests=[],s
               turns=[dict(id='t',status='completed',messages=messages)]), conversation=True)
 print(json.dumps(sync.read(t,'recent',limit=50)))
 ''',
-    ], workingDirectory: '../..');
+    ]);
     expect(result.exitCode, 0, reason: result.stderr.toString());
     final s = Snapshot(w.view!.chat, obj(jsonDecode(result.stdout)));
     final data = rows(s.wire['rows']);
@@ -276,7 +275,7 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
   test(
     'gateway answers and progress around accepted steering fold together',
     () async {
-      final result = await Process.run('python3', [
+      final result = await gatewayProjection([
         '-B',
         '-c',
         r'''
@@ -302,7 +301,7 @@ t.update(dict(id='11111111-1111-4111-8111-111111111111',sequence=1,requests=[],s
               turns=[dict(id='t',status='completed',messages=messages)]), conversation=True)
 print(json.dumps(sync.read(t,'recent',limit=50)))
 ''',
-      ], workingDirectory: '../..');
+      ]);
       expect(result.exitCode, 0, reason: result.stderr.toString());
       final s = Snapshot(w.view!.chat, obj(jsonDecode(result.stdout)));
       final data = rows(s.wire['rows']);

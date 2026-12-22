@@ -1,11 +1,40 @@
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from bridge.app.console import lifecycle, snapshot
+from bridge.app.console import lifecycle, network_report, snapshot
 from bridge.app.upgrade import Coordinator
+
+
+class NetworkReport(unittest.TestCase):
+    @patch('bridge.app.console.subprocess.run')
+    @patch('bridge.platforms.windows.auto_serve.cli', return_value=r'C:\Program Files\Tailscale\tailscale.exe')
+    def test_fixed_diagnostic_only_and_no_address_output(self, cli, run):
+        run.return_value.stdout = (b'{"RegionLatency":{"1":120500000,"2":32000000,"3":true,"4":-1},'
+                                   b'"UDP":true,"GlobalV4":"100.1.2.3:4567"}')
+        self.assertEqual(network_report(), '中继最低延迟 32 ms · UDP 可用')
+        command = run.call_args.args[0]
+        self.assertEqual(command[1:], ['netcheck', '--format=json'])
+        self.assertEqual(run.call_args.kwargs['timeout'], 12)
+        if sys.platform == 'win32':
+            self.assertEqual(command[0], cli.return_value)
+            self.assertEqual(run.call_args.kwargs['creationflags'], subprocess.CREATE_NO_WINDOW)
+        run.return_value.stdout = b'{"RegionLatency":{"1":180000000},"UDP":false}'
+        self.assertIn('UDP 未测通', network_report())
+
+    @patch('bridge.app.console.subprocess.run')
+    @patch('bridge.platforms.windows.auto_serve.cli', return_value='tailscale')
+    def test_empty_and_malformed_reports_are_not_good_connections(self, cli, run):
+        for data in [b'{}', b'[]', b'null', b'bad', b'{"UDP":false,"RegionLatency":{"1":0}}']:
+            run.return_value.stdout = data
+            self.assertNotIn('ms', network_report())
+        run.side_effect = subprocess.TimeoutExpired('private-host', 12)
+        self.assertIn('超时', network_report())
+        run.side_effect = OSError('private-host')
+        self.assertNotIn('private-host', network_report())
 
 
 class Console(unittest.TestCase):

@@ -338,6 +338,11 @@ final class _PassiveRun {
 
   void _failure(Object? error) {
     if (!current) return;
+    if (error is GatewayIdentityRejected &&
+        error.reason == AuthFailure.version) {
+      end(error.message);
+      return;
+    }
     if (error is GatewayIdentityRejected ||
         error is GatewayHttpFailure && error.denied) {
       _reject();

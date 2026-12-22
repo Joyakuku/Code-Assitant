@@ -6,6 +6,7 @@ class _ReadySignal {
   StreamSubscription<void>? _stream;
   Object? denial;
   bool closed = false;
+  bool _pending = false;
 
   void _failed(Object error) {
     if (error is GatewayIdentityRejected ||
@@ -35,11 +36,20 @@ class _ReadySignal {
 
   void _signal() {
     final wake = _wake;
-    if (wake != null && !wake.isCompleted) wake.complete();
+    if (wake == null || wake.isCompleted) {
+      // A change during the in-flight read must wake the next wait, too.
+      _pending = true;
+    } else {
+      wake.complete();
+    }
   }
 
   Future<void> wait(int ms) async {
     if (closed || denial != null) return;
+    if (_pending) {
+      _pending = false;
+      return;
+    }
     final wake = _wake = Completer<void>();
     final timer = Timer(Duration(milliseconds: ms), _signal);
     try {
@@ -368,7 +378,7 @@ extension SessionResume on Workbench {
         entry == active &&
         selected?.key == chat?.key;
     try {
-      final enabled = await gateway.authenticate();
+      final enabled = await gateway.authenticate(passive: true);
       if (!current()) return;
       final entries = await gateway.clients(enabled, current: current);
       if (!current()) return;

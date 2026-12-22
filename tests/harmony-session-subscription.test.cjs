@@ -9,9 +9,9 @@ const bytes=text=>new TextEncoder().encode(text).buffer;
 const frame='data: {"changed":[0],"unavailable":[]}\n\n';
 function setup(){
  const timers=new Map(),calls=[],events=[],finish=[],identity=[],transport=[],stages=[];
- let sequence=0,alive=true,observed=0;
+ let sequence=0,alive=true,observed=0,now=0;
  class GatewayHttp {cancel(){transport.push('close');}}
- const ctx=vm.createContext({GatewayHttp,setTimeout(fn,delay){timers.set(++sequence,{fn,delay});return sequence;},clearTimeout(id){timers.delete(id);}});
+ const ctx=vm.createContext({GatewayHttp,Date:{now:()=>now},setTimeout(fn,delay){timers.set(++sequence,{fn,delay});return sequence;},clearTimeout(id){timers.delete(id);}});
  for(const name of ['SessionFrames','SessionSubscription']){
   const code=readFileSync('mobile/harmony/entry/src/main/ets/services/'+name+'.ets','utf8').replace(/^import .*;$/gm,'').replaceAll('export ','');
   vm.runInContext(stripTypeScriptTypes(code)+'\nglobalThis.'+name+'='+name+';',ctx);
@@ -24,7 +24,7 @@ function setup(){
  stream.start();stream.start();assert.equal(calls.length,1);
  return {calls,events,finish,identity,stream,transport,stages,observed:()=>observed,leave(){alive=false;},
   delay(){assert.equal(timers.size,1);return [...timers.values()][0].delay;},
-  empty(){assert.equal(timers.size,0);},
+  empty(){assert.equal(timers.size,0);},advance(ms){now+=ms;},
   fire(ms){assert.equal(this.delay(),ms);const [id,value]=[...timers][0];timers.delete(id);value.fn();}};
 }
 test('A06 A10 a partial frame never extends first-frame or idle deadlines, late reads cannot renew an old stream',async()=>{
@@ -33,26 +33,38 @@ test('A06 A10 a partial frame never extends first-frame or idle deadlines, late 
  f.fire(6000);assert.deepEqual(f.events,[false]);assert.equal(f.observed(),0);
  f.fire(250);assert.equal(f.calls.length,2);const next=f.calls[1];next.ready();
  assert.throws(()=>first.feed(bytes('\n')));first.resolve(403);await tick();assert.deepEqual(f.finish,[]);
- next.feed(bytes(': heartbeat\n\n'));assert.equal(f.observed(),1);assert.deepEqual(f.events,[false]);
- next.feed(bytes(frame+'data: {"changed":[],"unavailable":[0]}\n\n'));assert.deepEqual(f.events,[false,true,false]);
+ next.feed(bytes(': heartbeat\n\n'));assert.equal(f.observed(),1);assert.deepEqual(f.events,[false,true]);
+ f.advance(5000);next.feed(bytes(frame+'data: {"changed":[],"unavailable":[0]}\n\n'));assert.deepEqual(f.events,[false,true,true,false]);
  assert.equal(f.observed(),1);next.feed(bytes(': heartbeat\n'));f.fire(18000);f.fire(250);
  assert.equal(f.calls.length,3);f.stream.cancel();f.stream.cancel();f.empty();
  assert.throws(()=>f.calls[2].ready());next.resolve(200);await tick();f.empty();assert.deepEqual(f.finish,[]);
 });
-test('A06 no tight loop after a single frame and EOF, a stalled auth request has a bounded retry',async()=>{
+test('A06 rapid frames and EOF or stalled preflight use a capped reconnect delay until cancellation',async()=>{
  for(const immediate of [true,false]){
   const f=setup();
-  for(let i=0;i<2;i++){
-   if(immediate){const dial=f.calls[i];dial.ready();dial.feed(bytes(frame));dial.resolve(200);await tick();}
+  const delays=[250,500,1000,2000,4000,8000,16000,30000,30000];
+  for(const [i,delay] of delays.entries()){
+   if(immediate){const dial=f.calls[i];dial.ready();dial.feed(bytes(frame+frame));dial.resolve(200);await tick();}
    else f.fire(15000);
-   if(i===0)f.fire(250);
+   f.fire(delay);
   }
-  assert.deepEqual(f.finish,[false]);f.empty();assert.equal(f.calls.length,2);
-  f.stream.start();assert.equal(f.calls.length,2);
+  assert.deepEqual(f.finish,[]);f.stream.cancel();f.empty();assert.equal(f.calls.length,delays.length+1);
+  f.stream.start();assert.equal(f.calls.length,delays.length+1);
+  if(!immediate)assert.deepEqual(f.events,[false]);
  }
 });
-test('A06 A13 an HTTP permission failure cannot be hidden by an error body, unsupported gateways fall back only once',async()=>{
- for(const status of [400,401,403,404,405,410,422,429,501]){
+test('A06 A13 a busy broker delays retries, then a new heartbeat refreshes the selected scope once',async()=>{
+ const f=setup();
+ for(const [index,status] of [429,429,503].entries()){
+  const dial=f.calls[index];dial.ready();dial.feed(bytes('busy\n\n'));dial.resolve(status);await tick();
+  assert.deepEqual(f.events,[false]);assert.deepEqual(f.finish,[]);f.fire(2000*2**index);
+ }
+ const good=f.calls.at(-1);good.ready();good.feed(bytes(': heartbeat\n\n: heartbeat\n\n'));
+ assert.deepEqual(f.events,[false,true]);good.resolve(401);await tick();
+ assert.deepEqual(f.finish,[true]);assert.deepEqual(f.identity,[true]);f.empty();
+});
+test('A06 A13 HTTP denial and incompatible peers stop the stream even with a malformed error body',async()=>{
+ for(const status of [302,400,401,403,404,405,410,422,426,501]){
   const f=setup(),first=f.calls[0];first.ready();first.feed(bytes('forbidden\n\n'));first.feed(bytes(frame));
   assert.equal(f.observed(),0);assert(!f.events.includes(true));
   first.resolve(status);await tick();assert.deepEqual(f.finish,[status===401||status===403]);assert.deepEqual(f.identity,[status===401]);f.empty();

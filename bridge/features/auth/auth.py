@@ -295,12 +295,18 @@ class Auth:
             self.persist()
             return token, session
 
-    def get(self, token, client=None, user_agent=''):
+    def get(self, token, client=None, user_agent='', *, require_binding=False):
         with self.lock:
-            session = self.sessions.get(self.key(token))
+            key = self.key(token)
+            session = self.sessions.get(key)
             if client and not self.permitted(client['ip']):
                 return None
             if session and self.valid(session):
+                # A forwarded request must prove its original device before
+                # renewal or any mutation of the stored client metadata.
+                if require_binding and (not client or client.get('source') != 'tailscale'
+                                        or session.get('source') != 'tailscale' or session['ip'] != client['ip']):
+                    return None
                 if client:
                     now = time.time()
                     upgrade = self.mobile_client(user_agent) and not session.get('trustedDevice')
@@ -317,7 +323,7 @@ class Auth:
                     if changed:
                         self.persist()
                 return session
-            if self.sessions.pop(self.key(token), None):
+            if self.sessions.pop(key, None):
                 self.persist()
             return None
 

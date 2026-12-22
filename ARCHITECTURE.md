@@ -10,6 +10,8 @@ Android 使用 Flutter、Kotlin 和 JNI，HarmonyOS 使用 ArkUI、N-API 和 C++
 
 [来源核验](bridge/api/tailnet.py)在解析 HTTP 前逐连接核验代理，再逐请求检查 HTTPS、主机、Funnel 和私网地址。HTTP 层验证私网会话、Origin 和写请求的 CSRF。详见[私网接入决定](.agents/notes/implemented/architecture/2026-12-13-private-only.md)。
 
+三个系统的网关和两个移动端只在私网传输层使用 `/api/v2/`。移动端在发请求时编码一次，[网关](bridge/api/httpd.py)在转入业务分发前解析一次。下文、资源引用与权限规则中的 `/api/…` 是内部资源名。旧请求包括旧更新入口一律拒绝。本机独立监听的 `/api/health`、桌面客户端上游协议、会话缓存和签名清单各有自己的边界，版本独立。详见[链路与恢复](docs/architecture/private-link.md#私网协议-v2)及[首次切换](docs/private-releases.md#首次切换到私网协议-v2)。
+
 ## 会话、数据与执行
 
 [版本更新](docs/private-releases.md)由电脑读取 GitHub 签名清单，移动端使用既有私网连接。独立的 `/api/releases/` 提供版本查询、可信包下载和本机签名请求。会话变化仍走 `/api/updates`。网关迁移、重启与设备授权只从[本机管理入口](manage.py)执行。

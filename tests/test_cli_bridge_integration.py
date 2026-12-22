@@ -18,7 +18,7 @@ from bridge.clients.codex.cli_session import CliSessions
 from bridge.clients.codex.ipc import IPCError
 from bridge.features.sessions.goal import GoalUnavailable
 from bridge.features.sessions.store import SessionStore
-from test_private_gateway import ORIGIN, PROXY_HEADERS, serve_connection
+from test_private_gateway import ORIGIN, PROXY_HEADERS, mobile_path, serve_connection
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1160,7 +1160,7 @@ class CliDiagnosticsHttpTests(CliBridgeFixture):
     def request(self, method, path, body=None, headers=None):
         with closing(serve_connection(self.path)) as conn:
             request_headers = {**PROXY_HEADERS, 'Origin': ORIGIN, **(headers or {})}
-            conn.request(method, path, body=json.dumps(body) if body is not None else None,
+            conn.request(method, mobile_path(path), body=json.dumps(body) if body is not None else None,
                          headers=request_headers)
             response = conn.getresponse()
             return response.status, dict(response.getheaders()), json.loads(response.read())

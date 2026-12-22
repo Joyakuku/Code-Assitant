@@ -186,7 +186,7 @@ class AlertFeed {
     final saved = raw == null ? <String, dynamic>{} : obj(jsonDecode(raw));
     final after = saved['cursor'] ?? 0;
     if (!_number(after)) throw const FormatException();
-    await api.authenticate();
+    await api.authenticate(passive: true);
     if (_closed) return;
     final page = await api.io.request('/api/mobile/events?after=$after');
     if (_closed) return;

@@ -1,9 +1,10 @@
-import { systemDateTime, zlib } from '@kit.BasicServicesKit';
+import { BusinessError, systemDateTime, zlib } from '@kit.BasicServicesKit';
 import { PrivateNetwork } from './PrivateNetwork';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { util } from '@kit.ArkTS';
 import { GatewayUrl } from './GatewayUrl';
 import { MobileIdentity } from './MobileIdentity';
+import { DeviceBinding } from './DeviceBinding';
 
 export interface GatewayOperation {
   epoch: number;
@@ -15,6 +16,25 @@ export interface GatewayOperation {
 export interface GatewayReadBatch {
   owner?: GatewayHttp;
   finish?: () => void;
+  auth?: GatewayAuthGroup;
+}
+
+// Created by one verified workspace and passed only to passive reads. No
+// global result cache, no sharing with initial login or action checks.
+export interface GatewayAuthGroup {
+  active?: PendingAuth;
+}
+
+interface PendingAuth {
+  base: string;
+  proxy: string;
+  route: number;
+  revision: number;
+  cookie: string;
+  worker: GatewayHttp;
+  batch: GatewayReadBatch;
+  result: Promise<GatewayResponse>;
+  observers: number;
 }
 
 interface IdleRead {
@@ -31,8 +51,22 @@ export interface GatewayResponse {
   data: Uint8Array;
 }
 
+interface AuthError { code?: string; authStatus?: string; }
+
 /** Private native requests never inherit redirects, a page's fetch, or its JS auth claims. */
 export class GatewayHttp {
+  static readonly UPGRADE: string = '请升级电脑网关后重新连接';
+  static temporary(error: Error): boolean {
+    return [1007900005, 1007900006, 1007900007, 1007900028, 1007900052, 1007900055, 1007900056]
+      .includes((error as BusinessError).code);
+  }
+  private static legacyAuth(data: Uint8Array): boolean {
+    if (data.length > 1024) { return false; }
+    try {
+      const payload = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(data)) as AuthError;
+      return payload?.code === 'unauthenticated' && payload.authStatus === 'anonymous';
+    } catch { return false; }
+  }
   static readSample: ((kind: number, ms: number, status: number, bytes: number) => void) | null = null;
   private static level: number = 0;
   private static epoch: number = 0;
@@ -137,6 +171,7 @@ export class GatewayHttp {
     } catch { return undefined; }
   }
   private sessions: Set<rcp.Session> = new Set();
+  private authWaiters: Set<() => void> = new Set();
   private idle: IdleRead | null = null;
   private timeout: number;
   private generation: number = 0;
@@ -148,6 +183,7 @@ export class GatewayHttp {
   private close(session: rcp.Session): void { if (this.sessions.delete(session)) { session.close(); } }
   cancel(): void {
     this.generation++;
+    for (const stop of this.authWaiters) { stop(); }
     this.idle = null;
     for (const session of this.sessions) { this.close(session); }
   }
@@ -178,6 +214,42 @@ export class GatewayHttp {
     };
   }
 
+  private async readAuth(base: string, cookie: string, limit: number, operation: GatewayOperation | undefined,
+    reads: GatewayReadBatch, group: GatewayAuthGroup): Promise<GatewayResponse> {
+    const proxy = PrivateNetwork.endpoint(base), route = PrivateNetwork.revision, revision = DeviceBinding.revision;
+    const active = group.active;
+    if (!active || active.base !== base || active.proxy !== proxy || active.route !== route ||
+        active.revision !== revision || active.cookie !== cookie) {
+      const worker = new GatewayHttp(this.timeout), batch: GatewayReadBatch = {};
+      const result = worker.request(base, '/api/auth', cookie, limit, undefined, undefined, {}, operation, batch);
+      group.active = { base, proxy, route, revision, cookie, worker, batch, result, observers: 0 };
+    }
+    const pending = group.active;
+    if (!pending) { throw new Error('连接已切换'); }
+    pending.observers++;
+    let rejectWait: (error: Error) => void = () => {};
+    const cancelled = new Promise<GatewayResponse>((_resolve, reject) => { rejectWait = reject; });
+    const release = (): void => {
+      if (!this.authWaiters.delete(stop)) { return; }
+      if (--pending.observers === 0) {
+        if (group.active === pending) { group.active = undefined; }
+        pending.worker.cancel();
+      }
+    };
+    const stop = (): void => { release(); rejectWait(new Error('已取消')); };
+    this.authWaiters.add(stop);
+    try {
+      const response = await Promise.race([pending.result, cancelled]);
+      if (!this.authWaiters.has(stop) || route !== PrivateNetwork.revision || revision !== DeviceBinding.revision ||
+          proxy !== PrivateNetwork.endpoint(base)) { throw new Error('连接已切换'); }
+      // At most one still-active reader inherits the verified connection.
+      // Each caller decodes its own response and independently checks scope.
+      const session = pending.worker.take(pending.batch, base, proxy, cookie);
+      if (session) { this.sessions.add(session); this.park(reads, base, proxy, cookie, session); }
+      return response;
+    } finally { release(); }
+  }
+
   private projectBlock(path: string, size: number): boolean {
     const prefix = /^\/api\/(?:sessions\/[a-f0-9-]{36}\/workspace\/upload\?host=[^&#?]+|desktop-sessions\/(?:claude|deepseek|zcode|antigravity)\/workspace\/upload\?sessionId=[^&#?]+(?:&entry=[^&#?]+)?)&path=[^&#?]+&uploadId=[a-f0-9-]{36}&uploadAction=(start|append|finish|cancel)&total=(\d{1,13})&offset=(\d{1,13})&digest=[a-f0-9]{64}$/;
     const match = prefix.exec(path);
@@ -193,8 +265,8 @@ export class GatewayHttp {
   async request(base: string, path: string, cookie: string, limit: number,
     consume?: (data: ArrayBuffer) => void, body?: string | ArrayBuffer, extra: Record<string, string> = {},
     operation?: GatewayOperation, reads?: GatewayReadBatch, gzip: boolean = false): Promise<GatewayResponse> {
-    if (GatewayUrl.origin(base) !== base || !path.startsWith('/api/') ||
-      /[%\\]|(?:^|\/)\.{1,2}(?:\/|$)/.test(path.split('?')[0]) || /[\r\n]/.test(cookie)) {
+    if (GatewayUrl.origin(base) !== base || !path.startsWith('/api/') || /^\/api\/v\d+(?:[/?]|$)/.test(path) ||
+      /[%\\]|(?:^|\/)\.{1,2}(?:\/|$)/.test(path.split('?')[0]) || /[\r\n#]/.test(path) || /[\r\n]/.test(cookie)) {
       throw new Error('无效网关请求');
     }
     const binary = body !== undefined && typeof body !== 'string';
@@ -267,7 +339,10 @@ export class GatewayHttp {
         if ((!artifact && !preview && !['Range', 'If-Range', 'X-CSRF-Token'].includes(key)) || /[\r\n]/.test(extra[key])) { throw new Error('无效请求头'); }
         headers[key] = extra[key];
       }
-      const request = new rcp.Request(base + path, body === undefined ? 'GET' : 'POST', headers);
+      // Keep capability checks and local attachment links on logical paths.
+      // Only the final transport owns the protocol prefix, including SSE.
+      const url = base + '/api/v2/' + path.slice('/api/'.length);
+      const request = new rcp.Request(url, body === undefined ? 'GET' : 'POST', headers);
       if (batch) { request.configuration = config; }
       if (body !== undefined) { request.content = body; }
       const response = await session.fetch(request).catch((error: Error) => {
@@ -277,10 +352,11 @@ export class GatewayHttp {
       if (overflow) { throw new Error('网关响应超过限制'); }
       if (failed) { throw new Error('无法安全接收网关响应'); }
       // Fail closed even if the platform ever ignores the redirect option.
-      if (response.effectiveUrl && response.effectiveUrl.toString() !== base + path) {
+      if (response.effectiveUrl && response.effectiveUrl.toString() !== url) {
         throw new Error('网关地址发生跳转');
       }
       status = response.statusCode;
+      if (path === '/api/auth' && (status === 404 || status === 426)) { throw new Error(GatewayHttp.UPGRADE); }
       if (id) {
         try {
           for (const key of Object.keys(response.headers)) {
@@ -299,6 +375,11 @@ export class GatewayHttp {
       }
       const joined = new Uint8Array(consume ? 0 : bytes); let offset = 0;
       if (!consume) { for (const part of chunks) { joined.set(part, offset); offset += part.length; } }
+      // An old gateway treats the v2 auth path as a protected business
+      // route. This exact response is not a revocation of the saved account.
+      if (path === '/api/auth' && !cookie && body === undefined && status === 401 && GatewayHttp.legacyAuth(joined)) {
+        throw new Error(GatewayHttp.UPGRADE);
+      }
       reusable = (status === 200 || (previewRead && status === 304 && bytes === 0 &&
         !!extra['If-None-Match'])) && this.sessions.has(session);
       return { status: response.statusCode, headers: response.headers, data: joined };
@@ -321,9 +402,23 @@ export class GatewayHttp {
     const limit = 2 * 1024 * 1024, generation = this.generation;
     const gzip = this.compressReads && body === undefined && !Object.keys(extra).length &&
       /^\/api\/(?:sessions(?:\?|\/[a-f0-9-]{36}\/sync\?)|desktop-sessions\/[a-z]+\/(?:list|sync)\?)/.test(path);
-    let response = await this.request(base, path, cookie, limit, undefined, body, extra, operation, reads, gzip);
+    let response = path === '/api/auth' && cookie && body === undefined && !Object.keys(extra).length && reads?.auth ?
+      await this.readAuth(base, cookie, limit, operation, reads, reads.auth) :
+      await this.request(base, path, cookie, limit, undefined, body, extra, operation, reads, gzip);
     if (generation !== this.generation) { throw new Error('已取消'); }
     if (response.status !== 200) { throw new Error('网关请求失败 ' + response.status); }
+    if (path === '/api/auth' && cookie && response.headers) {
+      // A passwordless server can create a replacement session. Only the
+      // explicit connection flow can install, persist and read it back.
+      const keys = Object.keys(response.headers).filter((key: string) => key.toLowerCase() === 'set-cookie');
+      if (keys.length) {
+        const raw = String(response.headers[keys[0]]), name = raw.split('=')[0];
+        const issued = DeviceBinding.issued(raw, name);
+        if (keys.length !== 1 || !issued || DeviceBinding.credential(cookie, name)?.token !== issued.token) {
+          throw new Error('网关请求失败 401');
+        }
+      }
+    }
     let bytes = response.data;
     // Some RCP versions already return decoded bytes to onDataReceive.
     // For raw gzip never trust the advertised size as an allocation bound.

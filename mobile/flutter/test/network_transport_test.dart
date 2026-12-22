@@ -153,6 +153,7 @@ void main() {
         final authReq = client.calls.single;
         expect(authReq.followRedirects, isFalse);
         expect(authReq.uri.origin, 'https://$host');
+        expect(authReq.uri.path, '/api/v2/auth');
         expect(
           authReq.headers.value('X-Bridge-Sample') != null,
           level == NetworkLevel.detailed,
@@ -166,6 +167,7 @@ void main() {
           {'ok': true},
         );
         final write = client.calls.last;
+        expect(write.uri.path, '/api/v2/sessions/private/send');
         expect(write.method, 'POST');
         expect(write.headers.value('Origin'), 'https://$host');
         expect(write.headers.value('Cookie'), 'sid=test-cookie');
@@ -214,6 +216,10 @@ void main() {
         final response = await io.previewImage(path, null);
         await response.data.drain<void>();
         final call = client.calls.last;
+        expect(
+          call.uri.toString(),
+          'https://$host/api/v2/${path.substring(5)}',
+        );
         expect(call.method, 'GET');
         expect(call.headers.value('X-Bridge-Preview'), 'revalidate');
         expect(call.headers.value('Cookie'), 'sid=test-cookie');
@@ -241,6 +247,7 @@ void main() {
         ifRange: '"etag"',
       );
       expect(client.calls.single.headers.value('Range'), 'bytes=12-14');
+      expect(client.calls.single.uri.path, '/api/v2/workspace/download');
       expect(client.calls.single.headers.value('If-Range'), '"etag"');
       expect(log.requests, isEmpty);
       expect(await reply.data.toList(), [
@@ -277,6 +284,51 @@ void main() {
     expect(log.requests.single.status, 302);
     expect(log.requests.single.bytes, 0);
   });
+  for (final (status, cookie, reason) in [
+    (401, false, 'anonymous'),
+    (401, true, 'anonymous'),
+    (401, false, 'revoked'),
+    (401, false, 'unknownRejected'),
+    (403, false, 'anonymous'),
+  ]) {
+    test(
+      'authentication $status $reason with cookie=$cookie does not retry',
+      () async {
+        if (cookie) await auth();
+        client.respond = (_) async => _Reply(
+          status,
+          Stream.value(
+            utf8.encode(
+              '{"error":"请登录","code":"unauthenticated","authStatus":"$reason"}',
+            ),
+          ),
+        );
+        final legacy = !cookie && status == 401 && reason == 'anonymous';
+        await expectLater(
+          io.request('/api/auth'),
+          throwsA(
+            legacy
+                ? isA<GatewayIdentityRejected>().having(
+                    (e) => e.reason,
+                    'reason',
+                    AuthFailure.version,
+                  )
+                : isA<GatewayHttpFailure>().having(
+                    (e) => e.denied,
+                    'denied',
+                    true,
+                  ),
+          ),
+        );
+        expect(client.calls, hasLength(cookie ? 2 : 1));
+        expect(client.calls.last.uri.path, '/api/v2/auth');
+        expect(
+          commands.where((name) => name == 'save'),
+          hasLength(cookie ? 1 : 0),
+        );
+      },
+    );
+  }
   test(
     'clearing after dispatch preserves returned content but drops late sample',
     () async {
@@ -304,6 +356,7 @@ void main() {
           _Reply(200, Stream.value(utf8.encode('{}')));
       final data = Uint8List.fromList([1, 2, 3, 4, 5]);
       await io.upload('/api/draft-upload', data);
+      expect(client.calls.last.uri.path, '/api/v2/draft-upload');
       expect(client.calls.last.buffer, data);
       expect(log.requests.single.bytes, 2);
     },
@@ -329,10 +382,92 @@ void main() {
     final heartbeat = utf8.encode(': heartbeat\n\n');
     source.add(heartbeat);
     await seen.future.timeout(const Duration(seconds: 2));
+    expect(client.calls.last.uri.path, '/api/v2/updates');
     await sub.cancel().timeout(const Duration(seconds: 2));
     expect(cancelled.isCompleted, isTrue);
     expect(log.requests.single.end, TransferEnd.cancelled);
     expect(log.requests.single.bytes, heartbeat.length);
     await source.close();
+  });
+  test('background reads use v2 after validating the logical scope', () async {
+    await auth();
+    client.respond = (_) async => _Reply(200, Stream.value(utf8.encode('{}')));
+    await HttpOverrides.runZoned(
+      () => io.asBackgroundReader(() async {
+        await io.request('/api/mobile/events?after=123');
+        await expectLater(io.request('/api/clients'), throwsStateError);
+        await expectLater(
+          io.request('/api/mobile/tasks', {}),
+          throwsStateError,
+        );
+      }),
+      createHttpClient: (_) => client,
+    );
+    expect(client.calls, hasLength(2));
+    expect(
+      client.calls.last.uri.toString(),
+      'https://$host/api/v2/mobile/events?after=123',
+    );
+  });
+  test('internal paths cannot select another wire prefix', () async {
+    for (final path in ['/api/v2/auth', '/api/../auth', '/api/%2e%2e/auth']) {
+      await expectLater(io.request(path), throwsStateError);
+    }
+    expect(client.calls, isEmpty);
+  });
+  test(
+    'a probe uses the selected private session without renewing it',
+    () async {
+      await auth();
+      final credentials = io.authenticationEpoch;
+      client.respond = (_) async =>
+          _Reply(200, Stream.value(utf8.encode('{"ok":true}')))
+            ..cookies.add(Cookie('sid', 'untrusted'));
+      final attempt = NetworkProbeAttempt();
+      expect(await attempt.read(io), {'ok': true});
+      attempt.cancel();
+      expect(client.calls, hasLength(2));
+      expect(client.calls.last.method, 'GET');
+      expect(
+        client.calls.last.uri.toString(),
+        'https://$host/api/v2/network/probe',
+      );
+      expect(client.calls.last.headers.value('Cookie'), 'sid=test-cookie');
+      expect(client.calls.last.followRedirects, isFalse);
+      expect(io.authenticationEpoch, credentials);
+      expect(commands.where((name) => name == 'save'), hasLength(1));
+    },
+  );
+  test('cancelling a stalled probe releases only its own response', () async {
+    await auth();
+    final reading = Completer<void>();
+    final source = StreamController<List<int>>(onListen: reading.complete);
+    client.respond = (_) async => _Reply(200, source.stream);
+    final attempt = NetworkProbeAttempt();
+    final stopped = expectLater(attempt.read(io), throwsStateError);
+    await reading.future;
+    attempt.cancel();
+    await stopped;
+    expect(source.hasListener, isFalse);
+    await source.close();
+    client.respond = (_) async => _Reply(200, Stream.value(utf8.encode('{}')));
+    expect(await io.request('/api/clients'), isEmpty);
+    expect(client.calls.last.headers.value('Cookie'), 'sid=test-cookie');
+  });
+  test('oversized or changed-route probes cannot report success', () async {
+    await auth();
+    client.respond = (_) async =>
+        _Reply(200, Stream.value(List.filled(257, 1)));
+    final large = NetworkProbeAttempt();
+    await expectLater(large.read(io), throwsFormatException);
+    large.cancel();
+    client.respond = (_) async {
+      messenger.setMockMethodCallHandler(
+        PrivateTransport.channel,
+        (call) async => call.method == 'status' ? 'changed' : true,
+      );
+      return _Reply(200, Stream.value(utf8.encode('{"ok":true}')));
+    };
+    await expectLater(NetworkProbeAttempt().read(io), throwsStateError);
   });
 }

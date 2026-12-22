@@ -61,6 +61,16 @@ from bridge.features.sessions.sync import parse_query as sync_query, wait_for_wa
 from bridge.features.sessions.offline_delivery import DeliveryBlocked, request as delivery_request
 from bridge.features.sessions.history_transfer import HistoryTransfer, HistorySources, CHUNK_BYTES as HISTORY_CHUNK_BYTES
 
+PRIVATE_PREFIX = '/api/v2/'
+
+
+def private_target(target):
+    """Decode the private transport once. Resource identifiers stay unversioned."""
+    if target.startswith(PRIVATE_PREFIX):
+        return '/api/' + target[len(PRIVATE_PREFIX):]
+    return None
+
+
 THREAD_ROUTE = re.compile(r"^/api/sessions/([0-9a-f-]{36})(?:/(events|send|composer-action|continue-task|delivery|stop|interrupt-turn|reply-request|model-choice|draft-upload|history|respond|reconnect|cli-network|queue|catalog|settings|permissions|poll|timeline|conversation|process|changes|sync|detail|notifications|uploads|message-action|message-management|rename|pin|archive|delete|organization|compact))?$")
 UPLOAD_PREVIEW_ROUTE = re.compile(r"^/api/sessions/([0-9a-f-]{36})/uploads/([0-9a-f-]{36})/preview$")
 UPLOAD_THUMB_ROUTE = re.compile(r"^/api/sessions/([0-9a-f-]{36})/uploads/([0-9a-f-]{36})/thumb$")
@@ -415,7 +425,7 @@ class Handler(BaseHTTPRequestHandler):
         # Active mobile sessions may not revisit /api/auth before the cookie expires.
         if cookie is None and 200 <= status < 300 and urlsplit(self.path).path.startswith('/api/'):
             token = self.token()
-            if token and self.server.auth.get(token):
+            if token:
                 cookie = self.cookie(token)
         body = json.dumps(data, ensure_ascii=False).encode() if not isinstance(data, bytes) else data
         raw_size = len(body)
@@ -477,6 +487,8 @@ class Handler(BaseHTTPRequestHandler):
     def cookie(self, token, clear=False):
         secure = "; Secure" if self.headers.get("Host") in self.server.secure_hosts else ""
         age = 0 if clear else self.server.auth.cookie_age(token)
+        if not clear and age == 0:
+            return None
         lifetime = f"; Max-Age={age}" if age is not None else ""
         return f"{self.server.auth.cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict{lifetime}{secure}"
 
@@ -486,10 +498,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.auth.client(self.client_address[0], self.headers, self.headers.get('Host') in self.server.secure_hosts)
 
     def login_session(self):
-        session = self.server.auth.get(self.token())
-        if not session or session.get('source') != 'tailscale' or session['ip'] != self.client()['ip']:
-            return None
-        return self.server.auth.get(self.token(), self.client(), self.headers.get('User-Agent', ''))
+        return self.server.auth.get(self.token(), self.client(), self.headers.get('User-Agent', ''),
+                                    require_binding=True)
 
     def token(self):
         cookie = SimpleCookie()
@@ -599,6 +609,10 @@ class Handler(BaseHTTPRequestHandler):
     do_PATCH = do_DELETE = do_PUT
 
     def handle_method(self, write):
+        # The local health listener has its own address and never speaks the
+        # mobile protocol. Check the wire prefix afresh on every pooled request.
+        if self.server.serve_listener:
+            self.path = private_target(self.path) or ''
         # Correlate transport boundaries without recording identities, URLs,
         # credentials or message contents. Reset for each keep-alive request.
         path = urlsplit(self.path).path
@@ -652,6 +666,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise PermissionError('仅允许 Tailscale Serve')
             self._device = tailnet.source(self.headers, self.server.secure_hosts)
             self.check_request(write)
+            if not self.path:
+                self.close_connection = True
+                return self.output(404, {'error': '请安装匹配版本的网关和客户端', 'code': 'protocol_mismatch'})
             if urlsplit(self.path).path in ("/api/login", "/api/pair", "/api/connection/prove"):
                 self.close_connection = True
                 return self.output(404, {"error": "接口不存在"})
@@ -689,6 +706,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self._sample_start:
                 self._sample_verified = time.monotonic_ns() // 1000
+            if path == '/api/network/probe':
+                if write:
+                    self.close_connection = True
+                    return self.output(405, {'error': '网络测试仅允许读取'})
+                if '?' in self.path:
+                    raise ValueError('网络测试不接受查询参数')
+                # Measure the selected private route. Do not start a desktop,
+                # renew a client cookie or contact any third-party host.
+                return self.output(200, {'ok': True}, cookie='')
             if path in ('/api/app-stream','/api/app-stream/media','/api/app-stream/input'):
                 return app_stream.serve(self,path,auth,write)
             background_query = (parse_qs(urlsplit(self.path).query, keep_blank_values=True)
@@ -855,7 +881,10 @@ class Handler(BaseHTTPRequestHandler):
                             and self.server.auth.config.get('mode') == 'none'):
                         raise PermissionError('请启用密码保护后再连接 ZCode')
                     return self.output(200, manager.toggle_client(value))
-                return self.output(200, manager.clients_status())
+                result = manager.clients_status(wait=.8)
+                if self.authorized():
+                    return self.output(200, result)
+                return
             desktop_image = re.fullmatch(r'/api/desktop-sessions/(deepseek|claude|zcode|antigravity)/images/([0-9a-f]{64})', path)
             if desktop_image:
                 if write:
@@ -2161,7 +2190,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('X-Chunk-SHA256', metadata['chunkSha256'])
         self.send_header('Content-Disposition', disposition + "; filename*=UTF-8''" + quote(metadata['name'], safe=''))
         token = self.token()
-        if token and self.server.auth.get(token): self.send_header('Set-Cookie', self.cookie(token))
+        cookie = self.cookie(token) if token else None
+        if cookie:
+            self.send_header('Set-Cookie', cookie)
         self.end_headers()
         remaining = metadata['length']
         try:

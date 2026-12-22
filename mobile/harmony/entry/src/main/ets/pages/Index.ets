@@ -28,6 +28,7 @@ import { statfs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { ComputerStore } from '../services/ComputerStore';
 import { GatewayUrl } from '../services/GatewayUrl';
+import { GatewayHttp } from '../services/GatewayHttp';
 import { DocumentGuard } from '../services/DocumentGuard';
 import { NativePreferences } from '../services/NativePreferences';
 import { AttachmentDownload, DownloadState } from '../services/AttachmentDownload';
@@ -420,10 +421,11 @@ struct Index {
       }
       this.privateNet.stop();
       this.holdWorkspace(this.cancelled ? '连接已暂停' : '暂时无法连接电脑');
-    } catch {
+    } catch (error) {
       if (current()) {
         this.privateNet.stop();
-        this.holdWorkspace(this.cancelled ? '连接已暂停' : '无法核对连接，请重试');
+        this.holdWorkspace(this.cancelled ? '连接已暂停' :
+          (error as Error).message === GatewayHttp.UPGRADE ? GatewayHttp.UPGRADE : '无法核对连接，请重试');
       }
     } finally {
       if (!this.runtime.owns(this.windowTicket)) { return; }
@@ -715,6 +717,7 @@ struct Index {
     } catch (error) {
       if (interrupted()) { return; }
       if (this.cancelled) { await unavailable('连接已取消'); }
+      else if ((error as Error).message === GatewayHttp.UPGRADE) { this.showFailure(GatewayHttp.UPGRADE); }
       else { this.showFailure('无法核对电脑和本机身份，请检查私网连接后重试'); }
     } finally {
       if (!this.runtime.owns(this.windowTicket)) { return; }

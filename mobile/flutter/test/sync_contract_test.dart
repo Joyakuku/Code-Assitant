@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 import 'package:code_assistant/gateway.dart';
 import 'package:code_assistant/recent_delta.dart';
 import 'package:code_assistant/transport.dart';
@@ -11,7 +10,7 @@ void main() {
   test(
     'baseline sync projection and query parser round trip a real conditional page',
     () async {
-      final result = await Process.run('python3', [
+      final result = await gatewayProjection([
         '-B',
         '-c',
         r'''
@@ -36,7 +35,7 @@ turns[-1]['status']='completed'
 update(2)
 print(json.dumps([p,sync.page(t,mode,**opts),sync.page(t,'recent',limit=50)]))
 ''',
-      ], workingDirectory: '../..');
+      ]);
       expect(result.exitCode, 0, reason: result.stderr.toString());
       final pages = rows(jsonDecode(result.stdout));
       final chat = Chat(Entry('codex', 'Codex', true), {'id': first});

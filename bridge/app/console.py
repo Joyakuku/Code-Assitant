@@ -1,13 +1,44 @@
 """Local diagnostics and maintenance. Never imported by the mobile RPC surface."""
 from __future__ import annotations
 from dataclasses import dataclass, replace
+import json
 import re
+import subprocess
 import sys
 import time
 
 from bridge.app.lifecycle import read_record, request_pairing
 from bridge.features.auth.auth import session_file_lock
 from bridge.features.releases import launcher
+
+
+def network_report():
+    """Run only on an explicit tray action. Never expose raw network details."""
+    try:
+        command = 'tailscale'
+        options = {}
+        if sys.platform == 'win32':
+            from bridge.platforms.windows.auto_serve import cli
+            command = cli()
+            options['creationflags'] = subprocess.CREATE_NO_WINDOW
+        output = subprocess.run([command, 'netcheck', '--format=json'], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=12,
+                                check=True, **options).stdout
+        data = json.loads(output)
+    except subprocess.TimeoutExpired:
+        return '测试超时，请检查网络后再试。'
+    except FileNotFoundError:
+        return '未找到 Tailscale，请先安装。'
+    except (ValueError, OSError, subprocess.SubprocessError, RecursionError):
+        return '测试未完成，请检查 Tailscale 和网络。'
+    # RegionLatency is a map of Go time.Duration values in nanoseconds.
+    latency = data.get('RegionLatency') if isinstance(data, dict) else None
+    samples = [n for n in latency.values() if type(n) is int and 0 < n <= 12_000_000_000] if isinstance(latency, dict) else []
+    if not samples or type(data.get('UDP')) is not bool:
+        return '未测到中继延迟，请检查网络后再试。'
+    delay = max(1, round(min(samples) / 1_000_000))
+    udp = 'UDP 可用' if data['UDP'] else 'UDP 未测通，直连可能受限'
+    return f'中继最低延迟 {delay} ms · {udp}'
 
 
 @dataclass(frozen=True)

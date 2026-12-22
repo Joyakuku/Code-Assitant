@@ -441,13 +441,18 @@ class Snapshot {
   }
 }
 
+typedef GatewayAuthScope = ({
+  String? entry,
+  Object? owner,
+  void Function(AuthFailure?) reject,
+});
+
 class Gateway {
   Gateway(this.io, {this.authScope});
   final Transport io;
   // Capture the owner at dispatch. Even a definitive denial from a previous
   // request cannot withdraw a replacement session on the same gateway.
-  final ({String? entry, void Function(AuthFailure?) reject}) Function()?
-  authScope;
+  final GatewayAuthScope Function()? authScope;
   String identity = '', gatewayId = '';
   List<Entry> entries = [];
   bool supportsQuota = false,
@@ -457,18 +462,64 @@ class Gateway {
       supportsContinuity = false,
       supportsBackground = false;
   Set<String> discoveredTopics = const {};
-  Future<List> authenticate({void Function(Set<String>)? updateSupport}) async {
+  ({Object key, Future<Json> proof})? _readingAuth;
+
+  // Only simultaneous passive readers may join. An auth response can issue
+  // credentials, so never cache it, retry it here or share a write preflight.
+  Future<Json> _proof(Object owner) async {
+    if (identity.isEmpty) return io.request('/api/auth');
+    final transport = io;
+    final epoch = transport is PrivateTransport
+        ? transport.authenticationEpoch
+        : null;
+    final key = (owner, identity, epoch);
+    final active = _readingAuth;
+    if (active != null && active.key == key) {
+      final data = await active.proof;
+      if (transport is PrivateTransport &&
+          transport.authenticationEpoch != epoch) {
+        throw StateError('设备身份已变化');
+      }
+      return data;
+    }
+    final pending = io.request('/api/auth');
+    _readingAuth = (key: key, proof: pending);
+    try {
+      return await pending;
+    } finally {
+      if (identical(_readingAuth?.proof, pending)) _readingAuth = null;
+    }
+  }
+
+  Future<List> authenticate({
+    void Function(Set<String>)? updateSupport,
+    bool passive = false,
+  }) async {
     final scope = authScope?.call();
+    final owner = passive ? scope?.owner : null;
+    void checkOwner() {
+      if (owner != null && owner != authScope?.call().owner) {
+        throw StateError('读取已取消');
+      }
+    }
+
     final Json a;
     try {
-      a = await io.request('/api/auth');
+      a = owner == null ? await io.request('/api/auth') : await _proof(owner);
     } on GatewayHttpFailure catch (error) {
+      checkOwner();
+      if (error.status == 404 || error.status == 426) {
+        scope?.reject(AuthFailure.version);
+        throw GatewayIdentityRejected(AuthFailure.version);
+      }
       if (error.denied) scope?.reject(null);
       rethrow;
     } on GatewayIdentityRejected catch (error) {
+      checkOwner();
       scope?.reject(error.reason);
       rethrow;
     }
+    checkOwner();
     final sync = obj(a['sessionSync']);
     final enabled = a['enabledClients'];
     final next = jsonEncode([sync['gatewayId'], sync['identity']]);
@@ -587,8 +638,11 @@ class Gateway {
 
   Future<List<Entry>> clients(List enabled, {bool Function()? current}) async {
     var data = await io.request('/api/clients');
-    for (var i = 0; i < 8 && data['pending'] == true; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+    // Each v2 read already waits up to 800ms for the shared refresh.
+    for (final delay in const [100, 250, 450]) {
+      if (data['pending'] != true) break;
+      if (current?.call() == false) throw StateError('连接已取消');
+      await Future<void>.delayed(Duration(milliseconds: delay));
       if (current?.call() == false) throw StateError('连接已取消');
       data = await io.request('/api/clients');
     }

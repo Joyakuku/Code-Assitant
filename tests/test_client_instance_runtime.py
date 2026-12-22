@@ -145,9 +145,11 @@ class InstanceRuntimeTests(unittest.TestCase):
         child = self.manager.resolve_instance('deepseek', row['id'], require_enabled=False)
         self.manager.instances.registry.configure(row['id'], True)
         self.manager.gateway_running = child.gateway_running = True
-        child.adapters['deepseek'].call = Mock(return_value={'connected': True})
-        child._read = Mock(return_value={'sessions': [{'id': 'same-session'}]})
+        responses = {'status': {'connected': True}, 'list': {'sessions': [{'id': 'same-session'}]}}
+        adapter = child.adapters['deepseek']
+        adapter.call = Mock(side_effect=lambda action, *args: responses[action])
         values = self.manager.notification_rows()
+        self.assertEqual([call.args[0] for call in adapter.call.call_args_list], ['status', 'list'])
         self.assertEqual(values, [{'id': 'same-session', 'provider': 'deepseek', 'host': 'desktop:'+row['id']}])
 
     def test_native_account_and_adapter_follow_same_declared_third_party_root(self):

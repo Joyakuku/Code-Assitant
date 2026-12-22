@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from bridge.clients.deepseek.adapter import DeepSeek
+from bridge.clients.deepseek.adapter import DeepSeek, observe
 from bridge.clients.errors import BridgeUnavailable
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -102,6 +102,30 @@ class DeepSeekTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeUnavailable, 'Fixture rejected'):
             self.adapter.call('list')
         self.assertEqual(self.forwarded, [])
+
+    def test_observation_timeout_includes_schema_check_and_does_not_affect_writes(self):
+        from urllib.request import OpenerDirector
+        original, timeouts = OpenerDirector.open, []
+
+        def capture(opener, request, *, timeout):
+            timeouts.append(timeout)
+            return original(opener, request, timeout=timeout)
+
+        with patch.object(OpenerDirector, 'open', capture):
+            observe(self.adapter, 'status')
+            self.assertTrue(0 < timeouts[0] <= 8)
+            observe(self.adapter, 'web-watch', 'native-chat')
+            self.assertTrue(0 < timeouts[2] <= timeouts[1] <= 4)
+            with self.assertRaises(ValueError):
+                observe(self.adapter, 'send', 'native-chat')
+            self.status = 401
+            with self.assertRaises(BridgeUnavailable):
+                observe(self.adapter, 'status')
+            self.status = 200
+            self.adapter.call('send', 'native-chat', {'text': 'fixture'})
+        self.assertEqual(timeouts[4:], [30, 30])
+        self.assertEqual([item['action'] for item in self.bodies],
+                         ['status', 'status', 'web-watch', 'status', 'status', 'send'])
 
     def test_malformed_http_responses_map_to_bridge_unavailable(self):
         # 半包 HTTPException、非法 JSON 响应体及非字典 HTTPError 错误体都应统一转为 BridgeUnavailable。

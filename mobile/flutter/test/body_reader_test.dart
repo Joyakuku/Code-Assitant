@@ -86,7 +86,7 @@ void main() {
   test(
     'round trip baseline wide Unicode pages and exact recent cursors',
     () async {
-      final result = await Process.run('python3', [
+      final result = await gatewayProjection([
         '-B',
         '-c',
         r'''
@@ -110,7 +110,7 @@ while start is not None:
     start=data['next']
 print(json.dumps([p,*chunks],ensure_ascii=False))
 ''',
-      ], workingDirectory: '../..');
+      ]);
       expect(result.exitCode, 0, reason: result.stderr.toString());
       final data = rows(jsonDecode(result.stdout));
       final root = rows(data.first['rows']).last;

@@ -9,13 +9,14 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from bridge.api import updates
+from bridge.api.httpd import private_target
 from bridge.features.network.updates import UpdateBroker
 
 
 request = json.load(sys.stdin)
 expected, scenario = request['expected'], request['scenario']
 url = urlsplit(request['url'])
-assert request['method'] == 'POST' and url.path == updates.PATH and not url.query
+assert request['method'] == 'POST' and private_target(url.path) == updates.PATH and not url.query
 headers = Message()
 for name, value in request['headers'].items():
     headers[name] = value
@@ -76,7 +77,7 @@ server = SimpleNamespace(updates=broker, updates_closed=threading.Event(), hosts
 
 
 class Handler:
-    path = url.path
+    path = private_target(url.path)
     wfile = io.BytesIO()
     response_headers = {}
     slots = 0

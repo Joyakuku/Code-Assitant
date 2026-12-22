@@ -6,9 +6,10 @@ function fixture(){
  const context=vm.createContext({Error,url:{URL:{parseURL:value=>new URL(value)}},clearTimeout:id=>timers.delete(id)||watchdogs.delete(id),setTimeout:(callback,delay)=>{(delay===35000?watchdogs:timers).set(++serial,callback);return serial;},util:{TextEncoder:class{encodeInto(value){return new TextEncoder().encode(value);}},TextDecoder:{create:()=>({decodeToString:data=>new TextDecoder().decode(data)})}},Digest:{sha256:async data=>crypto.createHash('sha256').update(data).digest('hex')},
   preferences:{getPreferences:async()=>({getSync:(key,fallback)=>saved.get(key)??fallback,putSync:(key,value)=>saved.set(key,value),deleteSync:key=>saved.delete(key),flush:async()=>{}})},
   DeviceBinding:{cookies:()=>cookie},GatewayHttp:class{
+    static UPGRADE='请升级电脑网关后重新连接';
     cancel(){this.stop?.();}
     async request(base,path,_cookie,_limit,consume){requests.push({base,path});if(streamStatus!==200){consume(new TextEncoder().encode('{"error":"Unavailable"}\n').buffer);return {status:streamStatus};}receive=consume;return new Promise(resolve=>{this.stop=()=>{receive=null;resolve({status:200});};receive(new TextEncoder().encode('data: changed\n\n').buffer);});}
-    async json(base,path){requests.push({base,path});if(path==='/api/auth')return auth;if(inboxStatus!==200)throw new Error('网关请求失败 '+inboxStatus);return await reply;}
+    async json(base,path){requests.push({base,path});if(path==='/api/auth'){if(auth instanceof Error)throw auth;return auth;}if(inboxStatus!==200)throw new Error('网关请求失败 '+inboxStatus);return await reply;}
   },
   notificationManager:{isNotificationEnabled:async()=>true,SlotType:{SOCIAL_COMMUNICATION:1},ContentType:{NOTIFICATION_CONTENT_BASIC_TEXT:0},requestEnableNotification:async()=>{permission++;},publish:async request=>posted.push(request)},
   bundleManager:{BundleFlag:{GET_BUNDLE_INFO_DEFAULT:0},getBundleInfoForSelfSync:()=>({name:'io.github.fixture'})},wantAgent:{getWantAgent:async value=>value,OperationType:{START_ABILITY:0},WantAgentFlags:{UPDATE_PRESENT_FLAG:0}}
@@ -48,10 +49,13 @@ test('Harmony falls back only for absent subscriptions and preserves legacy noti
  }
 });
 test('Harmony refuses subscription authentication failures and retries temporary failures as subscriptions',async()=>{
- for(const status of [401,403]){
+ for(const status of [401,403,426]){
   const f=fixture();f.status(status);await f.notifications.init({});f.configure();await f.notifications.enable(true);await f.flush();
   assert.equal(f.requests.some(row=>row.path.startsWith('/api/mobile/events')),false);assert.equal(f.timers.size,0);f.notifications.detach();
  }
+ const old=fixture();old.auth(new Error('请升级电脑网关后重新连接'));await old.notifications.init({});
+ old.configure();await old.notifications.enable(true);await old.flush();
+ assert.deepEqual(old.requests.map(x=>x.path),['/api/auth']);assert.equal(old.timers.size,0);old.notifications.detach();
  const f=fixture();f.status(500);await f.notifications.init({});f.configure();await f.notifications.enable(true);await f.flush();
  assert.equal(f.requests.some(row=>row.path.startsWith('/api/mobile/events')),false);
  f.status(200);await f.tick();assert.equal(f.requests.filter(row=>row.path==='/api/updates').length,2);assert.equal(f.timers.size,0);f.notifications.detach();

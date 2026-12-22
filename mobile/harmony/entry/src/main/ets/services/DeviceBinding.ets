@@ -2,11 +2,9 @@ import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
 import { webview } from '@kit.ArkWeb';
 import { Digest } from './Digest';
-import { GatewayHttp } from './GatewayHttp';
 import { GatewayUrl } from './GatewayUrl';
 
 export interface BindingValue { name: string; token: string; }
-interface BindingAuth { authenticated?: boolean; cookieName?: string; }
 
 /** Stores only a server-issued, revocable session token; never a gateway password. */
 export class DeviceBinding {
@@ -33,6 +31,12 @@ export class DeviceBinding {
     if (matches.length !== 1) { return null; }
     const token = matches[0].slice(name.length + 1);
     return /^[A-Za-z0-9_-]{32,128}$/.test(token) ? { name, token } : null;
+  }
+  static issued(raw: string, name: string): BindingValue | null {
+    if (/[\r\n,]/.test(raw) || !/;\s*Secure(?:;|$)/i.test(raw) || !/;\s*HttpOnly(?:;|$)/i.test(raw)) {
+      return null;
+    }
+    return DeviceBinding.credential(raw.split(';')[0], name);
   }
   static async capture(base: string, cookie: string, name: string): Promise<void> {
     const saved = DeviceBinding.credential(cookie, name); if (!saved) { return; }
@@ -65,18 +69,5 @@ export class DeviceBinding {
     if (GatewayUrl.origin(base) !== base || !DeviceBinding.credential(pair, issued.name)) { throw new Error('无效设备绑定'); }
     webview.WebCookieManager.configCookieSync(base + '/', pair + '; Path=/; HttpOnly; SameSite=Strict; Secure', false, true);
     await webview.WebCookieManager.saveCookieAsync();
-  }
-  static async restore(base: string, current: () => boolean): Promise<boolean> {
-    if (!current() || /(?:^|;\s*)codex_mobile_session(?:_[a-f0-9]{24})?=/.test(DeviceBinding.cookies(base))) { return false; }
-    const saved = await DeviceBinding.load(base); if (!saved || !current()) { return false; }
-    const cookie = saved.name + '=' + saved.token;
-    let proof: BindingAuth;
-    try { proof = await new GatewayHttp(4000).json(base, '/api/auth', cookie) as BindingAuth; } catch { return false; }
-    if (proof.authenticated !== true || (proof.cookieName || 'codex_mobile_session') !== saved.name) {
-      if (current()) { await DeviceBinding.clear(base); } return false;
-    }
-    if (!current() || /(?:^|;\s*)codex_mobile_session(?:_[a-f0-9]{24})?=/.test(DeviceBinding.cookies(base))) { return false; }
-    webview.WebCookieManager.configCookieSync(base + '/', cookie + '; Path=/; HttpOnly; SameSite=Strict; Secure', false, true);
-    await webview.WebCookieManager.saveCookieAsync(); return true;
   }
 }

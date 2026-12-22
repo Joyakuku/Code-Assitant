@@ -10,6 +10,10 @@ class _RootFeed {
   final Chat? chat;
   final void Function(Stage)? mark;
   Timer? _poll, _retry, _merge, _directoryTimer, _cooldown;
+  Timer? _backoff, _stable;
+  // Exhausted fast retries leave only one slow opportunity per cooldown.
+  static const _delays = [12, 12, 24, 48, 90];
+  bool _blocked = false;
   bool _listing = false, _listAgain = false;
   StreamSubscription<void>? _stream;
   Set<String> _topics = const {};
@@ -34,6 +38,8 @@ class _RootFeed {
     _directoryTimer?.cancel();
     _listAgain = false;
     _retry?.cancel();
+    _stable?.cancel();
+    _backoff?.cancel();
   }
 
   void close() {
@@ -93,7 +99,7 @@ class _RootFeed {
     ];
     _session = session;
     _coversAll = topics.contains(directory) && (target == null || session);
-    if (specs.isEmpty || _attempts > 1) {
+    if (specs.isEmpty || _blocked) {
       syncInterval();
       return;
     }
@@ -102,23 +108,40 @@ class _RootFeed {
     void observed() {
       if (!valid()) return;
       mark?.call(Stage.firstEvent);
-      if (++frames > 1) _attempts = 0;
+      // A valid initial burst does not prove that a flapping stream recovered.
+      if (++frames == 2 && _attempts != 0) {
+        _stable = Timer(const Duration(seconds: 20), () {
+          if (valid()) _attempts = 0;
+        });
+      }
     }
 
     void ended([Object? reason]) {
       if (!valid()) return;
-      if (reason is GatewayHttpFailure && reason.denied) {
+      if (reason is GatewayIdentityRejected ||
+          reason is GatewayHttpFailure && reason.denied) {
         w._accessDenied();
         return;
       }
       _cancel();
-      final permanent =
-          reason is GatewayHttpFailure &&
-          const [400, 404, 405, 410, 422, 429, 501].contains(reason.status);
-      _attempts = permanent ? 2 : _attempts + 1;
       syncInterval();
-      if (_attempts == 1) {
+      final http = reason is GatewayHttpFailure ? reason : null;
+      final permanent =
+          http != null && (!transientReadFailure(http) || http.status == 501);
+      if (_attempts < _delays.length) _attempts++;
+      if (permanent) {
+        _blocked = true;
+      } else if (http?.status != 429 &&
+          (_attempts == 1 || _attempts == 2 && frames >= 2)) {
         _retry = Timer(const Duration(milliseconds: 250), () => recheck());
+      } else {
+        // Capacity and repeated EOFs must not trigger more HTTP traffic.
+        // Let the next successful ordinary poll redial after this interval.
+        final delay = _delays[_attempts - 1] * 1000;
+        final jitter = identityHashCode(this) % 1500;
+        _backoff = Timer(Duration(milliseconds: delay + jitter), () {
+          _backoff = null;
+        });
       }
     }
 
@@ -207,11 +230,16 @@ class _RootFeed {
     if (!current || _checking || w._attaching == ticket) return;
     _checking = true;
     _retry?.cancel();
-    if (manual) _attempts = 0;
+    if (manual) {
+      _attempts = 0;
+      _blocked = false;
+      _backoff?.cancel();
+    }
     try {
       Set<String> topics = const {};
       final enabled = await w.api.authenticate(
         updateSupport: (value) => topics = value,
+        passive: true,
       );
       if (!current) return;
       if (!enabled.contains(entry.id)) {
@@ -229,6 +257,7 @@ class _RootFeed {
           chat != null && w.view == null) {
         return;
       }
+      if (_blocked || _backoff?.isActive == true) return;
       if (_stream == null ||
           !setEquals(topics, _topics) ||
           chat != null && topics.contains('session') && !_session) {

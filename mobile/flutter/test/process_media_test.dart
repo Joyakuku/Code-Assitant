@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:code_assistant/details.dart';
 import 'package:code_assistant/history_image.dart';
 import 'package:code_assistant/offline.dart';
@@ -67,7 +66,7 @@ void main() {
   test(
     'baseline process fingerprint for multiple pages agrees with original timeline',
     () async {
-      final result = await Process.run('python3', [
+      final result = await gatewayProjection([
         '-B',
         '-c',
         r'''
@@ -82,7 +81,7 @@ a=sync.read(t,'process',key=p['key'])
 b=sync.read(t,'process',key=p['key'],after=a['next'])
 print(json.dumps([p,a,b]))
 ''',
-      ], workingDirectory: '../..');
+      ]);
       expect(result.exitCode, 0, reason: result.stderr.toString());
       final data = rows(jsonDecode(result.stdout));
       expect(data.first['processCount'], 25);

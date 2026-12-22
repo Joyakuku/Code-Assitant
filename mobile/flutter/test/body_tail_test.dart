@@ -292,7 +292,7 @@ void main() {
   test(
     'baseline projection can validate held text after a Unicode append',
     () async {
-      final r = await Process.run('python3', [
+      final r = await gatewayProjection([
         '-B',
         '-c',
         r'''
@@ -315,7 +315,7 @@ new=sync.read(t,'recent',limit=50)
 part=sync.read(t,'body',key=key,version=new['rows'][-1]['version'],offset=len(text),wide=True)
 print(json.dumps([old,delta,new,part],ensure_ascii=False))
 ''',
-      ], workingDirectory: '../..');
+      ]);
       expect(r.exitCode, 0, reason: r.stderr.toString());
       final data = rows(jsonDecode(r.stdout));
       final row = rows(data.first['rows']).last;

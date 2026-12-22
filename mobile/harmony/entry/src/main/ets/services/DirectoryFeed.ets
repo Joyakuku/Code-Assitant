@@ -2,6 +2,7 @@ import { ArchiveObject } from './OfflineArchive';
 import { DirectorySnapshot, OnlineReader } from './OnlineReader';
 import { SessionFrames } from './SessionFrames';
 import { WorkspaceCatalog } from './WorkspaceCatalog';
+import { GatewayHttp } from './GatewayHttp';
 
 // One list subscription per visible rail, with serial activity reads. Never
 // open individual conversations to infer status. Only keep ids in the scope.
@@ -48,6 +49,7 @@ export class DirectoryFeed {
       if (!current()) { return; }
       this.stop(); this.model.clearActivity(); this.update();
       if (status === 401) { this.reject(); return; }
+      if ([400, 403, 404, 405, 410, 422, 426, 501].includes(status)) { return; }
       const retry = this.epoch;
       this.timer = setTimeout(() => {
         if (retry === this.epoch) { this.open(online, catalog); }
@@ -108,6 +110,7 @@ export class DirectoryFeed {
     watch();
     reader.watchDirectory(entry, specs, (bytes: ArrayBuffer) => frames.feed(bytes),
       (fetch: (hosts: ArchiveObject) => Promise<ArchiveObject[]>) => { read = fetch; })
-      .then(failed).catch((error: Error) => failed(/ 401$/.test(error.message) ? 401 : 0));
+      .then(failed).catch((error: Error) => failed(error.message === GatewayHttp.UPGRADE ? 426 :
+        / 401$/.test(error.message) ? 401 : / 403$/.test(error.message) ? 403 : 0));
   }
 }

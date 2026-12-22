@@ -18,7 +18,7 @@ from bridge.api import tailnet
 from bridge.api.httpd import GatewayServer
 from bridge.platforms.macos import serve as mac
 from bridge.platforms.windows import serve as win
-from test_private_gateway import HOST, ORIGIN, PROXY_HEADERS, serve_connection
+from test_private_gateway import HOST, ORIGIN, PROXY_HEADERS, mobile_path, serve_connection
 
 CONFIG = {'auth': {'mode': 'tailscale'}, 'origins': [ORIGIN]}
 LOOPBACK = '127.0.0.1'
@@ -181,7 +181,7 @@ class NativeGateway(unittest.TestCase):
             conn = serve_connection(target) if isinstance(target, str) else http.client.HTTPConnection(*target, timeout=4)
             try:
                 headers = {**PROXY_HEADERS, 'Host': HOST, **extra}
-                conn.request(method, path, body='{}' if method == 'POST' else None, headers=headers)
+                conn.request(method, mobile_path(path), body='{}' if method == 'POST' else None, headers=headers)
                 response = conn.getresponse()
                 return response.status, response.getheader('Set-Cookie'), json.loads(response.read())
             finally:

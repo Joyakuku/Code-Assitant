@@ -273,6 +273,7 @@ class ClientLifecycleTests(unittest.TestCase):
             finally:
                 release.set(); holder.join(2)
             self.assertTrue(published.wait(3))
+            self.assertTrue(manager.client_refresh_done.wait(1))
             self.assertEqual(refresh.call_count, 1)
             self.assertTrue(refresh.call_args.kwargs['refresh'])
         self.assertEqual(set(json.loads(event_path.read_text(encoding='utf-8'))), {'revision'})
@@ -311,6 +312,44 @@ class ClientLifecycleTests(unittest.TestCase):
             result = self.manager.control({'action': 'clients', 'refresh': True})
         read.assert_called_once_with(refresh=True)
         self.assertFalse(result['inventoryAvailable'])
+
+    def test_mobile_inventory_waiters_wake_together_without_holding_a_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        manager = self.manager
+        manager.client_cache = None
+        entered, release = threading.Event(), threading.Event()
+        read = manager.clients
+        def scan(*, refresh):
+            entered.set()
+            release.wait(3)
+            return read(refresh=refresh)
+        with patch.object(manager, 'clients', side_effect=scan) as refresh, ThreadPoolExecutor(6) as pool:
+            try:
+                results = [pool.submit(manager.clients_status, wait=.8) for _ in range(6)]
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(manager.clients_status(wait=.005)['pending'])
+                self.assertTrue(manager.clients_status()['pending'])
+                self.assertTrue(manager.client_lock.acquire(blocking=False))
+                manager.client_lock.release()
+            finally:
+                release.set()
+            values = [item.result(2) for item in results]
+            self.assertTrue((self.root/'client-status-event.json').is_file())
+            self.assertTrue(all(not item['pending'] and item['clients'] for item in values))
+            self.assertEqual(refresh.call_count, 1)
+            values[0]['clients'].clear()
+            self.assertTrue(values[1]['clients'])
+        self.launch.assert_not_called()
+
+    def test_inventory_worker_failure_releases_waiters_and_respects_backoff(self):
+        manager = self.manager
+        manager.client_cache = None
+        with patch('bridge.clients.manager.threading.Thread.start', side_effect=RuntimeError('fixture')) as worker:
+            for _ in range(2):
+                value = manager.clients_status(wait=.8)
+                self.assertFalse(value['pending'])
+                self.assertIn('refreshError', value)
+            worker.assert_called_once()
 
     def test_client_status_failed_refresh_is_visible_and_can_retry(self):
         manager = self.manager

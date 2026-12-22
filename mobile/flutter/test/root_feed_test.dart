@@ -166,6 +166,60 @@ void main() {
     expect(w.view, isNull);
     expect(io.reads, 1);
   });
+  for (final status in [404, 426]) {
+    check('auth $status requires manual upgrade without fallback', (t) async {
+      await w.disconnect();
+      final preview = 'launch-reading:v1:${w.host}';
+      io.vault[preview] = 'original';
+      io.calls.clear();
+      io.rejectStep = 'auth';
+      io.rejectStatus = status;
+      await w.connect(machine);
+      expect(w.connected, isFalse);
+      expect(w.error, contains('版本不匹配'));
+      expect(w.canSubmit, isFalse);
+      await step(t, const Duration(minutes: 2));
+      expect(io.calls, ['/api/auth']);
+      expect(io.vault[preview], 'original');
+    });
+  }
+  check('only concurrent passive identity checks join', (t) async {
+    final before = io.auths;
+    final gate = io.authGate = Completer<void>();
+    final first = w.api.authenticate(passive: true);
+    final other = w.api.authenticate(passive: true);
+    await t.pump();
+    expect(io.auths, before + 1);
+    await w.api.authenticate();
+    expect(io.auths, before + 2);
+    gate.complete();
+    expect(await first, await other);
+    await w.api.authenticate(passive: true);
+    expect(io.auths, before + 3);
+  });
+  check('new selection never joins previous passive authentication', (t) async {
+    final before = io.auths;
+    final gate = io.authGate = Completer<void>();
+    final original = w.api.authenticate(passive: true);
+    await t.pump();
+    await w.open(w.chats.first);
+    await w.api.authenticate(passive: true);
+    expect(io.auths, before + 2);
+    gate.complete();
+    await expectLater(original, throwsStateError);
+    expect(w.connected, isTrue);
+  });
+  check('pending client snapshots never select a target', (t) async {
+    io.pendingClients = 8;
+    final failed = expectLater(w.api.clients(['codex']), throwsStateError);
+    await step(t, const Duration(seconds: 1));
+    await failed;
+    expect(io.pendingClients, 4);
+    io.pendingClients = 1;
+    final reading = w.api.clients(['codex']);
+    await step(t);
+    expect((await reading).single.id, 'codex');
+  });
   check('failed first directory can recover with subscription', (t) async {
     io.rejectStep = 'directory';
     io.rejectStatus = 503;
@@ -340,6 +394,72 @@ void main() {
     expect(io.feeds.last.hasListener, false);
     await w.refreshOnline();
     expect(io.feeds, hasLength(3));
+  });
+  for (final capacity in [false, true]) {
+    check('healthy poll restores push after backoff, 429=$capacity', (t) async {
+      if (capacity) {
+        io.reject(429);
+      } else {
+        await io.feeds.single.close();
+        await step(t);
+        await io.feeds.last.close();
+      }
+      final before = io.feeds.length;
+      await step(t, slow);
+      expect(io.feeds, hasLength(before));
+      final reads = io.reads, auths = io.auths;
+      await step(t, slow);
+      expect(io.feeds, hasLength(before + 1));
+      expect(io.feeds.where((feed) => feed.hasListener), hasLength(1));
+      expect(io.reads, reads + 1);
+      expect(io.auths, auths + 1);
+      io.text = '推送已恢复';
+      io.signal();
+      await step(t);
+      expect(w.messages.single['text'], '推送已恢复');
+      expect(w.draft, '不要重发');
+    });
+  }
+  check('exhausted capacity retries need cooldown and healthy reads', (
+    t,
+  ) async {
+    for (final seconds in [20, 20, 30, 50]) {
+      final before = io.feeds.length;
+      io.reject(429);
+      await step(t, Duration(seconds: seconds));
+      expect(io.feeds, hasLength(before + 1));
+    }
+    io.reject(429);
+    final reads = io.reads;
+    await step(t, const Duration(seconds: 80));
+    expect(io.reads, greaterThan(reads));
+    expect(io.feeds, hasLength(5));
+    io.temporaryFailure = true;
+    await step(t, const Duration(seconds: 20));
+    expect(io.feeds, hasLength(5));
+    io.temporaryFailure = false;
+    await step(t, slow);
+    expect(io.feeds, hasLength(6));
+    io.reject(429);
+    await step(t, const Duration(seconds: 80));
+    expect(io.feeds, hasLength(6));
+    await step(t, const Duration(seconds: 20));
+    expect(io.feeds, hasLength(7));
+    expect(io.feeds.where((feed) => feed.hasListener), hasLength(1));
+  });
+  check('backoff cannot outlive a manual refresh or revocation', (t) async {
+    io.reject(429);
+    await step(t);
+    await w.refreshOnline();
+    expect(io.feeds, hasLength(2));
+    io.reject(429);
+    io.rejectStep = 'auth';
+    await step(t, slow);
+    expect(w.connected, isFalse);
+    final calls = io.calls.length;
+    await step(t, const Duration(minutes: 2));
+    expect(io.calls, hasLength(calls));
+    expect(io.feeds, hasLength(2));
   });
   check('second event renews one retry allowance', (t) async {
     await io.feeds.last.close();

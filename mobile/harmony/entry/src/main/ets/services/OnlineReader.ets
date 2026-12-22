@@ -9,7 +9,8 @@ import { Approval, liveApprovals } from './Approval';
 import { PicturePreview } from './PicturePreview';
 import { childId, ProjectImage, ProjectDownload, ProjectRequest, ProjectResponse, ProjectView } from './ProjectTools';
 import { DeviceBinding } from './DeviceBinding';
-import { GatewayHttp, GatewayOperation, GatewayReadBatch } from './GatewayHttp';
+import { GatewayAuthGroup, GatewayHttp, GatewayOperation, GatewayReadBatch } from './GatewayHttp';
+import { NetworkProbe } from './NetworkProbe';
 import { OfflineArchive, ArchiveAccount, ArchiveObject } from './OfflineArchive';
 import { readingPoints, completeReadingBody, eventSummary, readingDestination, readingPath, ReadingBlock, ReadingFile, ReadingPage, ReadingRoute, ReadingRow } from './ArchiveReader';
 
@@ -711,6 +712,7 @@ export class OnlineReader {
     this.memoryListeners.forEach((listener: () => void) => listener());
   }
   private http: GatewayHttp = new GatewayHttp(10000);
+  private readAuth: GatewayAuthGroup = {};
   private generation: number = 0;
   private archive: OfflineArchive;
   private account: ArchiveAccount;
@@ -752,7 +754,7 @@ export class OnlineReader {
     if (!current()) { return 403; }
     const target = new SessionTarget(proof.verifiedSession), identity = new ReaderSnapshot();
     const operation = GatewayHttp.begin('stream');
-    const reads: GatewayReadBatch = {};
+    const reads: GatewayReadBatch = { auth: this.readAuth };
     let csrf = '', supported = false;
     const get = async (path: string): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('已取消'); }
@@ -801,10 +803,11 @@ export class OnlineReader {
       return current() ? response.status : 403;
     } catch (error) {
       if (!current()) { return 403; }
-      if (/ 401$/.test((error as Error).message)) { return 401; }
-      if (/ 403$/.test((error as Error).message) ||
-          (this.side && / (400|404|410)$/.test((error as Error).message))) { return 403; }
-      return 0;
+      const message = (error as Error).message;
+      if (message === GatewayHttp.UPGRADE) { return 426; }
+      if (this.side && / (400|404|410)$/.test(message)) { return 403; }
+      const status = / ([45]\d\d)$/.exec(message);
+      return status ? Number(status[1]) : 0;
     } finally { reads.finish?.(); }
   }
   constructor(archive: OfflineArchive, account: ArchiveAccount, base: string, selected: () => boolean,
@@ -931,6 +934,20 @@ export class OnlineReader {
     link.draftGateway = proof.draftGateway;
     return link;
   }
+  async testNetwork(probe: NetworkProbe, visible: () => boolean, progress: (step: number) => void): Promise<string> {
+    const ticket = this.generation, revision = DeviceBinding.revision, cookie = DeviceBinding.cookies(this.base);
+    const current = (): boolean => ticket === this.generation && revision === DeviceBinding.revision &&
+      visible() && !this.side && this.selected() && this.account.status === 'valid' &&
+      probe.sameRoute() && DeviceBinding.cookies(this.base) === cookie;
+    if (!current()) { return ''; }
+    const saved = await DeviceBinding.load(this.base);
+    if (!current()) { return ''; }
+    if (!saved || DeviceBinding.credential(cookie, saved.name)?.token !== saved.token || !await this.bound()) {
+      return current() ? '请重新连接电脑后再测试' : '';
+    }
+    const result = await probe.run(this.base, cookie, current, progress);
+    return current() && await this.bound() && current() ? result : '';
+  }
   async archiveUsage(): Promise<ArchiveObject | null> {
     const ticket = this.generation, cookie = DeviceBinding.cookies(this.base);
     const current = (): boolean => ticket === this.generation && this.selected() && !!cookie && DeviceBinding.cookies(this.base) === cookie;
@@ -966,12 +983,9 @@ export class OnlineReader {
       this.settingsIssue = '暂时无法读取网关数据，请刷新';
       let data = await get(path);
       if (path === '/api/clients' && data['pending'] === true && !data['refreshError'] && Array.isArray(data['clients'])) {
-        for (const delay of [250, 750]) {
-          await this.waitForCatalog(delay);
-          if (!current() || !await this.bound() || !current()) { return null; }
-          data = await get(path);
-          if (data['pending'] !== true || data['refreshError'] || !Array.isArray(data['clients'])) { break; }
-        }
+        await this.waitForCatalog(250);
+        if (!current() || !await this.bound() || !current()) { return null; }
+        data = await get(path);
       }
       if (!await this.bound() || !current()) { return null; }
       this.settingsIssue = '';
@@ -1160,15 +1174,15 @@ export class OnlineReader {
     const ticket = this.generation, cookie = DeviceBinding.cookies(this.base);
     const current = (): boolean => ticket === this.generation && this.selected() && !this.side &&
       this.account.status === 'valid' && !!cookie && DeviceBinding.cookies(this.base) === cookie;
-    const identity = new ReaderSnapshot();
+    const identity = new ReaderSnapshot(), reads: GatewayReadBatch = { auth: this.readAuth };
     let csrf = '';
     const get = async (path: string): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('已取消'); }
-      const data = await this.http.json(this.base, path, cookie) as ArchiveObject;
+      const data = await this.http.json(this.base, path, cookie, undefined, {}, undefined, reads) as ArchiveObject;
       if (path === '/api/auth' && data['online'] !== false) { csrf = value(data, 'csrf'); }
       return data;
     };
-    const enabled = await this.authenticate(cookie, get, identity);
+    const enabled = await this.authenticate(cookie, get, identity).finally(() => { reads.finish?.(); });
     if (!current() || !enabled?.includes(entry) || !/^[a-zA-Z0-9_-]{32,128}$/.test(csrf)) {
       return identity.identityRejected ? 401 : 403;
     }
@@ -1195,11 +1209,12 @@ export class OnlineReader {
     hidden?: () => Promise<string[]>, mark?: (stage: string) => void): Promise<DirectorySnapshot | null> {
     this.cancel();
     const ticket = this.generation, result = new DirectorySnapshot(), proof = new ReaderSnapshot();
+    const reads: GatewayReadBatch = { auth: this.readAuth };
     const cookie = DeviceBinding.cookies(this.base);
     const current = (): boolean => ticket === this.generation && this.selected() && DeviceBinding.cookies(this.base) === cookie;
     const get = async (path: string): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('已取消'); }
-      const data = await this.http.json(this.base, path, cookie) as ArchiveObject;
+      const data = await this.http.json(this.base, path, cookie, undefined, {}, undefined, reads) as ArchiveObject;
       if (!current()) { throw new Error('已取消'); }
       return data;
     };
@@ -1219,16 +1234,13 @@ export class OnlineReader {
       }).catch((): string[] | null => null) : null;
       let apps = await get('/api/clients');
       mark?.('应用列表已返回');
-      // clients_status can return an obsolete display snapshot while it
-      // refreshes in the background. Never derive a target from that snapshot.
+      // Each v2 read already waits for the shared refresh. Allow one more
+      // bounded read, never deriving a target from a pending snapshot.
       if (apps['pending'] === true && !apps['refreshError'] && Array.isArray(apps['clients'])) {
         mark?.('等待应用状态');
-        for (const delay of [250, 750]) {
-          await this.waitForCatalog(delay);
-          if (!current() || this.account.status !== 'valid') { return null; }
-          apps = await get('/api/clients');
-          if (apps['pending'] !== true || apps['refreshError'] || !Array.isArray(apps['clients'])) { break; }
-        }
+        await this.waitForCatalog(250);
+        if (!current() || this.account.status !== 'valid') { return null; }
+        apps = await get('/api/clients');
         if (!apps['pending'] && !apps['refreshError'] && Array.isArray(apps['clients'])) {
           mark?.('应用状态已就绪');
         }
@@ -1309,7 +1321,7 @@ export class OnlineReader {
       result.identityRejected = current() && / (401|403)$/.test((error as Error).message);
       result.denied = !current() || result.identityRejected;
       return result;
-    }
+    } finally { reads.finish?.(); }
   }
   private visibleRow(row: ArchiveObject, target: SessionTarget, route: ReadingRoute, result: ReaderSnapshot): ArchiveObject | null {
     const files = row['attachments'] as ArchiveObject[] | undefined;
@@ -1909,6 +1921,7 @@ export class OnlineReader {
     const child = new OnlineReader(this.archive, this.account, this.base, this.selected,
       this.deltaEnabled, this.composeEnabled, this.isolatedDrafts);
     child.binding = this.binding; child.side = this.side; child.sideRoot = this.sideRoot;
+    child.readAuth = this.readAuth;
     child.previews = this.previews; child.readingImages = this.readingImages;
     child.memoryListeners = this.memoryListeners;
     // Notify the owner without sharing any of its cached text with a child.
@@ -2503,6 +2516,7 @@ export class OnlineReader {
     const cookie = DeviceBinding.cookies(this.base);
     const current = (): boolean => ticket === this.generation && this.selected() && DeviceBinding.cookies(this.base) === cookie;
     const reads: GatewayReadBatch = checks || {};
+    if (prior && !forSend && !checks && !lookup) { reads.auth = this.readAuth; }
     const get = async (path: string): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('已取消'); }
       const response = await this.http.json(this.base, path, cookie, undefined, {}, operation, reads) as ArchiveObject;

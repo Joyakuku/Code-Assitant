@@ -56,6 +56,7 @@ function identityFixture(){
   const name='codex_mobile_session', issued=name+'='+'x'.repeat(42);
   const guard={base:origin,accepts:(url,base,gen)=>url===origin&&base===origin&&gen===7&&state.active};
   class GatewayHttp {
+    static temporary=component('GatewayHttp').temporary;
     cancel(){}
     async request(base,path,cookie){
       assert.equal(base,origin);assert.equal(path,'/api/auth');assert.equal(cookie,state.cookie);
@@ -66,7 +67,7 @@ function identityFixture(){
     }
     async json(){return state.auth;}
   }
-  const DeviceBinding={cookies:()=>state.cookie,restore:async()=>false,
+  const DeviceBinding={cookies:()=>state.cookie,issued:component('DeviceBinding',{util:{TextEncoder}}).issued,
     credential:(cookie,key)=>cookie===issued&&key===name?{name,token:cookie.slice(name.length+1)}:null,
     install:async()=>{state.cookie=issued;},capture:async()=>state.captures++,clear:async()=>{state.cleared=true;},
     load:async()=>DeviceBinding.credential(state.cookie,name)};

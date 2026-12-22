@@ -38,7 +38,7 @@ class TerminalSocketTests(unittest.TestCase):
                   'Cookie': auth.get('Cookie', ''), 'Upgrade': 'websocket', 'Connection': 'Upgrade',
                   'Sec-WebSocket-Key': key, 'Sec-WebSocket-Version': '13',
                   'Sec-WebSocket-Protocol': protocols if protocols is not None else 'terminal.v1, ' + auth.get('X-CSRF-Token', '')}
-        path = '/api/sessions/' + support.THREAD + '/terminal?host=local&mode=pty&id=' + (identifier or self.identifier) + '&after=0'
+        path = '/api/v2/sessions/' + support.THREAD + '/terminal?host=local&mode=pty&id=' + (identifier or self.identifier) + '&after=0'
         request = 'GET ' + path + ' HTTP/1.1\r\n' + ''.join(k + ': ' + v + '\r\n' for k, v in fields.items()) + '\r\n'
         connection.sendall(request.encode('ascii'))
         response = b''

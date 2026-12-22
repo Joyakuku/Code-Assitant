@@ -11,7 +11,7 @@ from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor, QPen, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QDialog, QLabel, QMenu, QPushButton,
                                QCheckBox, QFrame, QHBoxLayout, QSystemTrayIcon, QVBoxLayout)
-from .console import Status, register_desktop, snapshot, watch_snapshot
+from .console import Status, network_report, register_desktop, snapshot, watch_snapshot
 
 
 def icon(verified):
@@ -37,6 +37,7 @@ class Tray(QObject):
     received = Signal(int, object)
     update_result = Signal(str)
     registration_result = Signal(int, bool)
+    network_result = Signal(str)
 
     def __init__(self, manager):
         super().__init__()
@@ -155,6 +156,14 @@ class Tray(QObject):
         self.auto_check.setChecked(True)
         self.auto_check.toggled.connect(self.auto_changed)
         self.settings_layout.addWidget(self.auto_check)
+        network = QHBoxLayout()
+        self.test_network = button('测试当前网络', self.start_network_test)
+        self.test_network.setToolTip('通过 Tailscale 检测电脑到中继的延迟和 UDP 可用性。手机到电脑的延迟请在手机设置中测试。')
+        self.network_report = label('测试电脑到 Tailscale 中继的网络。', 'muted', True)
+        self.network_report.setAccessibleName('电脑网络测试结果')
+        network.addWidget(self.test_network)
+        network.addWidget(self.network_report, 1)
+        self.settings_layout.addLayout(network)
         self.instructions = label('退出托盘后，网关仍会运行。使用 manage.py 管理已登记的网关。', 'muted', True)
         self.settings_layout.addWidget(self.instructions)
         self.check_button = button('检查网关更新', self.check_update)
@@ -179,6 +188,7 @@ class Tray(QObject):
         self.received.connect(self.completed)
         self.update_result.connect(self.updated)
         self.registration_result.connect(self.registered)
+        self.network_result.connect(self.show_network_test)
         self.render(self.current)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.panel)
@@ -294,6 +304,30 @@ class Tray(QObject):
         elif not self.running and self.current.origin and time.time() - self.current.checked > 120:
             self.render(Status(self.current.label, '上次核验已过期，请重新检查连接。',
                                self.current.instance, self.current.version, self.current.mode))
+
+    def start_network_test(self):
+        if not self.test_network.isEnabled():
+            return
+        self.test_network.setEnabled(False)
+        self.network_report.setText('正在测试电脑到中继的网络…')
+
+        def worker():
+            try:
+                result = network_report()
+            except Exception:
+                result = '网络测试未完成，请重试。'
+            self.network_result.emit(result)
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except RuntimeError:
+            self.show_network_test('网络测试未启动，请重试。')
+
+    def show_network_test(self, result):
+        self.network_report.setText(result)
+        self.test_network.setEnabled(True)
+        if self.options.isVisible():
+            self.window.resize(self.window.width(), self.window.sizeHint().height())
 
     def probe(self):
         if not self.registering:

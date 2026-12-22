@@ -317,7 +317,10 @@ function assertPlainRead(args) {
  assert.equal(args[3],undefined);
  assert.deepEqual(Object.keys(args[4]),[]);
  assert.equal(args[5],undefined);
- assert.deepEqual(Object.keys(args[6]),[]);
+ if(args[6].auth){
+  assert.deepEqual(Object.keys(args[6]),['auth']);
+  assert.deepEqual(Object.keys(args[6].auth),[]);
+ }else assert.deepEqual(Object.keys(args[6]),[]);
 }
 
 function snapshotFixture(f){
@@ -5006,10 +5009,10 @@ test('A06 A10 independent session stream checks each catalog and the gateway par
    if(host==='ssh-remote'){catalog.remoteHosts=[];assert.equal(await start(),403);catalog.remoteHosts=[host];}
    auth.draftIdentity='d'.repeat(64);assert.equal(await start(),403);auth.draftIdentity='a'.repeat(64);
    auth.authenticated=false;assert.equal(await start(),401);auth.authenticated=true;
-   for(const status of [401,403,503]){
+   for(const status of [401,403,429,503]){
     monitor.http.json=async()=>{throw new Error('HTTP '+status);};
     // /api/auth denial invalidates the login even for a side subscription.
-    assert.equal(await start(),status===503?0:401);
+    assert.equal(await start(),status===401||status===403?401:status);
    }
    monitor.http.json=respond;
    f.context.DeviceBinding.load=async()=>null;assert.equal(await start(),403);
@@ -5082,7 +5085,7 @@ test('A03 A06 A13 pending application snapshots have a bounded cancellable wait 
    reader.http.json=async(...args)=>{
     const result=await read(...args);
     if(args[1]!=='/api/clients')return result;
-    if(++count===1||outcome==='still pending'||outcome==='ready'&&count===2)
+    if(++count===1||outcome==='still pending')
      return {pending:true,clients:[{id:dsh,enabled:true}]};
     if(outcome==='failed')return {pending:true,clients:[],refreshError:'fixture'};
     if(outcome==='invalid')return {pending:true};
@@ -5098,20 +5101,19 @@ test('A03 A06 A13 pending application snapshots have a bounded cancellable wait 
    else if(outcome==='replaced'){
     const next=await start();assert.equal(next.entry,'codex');
    }else await step(250);
-   if(['ready','still pending'].includes(outcome))await step(750);
    const result=await pending;assert.equal(timers.size,0);assert.equal(preferences,outcome==='replaced'?2:1);
    assert.equal(requests.filter(path=>path==='/api/auth').length,preferences);
    assert(marks.includes('等待应用状态'));assert(!requests.some(path=>path.includes('deepseek')));
    if(['wrong cookie','cancel','replaced'].includes(outcome)){
     assert.equal(result,null);assert.equal(count,outcome==='replaced'?2:1);
    }else if(outcome==='ready'){
-    assert.equal(result.entry,'codex');assert.equal(count,3);assert.equal(requests.length,5);
+    assert.equal(result.entry,'codex');assert.equal(count,2);assert.equal(requests.length,4);
     assert(marks.includes('应用状态已就绪'));
    }else if(outcome==='hidden'){
     assert.equal(result.clients.length,0);assert.equal(requests.length,3);
    }else if(outcome==='revoked')assert(result.identityRejected);
    else{
-    assert(result.message);assert.equal(count,outcome==='still pending'?3:2);
+    assert(result.message);assert.equal(count,2);
     assert.equal(requests.length,count+1);
    }
   }finally{f.close();}

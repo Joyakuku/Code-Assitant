@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -70,7 +69,7 @@ void main() {
       interleave,
       reasoningOnly;
   setUpAll(() async {
-    final result = await Process.run('python3', [
+    final result = await gatewayProjection([
       '-B',
       '-c',
       r'''
@@ -155,7 +154,7 @@ for case in ['long','two','mixed','paged','files','burst','commands','rollover',
         out.append(data)
     print(json.dumps(out))
 ''',
-    ], workingDirectory: '../..');
+    ]);
     expect(result.exitCode, 0, reason: result.stderr.toString());
     final frames = const LineSplitter()
         .convert(result.stdout)

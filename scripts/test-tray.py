@@ -66,6 +66,22 @@ def main():
         from bridge.app.console import Status
         from unittest.mock import patch
         import threading
+        testing, complete = threading.Event(), threading.Event()
+        def network():
+            testing.set()
+            assert complete.wait(3)
+            return '中继最低延迟 45 ms · UDP 可用'
+        with patch('bridge.app.tray.network_report', side_effect=network) as report:
+            tray.test_network.click()
+            assert testing.wait(2) and not tray.test_network.isEnabled()
+            tray.test_network.click()
+            complete.set()
+            deadline = time.monotonic() + 3
+            while not tray.test_network.isEnabled() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.005)
+            assert tray.test_network.isEnabled() and '45 ms' in tray.network_report.text()
+            report.assert_called_once_with()
         entered, release = threading.Event(), threading.Event()
         def register(target, instance):
             assert target is manager and instance == 'test'

@@ -113,12 +113,16 @@ abstract interface class PreviewTransport {
   Future<BinaryResponse> previewImage(String path, String? validator);
 }
 
-enum AuthFailure { protocol, incomplete, expired, entry, changed }
+enum AuthFailure { protocol, version, incomplete, expired, entry, changed }
 
 class GatewayIdentityRejected extends StateError {
   final AuthFailure reason;
   GatewayIdentityRejected([this.reason = AuthFailure.changed])
-    : super('身份核验失败，请重新连接电脑');
+    : super(
+        reason == AuthFailure.version
+            ? '网关版本不匹配，请手动更新电脑网关和手机应用后重新连接'
+            : '身份核验失败，请重新连接电脑',
+      );
 }
 
 class GatewayHttpFailure extends HttpException {
@@ -174,6 +178,51 @@ Json _decodeJson(Uint8List bytes) => jsonDecode(utf8.decode(bytes)) as Json;
 Future<Json> decodeResponse(Uint8List bytes) async => bytes.length < 128 * 1024
     ? _decodeJson(bytes)
     : compute(_decodeJson, bytes, debugLabel: 'gateway JSON');
+
+/// Cancel just this read, never the client's other sockets or chat streams.
+class NetworkProbeAttempt {
+  static const path = '/api/network/probe';
+  bool _closed = false;
+  HttpClientRequest? _request;
+  StreamIterator<List<int>>? _body;
+
+  void cancel() {
+    _closed = true;
+    _request?.abort();
+    _request = null;
+    unawaited(_body?.cancel());
+    _body = null;
+  }
+
+  Future<Json> read(Transport io) async {
+    if (io is! PrivateTransport) return io.request(path);
+    if (_closed || io._cookie.isEmpty || io._reader != null) {
+      throw StateError('连接已变化');
+    }
+    final epoch = io.authenticationEpoch;
+    final reply = await io._open(path, null, seconds: 2, probe: this);
+    _request = null;
+    if (_closed) {
+      await reply.data.listen(null).cancel();
+      throw StateError('测试已取消');
+    }
+    final chunks = _body = StreamIterator(reply.data);
+    final bytes = BytesBuilder(copy: false);
+    while (await chunks.moveNext()) {
+      if (bytes.length + chunks.current.length > 256) {
+        throw const FormatException('测试响应过大');
+      }
+      bytes.add(chunks.current);
+    }
+    if (_closed ||
+        epoch != io.authenticationEpoch ||
+        (await io._phase('status')).phase != 'ready:${io._port}' ||
+        epoch != io.authenticationEpoch) {
+      throw StateError('连接已变化');
+    }
+    return obj(jsonDecode(utf8.decode(bytes.takeBytes())));
+  }
+}
 
 class PrivateTransport
     implements
@@ -233,6 +282,9 @@ class PrivateTransport
 
   static const channel = MethodChannel('code_assistant/private');
   String _host = '', _cookie = '', _csrf = '';
+  int _credentialRevision = 0;
+  // Scope in-flight reads without exposing either credential to the workbench.
+  (int, int) get authenticationEpoch => (_epoch, _credentialRevision);
   HttpClient? _client;
   // Invalidate all foreground requests (including ones awaiting headers) at
   // handoff. Only the new passive reader may use the replacement client.
@@ -669,6 +721,7 @@ class PrivateTransport
     String? ifRange,
     bool image = false,
     String? validator,
+    NetworkProbeAttempt? probe,
   }) async {
     final sample = networkTiming.begin(path, post: body != null);
     try {
@@ -680,6 +733,7 @@ class PrivateTransport
         ifRange: ifRange,
         image: image,
         validator: validator,
+        probe: probe,
       ).timeout(Duration(seconds: seconds));
       return (response: response, data: sample?.observe(response) ?? response);
     } catch (_) {
@@ -696,31 +750,38 @@ class PrivateTransport
     String? ifRange,
     bool image = false,
     String? validator,
+    NetworkProbeAttempt? probe,
   }) async {
     final client = _client;
     if (client == null ||
         !identical(Zone.current[_readerKey], _reader) ||
         _reader != null && !passiveRequest(path, body) ||
         !path.startsWith('/api/') ||
+        path.startsWith('/api/v2/') ||
         path.contains('#') ||
         path.contains('\\')) {
       throw StateError('连接无效');
     }
-    final uri = Uri.parse('https://$_host$path');
+    // Keep local paths stable for scope checks, transfer accounting and saved
+    // references. All transports, including streams and binary data, meet here.
+    final uri = Uri.parse('https://$_host/api/v2/${path.substring(5)}');
     if (uri.host != _host ||
         uri.port != 443 ||
-        !uri.path.startsWith('/api/') ||
+        !uri.path.startsWith('/api/v2/') ||
         (await _phase('status')).phase != 'ready:$_port' ||
+        probe?._closed == true ||
         client != _client) {
       throw StateError('路由已变化');
     }
     final req = await client.openUrl(body == null ? 'GET' : 'POST', uri);
     req.followRedirects = false;
-    if (client != _client) {
+    if (client != _client || probe?._closed == true) {
       req.abort();
       throw StateError('连接已切换');
     }
-    if (_cookie.isNotEmpty) req.headers.set('Cookie', _cookie);
+    probe?._request = req;
+    final sentCookie = _cookie.isNotEmpty;
+    if (sentCookie) req.headers.set('Cookie', _cookie);
     // Cached history attachments also open through this authenticated route.
     // Without the intent the gateway applies the automatic thumbnail limit.
     if (image) {
@@ -747,12 +808,40 @@ class PrivateTransport
     final id = sample?.id;
     if (id != null) req.headers.set('X-Bridge-Sample', id);
     final res = await req.close();
+    probe?._request = null;
     if (sample != null) {
       sample.headers(
         res.statusCode,
         samples: res.headers['x-bridge-sample'],
         connections: res.headers['x-bridge-connection'],
       );
+    }
+    // Older gateways check login before recognizing an unknown API path.
+    // Only the explicit anonymous reply to a credential-free handshake
+    // indicates a version mismatch. Never reinterpret a revoked session.
+    if (client == _client &&
+        path == '/api/auth' &&
+        body == null &&
+        !sentCookie &&
+        res.statusCode == 401) {
+      final bytes = BytesBuilder(copy: false);
+      Json wire = const {};
+      try {
+        await for (final block in res.timeout(const Duration(seconds: 2))) {
+          if (bytes.length + block.length > 1024) throw const FormatException();
+          sample?.received(block.length);
+          bytes.add(block);
+        }
+        wire = obj(jsonDecode(utf8.decode(bytes.takeBytes())));
+      } catch (_) {
+        // A missing or malformed error body leaves the 401 in force.
+      }
+      if (client == _client &&
+          wire['code'] == 'unauthenticated' &&
+          wire['authStatus'] == 'anonymous') {
+        throw GatewayIdentityRejected(AuthFailure.version);
+      }
+      throw GatewayHttpFailure(401);
     }
     if (client == _client &&
         body is Uint8List &&
@@ -918,10 +1007,14 @@ class PrivateTransport
     final data = await decodeResponse(bytes.takeBytes());
     if (epoch != _epoch) throw StateError('会话已切换');
     if (path == '/api/auth') {
-      _csrf = str(data['csrf']);
+      final csrf = str(data['csrf']);
+      if (csrf != _csrf) _credentialRevision++;
+      _csrf = csrf;
       for (final c in res.cookies) {
         if (c.name == data['cookieName'] && c.value.isNotEmpty) {
-          _cookie = '${c.name}=${c.value}';
+          final cookie = '${c.name}=${c.value}';
+          if (cookie != _cookie) _credentialRevision++;
+          _cookie = cookie;
           await save('cookie:$_host', _cookie);
         }
       }

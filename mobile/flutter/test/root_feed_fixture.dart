@@ -7,6 +7,7 @@ class RootFeedFixture extends Fixture {
   final feeds = <StreamController<void>>[];
   final specs = <List<Json>>[];
   int reads = 0, auths = 0, directoryReads = 0, openReads = 0, maxReads = 0;
+  int pendingClients = 0;
   String? rejectStep;
   int rejectStatus = 403;
   bool changed = false, disabled = false, moved = false, missing = false;
@@ -47,6 +48,10 @@ class RootFeedFixture extends Fixture {
                 ? 'directory'
                 : uri.queryParameters['mode']);
     final data = await super.request(path, body);
+    if (path == '/api/clients' && pendingClients > 0) {
+      pendingClients--;
+      data['pending'] = true;
+    }
     if (auth) {
       auths++;
       final gate = authGate;

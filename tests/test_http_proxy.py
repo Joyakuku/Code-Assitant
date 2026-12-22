@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 from bridge.api.httpd import GatewayServer
 from private_workspace_http import PrivateConnection, private_socket
-from test_private_gateway import HOST, ORIGIN
+from test_private_gateway import HOST, ORIGIN, mobile_path
 
 ROOT = Path(__file__).resolve().parents[1]
 FORWARD = f'Host: localhost\r\nX-Forwarded-Host: {HOST}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-For: 100.90.0.2\r\n'
@@ -50,7 +50,7 @@ class ProxyHTTPTests(unittest.TestCase):
         return connection
 
     def request(self, connection, headers='', body=b'', method='GET', path='/api/auth'):
-        connection.sendall((f'{method} {path} HTTP/1.1\r\n{FORWARD}'
+        connection.sendall((f'{method} {mobile_path(path)} HTTP/1.1\r\n{FORWARD}'
                             + headers + '\r\n').encode('ascii') + body)
         response = http.client.HTTPResponse(connection)
         response.begin()
@@ -103,7 +103,7 @@ class ProxyHTTPTests(unittest.TestCase):
     def test_rejected_post_returns_error_before_delayed_body_and_closes(self):
         self.start()
         connection = self.connect()
-        connection.sendall((f'POST /api/accounts/switch HTTP/1.1\r\n{FORWARD}'
+        connection.sendall((f'POST /api/v2/accounts/switch HTTP/1.1\r\n{FORWARD}'
                             'Origin: https://wrong.example\r\nContent-Length: 4\r\n'
                             'Content-Type: application/json\r\n\r\n').encode())
         response = http.client.HTTPResponse(connection)
@@ -144,7 +144,7 @@ class ProxyHTTPTests(unittest.TestCase):
         target, cookie, csrf = self.session_target()
         for action, value in [('pin', {'pinned': True}), ('archive', {'archived': True, 'id': THREAD})]:
             body = json.dumps(value).encode()
-            pipeline = (f'POST /api/sessions/{THREAD}/{action} HTTP/1.1\r\n{FORWARD}'
+            pipeline = (f'POST /api/v2/sessions/{THREAD}/{action} HTTP/1.1\r\n{FORWARD}'
                         f'Origin: https://{HOST}\r\n' + cookie + csrf +
                         f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n').encode() + body
             # Without close, the unread GET body itself is a valid authenticated

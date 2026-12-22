@@ -56,6 +56,8 @@ async function fixture(expected, scenario, selection = '') {
           const consume = (request.configuration || config).tracing.httpEventsHandler.onDataReceive;
           const url = new URL(request.url);
           assert.equal(url.origin, base);
+          assert.match(url.pathname, /^\/api\/v2\/(?!v\d+\/)/);
+          url.pathname = url.pathname.replace(/^\/api\/v2\//, '/api/');
           assert.equal(config.transfer.autoRedirect, false);
           assert.equal(config.proxy.createTunnel, 'always');
           if (request.method === 'GET') {
@@ -165,10 +167,10 @@ async function fixture(expected, scenario, selection = '') {
     }
   }
   return { checks, events, calls, endings, timers, reads, auth, directory, scopes, select, get stream() { return stream; }, settle, deliver, open, observed: () => observed,
-    async retry() {
+    async retry(delay=250) {
       assert.equal(timers.size, 1);
       const [key, task] = [...timers][0];
-      assert.equal(task.delay, 250);
+      assert.equal(task.delay, delay);
       timers.delete(key);
       task.fn();
       await settle();
@@ -198,7 +200,7 @@ test('A06 A10 Python POST SSE heartbeat, probe outage and recovery reach only th
   }
 });
 
-test('A06 Python peer disconnect and immediate EOF retry once with fresh auth before web fallback', async () => {
+test('A06 Python peer disconnect and immediate EOF recheck membership, refresh and back off', async () => {
   const f = await fixture(codex, 'disconnect');
   for (let index = 0; index < 2; index++) {
     if (index) await f.retry();
@@ -208,8 +210,10 @@ test('A06 Python peer disconnect and immediate EOF retry once with fresh auth be
     await f.settle();
   }
   assert.equal(f.observed(), 2);
-  assert.deepEqual(f.events, [false, false]);
-  assert.deepEqual(f.endings, [false]);
+  assert.deepEqual(f.events, [false, true, false]);
+  assert.deepEqual(f.endings, []);
+  assert.equal([...f.timers.values()][0].delay,500);
+  f.stream.cancel();
   assert.deepEqual(f.reads, ['/api/auth', '/api/sessions', '/api/auth', '/api/sessions']);
   assert.deepEqual(f.checks.map(item => item.member), [null, codex.id, null, codex.id]);
   assert.equal(f.checks[0].client, f.checks[1].client);
@@ -233,7 +237,7 @@ test('A06 A13 server revocation ends the stream and a subsequent identity change
   assert.equal(f.open.size + f.timers.size, 0);
 });
 
-test('A06 production broker capacity response never counts as live data and falls back without retry', async () => {
+test('A06 production broker capacity response never counts as live data and backs off before rechecking', async () => {
   const f = await fixture(codex, 'capacity');
   assert.equal(f.calls[0].result.status, 429);
   f.deliver(0, 3);
@@ -241,7 +245,11 @@ test('A06 production broker capacity response never counts as live data and fall
   await f.settle();
   assert.equal(f.observed(), 0);
   assert(!f.events.includes(true));
-  assert.deepEqual(f.endings, [false]);
+  assert.deepEqual(f.endings, []);
+  await f.retry(2000);
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.reads,['/api/auth','/api/sessions','/api/auth','/api/sessions']);
+  f.stream.cancel();
   assert.equal(f.open.size + f.timers.size, 0);
 });
 
@@ -294,8 +302,9 @@ test('A06 A08 side reconnect checks the parent catalog and matching membership b
         f.calls[1].end();
         await f.settle();
       }
-      assert.deepEqual(f.endings, [removed]);
-      assert(!f.events.includes(true));
+      assert.deepEqual(f.endings, removed ? [true] : []);
+      assert.equal(f.events.includes(true), !removed);
+      f.stream.cancel();
       assert.equal(f.open.size + f.timers.size, 0);
     }
   }

@@ -14,6 +14,10 @@ Download the [signed Android APK](https://github.com/Joyakuku/Code-Assitant/rele
 
 ## Set up the gateway
 
+This branch uses private API v2. When moving from v0.12.3 and its mobile clients, [prepare both installers](docs/private-releases.md#首次切换到私网协议-v2) and upgrade both ends manually. Preserve existing application signatures and local data. In-app updates resume once both sides use v2.
+
+Use **Settings → Computer and connection → Test current network** on a connected mobile device to check round-trip time, delay variation and successful probes to the selected gateway. The desktop tray test separately measures relay latency and UDP availability.
+
 **Windows x64** users can download the [portable preview](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.12.3). Extract the entire ZIP and open `Code-Assitant.exe`. The app can manage ChatGPT or DSH locally. Mobile access requires system Tailscale. The gateway window has separate controls for installing verified gateway updates and authorizing local signing for mobile updates. See the [Windows guide](docs/windows-app.md) for details.
 
 **Restrict access first.** Devices allowed by your Tailscale policy to reach this computer on HTTPS port 443 can access files and terminals. Keep Funnel off. There is no separate gateway password.

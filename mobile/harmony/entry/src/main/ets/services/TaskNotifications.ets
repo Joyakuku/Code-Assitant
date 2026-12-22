@@ -161,9 +161,12 @@ export class TaskNotifications {
           }
         }
       });
-      if ([401, 403].includes(result.status)) { return; }
+      if ([401, 403, 426].includes(result.status)) { return; }
       if ([404, 405, 501].includes(result.status)) { this.poll(generation).catch(() => {}); return; }
-    } catch (error) { if (error instanceof Error && /^网关请求失败 (401|403)$/.test(error.message)) { return; } }
+    } catch (error) {
+      const message = (error as Error).message;
+      if (message === GatewayHttp.UPGRADE || /^网关请求失败 (401|403)$/.test(message)) { return; }
+    }
     finally {
       watching = false;
       if (generation === this.generation) { clearTimeout(this.watchdog); this.watchdog = -1; }

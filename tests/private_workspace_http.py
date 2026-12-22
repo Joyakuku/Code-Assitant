@@ -29,6 +29,10 @@ class PrivateConnection(http.client.HTTPConnection):
     def connect(self):
         self.sock = private_socket(self.path, self.timeout)
 
+    def putrequest(self, method, url, **options):
+        # Also encode low-level streamed uploads that bypass request().
+        return super().putrequest(method, gateway.mobile_path(url), **options)
+
     def request(self, method, url, body=None, headers=None, **options):
         forwarded = {**gateway.PROXY_HEADERS, **(headers or {})}
         return super().request(method, url, body, forwarded, **options)
@@ -62,7 +66,7 @@ class WorkspaceEndpoint(unittest.TestCase):
         connection = gateway.serve_connection(self.socket_path)
         try:
             request_headers = {**gateway.PROXY_HEADERS, 'Origin': gateway.ORIGIN, 'Connection': 'close', **(headers or {})}
-            connection.request(method, path, body=data, headers=request_headers)
+            connection.request(method, gateway.mobile_path(path), body=data, headers=request_headers)
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
         finally:

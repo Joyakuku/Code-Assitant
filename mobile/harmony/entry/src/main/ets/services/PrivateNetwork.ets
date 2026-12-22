@@ -23,6 +23,8 @@ export class PrivateNetwork {
   private static chain: Promise<void> = Promise.resolve();
   private selected: string = '';
   private static active: string = '';
+  private static routeRevision: number = 0;
+  static get revision(): number { return PrivateNetwork.routeRevision; }
   private static proxy: string = '';
   private static routes: string[] = [];
 
@@ -77,6 +79,7 @@ export class PrivateNetwork {
     this.selected = ''; this.parked = false; this.resuming = false;
     if (!this.running) { return; }
     this.running = false;
+    PrivateNetwork.routeRevision++;
     PrivateNetwork.active = ''; PrivateNetwork.proxy = '';
     native.privateNet('stop');
     this.configure(1).catch(() => {});
@@ -93,6 +96,7 @@ export class PrivateNetwork {
     this.parked = true; this.resuming = false;
     if (this.granting) { return; } // Keep the original, bounded login attempt.
     this.generation++;
+    PrivateNetwork.routeRevision++;
     PrivateNetwork.active = ''; PrivateNetwork.proxy = '';
     this.configure(1).catch(() => {});
   }
@@ -199,6 +203,7 @@ export class PrivateNetwork {
           }
           if (reuse) { this.resuming = false; this.stage?.('节点已复用'); }
           this.stage?.('代理就绪');
+          PrivateNetwork.routeRevision++;
           PrivateNetwork.active = base;
           PrivateNetwork.proxy = 'http://127.0.0.1:' + port;
           return true;

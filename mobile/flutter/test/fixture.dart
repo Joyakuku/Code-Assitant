@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:code_assistant/transport.dart';
 
@@ -6,6 +7,14 @@ const first = '11111111-1111-4111-8111-111111111111';
 const second = '22222222-2222-4222-8222-222222222222';
 const machine = 'https://studio.demo.ts.net';
 final cli = 'codex:${'b' * 32}';
+
+Future<ProcessResult> gatewayProjection(List<String> arguments) => Process.run(
+  Platform.isWindows ? 'python' : 'python3',
+  ['-X', 'utf8', ...arguments],
+  workingDirectory: '../..',
+  stdoutEncoding: utf8,
+  stderrEncoding: utf8,
+);
 
 class Fixture implements Transport {
   final vault = <String, String>{};

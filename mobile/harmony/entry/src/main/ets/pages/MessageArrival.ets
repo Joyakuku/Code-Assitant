@@ -1,10 +1,10 @@
-import { accessibility } from '@kit.AccessibilityKit';
+import { animationReduction } from './MotionPreference';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { ReadingMotion } from './ReadingMotion';
 import { AnimatorResult } from '@kit.ArkUI';
 
 export function reducedMotion(): boolean {
-  try { return deviceInfo.sdkApiVersion >= 23 && accessibility.isAnimationReduceEnabledSync(); }
+  try { return deviceInfo.sdkApiVersion >= 23 && animationReduction(); }
   catch { return true; }
 }
 

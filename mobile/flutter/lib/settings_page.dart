@@ -52,6 +52,90 @@ class StartupSwitch extends StatelessWidget {
   );
 }
 
+class _NetworkProbeTile extends StatefulWidget {
+  const _NetworkProbeTile(this.w, {super.key});
+  final Workbench w;
+  @override
+  State<_NetworkProbeTile> createState() => _NetworkProbeTileState();
+}
+
+class _NetworkProbeTileState extends State<_NetworkProbeTile> {
+  late final probe = NetworkProbeController(widget.w);
+  @override
+  void dispose() {
+    probe.dispose();
+    super.dispose();
+  }
+
+  String milliseconds(double? value) =>
+      value == null ? '—' : '${value.round()} ms';
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: probe,
+    builder: (context, _) {
+      final result = probe.result;
+      const count = NetworkProbeResult.count;
+      final theme = Theme.of(context);
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            OutlinedButton.icon(
+              onPressed: probe.busy ? null : probe.start,
+              icon: const Icon(Icons.speed_rounded),
+              label: Text(
+                probe.busy ? '测试中 · ${probe.completed}/$count' : '测试当前网络',
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              '测试手机到这台电脑的私网往返延迟，不代表 Wi-Fi 信号格数或带宽。',
+              style: theme.textTheme.bodySmall,
+            ),
+            if (probe.busy)
+              LinearProgressIndicator(
+                value: probe.completed / count,
+                semanticsLabel: '网络测试进度',
+              ),
+            if (result != null || probe.issue.isNotEmpty)
+              Semantics(
+                liveRegion: true,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: result == null
+                      ? Text(
+                          probe.issue,
+                          style: TextStyle(color: theme.colorScheme.error),
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              result.quality,
+                              style: theme.textTheme.titleSmall,
+                            ),
+                            Wrap(
+                              spacing: 16,
+                              runSpacing: 4,
+                              children: [
+                                Text('平均延迟 ${milliseconds(result.average)}'),
+                                Text('波动 ${milliseconds(result.variation)}'),
+                                Text('成功 ${result.successes}/$count'),
+                              ],
+                            ),
+                          ],
+                        ),
+                ),
+              ),
+          ],
+        ),
+      );
+    },
+  );
+}
+
 enum Section {
   general('通用', Icons.tune_rounded),
   appearance('外观', Icons.palette_outlined),
@@ -704,6 +788,7 @@ class _SettingsPageState extends State<SettingsPage> {
             title: SelectableText(w.host),
             subtitle: const Text('内嵌 Tailscale · HTTPS 443'),
           ),
+          _NetworkProbeTile(w, key: ValueKey((w, connectionTicket))),
           heading('已保存的电脑'),
           for (final name in w.computers)
             ListTile(
@@ -896,7 +981,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 title: const Text('Code Assitant'),
                 subtitle: Text(
                   app == null
-                      ? 'Android · 0.4.0+6'
+                      ? 'Android · 0.5.0+7'
                       : 'Android · ${app.version}+${app.build}',
                 ),
               );

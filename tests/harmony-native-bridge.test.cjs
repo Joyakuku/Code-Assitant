@@ -22,16 +22,17 @@ test('Harmony preferences keep gateway styles isolated and preserve legacy bytes
  await prefs.save('theme','dark');assert.equal(prefs.read('theme'),'dark');
  assert.equal(flushes,3);
 });
-function httpFixture({status=200,effectiveUrl,headers={},parts=[Buffer.from('{"ok":true}')]}={}){
+function httpFixture({status=200,effectiveUrl,headers={},parts=[Buffer.from('{"ok":true}')],gate}={}){
  const requests=[],sessions=[];
  const context=vm.createContext({PrivateNetwork:{endpoint:base=>{assert.equal(base,'https://gateway.example.ts.net');return 'http://127.0.0.1:23456';}},Uint8Array,MobileIdentity:{userAgent:()=> 'BridgeMobile/fixture-HarmonyOS'},url:{URL:{parseURL:value=>new URL(value)}},util:{TextDecoder:{create:()=>({decodeToString:data=>new TextDecoder().decode(data)})}},rcp:{
   Request:class {constructor(url,method,headers){Object.assign(this,{url,method,headers});}},
   createSession(options){
-   const session={options,closed:0,close(){this.closed++;},async fetch(request){requests.push(request);for(const part of parts)(request.configuration||options.requestConfiguration).tracing.httpEventsHandler.onDataReceive(part.buffer.slice(part.byteOffset,part.byteOffset+part.byteLength));return {statusCode:status,headers,effectiveUrl};}};
+   const session={options,closed:0,close(){this.closed++;},async fetch(request){requests.push(request);if(gate)await gate.promise;for(const part of parts)(request.configuration||options.requestConfiguration).tracing.httpEventsHandler.onDataReceive(part.buffer.slice(part.byteOffset,part.byteOffset+part.byteLength));return {statusCode:status,headers,effectiveUrl};}};
    sessions.push(session);return session;
   }
  }});
- load('GatewayUrl',context);const Http=load('GatewayHttp',context);
+ context.util.TextEncoder=TextEncoder;
+ load('GatewayUrl',context);load('DeviceBinding',context);const Http=load('GatewayHttp',context);
  return {http:new Http(),requests,sessions,context};
 }
 test('Harmony credential requests are bounded, exact-origin and explicitly refuse automatic redirects',async()=>{
@@ -39,11 +40,82 @@ test('Harmony credential requests are bounded, exact-origin and explicitly refus
  assert.deepEqual(JSON.parse(JSON.stringify(await f.http.json(base,'/api/auth','session=fixture'))),{ok:true});
  assert.deepEqual({...f.sessions[0].options.requestConfiguration.proxy},{url:'http://127.0.0.1:23456',createTunnel:'always'});
  assert.equal(f.sessions[0].options.requestConfiguration.transfer.autoRedirect,false);assert.equal(f.sessions[0].closed,1);
- assert.equal(f.requests[0].headers.Origin,'https://gateway.example.ts.net');assert.equal(f.requests[0].url,base+'/api/auth');
- for(const path of ['https://other.example.ts.net/api/auth','//other.example/api/auth','/api/../auth','/api/%2e%2e/auth'])await assert.rejects(f.http.json(base,path,'session=fixture'));
+ assert.equal(f.requests[0].headers.Origin,'https://gateway.example.ts.net');assert.equal(f.requests[0].url,base+'/api/v2/auth');
+ for(const path of ['https://other.example.ts.net/api/auth','//other.example/api/auth','/api/../auth','/api/%2e%2e/auth','/api/v1/auth','/api/v2/auth','/api/auth#bad'])await assert.rejects(f.http.json(base,path,'session=fixture'));
  const changed=httpFixture({effectiveUrl:'https://other.example.ts.net/'});await assert.rejects(changed.http.json(base,'/api/auth','session=fixture'));
  const redirect=httpFixture({status:302});await assert.rejects(redirect.http.json(base,'/api/auth','session=fixture'));assert.equal(redirect.requests.length,1);
  const large=httpFixture({parts:[Buffer.alloc(8)]});await assert.rejects(large.http.request(base,'/api/auth','session=fixture',4));assert.equal(large.sessions[0].closed,1);
+});
+test('Harmony only sends v2 requests and reports an old peer without changing endpoints or following redirects',async()=>{
+ const base='https://gateway.example.ts.net';
+ for(const status of [404,426]){
+  const f=httpFixture({status,effectiveUrl:base+'/api/v2/auth'});
+  await assert.rejects(f.http.json(base,'/api/auth','session=fixture'),/升级电脑网关/);
+  assert.deepEqual(f.requests.map(r=>r.url),[base+'/api/v2/auth']);
+ }
+ const parts=[Buffer.from('{"code":"unauthenticated","authStatus":"anonymous"}')];
+ const legacy=httpFixture({status:401,parts});
+ await assert.rejects(legacy.http.request(base,'/api/auth','',2048),/升级电脑网关/);
+ await assert.rejects(legacy.http.json(base,'/api/auth','fixture'),/网关请求失败 401/);
+ for(const authStatus of ['revoked','expired','unknownRejected',undefined]){
+  const denied=httpFixture({status:401,parts:[Buffer.from(JSON.stringify({code:'unauthenticated',authStatus}))]});
+  await assert.rejects(denied.http.json(base,'/api/auth',''),/网关请求失败 401/);
+ }
+ await assert.rejects(legacy.http.json(base,'/api/sessions','fixture'),/网关请求失败 401/);
+ await assert.rejects(httpFixture({status:403,parts}).http.json(base,'/api/auth','fixture'),/网关请求失败 403/);
+ await assert.rejects(httpFixture({status:401}).http.json(base,'/api/auth','fixture'),/网关请求失败 401/);
+ const old=httpFixture({effectiveUrl:base+'/api/auth'});
+ await assert.rejects(old.http.json(base,'/api/auth','session=fixture'),/跳转/);
+ const f=httpFixture();
+ for(const path of ['updates','network/probe','tasks?a=b%23d%2Fc','sessions/abc/workspace/download?path=a%26b']){
+  await f.http.request(base,'/api/'+path,'fixture',16384);
+  assert.equal(f.requests.at(-1).url,base+'/api/v2/'+path);
+ }
+});
+test('Harmony passive auth shares only the live request and transfers one connection to a surviving reader',async()=>{
+ const base='https://gateway.example.ts.net',cookie='codex_mobile_session='+'x'.repeat(43);
+ for(const cancel of ['first','last','both','neither']){
+  const gate=Promise.withResolvers(),f=httpFixture({gate,headers:{'Set-Cookie':cookie+'; Secure; HttpOnly'}});
+  const auth={},a={auth},b={auth},other=new f.context.GatewayHttp();
+  const read=(client,scope)=>client.json(base,'/api/auth',cookie,undefined,{},undefined,scope);
+  const first=read(f.http,a),last=read(other,b);
+  assert.equal(f.requests.length,1);
+  if(cancel==='first'||cancel==='both'){f.http.cancel();await assert.rejects(first,/取消/);}
+  if(cancel==='last'||cancel==='both'){other.cancel();await assert.rejects(last,/取消/);}
+  assert.equal(f.sessions[0].closed,Number(cancel==='both'));
+  gate.resolve();await new Promise(setImmediate);
+  assert.equal(auth.active,undefined);
+  if(cancel==='neither'){
+   (await first).ok=false;assert.equal((await last).ok,true);
+   assert.equal(Number(!!a.owner)+Number(!!b.owner),1);
+  }
+  if(cancel!=='both'){
+   const client=a.owner||b.owner;assert(client);
+   await client.json(base,'/api/sessions',cookie,undefined,{},undefined,a.owner?a:b);
+   assert.equal(f.sessions.length,1);
+  }
+  a.finish?.();b.finish?.();assert.equal(f.sessions[0].closed,1);
+  await read(other,b);assert.equal(f.sessions.length,2);b.finish();
+ }
+});
+test('Harmony passive auth never merges across a route, binding, cookie, workspace or action proof',async()=>{
+ const base='https://gateway.example.ts.net',cookie='codex_mobile_session='+'x'.repeat(43);
+ for(const mode of ['route','binding','cookie','workspace','write']){
+  const gate=Promise.withResolvers(),f=httpFixture({gate});
+  const auth={},a={auth},b=mode==='write'?{}:{auth:mode==='workspace'?{}:auth};
+  const read=(client,scope,value)=>client.json(base,'/api/auth',value,undefined,{},undefined,scope);
+  const first=read(f.http,a,cookie);
+  if(mode==='route')f.context.PrivateNetwork.revision=2;
+  if(mode==='binding')f.context.DeviceBinding.changes++;
+  const next=read(new f.context.GatewayHttp(),b,mode==='cookie'?cookie+'y':cookie);
+  assert.equal(f.requests.length,2);gate.resolve();
+  if(['route','binding'].includes(mode))await assert.rejects(first,/切换/);
+  else assert((await first).ok);
+  assert((await next).ok);a.finish?.();b.finish?.();
+  assert(f.sessions.every(s=>s.closed===1));
+ }
+ const rotated=httpFixture({headers:{'Set-Cookie':cookie+'y; Secure; HttpOnly'}});
+ await assert.rejects(rotated.http.json(base,'/api/auth',cookie),/401/);
 });
 test('Harmony streaming errors cannot turn a partially written attachment into a success',async()=>{
  const f=httpFixture();await assert.rejects(f.http.request('https://gateway.example.ts.net','/api/auth','session=fixture',1024,()=>{throw Error('disk full');}));
@@ -76,6 +148,7 @@ test('Harmony binary draft upload uses only the private route and does not repla
  await assert.rejects(post(f,path,new ArrayBuffer(0)));await assert.rejects(post(f,path,new ArrayBuffer(20971521)));
  assert.equal(f.requests.length,0);
  await post(f);assert.equal(f.requests.length,1);
+ assert.equal(f.requests[0].url,base+path.replace('/api/','/api/v2/'));
  const [request]=f.requests;assert.equal(request.content,bytes);assert.equal(request.method,'POST');
  assert.equal(request.headers['Content-Type'],'application/octet-stream');assert.equal(request.headers['X-CSRF-Token'],'fixture');
  const changed=httpFixture({effectiveUrl:'https://other.example.ts.net/'});

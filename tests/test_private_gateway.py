@@ -21,6 +21,11 @@ PROXY_HEADERS = {'Content-Type': 'application/json', 'Host': 'localhost', 'X-For
                  'X-Forwarded-Proto': 'https', 'X-Forwarded-For': '100.90.0.2'}
 
 
+def mobile_path(path):
+    """Encode a logical resource at the synthetic mobile transport boundary."""
+    return '/api/v2/' + path[5:] if path.startswith('/api/') else path
+
+
 def serve_connection(path):
     """Exercise the private listener with a synthetic Serve peer."""
     client = http.client.HTTPConnection('localhost', timeout=3)
@@ -77,7 +82,7 @@ class PrivateGateway(unittest.TestCase):
     def request(self, path='/api/auth', method='GET', **extra):
         client = serve_connection(self.path)
         try:
-            client.request(method, path, body='{}' if method == 'POST' else None, headers={**PROXY_HEADERS, **extra})
+            client.request(method, mobile_path(path), body='{}' if method == 'POST' else None, headers={**PROXY_HEADERS, **extra})
             response = client.getresponse()
             return response.status, response.getheader('Set-Cookie'), json.loads(response.read())
         finally:
@@ -124,7 +129,7 @@ class PrivateGateway(unittest.TestCase):
         with patch('bridge.api.tailnet.verify_proxy', side_effect=verify):
             slow = serve_connection(self.path)
             try:
-                slow.request('GET', '/api/auth', headers=PROXY_HEADERS)
+                slow.request('GET', '/api/v2/auth', headers=PROXY_HEADERS)
                 self.assertTrue(entered.wait(2))
                 self.assertEqual(self.request()[0], 200)
                 self.assertEqual(len(self.server.auth.sessions), 1)
@@ -144,7 +149,7 @@ class PrivateGateway(unittest.TestCase):
                 # The supervisor holds the socket even while no handler runs.
                 client = serve_connection(path)
                 self.addCleanup(client.close)
-                client.request('GET', '/api/auth', headers=PROXY_HEADERS)
+                client.request('GET', '/api/v2/auth', headers=PROXY_HEADERS)
                 with GatewayServer(path, None, self.config, shared=self.server,
                                    listener=listener) as server, patch('bridge.api.tailnet.verify_proxy') as verify:
                     server.timeout = 2
@@ -208,6 +213,58 @@ with run.inherited_listener() as listener:
                 client.close()
 
     @patch('bridge.api.tailnet.verify_proxy')
+    def test_protocol_is_checked_per_request_including_upgrades_and_writes(self, proxy):
+        for method, path in [('GET', '/api/auth'), ('GET', '/api/v1/auth'),
+                             ('GET', '/api/releases/check'), ('GET', '/api/updates'),
+                             ('POST', '/api/logout'), ('POST', '/api/session/resume'),
+                             ('GET', '/api/v20/auth'), ('GET', '/api/%76%32/auth')]:
+            with self.subTest(path=path):
+                client = serve_connection(self.path)
+                try:
+                    client.request('GET', '/api/v2/auth', headers=PROXY_HEADERS)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200)
+                    headers = {**PROXY_HEADERS, 'Origin': ORIGIN, 'Cookie': response.getheader('Set-Cookie').split(';')[0],
+                               'X-CSRF-Token': json.loads(response.read())['csrf']}
+                    client.request(method, path, body='{}' if method == 'POST' else None, headers=headers)
+                    refused = client.getresponse()
+                    self.assertEqual(refused.status, 404)
+                    self.assertIsNone(refused.getheader('Set-Cookie'))
+                    self.assertEqual(json.loads(refused.read())['code'], 'protocol_mismatch')
+                    self.assertTrue(refused.will_close)
+                finally:
+                    client.close()
+                self.assertEqual(self.request('/api/network/probe', **headers)[0], 200)
+
+    @patch('bridge.api.tailnet.verify_proxy')
+    def test_probe_is_authenticated_read_only_and_does_not_touch_desktops(self, proxy):
+        self.assertEqual(self.request('/api/network/probe')[0], 401)
+        _, cookie, auth = self.request()
+        headers = {'Cookie': cookie.split(';')[0], 'Origin': ORIGIN, 'X-CSRF-Token': auth['csrf']}
+        manager = self.server.desktop_sessions = Mock()
+        for _ in range(5):
+            self.assertEqual(self.request('/api/network/probe', **headers), (200, None, {'ok': True}))
+        self.assertEqual(self.request('/api/network/probe', 'POST', **headers)[0], 405)
+        self.assertEqual(self.request('/api/network/probe?host=example.invalid', **headers)[0], 400)
+        self.assertEqual(self.request('/api/network/probe', **headers, **{'X-Forwarded-For': '100.90.0.3'})[0], 401)
+        self.assertEqual(manager.method_calls, [])
+        self.assertEqual(self.request('/api/logout', 'POST', **headers)[0], 200)
+        self.assertEqual(self.request('/api/network/probe', **headers)[0], 401)
+
+    @patch('bridge.api.tailnet.verify_proxy')
+    def test_revoke_while_waiting_for_client_inventory_discards_result(self, proxy):
+        _, cookie, _ = self.request()
+        value = cookie.split(';')[0]
+        def status(*, wait):
+            self.assertEqual(wait, .8)
+            self.server.auth.logout(value.split('=', 1)[1])
+            return {'clients': ['private']}
+        self.server.desktop_sessions = Mock(clients_status=status)
+        code, _, answer = self.request('/api/clients', Cookie=value)
+        self.assertEqual(code, 401)
+        self.assertNotIn('clients', answer)
+
+    @patch('bridge.api.tailnet.verify_proxy')
     def test_device_and_csrf(self, proxy):
         status, cookie, auth = self.request()
         self.assertEqual(status, 200)
@@ -250,7 +307,7 @@ with run.inherited_listener() as listener:
         spec = {'kind': 'session', 'provider': 'codex', 'host': 'local', 'entry': '', 'id': thread}
         client = serve_connection(self.path)
         self.addCleanup(client.close)
-        client.request('POST', '/api/updates', json.dumps({'specs': [spec]}), {**PROXY_HEADERS, **headers})
+        client.request('POST', '/api/v2/updates', json.dumps({'specs': [spec]}), {**PROXY_HEADERS, **headers})
         response = client.getresponse()
         self.addCleanup(response.close)
         self.assertEqual(response.status, 200)

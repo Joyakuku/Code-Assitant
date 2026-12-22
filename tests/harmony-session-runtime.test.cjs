@@ -190,7 +190,7 @@ test('cold login interruption cannot discard a locally validated page or publish
     const base='https://pc.example.ts.net',calls=[],noop=()=>{};
     const preview={owner:{id:1},page:{session:'s',synced:1,display:{}},matches:a=>a.id===1};
     const host=runInNewContext(stripTypeScriptTypes('new (class Host {\n'+code+'})()'),{
-      NotificationRoute:{pending:false},clearTimeout,PrivateNetwork:{address:x=>x},
+      NotificationRoute:{pending:false},clearTimeout,PrivateNetwork:{address:x=>x},GatewayHttp:{UPGRADE:'请升级电脑网关后重新连接'},
       LocalChat:{load:()=>mode==='late-disk'?gate.promise:Promise.resolve(preview)}});
     Object.assign(host,{runtime,windowTicket,target:base,addresses:[base],launchGeneration:1,ready:true,
       startingChat:true,launchOffline:false,archiveReady:Promise.resolve(true),guard:{generation:0,navigate(){return ++this.generation;}},

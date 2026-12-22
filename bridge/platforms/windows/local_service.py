@@ -129,6 +129,41 @@ def directory(path, *, create=False):
     return path
 
 
+@contextlib.contextmanager
+def record_changes(path):
+    """Notify on publication in a private record directory, without reading any record."""
+    path = Path(path)
+    directory(path.parent)
+    directory(path)
+    kernel = _native().kernel
+    kernel.FindFirstChangeNotificationW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.DWORD]
+    kernel.FindFirstChangeNotificationW.restype = wintypes.HANDLE
+    for action in (kernel.FindNextChangeNotification, kernel.FindCloseChangeNotification):
+        action.argtypes = [wintypes.HANDLE]
+        action.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    # Atomic replacement publishes a new file name. Also notice in-place edits.
+    handle = kernel.FindFirstChangeNotificationW(str(path), False, 0x01 | 0x10)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def wait(timeout_ms):
+        result = kernel.WaitForSingleObject(handle, timeout_ms)
+        if result == 258:  # WAIT_TIMEOUT
+            return False
+        # Re-arm before the caller reads the current state so a racing replace
+        # is either in that read or covered by the next notification.
+        if result != 0 or not kernel.FindNextChangeNotification(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True
+
+    try:
+        yield wait
+    finally:
+        kernel.FindCloseChangeNotification(handle)
+
+
 def read_record(path):
     directory(Path(path).parent.parent)
     return read_private_record(path)

@@ -132,7 +132,7 @@ func (p *inputPipe) run(route *privateRoute, fields []string) {
 	}
 	ctx, stop := context.WithTimeout(p.ctx, 2500*time.Millisecond)
 	defer stop()
-	conn, _, err := websocket.Dial(ctx, "wss://"+route.host+"/api/app-stream/input", &websocket.DialOptions{
+	conn, _, err := websocket.Dial(ctx, "wss://"+route.host+"/api/v2/app-stream/input", &websocket.DialOptions{
 		HTTPClient: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect") }},
 		HTTPHeader: h, Subprotocols: []string{pointerProtocol, fields[3]},
 	})

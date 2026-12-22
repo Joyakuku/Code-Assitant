@@ -1,6 +1,7 @@
 """Passive native observation, with a private IPC fixture and no real launcher."""
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 import tempfile
 import threading
@@ -187,6 +188,7 @@ class CodexRuntimeObservationTests(unittest.TestCase):
         from types import SimpleNamespace
         from bridge.clients import manager as module
         self.mock(runtime, 'launch_registered', return_value=True)
+        self.mock(self.manager, '_start_codex_notifications')  # Exercise the independent polling fallback.
         save = self.mock(self.bridge.accounts, 'register_desktop_launch', return_value={'registered': True})
         # Drive the worker synchronously with a deterministic clock.
         with patch.object(module, 'threading') as threads:
@@ -221,6 +223,7 @@ class CodexRuntimeObservationTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == 'win32', 'Windows launch watch')
     def test_watch_is_read_only_and_stops_on_registration_change_or_disable(self):
         self.mock(runtime, 'launch_registered', return_value=True)
+        self.mock(self.manager, '_start_codex_notifications')
         save = self.mock(self.bridge.accounts, 'register_desktop_launch')
         observe = self.mock(self.manager, 'observe_codex_runtime', return_value=None)
         for change in ('settings', 'takeover', 'disable'):
@@ -240,6 +243,129 @@ class CodexRuntimeObservationTests(unittest.TestCase):
             observe.assert_not_called()
             self.assertEqual(self.manager.launch_watch_until, 0)
         save.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows native directory notifications')
+    def test_native_publication_wakes_once_and_reconnects_without_a_tick(self):
+        from bridge.platforms.windows import local_service
+        armed = threading.Event()
+        connected = threading.Event()
+        original = local_service.record_changes
+
+        @contextmanager
+        def changes(path):
+            with original(path) as wait:
+                armed.set()
+                yield wait
+
+        def endpoint(home):
+            connected.set()
+            return self.endpoint
+
+        self.lookup.side_effect = endpoint
+        cancelled = self.manager.runtime_preparation_cancel
+        with patch.object(local_service, 'record_changes', changes):
+            self.manager._start_codex_notifications(cancelled)
+            self.assertTrue(armed.wait(2))
+            watcher = self.manager.runtime_notifications[2]
+            self.manager._start_codex_notifications(cancelled)
+            self.assertIs(watcher, self.manager.runtime_notifications[2])
+            for generation in ('first', 'second'):
+                self.endpoint['generation'] = generation
+                connected.clear()
+                self.publish('active')
+                self.assertTrue(connected.wait(2))
+                self.settle()
+                self.assertTrue(self.bridge.desktop_connection_ready())
+                self.bridge.ipc.close()
+            cancelled.set()
+            watcher.join(2)
+        self.assertFalse(watcher.is_alive())
+        self.assertEqual([(r['method'], r['params']['generation']) for r in self.fixture.requests],
+                         [('initialize', 'first'), ('initialize', 'second')])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows native directory notifications')
+    def test_registration_published_after_active_wakes_only_when_both_are_present(self):
+        (self.root / 'settings.json').unlink()
+        self.publish('active')
+        inspected = threading.Event()
+        connected = threading.Event()
+        from bridge.clients.codex import desktop_runtime_selection
+        original = desktop_runtime_selection.record_stamp
+
+        def stamp(home):
+            value = original(home)
+            if not value[0]:
+                inspected.set()
+            return value
+
+        def endpoint(home):
+            connected.set()
+            return self.endpoint
+
+        self.lookup.side_effect = endpoint
+        with patch.object(desktop_runtime_selection, 'record_stamp', stamp):
+            self.manager._start_codex_notifications(self.manager.runtime_preparation_cancel)
+            self.assertTrue(inspected.wait(2))
+            self.lookup.assert_not_called()
+            self.publish('settings')
+            self.assertTrue(connected.wait(2))
+            self.settle()
+            self.assertTrue(self.bridge.desktop_connection_ready())
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows native directory notifications')
+    def test_notice_rechecks_stamp_but_cannot_bypass_budget_or_disable(self):
+        from bridge.clients.codex.desktop_runtime_selection import record_stamp
+        from bridge.platforms.windows import local_service
+        waiting, wake = threading.Event(), threading.Event()
+
+        @contextmanager
+        def changes(path):
+            def wait(timeout):
+                waiting.set()
+                changed = wake.wait(timeout / 1000)
+                wake.clear()
+                return changed
+            yield wait
+
+        def signal():
+            waiting.clear()
+            wake.set()
+            self.assertTrue(waiting.wait(2))
+            self.settle()
+
+        with patch.object(local_service, 'record_changes', changes):
+            self.manager._start_codex_notifications(self.manager.runtime_preparation_cancel)
+            self.assertTrue(waiting.wait(2))
+            self.publish('active')
+            self.manager.runtime_failure = (record_stamp(self.home), 3, 0)
+            signal()
+            self.publish('preparation')
+            signal()
+            self.manager.config['enabled']['codex'] = False
+            self.publish('active')
+            wake.set()
+            watcher = self.manager.runtime_notifications[2]
+            watcher.join(2)
+            self.assertFalse(watcher.is_alive())
+        self.lookup.assert_not_called()
+        self.assertFalse(self.fixture.requests)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows native directory notifications')
+    def test_notification_handle_requires_private_directory_and_fallback_survives_failure(self):
+        from bridge.platforms.windows import local_service
+        ordinary = self.home / 'ordinary'
+        ordinary.mkdir()
+        with self.assertRaises(PermissionError):
+            with local_service.record_changes(ordinary):
+                self.fail('inherited directory accepted')
+        with patch.object(local_service, 'record_changes', side_effect=OSError('unavailable')):
+            self.manager._start_codex_notifications(self.manager.runtime_preparation_cancel)
+            watcher = self.manager.runtime_notifications[2]
+            watcher.join(2)
+            self.assertFalse(watcher.is_alive())
+        self.publish('active')
+        self.tick()
+        self.assertTrue(self.bridge.desktop_connection_ready())
 
     def test_local_registration_is_distinct_from_passive_status_and_mobile_actions(self):
         register = self.mock(self.bridge.accounts, 'register_desktop_launch', return_value={'registered': True})

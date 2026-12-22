@@ -5,8 +5,10 @@ import os
 import re
 import secrets
 import shutil
+import time
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
 from pathlib import Path
 from bridge.features.accounts.models import NoRedirect
 from bridge.app.lifecycle import private_json
@@ -22,6 +24,21 @@ BRIDGE_REVISION = 11
 # and fork capability additions do not invalidate an older idle snapshot.
 LIFECYCLE_REVISIONS = (3, 4, 5, 6, 7, 8, 9, 10, BRIDGE_REVISION)
 UPDATE_REASON = 'Harness 接入需要更新，请结束任务后点击“重启并接入”'
+
+_observation_deadline = ContextVar('dsh_observation_deadline', default=None)
+
+
+def observe(adapter, action, sid=None):
+    """Bound passive reads, including the manual plugin's nested schema check."""
+    if action not in ('status', 'web-watch'):
+        raise ValueError('不支持的 DSH 观察请求')
+    # A full account catalog can take six seconds. web-watch returns a state
+    # snapshot immediately while the plugin holds the actual follow lease.
+    token = _observation_deadline.set(time.monotonic() + (8 if action == 'status' else 4))
+    try:
+        return adapter.call('status') if action == 'status' else adapter.call('web-watch', sid)
+    finally:
+        _observation_deadline.reset(token)
 
 
 def _write_patch(patch, text):
@@ -271,7 +288,11 @@ class DeepSeek:
             if not isinstance(port, int) or not 1 <= port <= 65535:
                 raise ValueError('Harness 端口无效')
             request = urllib.request.Request(f'http://127.0.0.1:{port}/mobile', data=json.dumps({'action': action, 'sid': sid, 'body': body or {}}).encode(), headers={'Authorization': 'Bearer '+config['token'], 'Content-Type': 'application/json'})
-            with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=30) as response:
+            deadline = _observation_deadline.get()
+            timeout = 30 if deadline is None else deadline - time.monotonic()
+            if timeout <= 0:
+                raise BridgeUnavailable('DSH 状态检查超时')
+            with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
                 raw = response.read(32*1024*1024+1)
             if len(raw) > 32*1024*1024:
                 raise BridgeUnavailable('会话内容过大，请在桌面查看')

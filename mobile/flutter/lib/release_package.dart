@@ -178,7 +178,7 @@ class Release {
     final key = sha256.convert(
       utf8.encode(jsonEncode([owner, seq, id, digest])),
     );
-    return File('$cache/$key.apk');
+    return File('$cache${Platform.pathSeparator}$key.apk');
   }
 }
 

@@ -24,7 +24,8 @@ from bridge.features.sessions.offline_delivery import (
     DeliveryBlocked, admit as admit_delivery, fingerprint as delivery_fingerprint, proof as delivery_proof, require_intent)
 from bridge.clients.claude.accounts import ClaudeLoginDatabaseUnavailable
 from bridge.clients.deepseek import web as dsh_web
-from bridge.clients.deepseek.adapter import DeepSeek, BRIDGE_REVISION, LIFECYCLE_REVISIONS, UPDATE_REASON
+from bridge.clients.deepseek.adapter import (
+    DeepSeek, BRIDGE_REVISION, LIFECYCLE_REVISIONS, UPDATE_REASON, observe as observe_deepseek)
 from bridge.clients.errors import BridgeUnavailable, TaskStateUnavailable, ResumePreflightBlocked
 from bridge.clients.codex.catalog import ModelStore, MODEL_REFRESH_SECONDS
 from bridge.features.accounts.draft_identity import draft_identity
@@ -220,6 +221,7 @@ class DesktopSessions:
         self.runtime_probe_lock = threading.Lock()
         self.runtime_probe = None
         self.runtime_failure = None
+        self.runtime_notifications = None
         self.launch_watch_until = 0.0
         self.launch_watch = None
         self.client_lock = threading.RLock()
@@ -227,6 +229,8 @@ class DesktopSessions:
         self.client_snapshot = None
         self.client_snapshot_lock = threading.Lock()
         self.client_refreshing = False
+        self.client_refresh_done = None
+        self.client_waiters = threading.BoundedSemaphore(8)
         self.client_refresh_error = False
         self.client_refresh_retry_at = 0
         self.workspace_roots = {}
@@ -282,6 +286,7 @@ class DesktopSessions:
         self.locks = {name: threading.RLock() for name in ('codex', 'zcode', 'antigravity', *self.adapters)}
         self.interrupt_locks = {name: threading.RLock() for name in self.locks}
         self.read_lock = threading.Lock()
+        self.deepseek_changes = threading.Condition(self.read_lock)
         self.reads = {}
         self.history_timelines = OrderedDict()
         self.history_scans = OrderedDict()
@@ -294,6 +299,7 @@ class DesktopSessions:
         self.read_changes = dict.fromkeys(self.locks, 0)
         self.binding_epochs = dict.fromkeys(self.locks, 0)
         self.binding_changes = dict.fromkeys(self.locks, 0)
+        self.deepseek_status_failure = None
         self.db_lock = threading.Lock()
         self.db = sqlite3.connect(self.directory/'requests.sqlite', check_same_thread=False)
         self.db.execute('CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, fingerprint TEXT, result TEXT)')
@@ -573,6 +579,8 @@ class DesktopSessions:
             with self.read_lock:
                 self.read_epochs[provider] += 1
                 self.read_changes[provider] += 1
+                if provider == 'deepseek':
+                    self.deepseek_changes.notify_all()
                 if rebind:
                     self.binding_epochs[provider] += 1
                     self.binding_changes[provider] += 1
@@ -582,6 +590,8 @@ class DesktopSessions:
                 with self.read_lock:
                     self.read_epochs[provider] += 1
                     self.read_changes[provider] -= 1
+                    if provider == 'deepseek':
+                        self.deepseek_changes.notify_all()
                     if rebind:
                         self.binding_epochs[provider] += 1
                         self.binding_changes[provider] -= 1
@@ -614,7 +624,11 @@ class DesktopSessions:
                     self.reads[key] = future
         if owner:
             try:
-                value = self._adapter_call(provider, action, sid, body)
+                if provider == 'deepseek' and action in ('status', 'web-watch'):
+                    self.require_enabled(provider)
+                    value = observe_deepseek(adapter, action, sid)
+                else:
+                    value = self._adapter_call(provider, action, sid, body)
                 if action == 'detail' and isinstance(value, dict):
                     caps = self._composer_capabilities(value)
                     if type(caps.get('attachments')) is bool:
@@ -1731,13 +1745,41 @@ class DesktopSessions:
         adapter = self.adapters.get(provider)
         if adapter is None:
             return None
-        if provider == 'deepseek' and dsh_web.bound(adapter) and adapter.call('status').get('webProtocol') == 1:
-            def web_revision():
+        if provider == 'deepseek' and dsh_web.bound(adapter) and self._client_status(provider).get('webProtocol') == 1:
+            with self.read_lock:
+                binding = self.binding_epochs[provider]
+                epoch = self.read_epochs[provider]
+            previous, unchanged = None, 0
+
+            def check_binding():
                 self.require_enabled(provider)
-                if adapter is not self.adapters.get(provider):
-                    raise BridgeUnavailable('接入已变化')
-                return adapter.call('web-watch', sid)
-            return web_revision, lambda old, delay: time.sleep(delay), .4
+                with self.read_lock:
+                    if (self.closed.is_set() or adapter is not self.adapters.get(provider)
+                            or self.binding_changes[provider] or binding != self.binding_epochs[provider]):
+                        raise BridgeUnavailable('接入已变化')
+                    return self.read_epochs[provider]
+
+            def web_revision():
+                nonlocal previous, unchanged, epoch
+                epoch = check_binding()
+                value = self._read(provider, 'web-watch', sid)
+                check_binding()
+                unchanged = unchanged + 1 if value == previous else 0
+                previous = value
+                return value
+
+            def web_wait(old, delay):
+                nonlocal unchanged
+                # Return to the fast cadence on any lease, generation, text or
+                # approval change. Respect a shorter caller deadline.
+                interval = .4 if unchanged < 8 else .8 if unchanged < 20 else 1.2
+                with self.deepseek_changes:
+                    if self.deepseek_changes.wait_for(
+                            lambda: self.closed.is_set() or epoch != self.read_epochs[provider],
+                            timeout=min(delay, interval)):
+                        unchanged = 0
+
+            return web_revision, web_wait, 1.2
         try:
             raw = adapter.record_path(sid)
             path = Path(raw) if raw else None
@@ -2584,7 +2626,42 @@ class DesktopSessions:
             return {'connected': False, 'cliAvailable': provider == 'claude' and self._wsl_claude_enabled(),
                     'automaticConnection': discovery.get('automaticConnection') if isinstance(discovery, dict) else None}
         adapter = self.adapters[provider]
-        return adapter.call('status') if provider == 'deepseek' else adapter.status()
+        if provider != 'deepseek':
+            return adapter.status()
+        if probe:
+            result = adapter.call('status')
+            with self.read_lock:
+                self.deepseek_status_failure = None
+            return result
+        return self._deepseek_status(adapter)
+
+    def _deepseek_status(self, adapter):
+        """Share only in-flight reads and back off a failing, unchanged endpoint."""
+        setup = self.config.get('setup', {}).get('deepseek', {})
+        if setup.get('connectionState') in ('starting', 'connecting'):
+            return self._read('deepseek', 'status')
+        directory = getattr(adapter, 'directory', None)
+        if not isinstance(directory, Path):
+            return self._read('deepseek', 'status')
+        stamps = tuple(history_sync.watch_file(directory / name)
+                       for name in ('endpoint.json', 'connection.json', 'binding.json'))
+        with self.read_lock:
+            key = (adapter, self.read_epochs['deepseek'], stamps)
+            failure = self.deepseek_status_failure
+            if failure and failure[0] == key and time.monotonic() < failure[2]:
+                raise BridgeUnavailable('Harness 暂未连接，正在等待重试')
+        try:
+            result = self._read('deepseek', 'status')
+        except (OSError, BridgeUnavailable):
+            with self.read_lock:
+                # Concurrent readers can observe one failed Future. Count it once.
+                if self.deepseek_status_failure is failure:
+                    delay = min(4, failure[1] * 2) if failure and failure[0] == key else .5
+                    self.deepseek_status_failure = (key, delay, time.monotonic() + delay)
+            raise
+        with self.read_lock:
+            self.deepseek_status_failure = None
+        return result
 
     def status(self):
         result = {}
@@ -2970,9 +3047,67 @@ class DesktopSessions:
             self.bridge.accounts.prepare_desktop_runtime(app,
                 cancelled=lambda: self.closed.is_set() or cancelled.is_set())
             if not cancelled.is_set():
+                self._start_codex_notifications(cancelled)
                 self.observe_codex_runtime()
         self.runtime_preparation_thread = threading.Thread(target=prepare, daemon=True, name='native-side-chat-preparation')
         self.runtime_preparation_thread.start()
+
+    def _start_codex_notifications(self, cancelled):
+        """Keep one Windows directory subscription across launches and reconnects."""
+        from bridge.clients.codex.ipc import DesktopIPC
+        ipc = getattr(self.bridge, 'ipc', None)
+        if (sys.platform != 'win32' or not self.gateway_running or self.instance is not None
+                or not isinstance(ipc, DesktopIPC) or not ipc.codex_home or self.bridge.host != 'local'
+                or self.settings_unavailable or not self.native_enabled('codex')):
+            return
+        with self.runtime_probe_lock:
+            if self.closed.is_set() or cancelled.is_set() or self.runtime_preparation_cancel is not cancelled:
+                return
+            watch = self.runtime_notifications
+            if watch and watch[:2] == (ipc, cancelled) and watch[2].is_alive():
+                return
+            thread = threading.Thread(target=self._watch_codex_records, args=(ipc, cancelled),
+                                      name='codex-runtime-notifications', daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                return
+            self.runtime_notifications = (ipc, cancelled, thread)
+
+    def _watch_codex_records(self, ipc, cancelled):
+        from bridge.clients.codex.desktop_runtime import directory
+        from bridge.clients.codex.desktop_runtime_selection import record_stamp
+        from bridge.platforms.windows.local_service import record_changes
+
+        def enabled():
+            return (not cancelled.is_set() and self.runtime_preparation_cancel is cancelled
+                    and self.gateway_running and not self.settings_unavailable
+                    and not self.closed.is_set() and not self.bridge.closed.is_set()
+                    and self.bridge.ipc is ipc and self.native_enabled('codex'))
+
+        try:
+            with record_changes(directory(ipc.codex_home)) as wait:
+                # Check once after arming to cover a publication during setup.
+                previous = None
+                while enabled():
+                    current = record_stamp(ipc.codex_home)
+                    if previous != current and current[0] and current[1]:
+                        # A prior generation may still be initializing. Wait for
+                        # that probe without blocking a write or the account gate.
+                        probe = self.runtime_probe
+                        while probe and probe.is_alive() and enabled():
+                            probe.join(timeout=.25)
+                        if enabled():
+                            self.observe_codex_runtime()
+                    previous = current
+                    # Timeouts only check cancellation. Ordinary maintenance and
+                    # the five-minute launch watch remain independent fallbacks.
+                    while enabled() and not wait(500):
+                        pass
+                    if cancelled.wait(.025):  # Collapse temp-file creation and replace.
+                        return
+        except (OSError, RuntimeError):
+            return  # Unsupported or removed directory. Never create or repair it.
 
     def watch_codex_launch(self):
         """Follow a newly registered Windows launch without holding the account gate."""
@@ -2989,6 +3124,7 @@ class DesktopSessions:
             return
         if not settings:
             return
+        self._start_codex_notifications(cancelled)
         with self.runtime_probe_lock:
             if self.closed.is_set() or cancelled.is_set():
                 return
@@ -4029,8 +4165,8 @@ class DesktopSessions:
                     self.client_refresh_retry_at = 0
             return result
 
-    def clients_status(self, *, refresh=False):
-        """Return display status without waiting for startup or native inspection."""
+    def clients_status(self, *, refresh=False, wait=0):
+        """Share one inventory scan. Only mobile callers wait briefly for it."""
         if self.closed.is_set():
             raise BridgeUnavailable('客户端连接已关闭')
         cached = None
@@ -4046,35 +4182,67 @@ class DesktopSessions:
             finally:
                 self.client_lock.release()
         with self.client_snapshot_lock:
-            snapshot = _copy_read(self.client_snapshot) if self.client_snapshot else {'clients': []}
             now = time.monotonic()
             start = not self.client_refreshing and now >= self.client_refresh_retry_at and not self.closed.is_set()
             if start:
                 self.client_refreshing = True
-            failed = self.client_refresh_error and not self.client_refreshing
+                self.client_refresh_done = threading.Event()
+            done = self.client_refresh_done if self.client_refreshing else None
+            immediate = self._client_status_snapshot() if wait <= 0 or not done else None
         if start:
-            threading.Thread(target=self._refresh_clients_status, daemon=True).start()
-        return {**snapshot, 'pending': not failed, **({'refreshError': '客户端状态读取失败，请重试。'} if failed else {})}
+            try:
+                threading.Thread(target=self._refresh_clients_status, daemon=True).start()
+            except RuntimeError:
+                self._finish_client_refresh(failed=True)
+        if immediate is not None:
+            return immediate
+        # Leave capacity for writes and for the other endpoints when a native
+        # process is slow. Never wait while holding either manager lock.
+        if self.client_waiters.acquire(blocking=False):
+            try:
+                done.wait(min(wait, .8))
+            finally:
+                self.client_waiters.release()
+        with self.client_snapshot_lock:
+            return self._client_status_snapshot()
+
+    def _client_status_snapshot(self):
+        """Called under client_snapshot_lock."""
+        if self.closed.is_set():
+            raise BridgeUnavailable('客户端连接已关闭')
+        snapshot = _copy_read(self.client_snapshot) if self.client_snapshot else {'clients': []}
+        failed = self.client_refresh_error and not self.client_refreshing
+        return {**snapshot, 'pending': self.client_refreshing,
+                **({'refreshError': '客户端状态读取失败，请重试。'} if failed else {})}
+
+    def _finish_client_refresh(self, *, failed):
+        with self.client_snapshot_lock:
+            if failed:
+                self.client_refresh_error = True
+                self.client_refresh_retry_at = time.monotonic() + 2
+            self.client_refreshing = False
+            self.client_refresh_done.set()
 
     def _refresh_clients_status(self):
+        failed = False
         try:
             if not self.closed.is_set():
                 self.observe_codex_runtime()
                 if not self._refresh_installation_inventory():
                     self.clients(refresh=True)
         except Exception:
-            with self.client_snapshot_lock:
-                self.client_refresh_error = True
-                self.client_refresh_retry_at = time.monotonic() + 2
+            failed = True
         finally:
-            with self.client_snapshot_lock:
-                self.client_refreshing = False
-            if self.gateway_running and self.instance is None and not self.closed.is_set():
-                try:
+            try:
+                if self.gateway_running and self.instance is None and not self.closed.is_set():
                     private_json(self.directory.parent/'client-status-event.json', {'revision': secrets.token_hex(12)})
-                except OSError:
-                    # The desktop can still read the result on its next poll.
-                    pass
+            except OSError:
+                # The desktop can still read the result on its next poll.
+                pass
+            finally:
+                # Completion includes publication. A waiter can immediately
+                # close the manager or start another generation after this.
+                self._finish_client_refresh(failed=failed)
 
     def _claude_progress(self, row, native):
         row.update(connectionState='connected' if row['connected'] else 'idle', retryable=False)
@@ -4966,6 +5134,8 @@ class DesktopSessions:
     def close(self):
         self.closed.set()
         self.runtime_preparation_cancel.set()
+        with self.deepseek_changes:
+            self.deepseek_changes.notify_all()
         if self.instances is not None:
             self.instances.close()
         with self.model_lock:
@@ -4978,8 +5148,11 @@ class DesktopSessions:
             self.runtime_preparation_thread.join(timeout=5)
         with self.runtime_probe_lock:
             probe = self.runtime_probe
+            notifications = self.runtime_notifications
         if probe:
             probe.join(timeout=3)
+        if notifications:
+            notifications[2].join(timeout=1)
         if self.bridge is not None and getattr(self.bridge.accounts, 'require_client_enabled', None) is self._codex_guard:
             del self.bridge.accounts.require_client_enabled
         if hasattr(self, 'terminals'):

@@ -32,7 +32,7 @@ class UpdateSubscriptionTests(unittest.TestCase):
                   'Cookie': auth.get('Cookie', ''), 'Upgrade': 'websocket', 'Connection': 'Upgrade',
                   'Sec-WebSocket-Key': base64.b64encode(os.urandom(16)).decode(), 'Sec-WebSocket-Version': '13',
                   'Sec-WebSocket-Protocol': 'bridge.updates.v1, ' + (csrf or auth.get('X-CSRF-Token', ''))}
-        conn.sendall(('GET /api/updates HTTP/1.1\r\n' + ''.join(f'{key}: {value}\r\n' for key, value in fields.items()) + '\r\n').encode())
+        conn.sendall(('GET /api/v2/updates HTTP/1.1\r\n' + ''.join(f'{key}: {value}\r\n' for key, value in fields.items()) + '\r\n').encode())
         header = bytearray()
         while not header.endswith(b'\r\n\r\n'):
             chunk = conn.recv(1)

@@ -181,7 +181,7 @@ class _QuotaDetailsState extends State<QuotaDetails> {
                                       1
                                   ? '最低剩余'
                                   : '剩余',
-                              semanticsValue: '$value%',
+                              semanticsValue: '$value',
                             ),
                           ),
                           ExcludeSemantics(

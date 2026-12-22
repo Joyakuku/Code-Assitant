@@ -40,6 +40,7 @@ import 'attachments.dart';
 import 'documents.dart';
 import 'dart:typed_data';
 import 'dart:async';
+import 'dart:io' show HandshakeException, HttpException;
 import 'dart:convert';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart';
@@ -49,6 +50,7 @@ import 'gateway.dart';
 import 'transport.dart';
 
 part 'root_feed.dart';
+part 'network_probe.dart';
 part 'quota_controller.dart';
 part 'draft_files.dart';
 part 'desktop_attach.dart';
@@ -728,7 +730,7 @@ class Workbench extends ChangeNotifier {
     notifyListeners();
   }
 
-  ({String? entry, void Function(AuthFailure?) reject}) _authScope(int ticket) {
+  GatewayAuthScope _authScope(int ticket) {
     final target = generation, epoch = _displayEpoch;
     bool current() =>
         !_disposed &&
@@ -739,6 +741,7 @@ class Workbench extends ChangeNotifier {
         _displayEpoch == epoch;
     return (
       entry: current() ? view?.chat.entry.id : null,
+      owner: current() ? (ticket, target, epoch, host, selected?.key) : null,
       reject: (reason) {
         if (current()) _accessDenied(reason);
       },
@@ -746,6 +749,14 @@ class Workbench extends ChangeNotifier {
   }
 
   void _accessDenied([AuthFailure? reason]) {
+    if (reason == AuthFailure.version) {
+      // Mismatched versions cannot give us online access or revoke local data.
+      accessRevision++;
+      unawaited(disconnect().catchError((Object _) {}));
+      error = GatewayIdentityRejected(AuthFailure.version).message;
+      notifyListeners();
+      return;
+    }
     // A single stream can cover both directory and selected history.
     // Invalidate both immediately, without forgetting saved credentials.
     _forgetScreen(host);
