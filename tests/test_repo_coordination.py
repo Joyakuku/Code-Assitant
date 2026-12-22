@@ -99,6 +99,18 @@ class Coordination(TestCase):
             repo.ga.contract(source)
             run.assert_called_once()
 
+    def test_utf8_rules_with_crlf_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/'.agents/governance').mkdir(parents=True)
+            (root/sync.MANIFEST).write_text('{"mobileSkills":[],"gatewaySkills":[]}', encoding='ascii')
+            body = '三条维护线\n'
+            (root/'.agents/governance/coordination.md').write_bytes(body.replace('\n','\r\n').encode())
+            rules = sync.rules('本机',body.encode())
+            (root/'AGENTS.md').write_bytes(rules.replace('\n','\r\n').encode())
+            with mock.patch.object(repo,'ROOT',root):
+                repo.verify('windows','main')
+
     def test_manifest_scope(self):
         config = json.loads((repo.ROOT/sync.MANIFEST).read_bytes())
         self.assertEqual(len(config['labels']),12)

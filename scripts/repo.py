@@ -180,8 +180,8 @@ def prepare(host, branch):
 
 def verify(host, branch):
     cfg = json.loads((ROOT/sync.MANIFEST).read_bytes())
-    agents = (ROOT/'AGENTS.md').read_text()
-    body = (ROOT/'.agents/governance/coordination.md').read_bytes()
+    agents = (ROOT/'AGENTS.md').read_text(encoding='utf-8')
+    body = (ROOT/'.agents/governance/coordination.md').read_text(encoding='utf-8').encode()
     if sync.rules(agents,body) != agents:
         raise ValueError('coordination block differs')
     roles = cfg['gatewaySkills'].copy()
@@ -305,6 +305,9 @@ def main():
 
 
 if __name__ == '__main__':
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure') and not stream.isatty():
+            stream.reconfigure(encoding='utf-8')
     try:
         main()
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
