@@ -276,7 +276,7 @@ def main():
             while grants.busy and time.monotonic() < limit:
                 app.processEvents()
                 time.sleep(.01)
-            if grants.busy or grants.list.count() != 1 or grants.status.text() or grants.apply.isEnabled():
+            if grants.busy or grants.rows != [] or grants.status.text() or grants.actions:
                 return 3
             grants.close()
             app.processEvents()

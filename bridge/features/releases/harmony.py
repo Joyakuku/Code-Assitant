@@ -64,6 +64,8 @@ def _signature(tools, file, work):
     jar = tools / 'sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar'
     chain, profile = work / 'chain.cer', work / 'profile.p7b'
     java = tools / 'tool/jre/bin' / ('java.exe' if os.name == 'nt' else 'java')
+    if os.name == 'nt' and not java.is_file():
+        java = tools/'jbr/bin/java.exe'
     _run([java if java.is_file() else 'java', '-jar', jar, 'verify-app', '-inFile', file,
           '-outCertChain', chain, '-outProfile', profile], timeout=60, cwd=work)
     _require(chain.stat().st_size and profile.stat().st_size)
@@ -95,6 +97,30 @@ def enroll(config):
                 installation=identity, signature=signature)
 
 
+def enroll_local(directory):
+    """Discover the sole HDC target. Never adopt another project's signing keys."""
+    local = directory/'harmony'
+    profile, reference = local/'build-profile.json5', local/'reference.hap'
+    _require(profile.is_file() and reference.is_file() and not reference.is_symlink())
+    roots = []
+    if os.environ.get('DEVECO_SDK_HOME'):
+        roots.append(Path(os.environ['DEVECO_SDK_HOME']).parent)
+    if os.name == 'nt':
+        studio = os.environ.get('DEVECO STUDIO', '').strip(';')
+        if studio:
+            roots.append(Path(studio).parent)
+        if os.environ.get('ProgramFiles'):
+            roots.append(Path(os.environ['ProgramFiles'])/'Huawei/DevEco Studio')
+    for tools in roots:
+        hdc = tools/'sdk/default/openharmony/toolchains'/('hdc.exe' if os.name == 'nt' else 'hdc')
+        if not tools.is_absolute() or not hdc.is_file():
+            continue
+        targets = _run([hdc, 'list', 'targets']).splitlines()
+        _require(len(targets) == 1)
+        return enroll(dict(tools=str(tools), target=targets[0], profile=str(profile), reference=str(reference)))
+    raise ValueError('缺少鸿蒙 SDK')
+
+
 # Let the SDK consume the user's existing DevEco credentials. No key password
 # is decoded by the gateway or placed on the command line. Only this fixed,
 # dependency-free project is executed. The downloaded HAP is treated as data.
@@ -117,6 +143,9 @@ export default {system: appTasks, plugins: []};
 
 def _sign(tools, profile, work, app):
     parser = tools / 'hvigor/hvigor-ohos-plugin/node_modules/json5'
+    studio = os.name == 'nt' and not parser.is_dir() and (tools/'tools/hvigor').is_dir()
+    if studio:
+        parser = tools/'tools/hvigor/hvigor-ohos-plugin/node_modules/json5'
     parse = """const fs = require('fs'), json5 = require(process.argv[1]);
       const app = json5.parse(fs.readFileSync(process.argv[2], 'utf8')).app;
       const product = app.products.find(p => p.name === 'default');
@@ -124,6 +153,8 @@ def _sign(tools, profile, work, app):
       if (signer.length !== 1) process.exit(1);
       process.stdout.write(JSON.stringify(signer[0]));"""
     node = tools / 'tool/node' / ('node.exe' if os.name == 'nt' else 'bin/node')
+    if studio:
+        node = tools/'tools/node/node.exe'
     signer = json.loads(_run([node if node.is_file() else 'node', '-e', parse, parser, profile], cwd=work))
     for name in ('certpath', 'profile', 'storeFile'):
         path = Path(signer['material'][name])
@@ -153,6 +184,8 @@ def _sign(tools, profile, work, app):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(value if isinstance(value, str) else json.dumps(value), encoding='utf-8')
     hvigor = tools / 'bin' / ('hvigorw.bat' if os.name == 'nt' else 'hvigorw')
+    if studio:
+        hvigor = tools/'tools/hvigor/bin/hvigorw.bat'
     _run([hvigor, 'assembleHap', '--mode', 'module', '-p', 'module=entry@default',
           '-p', 'product=default', '-p', 'buildMode=debug', '--no-daemon'], cwd=work, timeout=150,
          env=dict(os.environ, DEVECO_SDK_HOME=str(tools / 'sdk')))

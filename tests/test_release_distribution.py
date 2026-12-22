@@ -77,6 +77,51 @@ class Distribution(Signed):
             now.return_value += 901
             self.assertEqual(desktop.device_rows(self.folder), [])
 
+    def test_one_click_grants_only_the_requested_device_and_survives_restart(self):
+        device = '12345678abcdef00'
+        local = dict(platform='android', channel='local')
+        with patch.object(self.store, 'entry', side_effect=OSError('offline')):
+            with self.assertRaises(OSError):
+                self.svc.request('check', local, device, lambda: True)
+        platform, key, grant, seen = desktop.authorization_rows(self.folder)[0]
+        self.assertEqual((platform, key, grant), ('android', device, None))
+        with patch.object(desktop.android, 'enroll_debug', return_value={'certificate': 'fixture'}) as enroll:
+            for other in [('harmony', device), ('android', 'f'*16)]:
+                with self.assertRaises(desktop.ApprovalError):
+                    desktop.change_grant(self.folder, *other, request_seen=seen)
+            enroll.assert_not_called()
+            desktop.change_grant(self.folder, platform, device, request_seen=seen)
+            enroll.assert_called_once()
+            self.assertTrue(self.svc.request('status', local, device, lambda: True)['authorized'])
+            self.assertFalse(self.svc.request('status', local, 'f'*16, lambda: True)['authorized'])
+            stored = desktop.binding(cache.Cache(self.folder), device, platform)
+            self.assertEqual(stored['certificate'], 'fixture')
+            desktop.change_grant(self.folder, platform, device, revoke_id=stored['grantId'])
+            with self.assertRaises(desktop.ApprovalError):
+                desktop.change_grant(self.folder, platform, device, request_seen=seen)
+            self.assertIsNone(desktop.binding(self.store, device, platform))
+
+    def test_one_click_rechecks_expiry_and_signing_errors(self):
+        device = '1234567890abcdef'
+        with patch.object(desktop.time, 'time', return_value=1000) as now:
+            desktop.remember_check(self.store, 'android', device)
+            def approve():
+                desktop.change_grant(self.folder, 'android', device, request_seen=1000)
+            with patch.object(desktop.android, 'enroll_debug', side_effect=ValueError('private detail')):
+                with self.assertRaises(desktop.ApprovalError) as error:
+                    approve()
+                self.assertNotIn('private detail', str(error.exception))
+            def slow():
+                now.return_value += 901
+                return {}
+            with patch.object(desktop.android, 'enroll_debug', side_effect=slow) as enroll:
+                for _ in range(2):
+                    with self.assertRaises(desktop.ApprovalError):
+                        approve()
+                enroll.assert_called_once()
+            self.assertIsNone(desktop.binding(self.store, device, 'android'))
+            self.assertFalse(desktop.authorization_rows(self.folder))
+
     def test_monotonic_persistent(self):
         cache2 = cache.Cache(self.folder)
         cache2.accept(*self.signed(11), 'next')

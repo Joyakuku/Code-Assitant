@@ -14,7 +14,7 @@
 
 [版本更新与签名授权](docs/private-releases.md) · [电脑网关迁移与回滚](docs/gateway-upgrade.md) · [下载电脑网关](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Gateway.zip)
 
-**Windows x64** 可下载[便携测试版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.12.1)，完整解压后双击 `Code-Assitant.exe`。本机可单独接入 ChatGPT 或 DSH。手机访问需要系统 Tailscale。启动、登记和授权步骤见[Windows 使用说明](docs/windows-app.md)。
+**Windows x64** 可下载[便携测试版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.12.2)，完整解压后双击 `Code-Assitant.exe`。本机可单独接入 ChatGPT 或 DSH。手机访问需要系统 Tailscale。启动、登记和授权步骤见[Windows 使用说明](docs/windows-app.md)。
 
 首次请安装与原应用签名一致的版本。此后在「设置 → 关于 → 版本更新」检查、下载和确认安装。默认只检查。需要本机签名的设备可在网关概览中点「更新授权」。Windows 便携版点「更新网关」自动验签并安装，源码版升级仍在电脑命令行确认。
 

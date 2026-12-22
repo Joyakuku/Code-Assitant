@@ -121,7 +121,8 @@ def main():
             assert tray.desktop_state.text() == '已连接' and not tray.watch_timer.isActive()
             save.assert_called_once()
 
-        from bridge.app.update_authorization import QFileDialog, QMessageBox, UpdateAuthorization
+        from bridge.app.update_authorization import UpdateAuthorization
+        from PySide6.QtWidgets import QLineEdit
         from bridge.features.releases import desktop
         panel = UpdateAuthorization(Path(directory), tray.window)
         panel.show()
@@ -134,27 +135,29 @@ def main():
             assert not panel.busy and panel.isEnabled()
 
         settle()
-        assert not panel.apply.isEnabled()
-        profile = Path(directory)/'fixture.json'
-        profile.write_text('{}')
-        panel.device.setText('0123456789ABCDEF')
-        with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(profile), '')), \
-             patch.object(QMessageBox, 'question', return_value=QMessageBox.No) as confirm, \
-             patch.object(desktop.android, 'enroll', return_value={'fixture': True}) as enroll:
-            panel.apply.click()
-            confirm.assert_called_once()
-            enroll.assert_not_called()
-            assert not desktop.device_rows(directory)
-            confirm.return_value = QMessageBox.Yes
-            panel.apply.click()
+        assert not panel.actions and not panel.findChildren(QLineEdit)
+        cache = desktop.Cache(directory)
+        first = ('android', '0123456789abcdef')
+        other = ('harmony', '123456789abcdef0')
+        desktop.remember_check(cache, *first)
+        desktop.remember_check(cache, *other)
+        panel.timer.timeout.emit()
+        settle()
+        assert len(panel.actions) == 2 and panel.actions[first].text() == '允许'
+        with patch.object(desktop.android, 'enroll_debug', return_value={'fixture': True}) as enroll:
+            panel.actions[first].click()
             settle()
             enroll.assert_called_once()
-            assert panel.list.count() == 2
-            panel.list.setCurrentIndex(1)
-            assert panel.device.isHidden() and panel.apply.text() == '撤销授权'
-            panel.apply.click()
+            assert panel.actions[first].text() == '撤销授权' and panel.actions[other].text() == '允许'
+            assert not desktop.binding(cache, other[1], other[0])
+            panel.actions[first].click()
             settle()
-            assert not desktop.device_rows(directory) and panel.list.count() == 1
+            assert first not in panel.actions and not desktop.binding(cache, first[1], first[0])
+        with patch.object(desktop.harmony, 'enroll_local', side_effect=ValueError('private fixture')):
+            panel.actions[other].click()
+            settle()
+            assert '鸿蒙' in panel.status.text() and 'private' not in panel.status.text()
+            assert panel.actions[other].isEnabled()
         panel.close()
 
 

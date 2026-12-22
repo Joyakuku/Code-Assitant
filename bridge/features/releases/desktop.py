@@ -69,15 +69,52 @@ def remember_check(cache, platform, device):
                    '(SELECT rowid FROM recent_updates ORDER BY seen DESC,rowid DESC LIMIT 32)')
 
 
-def device_rows(directory):
-    with closing(registry(Cache(directory))) as db:
+def authorization_rows(directory):
+    with closing(registry(Cache(directory))) as db, db:
+        db.execute('BEGIN IMMEDIATE')
         _recent(db)
-        rows = [(platform, device, json.loads(raw)['grantId']) for platform, device, raw in
-                db.execute('SELECT platform,device,value FROM grants ORDER BY platform,device')]
-        rows += [(platform, device, None) for platform, device in db.execute(
-            'SELECT r.platform,r.device FROM recent_updates r LEFT JOIN grants g USING(device,platform) '
-            'WHERE g.device IS NULL ORDER BY r.seen DESC')]
+        rows = [(platform, device, None, seen) for platform, device, seen in db.execute(
+            'SELECT r.platform,r.device,r.seen FROM recent_updates r LEFT JOIN grants g USING(device,platform) '
+            'WHERE g.device IS NULL ORDER BY r.seen DESC,r.rowid DESC')]
+        rows += [(platform, device, json.loads(raw)['grantId'], None) for platform, device, raw in
+                 db.execute('SELECT platform,device,value FROM grants ORDER BY platform,device')]
         return rows
+
+
+def device_rows(directory):
+    return [row[:3] for row in authorization_rows(directory)]
+
+
+class ApprovalError(ValueError):
+    """Safe to show locally. Never include SDK diagnostics or private paths."""
+
+
+def _pending(db, platform, device, seen):
+    _recent(db)
+    if type(seen) is not int or not db.execute(
+            'SELECT 1 FROM recent_updates WHERE device=? AND platform=? AND seen=?',
+            (device, platform, seen)).fetchone():
+        raise ApprovalError('请求已变化或过期。请在设备上重新检查更新。')
+
+
+def _automatic(cache, platform, device, seen):
+    with closing(registry(cache)) as db:
+        _pending(db, platform, device, seen)
+    # Only trusted, local inputs. Nothing supplied by a phone selects tools or keys.
+    profile = cache.root / (platform + '.json')
+    try:
+        if profile.is_symlink():
+            raise ValueError()
+        if profile.exists():
+            return _profile(platform, profile)
+        if platform == 'android':
+            return android.enroll_debug()
+        return harmony.enroll_local(cache.root)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        reason = ('未能核验 Android 原调试签名。请检查本机 SDK、JDK 和原调试密钥。'
+                  if platform == 'android' else
+                  '未能核验鸿蒙原签名。请检查本机签名环境，并仅通过 HDC 连接这台设备。')
+        raise ApprovalError(reason) from exc
 
 
 def _profile(platform, path):
@@ -88,20 +125,23 @@ def _profile(platform, path):
         raise ValueError('请核对设备签名配置') from exc
 
 
-def change_grant(directory, platform, device, *, profile=None, revoke_id=None):
+def change_grant(directory, platform, device, *, profile=None, revoke_id=None, request_seen=None):
     """Apply one locally confirmed action. Concurrent grants must be reviewed again."""
     _device(platform, device)
-    if (profile is None) == (revoke_id is None):
+    if sum(v is not None for v in (profile, revoke_id, request_seen)) != 1:
         raise ValueError('请指定单项授权操作')
     cache = Cache(directory)
-    if profile is not None:
+    if revoke_id is None:
         if binding(cache, device, platform):
             raise ValueError('该设备已经授权')
-        config = _profile(platform, Path(profile))
+        config = (_profile(platform, Path(profile)) if profile is not None else
+                  _automatic(cache, platform, device, request_seen))
         config['grantId'] = secrets.token_hex(16)
     with closing(registry(cache)) as db, db:
         db.execute('BEGIN IMMEDIATE')
-        if profile is not None:
+        if request_seen is not None:
+            _pending(db, platform, device, request_seen)
+        if revoke_id is None:
             result = db.execute('INSERT OR IGNORE INTO grants VALUES (?,?,?)', (device, platform, json.dumps(config)))
         else:
             row = db.execute('SELECT value FROM grants WHERE device=? AND platform=?', (device, platform)).fetchone()

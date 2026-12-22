@@ -1,5 +1,6 @@
 """Isolated HAP, identity and HDC protocol tests. No SDK, device or signing key."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -44,6 +45,25 @@ class HarmonyReleaseTest(unittest.TestCase):
             if extra:
                 z.writestr(extra, 'sdk-generated')
         return file
+
+    def test_local_discovery_requires_one_target_and_original_signature(self):
+        private = self.root/'harmony'
+        private.mkdir()
+        self.profile.rename(private/'build-profile.json5')
+        self.ref.rename(private/'reference.hap')
+        hdc = self.root/'sdk/default/openharmony/toolchains'/('hdc.exe' if os.name == 'nt' else 'hdc')
+        hdc.parent.mkdir(parents=True)
+        hdc.touch()
+        with patch.dict(os.environ, {'DEVECO_SDK_HOME': str(self.root/'sdk')}):
+            self.targets = ['fixture', 'other']
+            with self.assertRaises(ValueError):
+                h.enroll_local(self.root)
+            self.targets = ['fixture']
+            result = h.enroll_local(self.root)
+            self.assertEqual((result['target'], result['signature']), ('fixture', 'known'))
+            self.info.update(versionCode=9999)
+            with self.assertRaises(ValueError):
+                h.enroll_local(self.root)
 
     def run_command(self, argv, **kwargs):
         if argv[1:] == ['list', 'targets']:

@@ -191,6 +191,13 @@ class Releases:
         op = body.get('operation', '')
         if not isinstance(op, str) or (op and not re.fullmatch('[a-zA-Z0-9_-]{16,100}', op)):
             raise ValueError('无效的更新操作编号')
+        if (channel == 'local' and action in ('check', 'status')
+                and re.fullmatch('[a-f0-9]{16}', device) and session_valid()):
+            try:
+                if not binding(self.cache, device, platform):
+                    remember_check(self.cache, platform, device)
+            except sqlite3.Error:
+                pass  # Discovery is independent of the upstream metadata fetch.
         item = self.cache.entry(platform, channel, action == 'check', body.get('manual', False))
         if action not in ('check', 'status'):
             if not item['compatible'] or type(body.get('seq')) is not int or body['seq'] != item['seq']:
@@ -202,12 +209,6 @@ class Releases:
             else:
                 self.transfer(item, device, action == 'cancel', gate)
         grant = binding(self.cache, device, platform) if channel == 'local' else None
-        if (channel == 'local' and not grant and action in ('check', 'status')
-                and re.fullmatch('[a-f0-9]{16}', device) and session_valid()):
-            try:
-                remember_check(self.cache, platform, device)
-            except sqlite3.Error:
-                pass  # Local discovery must not block a verified update check.
         item.update(gatewayVersion=self.version, gatewayBuild=self.build)
         item.update(device=device, authorized=channel == 'public' or bool(grant), state='idle', received=0, error='')
         with self.lock:
