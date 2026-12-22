@@ -154,7 +154,9 @@ class GatewayControl:
         self.worker = threading.Thread(target=watch, daemon=True)
         self.worker.start()
 
-    def close(self):
+    def stop_accepting(self):
+        if self.closed.is_set():
+            return
         self.closed.set()
         if self._wake:
             self._wake()
@@ -162,6 +164,9 @@ class GatewayControl:
             self.worker.join(timeout=2)
         if hasattr(self, "pairing_dir"):
             shutil.rmtree(self.pairing_dir, ignore_errors=True)
+
+    def close(self):
+        self.stop_accepting()
         # Removing the control record acknowledges shutdown. Finish request
         # cleanup first so a new instance cannot race the old owner's cleanup.
         for path in (self.request_path, self.path):

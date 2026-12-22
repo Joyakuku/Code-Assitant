@@ -1,5 +1,11 @@
 # 验证记录
 
+## 2026-12-22 · v0.12.0 发布候选
+
+[Windows 首轮检查](https://github.com/Joyakuku/Code-Assitant/actions/runs/50958812178)在隔离网关收到停止确认后等待 5 秒仍未退出。[三次只读诊断](https://github.com/Joyakuku/Code-Assitant/actions/runs/50959391295)显示冷启动正在等待安装枚举。修复后的本地发现、WSL 清单、生命周期和网关契约共 52 项，50 项通过，2 项按平台跳过。保留原始进程验收门槛，测试分支单独组装 Windows x64 原生包，正式更新仍用跨平台源码 ZIP。Windows 桌面登记、托盘、真实接管和原机升级另验。
+
+Android 0.4.0（6）正式包在独立 API 30 模拟器从上一版 0.3.0（5）保数据覆盖，证书、UID 和首次安装时间一致，两版冷启动均通过。鸿蒙 2.5.0（148）验证 ARM64 未签名发行物。本次发布检查未把模拟器或构建结果计作两台真机的新版本安装记录。
+
 ## 2026-12-22 · 鸿蒙执行期正文与移动端能力
 
 开发起点为 `29786ec` 加现有工作树，范围见[实施说明](docs/architecture/mobile-capabilities-design.md)。[隔离用例](tests/README.md#移动端能力与阅读诊断)和[设备采样](scripts/perf/README.md#鸿蒙阅读诊断)分别执行。各次观测时长、操作和数据不同，不计算跨窗口性能提升比例。

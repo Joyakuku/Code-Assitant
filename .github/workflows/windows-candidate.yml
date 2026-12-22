@@ -6,9 +6,54 @@ on:
 permissions:
   contents: read
 jobs:
-  shutdown-trace:
+  package:
     runs-on: windows-latest
-    timeout-minutes: 6
+    timeout-minutes: 28
+    env:
+      PYTHONUTF8: '1'
+      RC_CORE: ac41edd34a9e25e402d59829723328f1f557e6ed
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Verify release inputs and install the build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$RC_CORE" HEAD -- bridge scripts tests desktop.py run.py manage.py stop.py gateway-version.json requirements-optional.txt requirements-test.txt
+          python -m pip install pyinstaller==6.17.0 -r requirements-optional.txt -r requirements-test.txt
+      - name: Verify isolated Windows contracts
+        run: python -B scripts/gateway_assembly.py windows .tmp/source --baseline --source "$env:RC_CORE" --contract
+      - name: Compile native helpers and verify frozen gateway
+        run: python -B .tmp/source/scripts/build-native-gateway.py --output-dir .tmp/package
+      - name: Test extracted ZIP and verify privacy
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .tmp/download
+          zip=".tmp/download/Code-Assitant-Gateway-windows-x86_64.zip"
+          python -B scripts/test-host-package.py .tmp/package --zip "$zip"
+          python -B scripts/check-artifact-privacy.py "$zip"
+          cd .tmp/download
+          sha256sum *.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Code-Assitant-Windows-x64-v0.12.0-test
+          path: .tmp/download/*
+          if-no-files-found: error
+          retention-days: 30
+  windows-tests:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    env:
+      PYTHONUTF8: '1'
+      CMB_RUN_NATIVE_FORCE_EXIT_TEST: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -16,23 +61,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Inspect isolated gateway shutdown stacks
+          architecture: x64
+      - run: python -m pip install -r requirements-test.txt
+      - name: Windows discovery, named pipes, ConPTY, update and isolated process tests
+        run: python -B scripts/test-backend.py -p "test_*windows*.py"
+      - name: Repeat isolated Windows startup and shutdown with the original deadline
         shell: bash
         run: |
           set -euo pipefail
-          python -B - <<'PY'
-          from pathlib import Path
-          p=Path("tests/test_platform.py")
-          source=p.read_text(encoding="utf-8")
-          source=source.replace('launcher = "import run;', 'launcher = "import faulthandler; faulthandler.dump_traceback_later(2, repeat=True); import run;')
-          source=source.replace('self.assertEqual(process.wait(timeout=5), 0)', '''start=time.monotonic()
-                              try:
-                                  self.assertEqual(process.wait(timeout=19), 0)
-                              finally:
-                                  print("exit after acknowledgement", time.monotonic()-start)
-                                  print((root/"output.log").read_text(encoding="utf-8",errors="replace").encode("ascii","replace").decode())''')
-          p.write_text(source,encoding='utf-8')
-          PY
+          python -B scripts/test-backend.py -p test_initial_wsl_inventory.py
           for attempt in 1 2 3; do
-            python -B -m unittest discover -s tests -p test_platform.py -k test_gateway_process_start_auth_and_graceful_stop -v
+            python -B -m unittest discover -s tests -p test_platform.py -k LifecycleTests -v
           done

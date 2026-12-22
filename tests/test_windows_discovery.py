@@ -1,10 +1,12 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from bridge.clients.discovery import discover_clients
 
@@ -222,7 +224,7 @@ class WindowsDiscoveryTests(unittest.TestCase):
         with patch.dict(os.environ, self.env, clear=True), \
                 patch('bridge.clients.discovery.windows_installations', return_value={}) as inventory:
             discover_clients(platform='win32', home=self.home)
-        inventory.assert_called_once_with()
+        inventory.assert_called_once_with(cancel=None)
 
     def test_explicit_environment_does_not_inspect_host_installations(self):
         with patch('bridge.clients.discovery.windows_installations') as inventory:
@@ -236,21 +238,50 @@ class WindowsInventoryTests(unittest.TestCase):
         return windows_installations()
 
     def test_snapshot_uses_windows_powershell_utf8_and_bounded_timeout(self):
-        response = Mock(stdout=json.dumps({'packages': [{'Name': 'Claude'}]}), returncode=0)
-        with patch('bridge.platforms.windows.discovery_ext.subprocess.run', return_value=response) as run:
+        with patch('bridge.platforms.windows.discovery_ext.subprocess.Popen') as launch:
+            child = launch.return_value.__enter__.return_value
+            child.communicate.return_value = (json.dumps({'packages': [{'Name': 'Claude'}]}), None)
             self.assertEqual(self.inventory()['packages'][0]['Name'], 'Claude')
-        self.assertEqual(run.call_args.args[0][0], 'powershell.exe')
-        self.assertEqual(run.call_args.kwargs['encoding'], 'utf-8')
-        self.assertLessEqual(run.call_args.kwargs['timeout'], 15)
+        self.assertEqual(launch.call_args.args[0][0], 'powershell.exe')
+        self.assertEqual(launch.call_args.kwargs['encoding'], 'utf-8')
+        self.assertLessEqual(child.communicate.call_args.kwargs['timeout'], 12)
+        child.kill.assert_not_called()
+
+    def test_cancel_reaps_only_the_owned_inventory_child(self):
+        from bridge.platforms.windows.discovery_ext import windows_installations
+        cancel = threading.Event()
+        popen = subprocess.Popen
+        children = []
+
+        def start(command, **options):
+            child = popen([sys.executable, '-B', '-c', 'import time; time.sleep(30)'], **options)
+            children.append(child)
+            cancel.set()
+            return child
+
+        with patch('bridge.platforms.windows.discovery_ext.subprocess.Popen', side_effect=start):
+            self.assertEqual(windows_installations(cancel=cancel), {})
+            self.assertEqual(windows_installations(cancel=cancel), {})
+        self.assertEqual(len(children), 1)
+        self.assertIsNotNone(children[0].returncode)
+        self.assertTrue(children[0].stdout.closed)
+
+    def test_timeout_drains_the_child_without_using_partial_inventory(self):
+        with patch('bridge.platforms.windows.discovery_ext.subprocess.Popen') as launch, \
+                patch('bridge.platforms.windows.discovery_ext.time.monotonic', side_effect=[0, 1, 13]):
+            child = launch.return_value.__enter__.return_value
+            child.communicate.side_effect = [subprocess.TimeoutExpired('powershell.exe', 11),
+                                             ('{"packages": [{}]}', None)]
+            self.assertEqual(self.inventory(), {})
+            child.kill.assert_called_once_with()
+            self.assertEqual(child.communicate.call_count, 2)
 
     def test_unavailable_metadata_does_not_abort_filesystem_scan(self):
-        for error in (OSError('no powershell'), subprocess.TimeoutExpired('powershell.exe', 12)):
-            with self.subTest(error=type(error).__name__), \
-                    patch('bridge.platforms.windows.discovery_ext.subprocess.run', side_effect=error):
-                self.assertEqual(self.inventory(), {})
+        with patch('bridge.platforms.windows.discovery_ext.subprocess.Popen', side_effect=OSError('no powershell')):
+            self.assertEqual(self.inventory(), {})
         for output in ('invalid-json', '[]', 'null'):
-            with self.subTest(output=output), \
-                    patch('bridge.platforms.windows.discovery_ext.subprocess.run', return_value=Mock(stdout=output)):
+            with self.subTest(output=output), patch('bridge.platforms.windows.discovery_ext.subprocess.Popen') as launch:
+                launch.return_value.__enter__.return_value.communicate.return_value = (output, None)
                 self.assertEqual(self.inventory(), {})
 
 

@@ -99,6 +99,7 @@ def start_gateway(args, parser, listener):
     bridge = Bridge(args.codex_home, directory, ipc_path=args.ipc_path, codex_bin=args.codex_bin,
                     desktop_account_events=True)
     server = GatewayServer(('127.0.0.1', args.port), bridge, config, directory)
+    control = GatewayControl(directory)
     try:
         windows = sys.platform == 'win32'
         path = None if windows else directory / 'serve.sock'
@@ -140,7 +141,7 @@ def start_gateway(args, parser, listener):
                 private.releases = None
                 print('版本检查不可用，请用 manage.py check 核对本机环境', file=sys.stderr)
             try:
-                serve(directory, origin, bridge, server, private)
+                serve(directory, origin, bridge, server, private, control)
             finally:
                 if private.releases:
                     private.releases.close()
@@ -149,16 +150,19 @@ def start_gateway(args, parser, listener):
             if path is not None and listener is None:
                 path.unlink(missing_ok=True)
     finally:
-        server.harness.close()
-        server.desktop_sessions.close()
-        bridge.close()
-        server.server_close()
+        try:
+            server.harness.close()
+            server.desktop_sessions.close()
+            bridge.close()
+        finally:
+            server.server_close()
+            # A caller may start a replacement as soon as this record vanishes.
+            control.close()
 
 
-def serve(directory, origin, bridge, server, private):
+def serve(directory, origin, bridge, server, private, control):
     pid_file = directory / 'gateway.pid'
     pid_file.write_text(str(os.getpid()), encoding='utf-8')
-    control = GatewayControl(directory)
     notifications = Notifications(bridge, directory, lambda: server.origins, lambda: origin, desktop_sessions=server.desktop_sessions)
     def local_accounts(value):
         if value.get('action') == 'walletScope':
@@ -191,12 +195,12 @@ def serve(directory, origin, bridge, server, private):
     except KeyboardInterrupt:
         pass
     finally:
+        control.stop_accepting()
         private.shutdown()
         worker.join()
         bridge.accounts.monitor.close()
         notifications.close()
         pid_file.unlink(missing_ok=True)
-        control.close()
 
 
 if __name__ == "__main__":

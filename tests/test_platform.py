@@ -198,6 +198,19 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(attempted, [])
             self.assertEqual(json.loads(request.read_text()), record)
 
+    def test_stopping_control_intake_preserves_ownership_until_resources_close(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as folder:
+            control = GatewayControl(folder)
+            control.start(lambda: None)
+            try:
+                control.stop_accepting()
+                self.assertFalse(control.worker.is_alive())
+                self.assertFalse(control.pairing_dir.exists())
+                self.assertEqual(json.loads(control.path.read_text()), control.record)
+            finally:
+                control.close()
+            self.assertFalse(control.path.exists())
+
     def test_stop_acknowledgement_follows_request_cleanup(self):
         with tempfile.TemporaryDirectory(dir=ROOT / '.tmp') as folder:
             control = GatewayControl(folder)

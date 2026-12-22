@@ -2779,8 +2779,12 @@ class DesktopSessions:
                                               inventory_fingerprint, inventory_registration, DISCOVERY_REVISION)
         with self.client_lock:
             preferences = self._discovery_preferences()
+            options = {'cancel': self.closed} if sys.platform == 'win32' and inventory_only else {}
             if self.settings_unavailable:
-                self.config['discovered'] = discover_clients(preferences)
+                discovered = discover_clients(preferences, **options)
+                if self.closed.is_set():
+                    return {}
+                self.config['discovered'] = discovered
                 return {**self.clients(refresh=True), 'errors': []}
             custom_claude = bool(self.instances and self.instances.metadata('claude'))
             if custom_claude and not preferences.get('claudeHome'):
@@ -2793,7 +2797,9 @@ class DesktopSessions:
                     return {**self.clients(refresh=True), 'errors': self.wsl_inventory_errors}
                 discovered = {provider: dict(row.get('pendingInstallation') or row) for provider, row in previous.items()}
             else:
-                discovered = discover_clients(preferences)
+                discovered = discover_clients(preferences, **options)
+            if self.closed.is_set():
+                return {}
             previous_discovered = self.config.get('discovered', {})
             discovered = self._retain_running_installations(discovered, preferences)
             if custom_claude and not self.config.get('claudeHome'):
@@ -2901,7 +2907,7 @@ class DesktopSessions:
         if not self.gateway_running or self.closed.is_set():
             return
         self.scan(scan_wsl=False, inventory_only=True)
-        if self.settings_unavailable:
+        if self.closed.is_set() or self.settings_unavailable:
             return
         for provider in ('codex', 'claude', 'deepseek', 'zcode', 'antigravity'):
             with self.client_lock:
