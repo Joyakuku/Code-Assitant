@@ -1,6 +1,7 @@
 """Windows Serve must be paused before a loopback listener is released."""
 import json
 import subprocess
+import sys
 
 
 def require_paused():
@@ -21,9 +22,17 @@ def foreground(port):
 
 def check_mapping(origin, port):
     """Display-only check. Never pause or mutate an existing foreground rule."""
-    result = subprocess.run(['tailscale', 'serve', 'status', '--json'], check=True,
-                            timeout=8, capture_output=True)
-    config = json.loads(result.stdout)
+    if getattr(sys, 'frozen', False):
+        from .auto_serve import configuration
+        config = configuration()
+    else:
+        result = subprocess.run(['tailscale', 'serve', 'status', '--json'], check=True,
+                                timeout=8, capture_output=True)
+        config = json.loads(result.stdout)
+    verify_mapping(config, origin, port)
+
+
+def verify_mapping(config, origin, port):
     host = origin.removeprefix('https://') + ':443'
     rules = [config, *config.get('Foreground', {}).values()]
     mapped = []

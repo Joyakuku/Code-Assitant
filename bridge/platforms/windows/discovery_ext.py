@@ -4,6 +4,7 @@ import os
 import re
 import struct
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path, PureWindowsPath
 
@@ -49,13 +50,30 @@ $result | ConvertTo-Json -Compress -Depth 4
 '''
 
 
-def windows_installations():
+def windows_installations(*, cancel=None):
     """Take one bounded, uncached snapshot for all supported desktop products."""
+    if cancel is not None and cancel.is_set():
+        return {}
     options = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
     try:
-        response = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', INVENTORY_SCRIPT],
-                                  capture_output=True, text=True, encoding='utf-8', timeout=12, **options)
-        value = json.loads(response.stdout or '{}')
+        command = ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', INVENTORY_SCRIPT]
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, encoding='utf-8', **options) as child:
+            deadline = time.monotonic() + 12
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or (cancel is not None and cancel.is_set()):
+                    # Only this read-only inventory process belongs to us. Drain
+                    # its pipe before leaving the context, including on Windows.
+                    child.kill()
+                    child.communicate()
+                    return {}
+                try:
+                    output, _ = child.communicate(timeout=min(.2, remaining) if cancel is not None else remaining)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        value = json.loads(output or '{}')
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
@@ -187,6 +205,15 @@ def _package_entries(folder, binaries):
             yield candidate, identifiers[0] if len(identifiers) == 1 else ''
     except (OSError, ValueError, ET.ParseError):
         return
+
+
+def installed_codex_application(identity):
+    """A Store update may remove the previously registered directory before the next GUI launch."""
+    if not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9._-]+![A-Za-z0-9._-]+', identity):
+        return None
+    candidates = {Path(row['executable']).resolve() for row in registered_candidates('codex', windows_installations())
+                  if row.get('applicationUserModelId') == identity and Path(row['executable']).is_file()}
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def application_user_model_id(executable):
