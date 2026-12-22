@@ -18,6 +18,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: Verify current host scope, governance and privacy
+        run: |
+          python -B scripts/repo.py verify
+          python -B scripts/repo.py privacy
+          python -B -m unittest discover -s tests -p test_repo_coordination.py
       - name: Assemble locked source, test and build
         shell: bash
         run: |
@@ -27,8 +32,13 @@ jobs:
           python -m pip install pyinstaller==6.17.0 -r .tmp/source/requirements-optional.txt
           python -B .tmp/source/scripts/build-native-gateway.py --output-dir .tmp/package
           python -B scripts/test-host-package.py .tmp/package --zip .tmp/candidate.zip
+      - name: Record source, core, version and package digest
+        shell: bash
+        run: python -B scripts/repo.py evidence .tmp/candidate.zip
       - uses: actions/upload-artifact@v4
         with:
           name: candidate-${{ runner.os }}-${{ github.sha }}
-          path: .tmp/candidate.zip
+          path: |
+            .tmp/candidate.zip
+            .tmp/candidate.json
           if-no-files-found: error

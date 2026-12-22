@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+import shutil
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,8 +124,17 @@ def contract(folder):
     for pattern, keyword in [('test_gateway_contract.py', ''), ('test_session_resume.py', ''),
                              ('test_codex_runtime_observation.py', ''), ('test_gateway_console.py', ''),
                              ('test_platform.py', 'test_gateway_process_start_auth_and_graceful_stop')]:
-        subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', pattern,
-                        *(['-k', keyword] if keyword else [])], cwd=folder, check=True)
+        # The pinned console tests patch Windows CLI discovery even on POSIX.
+        # Only that suite gets the fixtures, in a disposable copy outside the package.
+        with tempfile.TemporaryDirectory(dir=folder.parent) as scratch:
+            run_at = folder
+            if pattern == 'test_gateway_console.py' and not (folder/'bridge/platforms/windows/auto_serve.py').exists():
+                run_at = shutil.copytree(folder, Path(scratch)/'console')
+                for module in ('auto_serve', 'serve', 'gateway_serve'):
+                    fixture = 'bridge/platforms/windows/' + module + '.py'
+                    (run_at/fixture).write_bytes(git('show', core + ':' + fixture))
+            subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', 'tests', '-p', pattern,
+                        *(['-k', keyword] if keyword else [])], cwd=run_at, check=True)
 
 
 def archive(folder, out):

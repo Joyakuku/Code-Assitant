@@ -1,5 +1,7 @@
 # 开发与验收
 
+[多平台协作与新电脑初始化](docs/architecture/coordination.md) · 本机只维护 main、当前系统网关和 mobile。
+
 先读[架构导航](docs/architecture/README.md)，在独立分支完成一项可验证的改动。对行为、协议、运行方式或验证策略的改变，保留取舍与证据边界。文档修正和机械重命名无需单独决策记录。
 
 ## 移动端首要验收要求

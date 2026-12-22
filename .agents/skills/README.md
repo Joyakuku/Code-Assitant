@@ -4,6 +4,9 @@
 
 | Skill | 用途 | 来源提交 |
 | --- | --- | --- |
+| [project-coordinator](project-coordinator/SKILL.md) | 开发入口，协调本机三条分支、专项技能与 Issue。 | 本项目维护 |
+| [gateway-maintainer](gateway-maintainer/SKILL.md) | 组装本机网关，核对核心升级与验收。 | 本项目维护 |
+| [release-manager](release-manager/SKILL.md) | 独立版本、候选来源、签名与回退。 | 本项目维护 |
 | [write-notes-like-deepseek](write-notes-like-deepseek/SKILL.md) | 记录非平凡决定、备选方案、后果和验证；校验脚本见 `scripts/`。 | [czm15053/write-notes-like-deepseek@72573a5](https://github.com/czm15053/write-notes-like-deepseek/commit/72573a5b179de7798bbb7c4aeacdc0df6bf62439) |
 | [apple-design](apple-design/SKILL.md) | 评审鸿蒙、Apple 和跨平台界面的可读性、层级、触控、无障碍与明暗主题。 | [dickwu/apple-design-skill@ab027f0](https://github.com/dickwu/apple-design-skill/commit/ab027f02f51572fcf494cbc182dd26b888a1d2bd) |
 | [harmony-perf-lab](harmony-perf-lab/SKILL.md) | 复用鸿蒙构建和签名，执行已授权的保数据覆盖安装与八档连接配对测试，支持隔离串流和草图探查。 | 本项目维护 |
