@@ -45,8 +45,8 @@ def verify_active(directory, target, pointer):
     _installed(target, pointer.get('index'))
 
 
-def external_entry(manager, source, entry):
-    """A new extracted release can follow the existing signed update path while offline or online."""
+def external_entry(manager, source, entry, *, confirm_independent=None):
+    """Return the verified launch path, or None when a manual preview is declined."""
     data = manager.directory
     binding = read_record(data/'portable-entry.json')
     if (not isinstance(binding, dict) or not isinstance(binding.get('entry'), str)
@@ -72,6 +72,12 @@ def external_entry(manager, source, entry):
         if active_app(data, launcher, pending=True)[0] != launcher:
             return launcher
         raise ValueError('另一项更新仍待确认，请检查原网关。')
+
+    def check_idle():
+        if (manager.record.exists() or (data/'gateway.pid').exists() or pending.exists()
+                or read_record(data/'portable-entry.json') != binding or active_app(data, launcher)[0] != current):
+            raise ValueError('网关状态已变化，已保留原有入口。')
+
     # A folder name, a self-declared version or a matching GUI never confers
     # trust. Only the signed release ZIP may become a successor of this entry.
     archive = source.parent/('Code-Assitant-' + tag + '-Windows-x64.zip')
@@ -80,11 +86,19 @@ def external_entry(manager, source, entry):
         target, version = portable.stage(data, previous, lambda _: None, requested=tag, local_archive=local)
         if _installed(target, entry.name) != version:
             raise ValueError('新版身份不匹配')
+    except portable.AheadOfStable:
+        if confirm_independent is None:
+            raise
+        check_idle()
+        if confirm_independent(tag) is not True:
+            return None
+        # A preview may run as itself. Never promote it to a signed successor.
+        windows_entry.verify(entry, entry.name)
+        check_idle()
+        return entry
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ValueError('无法核验新版安装包。请联网后重试或在原网关点“更新网关”。原登记已保留。') from exc
-    if (manager.record.exists() or (data/'gateway.pid').exists() or pending.exists()
-            or read_record(data/'portable-entry.json') != binding or active_app(data, launcher)[0] != current):
-        raise ValueError('网关状态已变化，已保留原有入口。')
+    check_idle()
     private_json(pending, {'folder': target.name, 'launcher': str(launcher), 'source': str(current),
                            'gateway': binding['gateway'], 'version': version, 'index': entry.name})
     return launcher

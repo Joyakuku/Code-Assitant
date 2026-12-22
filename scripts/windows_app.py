@@ -243,6 +243,15 @@ class DesktopTray(tray.Tray):
         self.message.setText(message)
 
 
+def confirm_independent(tag):
+    message = (f'网关 {tag} 尚未列入正式签名更新清单。\n\n'
+               '请确认已从项目的 GitHub Release 下载 Windows 预发行版，并核对了压缩包的 SHA-256。\n\n'
+               '独立启动会沿用本机设置，保留原 Codex 登记。连接 Codex 可能需要重新登记。\n\n'
+               '是否独立启动此版本？')
+    # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
+    return ctypes.windll.user32.MessageBoxW(None, message, 'Code Assitant · Windows 预发行版', 0x134) == 6
+
+
 def main():
     if sys.argv[1:] == ['--self-check']:
         import base64
@@ -279,8 +288,10 @@ def main():
     if ROOT.parent != data:
         entry = windows_entry.prepare(data, ROOT, directory)
         if entry != ROOT:
-            entry = portable_update.external_entry(manager, ROOT, entry)
-            launch(entry, sys.argv[1:])
+            entry = portable_update.external_entry(manager, ROOT, entry,
+                    confirm_independent=confirm_independent if not sys.argv[1:] else None)
+            if entry is not None:
+                launch(entry, sys.argv[1:])
             return 0
     active, launcher = portable_update.active_app(data, ROOT)
     if not after:

@@ -11,6 +11,10 @@ import zipfile
 from . import cache, manifest
 
 
+class AheadOfStable(ValueError):
+    """The verified stable inventory predates this manually opened package."""
+
+
 def native_pin(info):
     prefix = 'Windows-native-SHA256: '
     pins = [line for line in info['notes'].splitlines() if line.startswith('Windows-native-SHA256:')]
@@ -81,6 +85,9 @@ def stage(directory, current, progress, *, local_archive=None, requested=None):
     refresh = not known or known[0]['tag'] != requested
     item = store.entry('gateway', 'public', refresh, refresh)
     if requested and item['tag'] != requested:
+        if (item['compatible'] and item['version'] == item['tag'][1:]
+                and version(requested) > version(item['tag'])):
+            raise AheadOfStable('该版本尚未列入正式更新清单。原登记已保留。')
         raise ValueError('新目录版本与正式发布清单不匹配，请使用已登记网关的更新功能')
     spec = package(item, current)
     if not spec:

@@ -121,10 +121,77 @@ class PortableUpdate(Signed):
         source, entry = self.movable()
         self.manager.record.unlink()
         next(source.parent.glob('*.zip')).write_bytes(b'bad')
+        confirm = Mock(return_value=True)
         with self.assertRaisesRegex(ValueError, '核验新版'):
-            update.external_entry(self.manager, source, entry)
+            update.external_entry(self.manager, source, entry, confirm_independent=confirm)
+        confirm.assert_not_called()
         self.assertFalse((self.data/'portable-pending.json').exists())
         self.assertEqual(update.active_app(self.data, self.root), (self.root, self.root))
+        self.requests.assert_not_called()
+
+    def preview(self, tag='v0.1.1'):
+        from test_windows_entry import private
+        source, _ = self.movable()
+        (source/'gateway/gateway-version.json').write_text(json.dumps({'tag': tag}))
+        windows_entry.build_index(source)
+        return source, windows_entry.prepare(self.data, source, private)
+
+    def test_only_explicit_manual_preview_leaves_original_entry_intact(self):
+        source, entry = self.preview()
+        binding = (self.data/'portable-entry.json').read_bytes()
+        confirm = Mock(return_value=True)
+        with self.assertRaisesRegex(ValueError, '停止'):
+            update.external_entry(self.manager, source, entry, confirm_independent=confirm)
+        confirm.assert_not_called()
+        self.manager.record.unlink()
+        with self.assertRaises(portable.AheadOfStable):
+            update.external_entry(self.manager, source, entry)
+        for answer in (False, None, 1, True):
+            confirm = Mock(return_value=answer)
+            result = update.external_entry(self.manager, source, entry, confirm_independent=confirm)
+            self.assertEqual(result, entry if answer is True else None)
+            confirm.assert_called_once_with('v0.1.1')
+            self.assertEqual((self.data/'portable-entry.json').read_bytes(), binding)
+            for name in ('portable-pending.json', 'portable-current.json'):
+                self.assertFalse((self.data/name).exists())
+        self.download.assert_not_called()
+        self.requests.assert_not_called()
+
+    def test_preview_requires_verified_manifest(self):
+        source, entry = self.preview()
+        self.manager.record.unlink()
+        confirm = Mock(return_value=True)
+        self.signature = b'x'*64
+        with self.assertRaisesRegex(ValueError, '核验新版'):
+            update.external_entry(self.manager, source, entry, confirm_independent=confirm)
+        with patch.object(cache, 'read_small', side_effect=OSError('offline')):
+            with self.assertRaisesRegex(ValueError, '核验新版'):
+                update.external_entry(self.manager, source, entry, confirm_independent=confirm)
+        confirm.assert_not_called()
+
+    def test_older_than_manifest_cannot_launch_as_preview(self):
+        source, entry = self.preview('v0.0.10')
+        self.manager.record.unlink()
+        confirm = Mock(return_value=True)
+        with self.assertRaisesRegex(ValueError, '核验新版'):
+            update.external_entry(self.manager, source, entry, confirm_independent=confirm)
+        confirm.assert_not_called()
+
+    def test_preview_rechecks_status_and_files_after_dialog(self):
+        source, entry = self.preview()
+        self.manager.record.unlink()
+        for path in (self.manager.record, self.data/'gateway.pid', self.data/'portable-pending.json',
+                     self.data/'portable-entry.json', entry/'Code-Assitant.exe'):
+            before = path.read_bytes() if path.exists() else None
+            def change(_):
+                path.write_bytes(b'{}')
+                return True
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                update.external_entry(self.manager, source, entry, confirm_independent=change)
+            if before is None:
+                path.unlink()
+            else:
+                path.write_bytes(before)
         self.requests.assert_not_called()
 
     def test_in_app_upgrade_and_later_launch_from_new_folder_share_one_entry(self):
