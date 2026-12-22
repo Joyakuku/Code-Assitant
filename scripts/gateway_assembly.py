@@ -14,7 +14,7 @@ HOSTS = {'linux': 'x86_64', 'windows': 'x86_64', 'macos': 'arm64'}
 # These modules are imported on more than one host (including the remote
 # worker and WSL paths). Their ownership must remain with the core.
 SHARED = {
-    'linux': 'window_source window_apps window_control window_release codex_daemon_env codex_cli_control',
+    'linux': 'codex_daemon_env codex_cli_control',
     'macos': 'desktop force_exit release_identity signed_peer claude zcode_pipe codex_daemon_env',
     'windows': 'session wsl wsl_account_runtime desktop claude codex_daemon_env',
 }

@@ -2,8 +2,8 @@
   "contract": 1,
   "host": "macos",
   "arch": "arm64",
-  "core": "5f975747a397990a3ad9e01be2ba31f426c6f9d9",
-  "version": "v0.11.0",
+  "core": "62308ad098a08c21bb99a9ef384ffa7387eb4541",
+  "version": "v0.13.0",
   "dataSchema": 1,
   "minProtocol": 1,
   "maxProtocol": 1,
@@ -12,5 +12,5 @@
     "pyinstaller": "6.17.0"
   },
   "resources": "efd13600c3304b5d32281e5e7b78d47864c6b79d483768c2289aa6ed9158378b",
-  "tree": "4a380aeb5e31d4a25acb2bdbbdae6fb415aee80f5f5fe7f5a078a0106a7decf8"
+  "tree": "993378371fdc0bfc4c04324ccb73935aa9a2d058840b76d42d054572521a8367"
 }
