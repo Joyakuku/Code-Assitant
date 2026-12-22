@@ -91,19 +91,19 @@ def report(host, gateway, main):
     lock = json.loads(read(gateway, 'gateway-core.lock'))
     if lock != ga.core_lock(ga.paths(lock['core']), lock['core'], host):
         raise ValueError('invalid core lock')
-    newer = ga.core_lock(ga.paths(main), main, host)
     tracked = git('ls-tree', '--name-only', gateway, '--', RECEIPT)
     changed = True
     if tracked:
         check_rules(gateway)
         changed = json.loads(read(gateway, RECEIPT))['files'] != json.loads(distribution(main,'')[RECEIPT])['files']
     diff = git('diff', '--name-only', lock['core'], main, '--', 'bridge', *sorted(ga.ROOT_FILES))
-    changes = [name for name in diff.splitlines() if ga.owner(name) == 'core']
+    changes = [name for name in diff.splitlines()
+               if ga.owner(name) == 'core' and Path(name).name != 'AGENTS.md']
     if tracked:
         receipt = json.loads(read(gateway, RECEIPT))
         print('rules source',receipt['source'][:12])
     print('protocol/API files:',sum(n.startswith(('bridge/api/','bridge/clients/')) for n in changes))
-    print(host, 'core', lock['core'][:12], '→', main[:12], 'runtime changed:', newer['tree'] != lock['tree'],
+    print(host, 'core', lock['core'][:12], '→', main[:12], 'runtime changed:', bool(changes),
           'rules changed:', changed, 'core files:', len(changes))
     for name in changes[:25]:
         print(' ', name)

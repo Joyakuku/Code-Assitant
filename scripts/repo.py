@@ -150,6 +150,8 @@ def prepare(host, branch):
     if git('ls-files','-u'):
         raise ValueError('resolve conflicting edits first')
     source = resolve('HEAD')
+    if (ROOT/'gateway-core.lock').is_file() and git('diff','HEAD','--name-only','--','gateway-core.lock'):
+        raise ValueError('commit the reviewed core lock locally before assembly')
     tmp = ROOT/'.tmp'
     tmp.mkdir(exist_ok=True)
     dest = Path(tempfile.mkdtemp(prefix='debug-', dir=tmp))/'source'
