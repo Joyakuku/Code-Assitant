@@ -34,7 +34,7 @@ export struct QuotaPanel {
     Column({ space: PageMetrics.group }) {
       Row({ space: PageMetrics.pair }) {
         Column({ space: PageMetrics.small }) {
-          Text(this.view?.balance ? '维构 AI · 账户钱包' : this.view?.source || '当前接入')
+          Text(this.view?.title() || '当前接入')
             .fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontWeight(TypeScale.bodyWeight)
             .fontColor($r('app.color.ink')).wordBreak(WordBreak.BREAK_ALL)
           if (this.view?.updated) {

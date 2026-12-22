@@ -7985,7 +7985,7 @@ test('Wegoo wallet requires the negotiated source, client, amount, currency and 
     expires=view.lifetime;assert.equal(view.percent(),-1);return view.description();};
   reader.http.json=async(...args)=>{
     if(args[1]==='/api/auth')return respond(...args);
-    const suffix=auth.walletQuota===1?'&wallet=1'+(refresh?'&refresh=1':''):'';
+    const suffix=auth.walletQuota===1?'&wallet=1'+(auth.keyQuota===1?'&keyQuota=1':'')+(refresh?'&refresh=1':''):'';
     assert.equal(args[1],'/api/account/quota?client=codex'+suffix);assertPlainRead(args);
     if(close)visible=false;
     return result;
@@ -7998,6 +7998,12 @@ test('Wegoo wallet requires the negotiated source, client, amount, currency and 
     {status:'unitUnknown'},{status:'exhausted'}]){
     result={...sample,...fields};expires=0;assert.doesNotMatch(await read(),/¥|\$|0\.0625/);assert.equal(expires,0);
   }
+  result={...sample,kind:'keyQuota'};assert.doesNotMatch(await read(),/¥/);
+  auth.keyQuota=1;
+  assert.match(await read(),/密钥剩余额度 ¥-0\.0625 CNY/);
+  result.unlimited=true;assert.doesNotMatch(await read(),/¥|未设上限/);
+  delete result.amount;assert.match(await read(),/密钥未设上限/);
+  result.entry='other';assert.doesNotMatch(await read(),/未设上限/);
   auth.walletQuota=0;result=sample;assert.doesNotMatch(await read(),/¥/);
   result={binding:sample.binding,updatedAt:sample.updatedAt,source:'OpenAI',status:'exhausted',windows:[{unit:'?',remaining:1}]};
   assert.match(await read(),/暂时无法读取/);

@@ -100,11 +100,7 @@ class _QuotaDetailsState extends State<QuotaDetails> {
       final note = theme.textTheme.bodySmall?.copyWith(
         color: c.onSurfaceVariant,
       );
-      final title = view.balance.isNotEmpty
-          ? '维构 AI · 账户钱包'
-          : view.source.isEmpty
-          ? '当前接入'
-          : view.source;
+      final title = view.title;
       return Padding(
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
         child: Column(

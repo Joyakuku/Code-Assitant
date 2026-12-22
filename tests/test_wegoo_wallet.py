@@ -20,6 +20,8 @@ from bridge.features.endpoints.registry import load_toml
 
 FIXTURE = json.loads((Path(__file__).parent / 'fixtures/wegoo-wallet.json').read_text())
 TOKEN = 'nap_synthetic_wallet_1'
+KEY = 'sk-synthetic-wegoo'
+RELAY = 'https://api-us.wegoo.site/v1'
 CONFIG = '''model_provider = "bridge_api"
 [model_providers.bridge_api]
 base_url = "https://ai.wegoo.site/v1"
@@ -30,6 +32,7 @@ requires_openai_auth = true
 class Source(unittest.TestCase):
     def setUp(self):
         self.requests = []
+        self.hosts = []
         self.responses = []
         self.http = patch.object(wegoo.http.client, 'HTTPSConnection', side_effect=self.connect)
         self.http.start()
@@ -37,7 +40,9 @@ class Source(unittest.TestCase):
 
     def connect(self, host, *, timeout, context):
         self.assertTrue(context.check_hostname)
-        self.assertEqual((host, timeout), ('ai.wegoo.site', 5))
+        self.assertEqual(timeout, 5)
+        self.hosts.append(host)
+        self.assertIn(host, ('ai.wegoo.site', 'api-us.wegoo.site'))
         connection = Mock()
         connection.request.side_effect = lambda method, path, headers: self.requests.append((method, path, headers))
         response = connection.getresponse.return_value
@@ -48,9 +53,49 @@ class Source(unittest.TestCase):
             response.read.return_value = json.dumps(value).encode()
         return connection
 
+    def test_key_billing_stays_on_the_model_origin_and_uses_display_currency(self):
+        meter = dict(success=True, data=dict(FIXTURE['meter']['data'], usd_exchange_rate=7.25))
+        for limit, usage, amount in [(50, 125.25, '48.7475'), (10, 1000, '0.00'), (0, 1, '-0.01')]:
+            self.responses = [(200, {'hard_limit_usd': limit}), (200, meter), (200, {'total_usage': usage})]
+            result = wegoo.key_quota(RELAY + '/', KEY, permitted=lambda: True)
+            self.assertEqual((result['amount'], result['currency']), (amount, 'CNY'))
+            self.assertEqual(self.hosts[-3:], ['api-us.wegoo.site', 'ai.wegoo.site', 'api-us.wegoo.site'])
+            headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + KEY}
+            self.assertEqual(self.requests[-3:], [
+                ('GET', '/v1/dashboard/billing/subscription', headers),
+                ('GET', '/api/status', {'Accept': 'application/json'}),
+                ('GET', '/v1/dashboard/billing/usage', headers)])
+
+    def test_unlimited_is_never_a_monetary_balance(self):
+        self.responses = [(200, {'hard_limit_usd': 100000000})]
+        self.assertEqual(wegoo.key_quota(RELAY, KEY, permitted=lambda: True), {'unlimited': True})
+        self.assertEqual(len(self.requests), 1)
+
+    def test_key_quota_denies_unknown_origin_bad_key_revocation_and_upstream_errors(self):
+        for endpoint, key in [(RELAY, TOKEN), (RELAY, KEY + '\r\n'), (RELAY + '?x', KEY)]:
+            with self.assertRaises(wegoo.WalletError):
+                wegoo.key_quota(endpoint, key, permitted=lambda: True)
+        self.assertFalse(self.requests)
+        self.responses = [(200, {'hard_limit_usd': 2}), (200, FIXTURE['meter'])]
+        with self.assertRaisesRegex(wegoo.WalletError, 'unbound'):
+            wegoo.key_quota(RELAY, KEY, permitted=iter([True, False]).__next__)
+        self.assertEqual(len(self.requests), 2)
+        for status, body in [(200, {'error': {'message': KEY}, 'hard_limit_usd': 1}),
+                             (200, {'hard_limit_usd': True}), (200, {'hard_limit_usd': -1}),
+                             (302, {}), (401, {}), (200, {'hard_limit_usd': '100000000'})]:
+            self.responses = [(status, body)]
+            with self.assertRaises(wegoo.WalletError) as error:
+                wegoo.key_quota(RELAY, KEY, permitted=lambda: True)
+            self.assertNotIn(KEY, str(error.exception))
+        self.responses = [(200, {'hard_limit_usd': 2}), (200, FIXTURE['meter']),
+                          (200, {'total_usage': 0, 'error': {'message': KEY}})]
+        with self.assertRaisesRegex(wegoo.WalletError, 'unavailable'):
+            wegoo.key_quota(RELAY, KEY, permitted=lambda: True)
+
     def test_only_profile_and_unsigned_public_status(self):
         self.responses = [(200, FIXTURE['meter']), (200, FIXTURE['profile'])]
         result = wegoo.balance(TOKEN)
+        self.assertEqual(self.hosts, ['ai.wegoo.site', 'ai.wegoo.site'])
         self.assertEqual(result, dict(amount='-0.0625', currency='CNY', precision=4))
         self.assertEqual(self.requests, [
             ('GET', '/api/status', {'Accept': 'application/json'}),
@@ -285,11 +330,98 @@ class PrivateAPI(AccountFixture, private.WorkspaceEndpoint):
             return self.request_config(method, path)
         return super().request(method, path, *args, **kwargs)
 
+    def test_key_quota_without_wallet_uses_current_route_and_discards_late_replies(self):
+        self.path.unlink()
+        config = CONFIG.replace('https://ai.wegoo.site/v1', RELAY).replace(
+            'requires_openai_auth = true', f'experimental_bearer_token = "{KEY}"')
+        self.config.write_text(config)
+        auth = self.request('GET', '/api/auth', headers=self.headers)[2]
+        self.assertEqual(auth['keyQuota'], 1)
+        route = '/api/account/quota?client=codex&wallet=1'
+        def query(suffix='&keyQuota=1'):
+            status, _, body = self.request('GET', route + suffix, headers=self.headers)
+            self.assertEqual(status, 200)
+            return body
+
+        with patch.object(wegoo, 'key_quota', return_value=self.result) as fetch:
+            self.assertEqual(query('')['status'], 'unbound')
+            fetch.assert_not_called()
+            first = query()
+            self.assertEqual((first['kind'], first['amount'], first['entry']), ('keyQuota', '17.20', 'codex'))
+            self.assertNotIn(KEY, str(first))
+            self.assertFalse(self.path.exists())
+            self.assertEqual(query()['binding'], first['binding'])
+            fetch.assert_called_once_with(RELAY, KEY, permitted=ANY)
+            def replace_key(endpoint, key, *, permitted):
+                self.assertTrue(permitted())
+                self.config.write_text(config.replace(KEY, KEY + 'changed'))
+                self.assertFalse(permitted())
+                return self.result
+            fetch.side_effect = replace_key
+            stale = query('&keyQuota=1&refresh=1')
+            self.assertEqual(stale['status'], 'unbound')
+            self.assertNotIn('amount', stale)
+            self.assertIsNone(self.server.bridge.account.wallet_cache.cached)
+        self.fetch.assert_not_called()
+
+    def test_bound_wallet_still_has_priority_over_key_quota(self):
+        with patch.object(wegoo, 'key_quota') as fetch:
+            result = self.request('GET', '/api/account/quota?client=codex&wallet=1&keyQuota=1',
+                                  headers=self.headers)[2]
+            self.assertEqual(result['kind'], 'wallet')
+            fetch.assert_not_called()
+
+    def test_relay_routes_use_the_existing_quota_contract_and_separate_bindings(self):
+        route = '/api/account/quota?client=codex&wallet=1'
+        def query(suffix=''):
+            code, _, body = self.request('GET', route + suffix, headers=self.headers)
+            self.assertEqual(code, 200)
+            return body
+
+        config = CONFIG.replace('requires_openai_auth = true',
+                                'requires_openai_auth = false\nexperimental_bearer_token = "synthetic-model"')
+        for index, host in enumerate(('api-us.wegoo.site', 'api-us.wegoo.ai', 'api-cn.wegoo.ai', 'api-cf.wegoo.ai')):
+            with self.subTest(host=host):
+                base = f'https://{host}/v1' + ('/' if index % 2 else '')
+                self.config.write_text(config.replace('https://ai.wegoo.site/v1', base))
+                before = self.fetch.call_count
+                missing = query()
+                self.assertEqual((missing['source'], missing['status']), ('Wegoo', 'unbound'))
+                self.assertNotIn('amount', missing)
+                self.assertEqual(self.fetch.call_count, before)
+                identity = wallet.local_scope(self.server, {'action': 'walletScope', 'entry': 'codex'})['scope']
+                wallet.save(self.path, identity, TOKEN)
+                result = query()
+                self.assertEqual((result['kind'], result['source'], result['amount'], result['currency']),
+                                 ('wallet', 'Wegoo', '17.20', 'CNY'))
+                self.assertEqual(query()['binding'], result['binding'])
+                self.assertEqual(self.fetch.call_count, before + 1)
+                self.assertEqual(query('&refresh=1')['status'], 'ok')
+                self.assertEqual(self.fetch.call_count, before + 2)
+                self.fetch.assert_called_with(TOKEN, permitted=ANY)
+                for secret in (TOKEN, 'synthetic-model', identity, host):
+                    self.assertNotIn(secret, str(result))
+        self.config.write_text(self.config.read_text().replace('synthetic-model', 'changed-model'))
+        self.assertEqual(query()['status'], 'unbound')
+
+    def test_relay_requires_a_reviewed_https_base_with_no_overrides(self):
+        for endpoint in ('http://api-us.wegoo.site/v1', 'https://api-us.wegoo.site.attacker.invalid/v1',
+                         'https://other.wegoo.ai/v1', 'https://api-cf.wegoo.ai/v1?other=1',
+                         'https://api-cn.wegoo.ai/v1/extra', 'https://api-us.wegoo.ai:8443/v1',
+                         'https://api-us.wegoo.ai@attacker.invalid/v1'):
+            with self.subTest(endpoint=endpoint):
+                config = CONFIG.replace('https://ai.wegoo.site/v1', endpoint)
+                self.assertIsNone(wallet._route(load_toml(config)))
+        config = CONFIG.replace('ai.wegoo.site', 'api-us.wegoo.site')
+        self.assertIsNone(wallet._route(load_toml(config + 'http_headers = { "X-Route" = "other" }')))
+        self.fetch.assert_not_called()
+
     def test_negotiation_and_only_fixed_read_parameters(self):
         auth = self.request('GET', '/api/auth', headers=self.headers)[2]
         self.assertEqual((auth['accountQuota'], auth['walletQuota']), (1, 1))
         route = '/api/account/quota?client=codex'
-        for suffix in ['&wallet=2', '&wallet=1&wallet=1', '&refresh=1', '&wallet=1&url=other', '&token=ignored']:
+        for suffix in ['&keyQuota=1', '&wallet=1&keyQuota=2', '&wallet=1&keyQuota=1&keyQuota=1',
+                       '&wallet=2', '&wallet=1&wallet=1', '&refresh=1', '&wallet=1&url=other', '&token=ignored']:
             self.assertEqual(self.request('GET', route + suffix, headers=self.headers)[0], 400)
         self.assertEqual(self.request('GET', route, headers=self.headers)[2]['status'], 'unsupported')
         self.fetch.assert_not_called()

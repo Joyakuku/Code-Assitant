@@ -81,15 +81,26 @@ class QuotaController extends ChangeNotifier {
       final enabled = await api.authenticate();
       if (!current() || !enabled.contains(entry) || !api.supportsQuota) return;
       final wallet = api.supportsWallet;
-      final suffix = wallet
-          ? (refresh ? '&wallet=1&refresh=1' : '&wallet=1')
-          : '';
+      final keyQuota = api.supportsKeyQuota;
+      final suffix = [
+        if (wallet) '&wallet=1',
+        if (keyQuota) '&keyQuota=1',
+        if (wallet && refresh) '&refresh=1',
+      ].join();
       final elapsed = Stopwatch()..start();
       final wire = await _w.io.request(
         '/api/account/quota?client=${Uri.encodeQueryComponent(entry)}$suffix',
       );
-      if (!current() || wallet != api.supportsWallet) return;
-      final result = readQuota(wire, walletEntry: wallet ? entry : null);
+      if (!current() ||
+          wallet != api.supportsWallet ||
+          keyQuota != api.supportsKeyQuota) {
+        return;
+      }
+      final result = readQuota(
+        wire,
+        walletEntry: wallet ? entry : null,
+        keyQuota: keyQuota,
+      );
       if (result.lifetime > 0) {
         final remaining = Duration(seconds: result.lifetime) - elapsed.elapsed;
         if (remaining <= Duration.zero) return;

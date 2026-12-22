@@ -22,7 +22,7 @@ class _Quota extends Fixture {
     if (path.startsWith('/api/account/quota?')) {
       expectSync(body, isNull);
       final suffix = fields['walletQuota'] == 1
-          ? (quotaReads == 0 ? '&wallet=1' : '&wallet=1&refresh=1')
+          ? '&wallet=1${fields['keyQuota'] == 1 ? '&keyQuota=1' : ''}${quotaReads == 0 ? '' : '&refresh=1'}'
           : '';
       expectSync(path, '/api/account/quota?client=codex$suffix');
       quotaReads++;
@@ -77,12 +77,28 @@ void main() {
       expect(read({'status': 'unitUnknown'}), contains('单位'));
     },
   );
+  test(
+    'Wegoo key quota needs negotiation and distinguishes unlimited from money',
+    () {
+      final sample = {...wallet, 'kind': 'keyQuota'};
+      QuotaView read() =>
+          readQuota(sample, walletEntry: 'codex', keyQuota: true);
+      expect(quotaSummary(sample, walletEntry: 'codex'), isNot(contains('¥')));
+      expect(read().description, contains('密钥剩余额度 ¥-0.0625 CNY'));
+      sample['unlimited'] = true;
+      expect(read().lifetime, 0);
+      sample.remove('amount');
+      expect(read().message, contains('密钥未设上限'));
+      sample['entry'] = 'other';
+      expect(read().lifetime, 0);
+    },
+  );
   testWidgets(
     'Wegoo reads only on open and refresh, then clears without polling',
     (t) async {
       final io = _Quota()
-        ..fields = {'accountQuota': 1, 'walletQuota': 1}
-        ..result = wallet;
+        ..fields = {'accountQuota': 1, 'walletQuota': 1, 'keyQuota': 1}
+        ..result = {...wallet, 'kind': 'keyQuota'};
       final work = Workbench(io);
       await work.connect(machine);
       addTearDown(() async {
@@ -99,6 +115,7 @@ void main() {
       await t.tap(find.text('服务商额度'));
       await t.pumpAndSettle();
       expect(find.textContaining('¥-0.0625'), findsOneWidget);
+      expect(find.text('维构 AI · 密钥剩余额度'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsNothing);
       await t.tap(find.byTooltip('刷新额度'));
       await t.pumpAndSettle();

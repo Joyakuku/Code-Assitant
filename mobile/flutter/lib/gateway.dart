@@ -457,6 +457,7 @@ class Gateway {
   List<Entry> entries = [];
   bool supportsQuota = false,
       supportsWallet = false,
+      supportsKeyQuota = false,
       supportsReleases = false,
       supportsResume = false,
       supportsContinuity = false,
@@ -548,6 +549,7 @@ class Gateway {
     }
     supportsQuota = a['online'] != false && a['accountQuota'] == 1;
     supportsWallet = supportsQuota && a['walletQuota'] == 1;
+    supportsKeyQuota = supportsWallet && a['keyQuota'] == 1;
     supportsReleases =
         a['online'] != false && a['releases'] is int && a['releases'] == 1;
     supportsResume = a['sessionResume'] == 1;

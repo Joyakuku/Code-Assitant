@@ -340,6 +340,7 @@ export class ReaderSnapshot {
   continuitySupported: boolean = false;
   proseSupported: boolean = false;
   walletQuota: boolean = false;
+  keyQuota: boolean = false;
   continuity: string = '';
   windowStream: boolean = false;
   windowCapabilities?: ArchiveObject;
@@ -858,6 +859,7 @@ export class OnlineReader {
     result.continuitySupported = auth['sessionContinuity'] === 1;
     result.proseSupported = auth['sessionProse'] === 1;
     result.walletQuota = auth['accountQuota'] === 1 && auth['walletQuota'] === 1;
+    result.keyQuota = result.walletQuota && auth['keyQuota'] === 1;
     result.windowStream = auth['windowStream'] === 1 && auth['trustedDevice'] === true;
     result.windowCapabilities = auth['trustedDevice'] === true ? auth['windowStreamCapabilities'] as ArchiveObject : undefined;
     if (auth['online'] !== false && /^[a-f0-9]{64}$/.test(value(auth, 'draftIdentity'))) {
@@ -881,10 +883,11 @@ export class OnlineReader {
     if (!current()) { return new QuotaView(); }
     if (proof.identityRejected) { reject(); return new QuotaView(); }
     if (!enabled?.includes(entry) || !proof.draftGateway) { return new QuotaView('当前接入暂不可用'); }
-    const suffix = proof.walletQuota ? (refresh ? '&wallet=1&refresh=1' : '&wallet=1') : '';
+    const suffix = proof.walletQuota ? '&wallet=1' + (proof.keyQuota ? '&keyQuota=1' : '') +
+      (refresh ? '&refresh=1' : '') : '';
     const raw = await this.http.json(this.base, '/api/account/quota?client=' + encodeURIComponent(entry) + suffix, cookie) as ArchiveObject;
     if (!await this.bound() || !current()) { return new QuotaView(); }
-    return QuotaView.read(raw, entry, proof.walletQuota);
+    return QuotaView.read(raw, entry, proof.walletQuota, proof.keyQuota);
   }
   async releaseRequest(action: string, fields: ArchiveObject, permitted: () => boolean,
     reject: () => void): Promise<ArchiveObject> {

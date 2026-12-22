@@ -1,6 +1,21 @@
 # 更新记录
 
 ## 未发布
+
+## v0.13.1 · 2026-12-22
+
+- **2026-12-22 · 配套发行**　网关 v0.13.1、Android 0.5.1（8）和鸿蒙 2.6.1（150）沿用私网协议 v2。更新版本声明与 Android 关于页，明确[各平台独立版本与分支](docs/gateway-hosts.md#平台分支的工作方式)。197 项后端和 312 项前端测试通过，Android 发行证书及双架构已核对，鸿蒙未签名公开包编译通过。真实安装另在发布后核验。
+
+- **2026-12-22 · Wegoo 直接查密钥额度**　Android 和鸿蒙在[服务商额度](docs/quota-display.md#查看-wegoo-密钥额度)使用已配置的本机模型密钥，无需额外授权。单独显示未设上限，已绑定的账户钱包仍优先。网关与两端协商后生效，旧端沿用钱包逻辑。60 项 Python、9 项 Flutter 和 3 项鸿蒙隔离测试通过，未查询真实账单、安装或实测设备。
+
+- **2026-12-22 · Wegoo 中转线路额度查询**　[服务商额度](docs/quota-display.md#绑定-wegoo-钱包)支持 Wegoo 国内加速、全球加速和美国直连，兼容原美国直连 `.site` 地址。钱包令牌仅发送到账户站点，换线需重新绑定。42 项 Python、8 项 Flutter 和 3 项鸿蒙定向测试通过。本机配置与运行时识别通过，未绑定真实钱包、核对账单或实测手机。
+
+- **2026-12-22 · Linux DSH Web 重连**　修复旧进程号被其他进程或线程复用时误报重复接入的问题。同一档案并发启动时只允许一个实例发布端点。保留原绑定和凭据，补充[排查说明](docs/deepseek-harness.md#鸿蒙原生工作台连接-dsh-web)和[决策记录](.agents/notes/implemented/architecture/2026-12-16-harmony-dsh-web.md)。18 项 Node、101 项 Python 测试及隔离 Web 档案检查通过。本机原档案通过网关握手和私网 v2 会话列表检查，未在手机实测或发送模型消息。
+
+- **2026-12-22 · Linux 网关显示 DSH Web**　概览新增 DSH 接入状态、独立检查按钮和故障提示。后台刷新期间不沿用旧连接结论，收起后暂停定时检查。同步[操作说明](docs/gateway-hosts.md#linux-查看-dsh-web)和[决策记录](.agents/notes/implemented/architecture/2026-12-21-gateway-platform-branches.md)。54 项定向测试通过、2 项跳过，Linux 实例验证 Web 档案识别和手动复查。断开与实例替换使用模拟数据，未中断真实会话或验证其他桌面平台。
+
+- **2026-12-22 · 桌面网关私网核验**　在 Tailscale 私网区加入“重新核验”。窗口可见时自动复查过期地址，保留 Codex 连接状态，失败时禁止复制。同步[使用说明](docs/gateway-hosts.md#打开托盘)和[决策记录](.agents/notes/implemented/architecture/2026-12-21-gateway-platform-branches.md)。31 项定向测试、笔记校验及 Linux 本机私网检查通过。未实测 Windows、macOS 或账号退出后的重新登录。
+
 ## v0.13.0 · 2026-12-22
 
 - **2026-12-22 · 私网协议 v2 发行准备**　网关、Android 和鸿蒙需配套升级。首次切换请按[升级说明](docs/private-releases.md#首次切换到私网协议-v2)手动安装。正式更新以签名清单和已核验的发行附件为准。

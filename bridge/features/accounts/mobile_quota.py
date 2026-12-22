@@ -56,7 +56,7 @@ def project(entry, source, scope, usage):
     return result
 
 
-def read(server, entry, *, money=False, refresh=False):
+def read(server, entry, *, money=False, refresh=False, key_quota=False):
     manager = server.desktop_sessions
     def check():
         if manager:
@@ -92,7 +92,7 @@ def read(server, entry, *, money=False, refresh=False):
                     usage = {}
             if identity is not None:
                 check()
-                result = wallet.read(server, entry, identity, account, refresh)
+                result = wallet.read(server, entry, identity, account, refresh, key_quota=key_quota)
                 check()
                 return result
         elif client == 'zcode':

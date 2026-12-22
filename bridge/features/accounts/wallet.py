@@ -48,14 +48,19 @@ def scope(server, entry, account, rpc):
 
 
 def _local_identity(server, entry, account, expected=None):
+    credentials = _local_credentials(server, entry, account, expected)
+    return credentials[0] if credentials else ''
+
+
+def _local_credentials(server, entry, account, expected=None):
     from bridge.features.endpoints.registry import load_toml
     home = account.home.resolve()
     local = _route(load_toml((home / 'config.toml').read_text(encoding='utf-8')))
     if not local or (expected and local != expected):
-        return ''
+        return None
     provider, _, env_key, shared_auth, bearer, _ = local
     if env_key and bearer:
-        return ''
+        return None
     if env_key:
         key = os.environ.get(env_key)
     elif bearer:
@@ -66,15 +71,15 @@ def _local_identity(server, entry, account, expected=None):
         except FileNotFoundError:
             auth = {}
         if auth.get('tokens') or auth.get('auth_mode') not in (None, 'apikey'):
-            return ''
+            return None
         key = auth.get('OPENAI_API_KEY') or os.environ.get('OPENAI_API_KEY')
         if os.environ.get('OPENAI_API_KEY') not in (None, key):
-            return ''
+            return None
     else:
-        return ''
+        return None
     if not isinstance(key, str) or not key.strip():
-        return ''
-    return _digest('wegoo-v1', server.auth.draft_identity, entry, str(home), local, key)
+        return None
+    return _digest('wegoo-v1', server.auth.draft_identity, entry, str(home), local, key), local[1], key
 
 
 def current_scope(server, entry):
@@ -167,7 +172,7 @@ class WalletCache:
             if not binding or self.cached and self.cached[0] == binding:
                 self.cached = None
 
-    def read(self, binding, token, refresh, permitted):
+    def read(self, binding, refresh, fetch):
         with self.lock:
             if not refresh and self.cached and self.cached[0] == binding:
                 _, at, value = self.cached
@@ -186,7 +191,7 @@ class WalletCache:
                 return dict(status='unavailable')
         result = dict(status='unavailable')
         try:
-            amount = wegoo.balance(token, permitted=permitted)
+            amount = fetch()
             result = dict(status='ok', updatedAt=int(time.time()), **amount)
         except wegoo.WalletError as error:
             result = dict(status=error.args[0])
@@ -199,20 +204,32 @@ class WalletCache:
         return result
 
 
-def read(server, entry, identity, account, refresh):
+def read(server, entry, identity, account, refresh, *, key_quota=False):
     path = path_for(server.bridge.data_dir, entry)
     row = load(path, identity)
     empty = dict(kind='wallet', source='Wegoo', entry=entry, status='unbound', windows=[], binding='')
-    if not row:
+    if not row and (not key_quota or not identity):
         account.wallet_cache.discard()
-        return empty
-    binding = _digest(identity, row['generation'], row['token'])
+        return dict(empty, kind='keyQuota') if key_quota else empty
+    if row:
+        binding = _digest(identity, row['generation'], row['token'])
+    else:
+        empty['kind'] = 'keyQuota'
+        binding = _digest('wegoo-key-limit', identity)
 
     def permitted():
         return (server.desktop_sessions.navigation_clients().count(entry) == 1 and
                 _local_identity(server, entry, account) == identity and load(path, identity) == row)
 
-    result = account.wallet_cache.read(binding, row['token'], refresh, permitted)
+    def fetch():
+        if row:
+            return wegoo.balance(row['token'], permitted=permitted)
+        credentials = _local_credentials(server, entry, account)
+        if not credentials or credentials[0] != identity:
+            raise wegoo.WalletError('unbound')
+        return wegoo.key_quota(credentials[1], credentials[2], permitted=permitted)
+
+    result = account.wallet_cache.read(binding, refresh, fetch)
     # The account lock must never cover the third-party network round trip.
     if current_scope(server, entry) != identity or load(path, identity) != row:
         account.wallet_cache.discard(binding)

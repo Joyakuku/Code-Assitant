@@ -3,7 +3,9 @@ import 'transport.dart';
 int? quotaLifetime(Json result) {
   if (!['ok', 'exhausted'].contains(result['status'])) return null;
   final seconds = result['validFor'];
-  if (result.containsKey('validFor') || result['kind'] == 'wallet') {
+  if (result.containsKey('validFor') ||
+      result['kind'] == 'wallet' ||
+      result['kind'] == 'keyQuota') {
     return seconds is int && seconds >= 1 && seconds <= 300 ? seconds : null;
   }
   // Legacy gateways only include server timestamps. Do not compare clocks
@@ -33,11 +35,20 @@ class QuotaView {
     this.source = '',
     this.updated = '',
     this.balance = '',
+    this.isKeyQuota = false,
     this.windows = const [],
     this.lifetime = 0,
   });
   final String message, source, updated, balance;
   final List<QuotaWindow> windows;
+  final bool isKeyQuota;
+  String get title => isKeyQuota
+      ? '维构 AI · 密钥剩余额度'
+      : balance.isNotEmpty
+      ? '维构 AI · 账户钱包'
+      : source.isEmpty
+      ? '当前接入'
+      : source;
   final int lifetime;
 
   num? get percent {
@@ -63,14 +74,14 @@ class QuotaView {
 
   String get description => [
     if (message.isNotEmpty) message,
-    if (balance.isNotEmpty) '维构 AI · 账户钱包 $balance',
+    if (balance.isNotEmpty) '$title $balance',
     for (final window in windows)
       '${window.label} 剩余 ${window.remaining} ${window.unit}${window.reset.isEmpty ? '' : '，重置于 ${window.reset}'}',
     if (updated.isNotEmpty) '$source · 更新于 $updated',
   ].join('，');
 }
 
-QuotaView readQuota(Json result, {String? walletEntry}) {
+QuotaView readQuota(Json result, {String? walletEntry, bool keyQuota = false}) {
   const unavailable = QuotaView(message: '暂时无法读取额度');
   if (result['status'] == 'unsupported') {
     return const QuotaView(message: '当前服务商不支持额度查询');
@@ -80,12 +91,25 @@ QuotaView readQuota(Json result, {String? walletEntry}) {
   ).toString().split('.').first;
   final updated = result['updatedAt'];
   final source = str(result['source']);
-  final wallet = result['kind'] == 'wallet';
+  final key = result['kind'] == 'keyQuota';
+  if (key && !keyQuota) return unavailable;
+  final wallet = result['kind'] == 'wallet' || key;
   if (wallet) {
     if (source != 'Wegoo' ||
         walletEntry == null ||
         result['entry'] != walletEntry) {
       return unavailable;
+    }
+    if (key && result['status'] != 'ok') {
+      return QuotaView(
+        isKeyQuota: true,
+        message: switch (result['status']) {
+          'unbound' => '当前接入已变化，请刷新额度',
+          'unauthorized' => '请检查当前 Wegoo API 密钥及访问权限',
+          'unitUnknown' => 'Wegoo 额度的计量单位待核对',
+          _ => '暂时无法读取 Wegoo 密钥额度，请稍后重试',
+        },
+      );
     }
     switch (result['status']) {
       case 'unbound':
@@ -112,6 +136,18 @@ QuotaView readQuota(Json result, {String? walletEntry}) {
     return unavailable;
   }
   if (wallet) {
+    if (result.containsKey('unlimited')) {
+      if (!key || result['unlimited'] != true || result.containsKey('amount')) {
+        return unavailable;
+      }
+      return QuotaView(
+        isKeyQuota: true,
+        message: 'Wegoo 密钥未设上限，实际可用额度取决于账户余额',
+        source: source,
+        updated: timestamp(updated),
+        lifetime: lifetime,
+      );
+    }
     final amount = result['amount'];
     final precision = result['precision'];
     if (amount is! String ||
@@ -126,6 +162,7 @@ QuotaView readQuota(Json result, {String? walletEntry}) {
       source: source,
       updated: timestamp(updated),
       lifetime: lifetime,
+      isKeyQuota: key,
       balance: '$symbol$amount ${result['currency']}',
     );
   }

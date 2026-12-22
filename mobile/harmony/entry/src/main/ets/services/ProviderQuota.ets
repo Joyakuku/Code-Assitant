@@ -17,6 +17,10 @@ export class QuotaView {
   updated: string = '';
   lifetime: number = 0;
   balance: string = '';
+  isKeyQuota: boolean = false;
+  title(): string {
+    return this.isKeyQuota ? '维构 AI · 密钥剩余额度' : this.balance ? '维构 AI · 账户钱包' : this.source || '当前接入';
+  }
   windows: QuotaWindow[] = [];
   constructor(message: string = '') { this.message = message; }
 
@@ -36,7 +40,7 @@ export class QuotaView {
   description(): string {
     const text: string[] = [];
     if (this.message) { text.push(this.message); }
-    if (this.balance) { text.push('维构 AI · 账户钱包 ' + this.balance); }
+    if (this.balance) { text.push(this.title() + ' ' + this.balance); }
     for (const window of this.windows) {
       text.push(window.label + ' 剩余 ' + window.remaining + ' ' + window.unit +
         (window.reset ? '，重置于 ' + window.reset : ''));
@@ -45,13 +49,22 @@ export class QuotaView {
     return text.join('，');
   }
 
-  static read(raw: ArchiveObject, entry: string, wallet: boolean): QuotaView {
+  static read(raw: ArchiveObject, entry: string, wallet: boolean, keyQuota: boolean = false): QuotaView {
     const missing = new QuotaView('暂时无法读取额度');
     const time = raw['updatedAt'], source = raw['source'], binding = raw['binding'];
     if (raw['status'] === 'unsupported') { return new QuotaView('当前服务商不支持额度查询'); }
-    const money = raw['kind'] === 'wallet';
+    const key = raw['kind'] === 'keyQuota';
+    if (key && !keyQuota) { return missing; }
+    const money = raw['kind'] === 'wallet' || key;
     if (money) {
       if (!wallet || raw['entry'] !== entry || source !== 'Wegoo') { return missing; }
+      if (key && raw['status'] !== 'ok') {
+        const failure = new QuotaView(raw['status'] === 'unbound' ? '当前接入已变化，请刷新额度' :
+          raw['status'] === 'unauthorized' ? '请检查当前 Wegoo API 密钥及访问权限' :
+          raw['status'] === 'unitUnknown' ? 'Wegoo 额度的计量单位待核对' : '暂时无法读取 Wegoo 密钥额度，请稍后重试');
+        failure.isKeyQuota = true;
+        return failure;
+      }
       if (raw['status'] === 'unbound') { return new QuotaView('请在电脑端配置或重新核对 Wegoo 钱包'); }
       if (raw['status'] === 'unauthorized') { return new QuotaView('请在电脑端重新授权 Wegoo 钱包'); }
       if (raw['status'] === 'unitUnknown') { return new QuotaView('Wegoo 钱包的计量单位待核对'); }
@@ -68,6 +81,12 @@ export class QuotaView {
     view.updated = new Date(time * 1000).toLocaleString();
     view.lifetime = typeof supplied === 'number' ? supplied : 300;
     if (money) {
+      view.isKeyQuota = key;
+      if (raw['unlimited'] !== undefined) {
+        if (!key || raw['unlimited'] !== true || raw['amount'] !== undefined) { return missing; }
+        view.message = 'Wegoo 密钥未设上限，实际可用额度取决于账户余额';
+        return view;
+      }
       const amount = raw['amount'], currency = raw['currency'];
       if ((currency !== 'CNY' && currency !== 'USD') || typeof amount !== 'string' ||
         !/^-?(0|[1-9][0-9]{0,15})\.[0-9]{2,12}$/.test(amount) ||

@@ -290,3 +290,56 @@ class LinuxControlEvents(unittest.TestCase):
             self.assertEqual(wait.rescan_interval, .2)
             wait(.05)
             fallback.assert_called_once_with(.05)
+
+
+class DshTrayStatus(unittest.TestCase):
+    def setUp(self):
+        from bridge.app.console import dsh_status
+        self.read = dsh_status
+        self.manager = Mock()
+        self.manager.inspect.return_value = {'instance': 'a', 'trial': False}
+        self.record = {'instanceId': 'a', 'desktopSessionsManagement': True}
+        self.control = self.enterContext(patch('bridge.app.console.read_record', return_value=self.record))
+        self.send = self.enterContext(patch('bridge.app.console.request_pairing'))
+        self.row = dict(id='deepseek', enabled=True, installed=True, connected=True, webProfile=True)
+        self.result = dict(clients=[self.row], gatewayRunning=True, pending=False)
+        self.send.return_value = self.result
+
+    def test_web_identity_requires_web_profile_and_live_connection(self):
+        for fields, title, label in (
+                ({}, 'DSH Web', '已连接'),
+                ({'webProfile': False}, 'DeepSeek Harness', '已连接'),
+                ({'enabled': False}, 'DSH Web', '未启用'),
+                ({'connected': False, 'historyAvailable': True}, 'DSH Web', '未连接'),
+                ({'connected': False, 'connectionState': 'connecting'}, 'DSH Web', '正在连接'),
+                ({'connected': False, 'setupStatus': 'restart-required'}, 'DSH Web', '待重载'),
+                ({'connected': 'true'}, 'DeepSeek Harness', '状态未知')):
+            with self.subTest(fields=fields):
+                self.send.return_value = dict(self.result, clients=[dict(self.row, **fields)])
+                status = self.read(self.manager, 'a')
+                self.assertEqual((status.title, status.label), (title, label))
+
+    @patch('bridge.app.console.time.sleep')
+    def test_pending_cache_is_never_used_and_only_first_read_requests_refresh(self, sleep):
+        self.send.side_effect = [dict(self.result, pending=True),
+                                 dict(self.result, clients=[dict(self.row, connected=False)])]
+        self.assertEqual(self.read(self.manager, 'a', refresh=True).label, '未连接')
+        self.assertEqual([c.args[1] for c in self.send.call_args_list], [
+            {'action': 'desktop-sessions', 'value': {'action': 'clients', 'refresh': True}},
+            {'action': 'desktop-sessions', 'value': {'action': 'clients'}}])
+        for call in self.send.call_args_list:
+            self.assertEqual(call.kwargs['expected'], self.record)
+
+    def test_unconfirmed_records_and_failures_never_claim_connection(self):
+        self.assertEqual(self.read(self.manager, 'other').label, '状态未知')
+        self.send.assert_not_called()
+        for failure in [dict(self.result, refreshError='private'), dict(self.result, clients=[]),
+                        dict(self.result, clients=[self.row, self.row]), dict(self.result, gatewayRunning=False),
+                        dict(self.result, pending=None), TimeoutError('private')]:
+            self.send.side_effect = [failure]
+            status = self.read(self.manager, 'a')
+            self.assertEqual(status.label, '状态未知')
+            self.assertNotIn('private', status.detail)
+        self.send.side_effect = [self.result]
+        self.control.side_effect = [self.record, dict(self.record, instanceId='new')]
+        self.assertEqual(self.read(self.manager, 'a').label, '状态未知')

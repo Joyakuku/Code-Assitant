@@ -694,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                                          **({'displayPreferences': {'version': 1, 'gatewayId': self.server.display_gateway_id, 'sync': True}} if session else {}),
                                          **app_stream.capabilities(self.server, session, self.headers),
                                          **({'releases': 1} if session and getattr(self.server, 'releases', None) else {}),
-                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionContinuity': 1, 'sessionProse': 1, 'accountQuota': 1, 'walletQuota': 1, 'backgroundTasks': 1} if session else {}),
+                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionContinuity': 1, 'sessionProse': 1, 'accountQuota': 1, 'walletQuota': 1, 'keyQuota': 1, 'backgroundTasks': 1} if session else {}),
                                          **({'enabledClients': self.server.desktop_sessions.navigation_clients() if self.server.desktop_sessions else ['codex']} if session else {}),
                                          **({'listCacheIdentity': hashlib.sha256((self.server.instance_id + '\0' + session['csrf']).encode()).hexdigest()} if session else {}),
                                          **({"computer": {"name": socket.gethostname(), "platform": platform.system()}} if session else {}),
@@ -1174,10 +1174,12 @@ class Handler(BaseHTTPRequestHandler):
                 from bridge.features.accounts import mobile_quota
                 options = {key: value for key, value in query.items() if key != 'client'}
                 if (write or len(query.get('client', [])) != 1 or
-                        options not in ({}, {'wallet': ['1']}, {'wallet': ['1'], 'refresh': ['1']})):
+                        options and (options.get('wallet') != ['1'] or
+                                     not options.keys() <= {'wallet', 'refresh', 'keyQuota'} or
+                                     any(value != ['1'] for value in options.values()))):
                     raise ValueError('额度查询参数无效')
                 return self.output(200, mobile_quota.read(self.server, query['client'][0],
-                    money='wallet' in options, refresh='refresh' in options))
+                    money='wallet' in options, refresh='refresh' in options, key_quota='keyQuota' in options))
             account_bridge = self.server.bridge
             if path == '/api/account' or path.startswith('/api/accounts') or path == '/api/account/reset':
                 entry = query.get('entry', ['desktop'])[0]

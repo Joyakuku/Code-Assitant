@@ -1,4 +1,5 @@
 """Optional, local-only Qt shell. The gateway never imports Qt."""
+from dataclasses import replace
 import hashlib
 import math
 import os
@@ -11,7 +12,7 @@ from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor, QPen, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QDialog, QLabel, QMenu, QPushButton,
                                QCheckBox, QFrame, QHBoxLayout, QSystemTrayIcon, QVBoxLayout)
-from .console import Status, network_report, register_desktop, snapshot, watch_snapshot
+from .console import DshStatus, Status, dsh_status, network_report, register_desktop, snapshot, watch_snapshot
 
 
 def icon(verified):
@@ -38,6 +39,7 @@ class Tray(QObject):
     update_result = Signal(str)
     registration_result = Signal(int, bool)
     network_result = Signal(str)
+    dsh_result = Signal(int, str, object)
 
     def __init__(self, manager):
         super().__init__()
@@ -96,13 +98,14 @@ class Tray(QObject):
             content.setContentsMargins(17, 15, 17, 15)
             content.setSpacing(10)
             row = QHBoxLayout()
-            row.addWidget(label(title, 'title'))
+            heading = label(title, 'title')
+            row.addWidget(heading)
             row.addStretch()
             badge = label()
             row.addWidget(badge)
             content.addLayout(row)
             layout.addWidget(frame)
-            return content, badge
+            return content, badge, heading
 
         header = QHBoxLayout()
         header.setSpacing(12)
@@ -120,7 +123,7 @@ class Tray(QObject):
         header.addWidget(self.heading, 0, Qt.AlignVCenter)
         layout.addLayout(header)
 
-        private, self.network_state = section('Tailscale 私网')
+        private, self.network_state, _ = section('Tailscale 私网')
         self.address = label('', 'address', True)
         self.address.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.address.setAccessibleName('手机连接地址')
@@ -128,11 +131,15 @@ class Tray(QObject):
         actions = QHBoxLayout()
         self.network_note = label('', 'muted', True)
         actions.addWidget(self.network_note, 1)
+        self.verify_button = button('重新核验', self.refresh)
+        self.verify_button.setAccessibleName('重新核验 Tailscale 私网')
+        self.verify_button.setToolTip('重新检查本机网关、Tailscale 身份和私网转发')
+        actions.addWidget(self.verify_button)
         self.copy_button = button('复制地址', self.copy_origin)
         actions.addWidget(self.copy_button)
         private.addLayout(actions)
 
-        desktop, self.desktop_state = section('Codex 桌面端')
+        desktop, self.desktop_state, _ = section('Codex 桌面端')
         self.details = label('', 'body', True)
         desktop.addWidget(self.details)
         self.registration = label('', 'muted', True)
@@ -144,6 +151,21 @@ class Tray(QObject):
         controls.addWidget(self.probe_button)
         controls.addStretch()
         desktop.addLayout(controls)
+        self.dsh_button = None
+        if sys.platform.startswith('linux'):
+            self.dsh_serial = 0
+            self.dsh_checked = 0.0
+            self.dsh_instance = ''
+            dsh, self.dsh_badge, self.dsh_title = section('DeepSeek Harness')
+            line = QHBoxLayout()
+            self.dsh_note = label('', 'muted', True)
+            line.addWidget(self.dsh_note, 1)
+            self.dsh_button = button('检查连接', self.check_dsh)
+            self.dsh_button.setToolTip('只检查当前接入，不启动 DSH 或修改插件')
+            line.addWidget(self.dsh_button)
+            dsh.addLayout(line)
+            self.dsh_result.connect(self.dsh_completed)
+            self.probe_button.setAccessibleName('检查 Codex 桌面端连接')
         self.message = label('', 'muted', True)
         layout.addWidget(self.message)
 
@@ -152,7 +174,7 @@ class Tray(QObject):
         self.settings_layout = QVBoxLayout(self.options)
         self.settings_layout.setContentsMargins(16, 14, 16, 14)
         self.settings_layout.setSpacing(10)
-        self.auto_check = QCheckBox('实例变更时自动检查连接')
+        self.auto_check = QCheckBox('自动检查接入状态' if self.dsh_button is not None else '实例变更时自动检查连接')
         self.auto_check.setChecked(True)
         self.auto_check.toggled.connect(self.auto_changed)
         self.settings_layout.addWidget(self.auto_check)
@@ -260,6 +282,8 @@ class Tray(QObject):
         self.window.raise_()
         self.window.activateWindow()
         self.refresh()
+        if self.dsh_button is not None and time.monotonic() - self.dsh_checked >= 15:
+            self.check_dsh(refresh=False)
 
     def show_settings(self):
         self.setting.setChecked(True)
@@ -301,9 +325,45 @@ class Tray(QObject):
             self.render(Status('正在检查网关', '控制记录已变化'))
             if self.auto_check.isChecked():
                 self.refresh()
-        elif not self.running and self.current.origin and time.time() - self.current.checked > 120:
-            self.render(Status(self.current.label, '上次核验已过期，请重新检查连接。',
-                               self.current.instance, self.current.version, self.current.mode))
+        elif not self.running and self.current.origin and not 0 <= time.time() - self.current.checked <= 120:
+            self.render(replace(self.current, origin='', checked=0,
+                                detail='上次核验已过期，请点击“重新核验”。'))
+            if self.window.isVisible():
+                self.refresh()
+
+        if (self.dsh_button is not None and self.window.isVisible() and self.auto_check.isChecked()
+                and time.monotonic() - self.dsh_checked >= 30):
+            self.check_dsh(refresh=False)
+
+    def check_dsh(self, *, refresh=True):
+        instance = self.current.instance
+        if not instance or not self.dsh_button.isEnabled():
+            return
+        self.dsh_serial += 1
+        serial = self.dsh_serial
+        self.dsh_button.setEnabled(False)
+        self.dsh_button.setText('检查中…')
+        self.badge(self.dsh_badge, '检查中', 'neutral')
+        self.dsh_note.setText('正在核对本机接入…')
+
+        def read():
+            result = dsh_status(self.manager, instance, refresh=refresh)
+            self.dsh_result.emit(serial, instance, result)
+        threading.Thread(target=read, daemon=True).start()
+
+    def dsh_completed(self, serial, instance, result):
+        if serial != self.dsh_serial or instance != self.current.instance:
+            return
+        self.dsh_checked = time.monotonic()
+        if instance and result.label == '状态未知':
+            result = replace(result, title=self.dsh_title.text())
+        self.dsh_title.setText(result.title)
+        self.dsh_note.setText(result.detail)
+        role = {'已连接': 'ok', '未连接': 'attention', '待重载': 'attention'}.get(result.label, 'neutral')
+        self.badge(self.dsh_badge, result.label, role)
+        self.dsh_button.setAccessibleName(f'检查 {result.title} 连接')
+        self.dsh_button.setText('检查连接')
+        self.dsh_button.setEnabled(bool(instance))
 
     def start_network_test(self):
         if not self.test_network.isEnabled():
@@ -345,6 +405,8 @@ class Tray(QObject):
             self.probe_button.setText('正在检查…')
             self.probe_button.setEnabled(False)
         self.running = True
+        self.verify_button.setEnabled(False)
+        self.verify_button.setText('核验中…' if not watch else '重新核验')
         generation, previous = self.generation, self.current
         def read():
             state = watch_snapshot(self.manager, previous) if watch else snapshot(self.manager, probe=probe)
@@ -354,10 +416,20 @@ class Tray(QObject):
     def completed(self, generation, result):
         if generation == self.generation:
             self.render(result)
+            if (self.dsh_button is not None and self.window.isVisible()
+                    and time.monotonic() - self.dsh_checked >= 15):
+                self.check_dsh(refresh=False)
 
     def render(self, state):
         self.current = state
+        if self.dsh_button is not None and (not state.instance or self.dsh_instance != state.instance):
+            self.dsh_instance = state.instance
+            self.dsh_serial += 1
+            self.dsh_completed(self.dsh_serial, state.instance, DshStatus())
+            self.dsh_checked = float('-inf')
         self.running = False
+        self.verify_button.setText('重新核验')
+        self.verify_button.setEnabled(not self.registering)
         self.tray.setIcon(icon(bool(state.origin)))
         self.title.setText(state.label)
         self.tray.setToolTip(state.label + ' · ' + state.detail + '\nCodex　' + state.desktop_detail)
@@ -458,6 +530,7 @@ class Tray(QObject):
         self.generation += 1
         self.running = False
         self.registering = True
+        self.verify_button.setEnabled(False)
         self.message.clear()
         self.probe_button.setEnabled(False)
         generation, instance = self.generation, self.current.instance

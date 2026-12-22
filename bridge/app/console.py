@@ -81,6 +81,70 @@ def _account_request(manager, info, value, timeout):
     return result
 
 
+@dataclass(frozen=True)
+class DshStatus:
+    title: str = 'DeepSeek Harness'
+    label: str = '状态未知'
+    detail: str = '请确认网关正在运行，再检查连接。'
+
+
+def dsh_status(manager, instance, *, refresh=False):
+    """Use the local inventory only. Never scan, enable, launch or read sessions."""
+    unknown = DshStatus()
+    try:
+        record = read_record(manager.record)
+        if (not instance or not record or record.get('desktopSessionsManagement') is not True
+                or record.get('instanceId') != instance):
+            return unknown
+        info = manager.inspect()
+        if info.get('instance') != instance or info.get('trial'):
+            return unknown
+        # A forced refresh returns the previous inventory while a new one is pending.
+        # Only request it once. Subsequent reads join the running check.
+        deadline = time.monotonic() + 8
+        value = {'action': 'clients', 'refresh': refresh}
+        while True:
+            result = request_pairing(manager.directory, {'action': 'desktop-sessions', 'value': value},
+                                     timeout=3, expected=record)
+            if (read_record(manager.record) != record or not isinstance(result, dict)
+                    or 'refreshError' in result):
+                return unknown
+            if result.get('pending') is False:
+                if result.get('gatewayRunning') is not True:
+                    return unknown
+                break
+            if result.get('pending') is not True or time.monotonic() >= deadline:
+                return unknown
+            time.sleep(.4)
+            value = {'action': 'clients'}
+        rows = [row for row in result['clients'] if row.get('id') == 'deepseek']
+        if len(rows) != 1:
+            return unknown
+        row = rows[0]
+        web = row.get('webProfile') is True
+        title = 'DSH Web' if web else 'DeepSeek Harness'
+        if row.get('enabled') is False:
+            if row.get('installed') is False:
+                return DshStatus(title, '未发现', '请检查本机安装或原有的插件绑定。')
+            return DshStatus(title, '未启用', '请先在电脑上启用对应的 DSH 接入。')
+        if row.get('enabled') is not True or row.get('installed') is not True:
+            return unknown
+        if row.get('connected') is True:
+            return DshStatus(title, '已连接', '接入插件已连接，可在移动端查看会话。' if web
+                             else '已连接本机接入，账号由原客户端管理。')
+        if row.get('connected') is not False:
+            return unknown
+        if row.get('connectionState') in ('starting', 'connecting'):
+            return DshStatus(title, '正在连接', '连接尚未完成，请稍后再检查。')
+        if row.get('setupStatus') == 'restart-required':
+            return DshStatus(title, '待重载', '请先保存工作，再在原客户端重载接入插件。')
+        return DshStatus(title, '未连接', '请检查原 DSH Web 实例和接入插件，再重试。' if web
+                         else '请检查原客户端和已绑定的接入插件，再重试。')
+    except Exception:
+        # Control errors can contain profile names, paths and account information.
+        return unknown
+
+
 def desktop_status(manager, info, *, probe=False):
     return _desktop_status(manager, info, probe=probe)[:2]
 
