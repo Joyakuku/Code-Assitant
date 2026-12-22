@@ -11,7 +11,7 @@ from bridge.app.upgrade import Coordinator
 from bridge.app import tray
 from bridge.platforms.windows.local_service import directory
 from bridge.app.lifecycle import read_record, request_pairing
-from bridge.app import portable_update
+from bridge.app import portable_update, windows_dsh
 from bridge.features.releases import windows_entry
 from bridge.platforms.windows.login_start import login_start
 from bridge.features.auth.tls import client_context
@@ -138,6 +138,8 @@ class DesktopTray(tray.Tray):
             QMessageBox.warning(self.window, '启动设置', '无法更改登录启动项，请核对是否已有其他安装。')
 
     def connect_dsh(self):
+        if self.registering or not self.dsh.isEnabled():
+            return
         instance = self.current.instance
         if not instance:
             self.message.setText('请先核对本机网关状态。')
@@ -147,26 +149,8 @@ class DesktopTray(tray.Tray):
         self.message.setText('正在核验 DeepSeek Harness…')
 
         def connect():
-            try:
-                _, record = portable_update.owner(self.manager, ROOT, instance)
-                def command(value):
-                    return request_pairing(self.manager.directory, {'action': 'desktop-sessions', 'value': value},
-                                           timeout=90, expected=record)
-                rows = command({'action': 'scan'})['clients']
-                row = next((r for r in rows if r['id'] == 'deepseek'), {})
-                if not row.get('installed'):
-                    self.dsh_result.emit('未发现本机 DeepSeek Harness，请检查安装位置。')
-                    return
-                if not row.get('connected') or not row.get('enabled'):
-                    action = ({'action': 'connect-deepseek'} if row.get('enabled') else
-                              {'action': 'toggle-client', 'provider': 'deepseek', 'enabled': True})
-                    rows = command(action)['clients']
-                    row = next(r for r in rows if r['id'] == 'deepseek')
-                portable_update.owner(self.manager, ROOT, instance)
-                self.dsh_result.emit('DSH 已连接。' if row.get('connected') else
-                                     '请完成 DSH 首次设置或重启 DSH，再点击连接核验。')
-            except Exception:
-                self.dsh_result.emit('未确认 DSH 连接，请检查应用状态和接入配置。')
+            result = windows_dsh.connect(self.manager, ROOT, instance, self.progress.emit)
+            self.dsh_result.emit(result)
         threading.Thread(target=connect, daemon=True).start()
 
     def dsh_done(self, text):

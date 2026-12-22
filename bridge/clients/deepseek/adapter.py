@@ -139,13 +139,14 @@ class DeepSeek:
         endpoint = self.directory/'endpoint.json'
         pending = json.loads(endpoint.read_text('utf-8')) if changed and endpoint.is_file() else previous.get('pendingEndpoint')
         if changed:
-            temp = target.with_suffix('.tmp')
-            temp.write_bytes(content)
-            temp.chmod(0o600)
-            if target.read_bytes() != before:
-                temp.unlink()
-                raise provenance.ProvenanceError('Harness 接入源码在更新期间变化，尚未替换')
-            temp.replace(target)
+            temp = target.with_name('.source-'+secrets.token_hex(12))
+            try:
+                provenance.create_source(temp, content)
+                if target.read_bytes() != before:
+                    raise provenance.ProvenanceError('Harness 接入源码在更新期间变化，尚未替换')
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
         self._record_installation(content, previous=previous, pending_endpoint=pending)
         self.legacy_protocol = False
         return {'installed': True, 'changed': changed, 'restartRequired': True,
@@ -188,10 +189,12 @@ class DeepSeek:
             if not isinstance(saved.get('token'), str) or not saved['token'] or saved.get('endpoint') != str(self.directory/'endpoint.json'):
                 raise ValueError('Harness 接入配置无效，请先移除接入后重新扫描')
         if source_changed:
-            temp = target.with_suffix('.tmp')
-            temp.write_bytes(content)
-            temp.chmod(0o600)
-            temp.replace(target)
+            temp = target.with_name('.source-'+secrets.token_hex(12))
+            try:
+                provenance.create_source(temp, content)
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
         if not owned:
             backup = self.directory/'cordis.patch.before-mobile.yml'
             if not backup.exists():

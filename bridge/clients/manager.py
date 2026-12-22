@@ -3571,6 +3571,29 @@ class DesktopSessions:
         result = launch_deepseek(row)
         self._deepseek_launched(result)
 
+    def _repair_deepseek_permissions(self):
+        """Only an explicit local tray action may repair the default Windows connector."""
+        if sys.platform != 'win32' or not self.gateway_running or self.instance is not None:
+            raise ValueError('请从本机 Windows 网关连接 DSH。')
+        from bridge.clients.deepseek.windows_permissions import repair_on_connect
+        with self.client_lock, self._changing('deepseek'):
+            if self.config.get('deepseekManualBinding'):
+                return {'repaired': False}
+            row = self._descriptor('deepseek')
+            directory = self.directory/'deepseek'
+            if (Path(self.config.get('deepseekAdapterDirectory') or directory) != directory or
+                    self.config.get('deepseekHome') and self.config['deepseekHome'] != row.get('dataDirectory')):
+                return {'repaired': False}
+            if not repair_on_connect(directory, row):
+                return {'repaired': False}
+            adapter = DeepSeek(directory, row['dataDirectory'])
+            adapter.use_existing(directory)
+            self.adapters['deepseek'] = adapter
+            self.config['deepseekAdapterDirectory'] = str(directory)
+            self.deepseek_restore_error = self.deepseek_status_failure = None
+            self._deepseek_connection('idle', 'DSH 插件权限已修复。', setupStatus='discovered', reason='')
+            return {'repaired': True}
+
     def connect_deepseek(self, restart=False):
         if self.config.get('deepseekManualBinding'):
             raise ValueError('请在已绑定的第三方客户端中重新加载插件；网关不会重启它')
@@ -5001,6 +5024,8 @@ class DesktopSessions:
             return self.quit_claude(value)
         if action in ('deepseek-recovery-preview', 'deepseek-recovery-confirm'):
             return self.recover_deepseek(value)
+        if action == 'repair-deepseek-permissions' and set(value) == {'action'}:
+            return self._repair_deepseek_permissions()
         if action == 'accounts':
             return self.client_accounts(value.get('provider'), value)
         if action == 'antigravity-management':

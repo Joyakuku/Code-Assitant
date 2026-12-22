@@ -53,6 +53,19 @@ def packaged_source():
     return source, metadata['dshBridge']
 
 
+def create_source(path, content):
+    """Never inherit an administrator-only ACL when staging a desktop plugin."""
+    if os.name == 'nt':
+        from bridge.platforms.windows.local_service import create_private_file
+        create_private_file(path, content)
+        return
+    with path.open('xb') as stream:
+        os.chmod(path, 0o600)
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def receipt_path(home, directory):
     key = hashlib.sha256(str(directory).encode('utf-8')).hexdigest()
     return home/'.codex-mobile-bridge'/'installations'/(key+'.json')

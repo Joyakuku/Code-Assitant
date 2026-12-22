@@ -93,9 +93,8 @@ def repair(adapter, expected, check_stopped, write_json):
         # Only a new, empty destination is admitted above. A partial failure is
         # left with its private backup and never silently adopted on retry.
         source = adapter.directory/'mobile-host.mjs'
-        with source.open('xb') as stream:
-            os.chmod(source, 0o600)
-            stream.write(Path(__file__).with_name('host.mjs').read_bytes())
+        from bridge.clients.deepseek.provenance import create_source
+        create_source(source, Path(__file__).with_name('host.mjs').read_bytes())
         write_json(adapter.directory/'connection.json', {
             'token': secrets.token_urlsafe(32), 'endpoint': str(adapter.directory/'endpoint.json')})
         write_json(adapter.directory/'installation.json', {'home': str(adapter.home), 'line': adapter._line()})

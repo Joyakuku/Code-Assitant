@@ -106,7 +106,7 @@ def _owned_file(path, private=False):
         raise ValueError('invalid connector owner')
 
 
-def connector_identity(entry, home):
+def connector_metadata(entry, home):
     """Validate ownership independently of source compatibility; never run code."""
     try:
         if not isinstance(entry, dict) or set(entry) != {'insert'} or len(entry['insert']) != 1:
@@ -137,9 +137,27 @@ def connector_identity(entry, home):
         credentials = json.loads(config.read_text('utf-8'), object_pairs_hook=_unique)
         if not isinstance(credentials, dict) or not isinstance(credentials.get('token'), str) or not credentials['token'] or credentials.get('endpoint') != str(directory/'endpoint.json'):
             raise ValueError()
-        return directory, credentials, source.read_bytes()
+        return directory, credentials
+    except PermissionError as exc:
+        raise ProvenanceError('Windows 拒绝读取 DSH 安装记录或连接配置，请检查文件权限。'
+                              if os.name == 'nt' else '无法读取 Harness 安装记录或连接配置，请检查文件权限。') from exc
     except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
         raise ProvenanceError('Harness 接入目录、安装记录或凭据不匹配，尚未修改配置') from exc
+
+
+class SourcePermissionError(ProvenanceError):
+    pass
+
+
+def connector_identity(entry, home):
+    directory, credentials = connector_metadata(entry, home)
+    try:
+        return directory, credentials, (directory/'mobile-host.mjs').read_bytes()
+    except PermissionError as exc:
+        raise SourcePermissionError('无法读取 DSH 接入插件 mobile-host.mjs，请退出 DSH 后点“连接 DSH”修复权限。'
+                                    if os.name == 'nt' else '无法读取 Harness 接入插件，请检查文件权限。') from exc
+    except OSError as exc:
+        raise ProvenanceError('Harness 接入插件读取失败，请检查安装文件。') from exc
 
 
 def require_directory(entry, home):

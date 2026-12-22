@@ -48,11 +48,7 @@ def repair(adapter, expected, check_stopped):
     target = directory/'mobile-host.mjs'
     temp = directory/('.source-repair-'+secrets.token_hex(8))
     try:
-        with temp.open('xb') as stream:
-            os.chmod(temp, 0o600)
-            stream.write(source)
-            stream.flush()
-            os.fsync(stream.fileno())
+        provenance.create_source(temp, source)
         check_stopped()
         if inspect(adapter, adapter.home) != current:
             raise ValueError('Harness 接入在修复期间变化；备份已保留，尚未替换')
