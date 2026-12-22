@@ -1,0 +1,52 @@
+name: Build Windows portable v0.13.0
+on:
+  push:
+    branches: [codex/windows-v0.13.0]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 62308ad098a08c21bb99a9ef384ffa7387eb4541
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          architecture: x64
+      - name: Check release source and install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "62308ad098a08c21bb99a9ef384ffa7387eb4541"
+          python -m pip install pyinstaller==6.17.0 -r requirements-optional.txt -r requirements-tray.txt
+      - name: Build and check the gateway and desktop helpers
+        run: python -B scripts/build-native-gateway.py --output-dir .tmp/native
+      - name: Package and check the Windows tray
+        run: python -B scripts/build-windows-app.py .tmp/native .tmp/out/Code-Assitant-v0.13.0-Windows-x64
+      - name: Verify extracted distribution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "Code-Assitant-v0.13.0-Windows-x64"
+          Expand-Archive -Path ".tmp/out/$name.zip" -DestinationPath .tmp/check
+          $dir = ".tmp/check/$name"
+          $proc = Start-Process -FilePath "$dir/Code-Assitant.exe" -ArgumentList "--self-check" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Self check failed" }
+          python -B -c "from pathlib import Path; from bridge.clients.codex.desktop_runtime_bundle import bundle_digest as d; a=d(Path('$dir/gateway/native')); b=d(Path('.tmp/native/native')); assert a==b; print('Verified native',a); Path('.tmp/out/native.txt').write_text(a)"
+          if ($LASTEXITCODE -ne 0) { throw "Bundle check failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-v0.13.0
+          path: |
+            .tmp/out/*.zip
+            .tmp/out/*.sha256
+            .tmp/out/native.txt
+          if-no-files-found: error
+          retention-days: 7
