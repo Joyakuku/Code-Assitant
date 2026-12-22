@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source": "9a9ca52f0dd3d8908f4c097c4ef9ac2a02933212",
+  "source": "82fb81776fb40e73c360856a754f31f84225de71",
   "files": {
     ".agents/governance/coordination.md": "1ad892873e1611e01d1ce69728bd93bc1444e9080308c2f424b51347090fa622",
     ".agents/governance/fixtures.json": "6575a3fe8f5cdb4cf69a8c372bbcbc59ee95207aff9945964016c0106b3f8876",
@@ -170,9 +170,9 @@
     ".github/ISSUE_TEMPLATE/cross-platform.md": "af5399e7a9eccdb7cee87ef9b530da6f866bf0588c6fa7e4ee31ef516cb5fcf0",
     ".github/workflows/gateway-host.yml": "47ddf205335d07adb18a84ff94d1fa9f77e242745b6f6f54d860636f19ad856b",
     "scripts/gateway_assembly.py": "b775bc0a224fb55ba8f1afad0dfc34db269168656603c1502bc2ce968f385aa5",
-    "scripts/repo.py": "940e2470150ca373a5b85b0e566f493038b4d5476a55430eb12e3998c5afcf65",
+    "scripts/repo.py": "899a1760433c65bbf04225a63e96f52efb538a10eb8cb86f74ce95401f22d1db",
     "scripts/repo_privacy.py": "8cf6ff1a584c7016728e164d76ad9a50336917064aeaf00fd74c1168ff7850b1",
     "scripts/repo_sync.py": "4dcd6d641a2e025af719dad40d45de7eb20c1890c1f3e7230a3901aa2a012b5e",
-    "tests/test_repo_coordination.py": "828ed06ff21040f06eef18ec0b24246f9eb84e1841398cea4a55e9aae9a7daa6"
+    "tests/test_repo_coordination.py": "ad6c12f6536af576f4fc95fc24b030d80a1a8c654e3f6d87a697276a3ed8f3fc"
   }
 }
