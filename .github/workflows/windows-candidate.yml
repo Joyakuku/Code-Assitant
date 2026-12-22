@@ -42,6 +42,12 @@ jobs:
           cd .tmp/download
           sha256sum *.zip > SHA256SUMS
           sha256sum -c SHA256SUMS
+      - name: Exercise the packaged ConPTY runtime from the extracted ZIP
+        shell: pwsh
+        run: |
+          Expand-Archive -Path .tmp/download/Code-Assitant-Gateway-windows-x86_64.zip -DestinationPath .tmp/extracted
+          $env:CMB_TEST_RUNTIME = (Resolve-Path .tmp/extracted/native/codex-mobile-gateway.exe).Path
+          python -B -m unittest discover -s tests -p test_windows_terminal.py -v
       - uses: actions/upload-artifact@v4
         with:
           name: Code-Assitant-Windows-x64-v0.12.0-test
