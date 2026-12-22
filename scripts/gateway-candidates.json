@@ -1,1 +1,34 @@
-[]
+[
+  {
+    "source": "4f83f23a8706791ec80bcc9426bffc99c60b9090",
+    "host": "linux",
+    "arch": "x86_64",
+    "core": "569ba58794d4820cbf06e5c124b2ba67dbb7aff8",
+    "version": "v0.13.1",
+    "size": 41945021,
+    "sha256": "acb0937ef73647af2cf0f7156392fd9770043999639666e58944babdab9ae13f",
+    "channel": "native",
+    "build": 13001,
+    "minProtocol": 1,
+    "maxProtocol": 1,
+    "minInstaller": 1,
+    "dataSchema": 1,
+    "notes": "Linux x86_64 网关，支持私网重新核验、DSH Web 连接检查和 Wegoo 密钥额度。"
+  },
+  {
+    "source": "defe94e8dc259f7e72e2139d59406ecf4e4fbbba",
+    "host": "windows",
+    "arch": "x86_64",
+    "core": "cac79f2f34dc16a5a0f3dcbf4c66ac1fe72e59a2",
+    "version": "v0.13.2",
+    "size": 25158497,
+    "sha256": "270a912ab4258e8da942560370028e8770169c2d7438ea16fb6f86d4e3a93912",
+    "channel": "native",
+    "build": 13002,
+    "minProtocol": 1,
+    "maxProtocol": 1,
+    "minInstaller": 1,
+    "dataSchema": 1,
+    "notes": "Windows x64 网关，修复 DSH 插件权限和启动后连接等待。"
+  }
+]

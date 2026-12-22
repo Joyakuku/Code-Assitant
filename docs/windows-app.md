@@ -49,4 +49,4 @@
 - 若转发一直未就绪，请确认私网管理员已允许使用 Serve，检查 Tailscale 在线状态和网络。网关会尝试恢复丢失的临时转发。切换节点或私网后需核对新地址并重启网关。
 - 数据和启动日志保留在 `%LOCALAPPDATA%\Programs\Code-Assitant\.local`，不要分享或上传这个目录。
 
-Windows 便携测试版，未作 Windows 代码签名。项目授权见 gateway 中的 LICENSE 与 NOTICE。托盘使用动态链接的 Qt 和 PySide6 6.12.1，许可文本见 notices。可获取 [Qt 源码](https://download.qt.io/official_releases/qt/6.12/6.12.1/) 和 [PySide 源码](https://code.qt.io/cgit/pyside/pyside-setup.git/)。
+Windows 便携版使用官方清单验证文件，未作 Windows 代码签名。项目授权见 gateway 中的 LICENSE 与 NOTICE。托盘使用动态链接的 Qt 和 PySide6 6.12.1，许可文本见 notices。可获取 [Qt 源码](https://download.qt.io/official_releases/qt/6.12/6.12.1/) 和 [PySide 源码](https://code.qt.io/cgit/pyside/pyside-setup.git/)。

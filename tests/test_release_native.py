@@ -74,3 +74,34 @@ class HostInventory(Signed):
             native.accept(self.cache, self.v1, raw, self.key.sign(raw))
         with self.assertRaises(ValueError):
             native.verify(raw, b'a'*64)
+
+    def test_auto_update_uses_main_latest_and_independent_product_versions(self):
+        previous = self.v1[0]
+        next_release = dict(previous, seq=11, tag='v0.1.1', assets=[
+            dict(a, url=manifest.ROOT + 'v0.1.1/' + a['name']) for a in previous['assets']
+        ])
+        raw = json.dumps(next_release).encode()
+        latest = 'https://github.com/Joyakuku/Code-Assitant/releases/latest/download/update.json'
+        base = manifest.ROOT + 'v0.1.1/'
+        with patch('bridge.features.releases.cache.read_small',
+                   side_effect=[(raw, 'new'), (self.key.sign(raw), '')]) as read:
+            self.v1 = self.cache.refresh(manual=False)
+        self.assertEqual([c.args[0] for c in read.call_args_list], [latest, base + 'update.json.sig'])
+        for a in previous['assets']:
+            if a['platform'] in ('android', 'harmony'):
+                self.assertEqual(self.cache.entry(a['platform'], a['channel'])['build'], a['build'])
+
+        doc = self.inventory()
+        doc['tag'] = next_release['tag']
+        doc['hosts'] = [row for row in doc['hosts'] if row['host'] in ('windows', 'linux')]
+        for row in doc['hosts']:
+            row['url'] = base + row['name']
+            if row['host'] == 'windows':
+                row.update(version='v1.0.1', build=2)
+        raw = json.dumps(doc).encode()
+        for system, version in [('linux', 'v1.0.0'), ('win32', 'v1.0.1')]:
+            with patch.object(native.sys, 'platform', system), patch.object(native.platform, 'machine', return_value='x86_64'), \
+                    patch.object(native, 'read_small', side_effect=[(raw, ''), (self.key.sign(raw), '')]) as read:
+                self.assertEqual(native.entry(self.cache)['tag'], version)
+            self.assertEqual([c.args[0] for c in read.call_args_list],
+                             [base + 'update-v2.json', base + 'update-v2.json.sig'])

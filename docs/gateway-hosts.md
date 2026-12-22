@@ -19,7 +19,7 @@ py -3.13 -m venv .tmp/qt-env
 .\.tmp\qt-env\Scripts\python.exe -B scripts/build-windows-app.py .tmp/windows-native dist/Code-Assitant-Windows-x64
 ```
 
-便携版输出包含应用目录、ZIP 和校验文件。Windows 首次下载使用独立的便携预发行版。后续可点“更新网关”，其校验方式见[发布说明](mobile-release.md)。正式跨平台源码包和原生候选仍沿用下文流程。
+便携版输出包含应用目录、ZIP 和校验文件。Windows 首次下载使用独立的[便携正式版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2)。后续可点“更新网关”，其校验方式见[发布说明](mobile-release.md)。正式跨平台源码包和原生候选仍沿用下文流程。
 
 ## 打开托盘
 
@@ -78,7 +78,7 @@ Linux 的 socket 激活独立于网关进程。完整停止需由维护者先核
 
 ## 平台分支的工作方式
 
-每个宿主独立选择自己的版本。平台版本读取对应分支的 `gateway-version.json`，共享核心版本与提交读取 `gateway-core.lock`。例如 Windows 预览版为 `windows-v0.13.2` 时，Linux 可以发布 `linux-v0.13.1`，macOS 可以保持 `macos-v0.13.0`。有正式平台制品时才创建对应的平台标签。一个平台发版不要求改其他两个平台的版本号。
+每个宿主独立选择自己的版本。平台版本读取对应分支的 `gateway-version.json`，共享核心版本与提交读取 `gateway-core.lock`。例如 Windows 版本为 `windows-v0.13.2` 时，Linux 可以发布 `linux-v0.13.1`，macOS 仍保留开发分支，暂不发版。有正式平台制品时才创建对应的平台标签。一个平台发版不要求改其他两个平台的版本号。
 
 | 宿主 | 长期分支 | 平台标签格式 |
 | --- | --- | --- |
