@@ -181,7 +181,7 @@ def _conditional(index, rows, version, known=None, ifVersion=None):
             **({'reusedBytes': reused_bytes} if reused_bytes else {})}
 
 
-def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), tailFrom=None, deferred_prefix=None, **options):
+def page(timeline, mode, *, prose=False, known=None, ifVersion=None, omitTurn=(), indexOnly=False, heldText=(), tailFrom=None, deferred_prefix=None, **options):
     if mode == 'range':
         options.setdefault('limit', 100)
     selected, before, has_more, complete = select_page(timeline, mode, **options)
@@ -216,10 +216,10 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
     for row in rows:
         if row.get('role') == 'user':
             row['originalQuestion'] = row['key'] in timeline.initial_users
-    index_fields = ('key', 'version', 'role', 'kind', 'turnId', 'turnStatus', 'turnStartedAt', 'turnCompletedAt',
+    index_fields = ('key', 'version', 'role', 'kind', 'status', 'turnId', 'turnStatus', 'turnStartedAt', 'turnCompletedAt',
                     'turnCompletionKnown', 'timestamp', 'originalQuestion', 'phase', 'interaction', 'editable', 'forkable',
                     'editMessageId', 'forkMessageId', 'revertMessageId', 'revertStepIndex', 'order',
-                    'detailCursor', 'processCursor', 'processCount', 'reasoningCount', 'processAlert', 'model', 'effort', 'activityType', 'commandActions')
+                    'detailCursor', 'processCursor', 'processCount', 'reasoningCount', 'planRevision', 'processAlert', 'model', 'effort', 'activityType', 'commandActions')
     index = [{**{key: row[key] for key in index_fields if key in row},
               **({'model': row.get('model'), 'effort': row.get('effort')} if assistant_output(row) else {})}
              for row in rows]
@@ -248,8 +248,14 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
     if mode == 'range' and not selected and timeline.meta.get('syncSourceComplete'):
         deleted = sorted(key for key in {*list(known or ()), options['start'], options['end']}
                          if key not in present)
+    # This is a coverage hint, never a deletion, continuity proof or grant.
+    # Keep legacy page versions and all older/range cursors unchanged.
+    partial = {}
+    if (prose and mode == 'recent' and index and timeline.partial_turn
+            and index[-1]['turnId'] == timeline.partial_turn and index[-1].get('turnStatus') == 'inProgress'):
+        partial['partialTurn'] = timeline.partial_turn
     version = digest([[{k: v for k, v in item.items() if k != 'order'} for item in index],
-                      list(turns), before, has_more, coverage])
+                      list(turns), before, has_more, {**coverage, **partial}])
     result = _conditional(index, [] if indexOnly else rows, version, known, ifVersion)
     if any(row.get('truncated') for row in rows):
         result['bodyWindow'] = WIDE_DETAIL_CHARS
@@ -270,7 +276,7 @@ def page(timeline, mode, *, known=None, ifVersion=None, omitTurn=(), indexOnly=F
                 if fingerprint in heldText:
                     result['rows'][position] = {**{k: v for k, v in row.items() if k != 'text'}, 'textRef': fingerprint}
     meta = {k: v for k, v in timeline.meta.items() if not k.startswith('sync')}
-    return {**result,
+    return {**result, **partial,
             **({'indexOnly': True} if indexOnly else {}), 'turns': list(turns.values()),
             'before': before, 'hasMore': has_more, 'range': coverage, 'deleted': deleted,
             'reset': not complete and not index, 'meta': meta}
@@ -373,7 +379,7 @@ def background_tail(timeline):
     tail = rows[-1]
     if tail.get('turnStatus') == 'completed':
         ready = any(row.get('role') == 'assistant' and row.get('phase') != 'commentary'
-                    and row['turnId'] == tail['turnId'] for row in rows[-20:])
+                    and row.get('interaction') != 'question' and row['turnId'] == tail['turnId'] for row in rows[-20:])
     else:
         ready = tail.get('turnStatus') in ('failed', 'interrupted', 'stopped', 'cancelled', 'canceled')
     return tail['turnId'], ready
@@ -389,13 +395,20 @@ def watch(timeline, *, ifVersion=None):
 
 
 def read(timeline, mode, **options):
+    prose = options.pop('prose', False)
+    if prose:
+        if mode not in ('recent', 'older', 'range', 'process'):
+            raise ValueError('此读取不支持独立正文')
+        timeline = timeline.with_prose()
+    protocol = {'separateProse': 1} if prose else {}
     if mode == 'process':
-        return process(timeline, **options)
+        return {**process(timeline, **options), **protocol}
     if mode == 'body':
         return body(timeline, **options)
     if mode == 'watch':
         return watch(timeline, **options)
-    result = page(timeline, mode, **options)
+    result = page(timeline, mode, prose=prose, **options)
+    result.update(protocol)
     if mode in ('recent', 'range'):
         # A range may arrive after a later recent page. Bind both reads to
         # the same source revision without issuing a second history scan.
@@ -405,6 +418,8 @@ def read(timeline, mode, **options):
 
 def needs_older(timeline, mode, options):
     """Check whether the loaded source can serve the requested interval."""
+    if options.get('prose'):
+        timeline = timeline.with_prose()
     if mode == 'body':
         return options['key'] not in timeline.positions
     if mode == 'process':

@@ -4,7 +4,17 @@ part of 'workbench.dart';
 class _ReadySignal {
   Completer<void>? _wake;
   StreamSubscription<void>? _stream;
-  bool denied = false, closed = false;
+  Object? denial;
+  bool closed = false;
+
+  void _failed(Object error) {
+    if (error is GatewayIdentityRejected ||
+        error is GatewayHttpFailure && error.denied) {
+      denial = error;
+      _signal();
+    }
+  }
+
   void listen(Transport io, Chat chat) {
     try {
       _stream = io
@@ -16,21 +26,10 @@ class _ReadySignal {
               'id': chat.id,
             },
           ])
-          .listen(
-            (_) => _signal(),
-            onError: (Object e) {
-              if (e is GatewayIdentityRejected ||
-                  e is GatewayHttpFailure && e.denied) {
-                denied = true;
-                _signal();
-              }
-            },
-            cancelOnError: true,
-          );
-    } on GatewayHttpFailure catch (failure) {
-      denied = failure.denied;
-    } catch (_) {
-      // Unsupported subscriptions retain the same bounded passive retry.
+          .listen((_) => _signal(), onError: _failed, cancelOnError: true);
+    } catch (failure) {
+      // Unsupported subscriptions retain the bounded passive retry.
+      _failed(failure);
     }
   }
 
@@ -40,7 +39,7 @@ class _ReadySignal {
   }
 
   Future<void> wait(int ms) async {
-    if (closed || denied) return;
+    if (closed || denial != null) return;
     final wake = _wake = Completer<void>();
     final timer = Timer(Duration(milliseconds: ms), _signal);
     try {
@@ -67,7 +66,7 @@ extension SessionResume on Workbench {
     if (Entry.wslId(id)) return null;
     if (!RegExp(r'^(codex|deepseek)(:[a-f0-9]{32})?$').hasMatch(id) ||
         enabled.where((v) => v == id).length != 1) {
-      throw GatewayIdentityRejected();
+      throw GatewayIdentityRejected(AuthFailure.entry);
     }
     // Until full discovery, expose no create capability from an old grant.
     final target = Entry(
@@ -101,10 +100,10 @@ extension SessionResume on Workbench {
       for (final delay in const [140, 320, 640, 1200]) {
         await signal.wait(delay);
         if (!current() || signal.closed) throw StateError('恢复已取消');
-        if (signal.denied) throw GatewayIdentityRejected();
+        if (signal.denial case final failure?) throw failure;
         value = await read();
         if (!current() || signal.closed) throw StateError('恢复已取消');
-        if (signal.denied) throw GatewayIdentityRejected();
+        if (signal.denial case final failure?) throw failure;
         if (ready(value)) return value;
       }
       throw TimeoutException('历史仍在准备');
@@ -112,6 +111,34 @@ extension SessionResume on Workbench {
       signal.close();
       if (identical(_waitingHistory, signal)) _waitingHistory = null;
     }
+  }
+
+  // A short list alone cannot prove deletion. Inspect the original row before
+  // normal filtering so a denied, archived or moved member is never treated
+  // as an inconclusive miss. No direct history read without a positive match.
+  Future<({List<Chat> chats, bool more})> _restoreDirectory(
+    Entry entry,
+    String id, {
+    bool exact = false,
+  }) async {
+    if (!validThread(entry, id)) throw ReadingRevoked();
+    final offset = exact && !entry.deep ? 9900 : 0;
+    final member = exact ? id : '';
+    final data = await io.request(entry.listing(offset, '', member));
+    final target = rows(
+      data['sessions'],
+    ).where((row) => row['id'] == id).toList();
+    if (target.isNotEmpty) {
+      final visible = api.decodeDirectory(entry, {
+        'sessions': target,
+        'complete': true,
+      }, member: id);
+      if (visible.chats.length != 1) throw ReadingRevoked();
+    }
+    if (data['pending'] == true || data['complete'] == false) {
+      throw TimeoutException('目录仍在核对');
+    }
+    return api.decodeDirectory(entry, data, offset: offset, member: member);
   }
 
   Future<Snapshot?> _readResume(
@@ -184,7 +211,12 @@ extension SessionResume on Workbench {
       }
       // Legacy missing conflated a delayed directory and a rejected delta.
       // Require fresh positive evidence for this exact member and full page.
-      final member = await api.member(target.entry, target.id);
+      final directory = await _restoreDirectory(
+        target.entry,
+        target.id,
+        exact: true,
+      );
+      final member = directory.chats.singleOrNull;
       if (!current()) throw StateError('恢复已取消');
       if (member == null) throw TimeoutException('目录仍在核对');
       if (member.key != target.key) throw ReadingRevoked();

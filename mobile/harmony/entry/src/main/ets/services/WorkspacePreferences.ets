@@ -9,7 +9,8 @@ export type DisplayValues = Record<string, string>;
 // grant capabilities, select a session or identify the owner of a draft.
 export class WorkspacePreferences {
   static readonly groups: string[] = ['通用', '外观', '电脑与连接', '应用管理',
-    '账号与中转', '通知', '数据与存储', '关于'];
+    '账号与中转', '通知', '数据与存储', '服务商额度', '关于'];
+  static readonly quotaIndex: number = WorkspacePreferences.groups.indexOf('服务商额度');
   static readonly storageIndex: number = WorkspacePreferences.groups.indexOf('数据与存储');
   static columns(width: number, scale: number): number {
     if (!Number.isFinite(width) || !Number.isFinite(scale) || width < 600 || scale <= 0 || scale > 1.35) { return 0; }

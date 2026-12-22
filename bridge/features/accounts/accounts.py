@@ -352,6 +352,8 @@ class Accounts:
             supported = bool(application and supported_layout(application))
         result = {'supported': supported, 'configured': False, 'preparation': dict(self.desktop_preparation)}
         if supported:
+            if sys.platform == 'win32' and not getattr(sys, 'frozen', False):
+                result['setupIssue'] = 'windows-native-bundle'
             from bridge.clients.codex.desktop_runtime import settings, takeover_disabled
             try:
                 result['disabled'] = takeover_disabled(self.home)

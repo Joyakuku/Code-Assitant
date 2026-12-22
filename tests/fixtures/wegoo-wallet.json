@@ -1,0 +1,21 @@
+{
+  "meter": {
+    "success": true,
+    "data": {
+      "display_in_currency": true,
+      "quota_display_type": "CNY",
+      "quota_per_unit": 500000,
+      "usd_exchange_rate": 1
+    }
+  },
+  "profile": {
+    "success": true,
+    "data": {"quota": -31250, "used_quota": 15000000, "email": "never-disclose@example.invalid"}
+  },
+  "wallet": {
+    "source": "Wegoo", "kind": "wallet", "status": "ok", "entry": "codex",
+    "currency": "CNY", "amount": "-0.0625", "precision": 4, "windows": [],
+    "binding": "abababababababababababababababababababababababababababababababab",
+    "updatedAt": 1797811200, "validFor": 240
+  }
+}

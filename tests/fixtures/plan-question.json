@@ -1,0 +1,6 @@
+{
+  "intro": "先确定串流范围。",
+  "opening": ":::question_for_user{recommend=1}",
+  "body": "### 本轮支持哪些电脑系统？\n\n1. **三平台架构，优先完善 Linux**\n   _先验证单窗口。_\n\n2. **Linux 和 Windows**\n   _提供两个采集端。_\n\n3. **三个系统一起开发**\n   _同时验收。_",
+  "questions": [{"title":"本轮支持哪些电脑系统？","options":["三平台架构，优先完善 Linux","Linux 和 Windows","三个系统一起开发"]}]
+}

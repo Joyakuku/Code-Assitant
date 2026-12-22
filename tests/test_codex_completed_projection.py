@@ -93,14 +93,17 @@ class CompletedProjectionTests(unittest.TestCase):
         state = fixture()
         result = timeline(view(state))
         self.assertEqual([r['kind'] for r in result.conversation_rows],
-                         ['functionCallOutput', 'processPage', 'agentMessage'])
-        self.assertEqual([r['text'] for r in result.rows if r['role'] == 'assistant'], ['说明', 'card text', '完成'])
-        self.assertEqual([r['kind'] for r in next(iter(result.process_groups.values()))],
+                         ['functionCallOutput', 'processPage', 'agentMessage', 'processPage', 'agentMessage'])
+        self.assertEqual([r['text'] for r in result.rows if r['role'] == 'assistant'], ['说明', 'card text\n\n### 继续？\n\n1. 继续', '完成'])
+        self.assertEqual([r['kind'] for r in [item for group in result.process_groups.values() for item in group]],
                          ['agentMessage', 'commandExecution', 'userMessage'])
         self.assertEqual(view(state)['requests'], [])
         del state['turns'][0]['items'][-2:]
         self.assertEqual(view(state)['requests'][0]['id'], 'async:turn:card')
-        self.assertFalse(any(r['role'] == 'assistant' for r in timeline(view(state)).conversation_rows))
+        question = timeline(view(state)).conversation_rows[-1]
+        self.assertEqual(question['interaction'], 'question')
+        self.assertIsNone(question['phase'])
+        self.assertFalse(question['forkable'])
         state['turns'][0]['items'][-1]['questions'] = []
         self.assertEqual(timeline(view(state)).conversation_rows[-1]['text'], 'card text')
 
@@ -203,7 +206,7 @@ class IndexedCompletionTests(unittest.TestCase):
         self.assertEqual(len(self.session.view()['turns'][0]['messages']), 2)
         self.assertEqual([m['id'] for m in result['turns'][0]['messages']],
                          ['open', 'comment', 'tool', 'card', 'reply', 'final'])
-        self.assertEqual(timeline(result).conversation_rows[1]['processCount'], 3)
+        self.assertEqual([r['processCount'] for r in timeline(result).conversation_rows if r['kind'] == 'processPage'], [2, 1])
         client.client.request = Mock(return_value={'thread': {
             'id': 'chat', 'cwd': '/fixture', 'modelProvider': 'provider', 'status': {'type': 'idle'},
             'turns': [{'id': 'turn', 'startedAt': 1, 'status': 'completed', 'items': raw['turns'][0]['items']}]}})

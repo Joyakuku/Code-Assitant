@@ -39,9 +39,9 @@ def run(argv=None):
     parser.add_argument('--config', type=Path, default=Path(__file__).resolve().parent / '.local/config.json')
     parser.add_argument('--service', help='迁移已运行的 Linux 用户服务，例如 bridge-private.service')
     parser.add_argument('--from-stopped', type=Path, help='已完整停止且没有升级命令的旧源码目录')
-    parser.add_argument('action', choices=('tray', 'register-desktop', 'release-desktop', 'start', 'stop', 'restart', 'status', 'devices', 'check', 'download', 'preflight',
+    parser.add_argument('action', choices=('tray', 'register-desktop', 'release-desktop', 'start', 'stop', 'restart', 'status', 'devices', 'wallet', 'check', 'download', 'preflight',
                                            'migrate', 'install', 'rollback', 'recover'))
-    parser.add_argument('args', nargs=argparse.REMAINDER, help='设备授权子命令')
+    parser.add_argument('args', nargs=argparse.REMAINDER, help='设备或钱包授权子命令')
     args = parser.parse_args(argv)
     action = args.action
     if args.native and action not in ('check', 'download', 'install'):
@@ -50,7 +50,7 @@ def run(argv=None):
     directory = manager.directory
     if args.from_stopped and action not in ('preflight', 'migrate'):
         parser.error('--from-stopped 仅用于首次迁移和预检')
-    if args.args and action != 'devices' and not args.from_stopped:
+    if args.args and action not in ('devices', 'wallet') and not args.from_stopped:
         parser.error('请将 --config 和 --service 放在操作名之前')
     if action == 'tray':
         try:
@@ -80,6 +80,9 @@ def run(argv=None):
             'action': 'releaseDesktopRuntime', 'confirmed': True}}, timeout=140, expected=record)
         print('已停用接管。请在任务安全结束后正常退出并重新打开桌面应用。')
         return 0
+    if action == 'wallet':
+        from bridge.app.wallet import command
+        return command(manager, args.args, confirm)
     if action == 'devices':
         from bridge.features.releases.desktop import devices
         return devices(directory, args.args)

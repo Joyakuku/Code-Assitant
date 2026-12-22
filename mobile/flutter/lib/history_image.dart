@@ -211,7 +211,8 @@ class HistoryImagePage extends StatefulWidget {
 class _HistoryImagePageState extends State<HistoryImagePage> {
   ui.Image? photo;
   Uint8List? bytes;
-  bool failed = false, saving = false;
+  String? failure;
+  bool saving = false;
   HistoryImage get source => widget.source;
   @override
   void initState() {
@@ -220,9 +221,11 @@ class _HistoryImagePageState extends State<HistoryImagePage> {
   }
 
   Future<void> load() async {
+    var reason = '原图获取或校验失败，请检查连接和文件后重试';
     try {
       final data = await source.load();
       if (!mounted || !source.current) return;
+      reason = '已收到原图，但无法解码或图片尺寸过大';
       final decoded = await decodePreview(data);
       if (!mounted || !source.current) {
         decoded.dispose();
@@ -233,7 +236,7 @@ class _HistoryImagePageState extends State<HistoryImagePage> {
         bytes = data;
       });
     } catch (_) {
-      if (mounted) setState(() => failed = true);
+      if (mounted) setState(() => failure = reason);
     }
   }
 
@@ -284,8 +287,8 @@ class _HistoryImagePageState extends State<HistoryImagePage> {
           child: Center(
             child: !valid
                 ? const Text('会话已变化，请返回重新打开')
-                : failed
-                ? const Text('图片不可用或超过预览限制')
+                : failure != null
+                ? Text(failure!)
                 : photo == null
                 ? const CircularProgressIndicator()
                 : PictureViewer(

@@ -340,6 +340,15 @@ class _ConversationState extends State<Conversation>
       });
     }
     final arrival = s != null && tail.update(s, w.messages, w.generation);
+    final presentTail =
+        s != null &&
+        tail.canAnimate &&
+        following &&
+        !w.seeking &&
+        !handingOff &&
+        !w.suspended &&
+        !w.pickerPaused &&
+        !w.error.startsWith('更新失败');
     final items = projected;
     final c = Theme.of(context).colorScheme;
     if (following && changed && local?.mountedRows == null) followTail();
@@ -378,11 +387,7 @@ class _ConversationState extends State<Conversation>
                   items[i],
                   processFrames: processFrames,
                   turnOpen: layout.expanded.contains(items[i]),
-                  follow:
-                      tail.canAnimate &&
-                      following &&
-                      !w.seeking &&
-                      w.messages.lastOrNull == items[i],
+                  follow: presentTail && w.messages.lastOrNull == items[i],
                   arrival: arrival && i == items.length - 1,
                 ),
                 reveal: reveal,
@@ -503,7 +508,8 @@ class _ConversationState extends State<Conversation>
                       if (glide &&
                           following &&
                           scroll.hasClients &&
-                          scroll.position.extentAfter > .5) {
+                          (scroll.playback.presenting ||
+                              scroll.position.extentAfter > .5)) {
                         setState(() => following = false);
                       }
                       interruptMotion();
@@ -634,7 +640,9 @@ class _ConversationState extends State<Conversation>
                         onPressed: jump,
                         icon: const Icon(Icons.arrow_downward_rounded),
                       ),
-                    ),
+                    )
+                  else if (presentTail)
+                    latestShortcut(),
                 ],
               ),
             ),
@@ -703,6 +711,7 @@ class _ConversationState extends State<Conversation>
             s.writable,
             s.canModel,
             s.canAttachSession,
+            s.desktopReadHint,
             canUpload(s),
             canReferenceProject(s),
             w.canSubmit,
@@ -731,6 +740,8 @@ class _ConversationState extends State<Conversation>
         final tools = _toolDisplay = (
           hint: s.writable
               ? '发消息给 ${s.chat.entry.deep ? 'DeepSeek' : 'Codex'}'
+              : s.desktopReadHint.isNotEmpty && !s.canAttachSession
+              ? s.desktopReadHint
               : '当前只读，可编辑草稿',
           label: [
             str(s.meta['model']).isEmpty ? '模型' : str(s.meta['model']),
@@ -768,7 +779,7 @@ class _ConversationState extends State<Conversation>
                                   s.chat.entry.wsl ? '恢复 WSL 会话？' : '连接原桌面会话？',
                                   s.chat.entry.wsl
                                       ? '将在「${s.chat.entry.name}」中启动或恢复原 Codex CLI 会话「${s.chat.title}」。不会发送草稿。'
-                                      : '将连接「${s.chat.title}」的原桌面运行环境。不会发送草稿。已有桌面草稿会优先保留。',
+                                      : '${s.desktopReadHint}将连接「${s.chat.title}」的原桌面运行环境。不会发送草稿。已有桌面草稿会优先保留。',
                                   '连接',
                                 ) ||
                                 !context.mounted ||
@@ -1233,8 +1244,7 @@ class ChatBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final live = liveCandidate(row);
-    Widget render(String visible) =>
-        _Prose(visible, fontSize, openFile, live, follow && live, arrival);
+    Widget render(String visible) => _Prose(visible, fontSize, openFile, live);
     if (!live) return render(text);
     return StreamingProse(
       key: ValueKey((row['turnId'], row['key'], row['phase'])),
@@ -1250,15 +1260,7 @@ class ChatBody extends StatelessWidget {
 // Keep only the current visible cell. With explicit file callbacks, always
 // rebuild so that an old access grant cannot be retained by this cache.
 class _Prose extends StatefulWidget {
-  const _Prose(
-    this.text,
-    this.fontSize,
-    this.openFile,
-    this.live,
-    this.follow,
-    this.arrival,
-  );
-  final bool follow, arrival;
+  const _Prose(this.text, this.fontSize, this.openFile, this.live);
   final bool live;
   final String text;
   final double fontSize;
@@ -1269,13 +1271,6 @@ class _Prose extends StatefulWidget {
 
 class _ProseState extends State<_Prose> {
   Widget? _cached;
-  int? enteringFrom;
-  @override
-  void initState() {
-    super.initState();
-    if (widget.follow && widget.arrival) enteringFrom = 0;
-  }
-
   final _prefix = <(String, Widget)>[];
   @override
   void didChangeDependencies() {
@@ -1287,13 +1282,6 @@ class _ProseState extends State<_Prose> {
   @override
   void didUpdateWidget(_Prose oldWidget) {
     super.didUpdateWidget(oldWidget);
-    enteringFrom =
-        widget.follow &&
-            oldWidget.follow &&
-            widget.text.length > oldWidget.text.length &&
-            widget.text.startsWith(oldWidget.text)
-        ? oldWidget.text.length
-        : null;
     if (widget.live != oldWidget.live ||
         widget.fontSize != oldWidget.fontSize ||
         widget.openFile != null ||
@@ -1311,7 +1299,7 @@ class _ProseState extends State<_Prose> {
   List<Widget> _blocks() {
     final text = widget.text;
     final children = <Widget>[];
-    int start = 0, count = 0, order = 0;
+    int start = 0, count = 0;
     if (widget.live && widget.openFile == null) {
       while (start < text.length && count < 128) {
         final boundary = text.indexOf('\n\n', start);
@@ -1328,14 +1316,7 @@ class _ProseState extends State<_Prose> {
             part,
             fontSize: widget.fontSize,
           ).single;
-          final fresh = enteringFrom != null && start >= enteringFrom!;
-          _prefix.add((
-            part,
-            _spaced(
-              fresh ? ParagraphReveal(order: order++, child: body) : body,
-              count,
-            ),
-          ));
+          _prefix.add((part, _spaced(body, count)));
         }
         children.add(_prefix[count++].$2);
         start = boundary < 0 ? end : end + 2;
@@ -1375,7 +1356,7 @@ Iterable<Widget> markdown(
   double fontSize = 16,
 }) sync* {
   final fence = RegExp(
-    r'^```([^\n]*)\n([\s\S]*?)(?:(^```[ \t]*\r?$)|(?![\s\S]))',
+    r'^ {0,3}(([`~])\2{2,})([^\n]*)\n([\s\S]*?)(?:(^ {0,3}\1\2*[ \t]*\r?$)|(?![\s\S]))',
     multiLine: true,
   );
   final style = MarkdownStyleSheet.fromTheme(
@@ -1450,8 +1431,8 @@ Iterable<Widget> markdown(
   var pos = 0;
   for (final m in fence.allMatches(text)) {
     if (m.start > pos) yield* paragraphs(text.substring(pos, m.start));
-    final language = m[1]!.trim(), source = m[2]!.trimRight();
-    yield CodeBlock(language, source, size: fontSize - 2, closed: m[3] != null);
+    final language = m[3]!.trim(), source = m[4]!.trimRight();
+    yield CodeBlock(language, source, size: fontSize - 2, closed: m[5] != null);
     pos = m.end;
   }
   if (pos < text.length) yield* paragraphs(text.substring(pos));

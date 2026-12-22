@@ -33,6 +33,19 @@ class ApplicationStatus {
     ].contains(_text(stage).isEmpty ? setup : stage)) {
       return '连接中';
     }
+    if (row['id'] == 'desktop' || row['id'] == 'codex') {
+      // Only known codes and exact legacy messages may select local guidance.
+      if (row['setupIssue'] == 'windows-native-bundle' ||
+          const {
+            '请使用已编译的网关 App 初始化 Windows 原生连接',
+            '缺少 Windows 原生组件，请使用带有已编译网关和启动助手的安装包',
+          }.contains(row['reason'])) {
+        return '请在电脑上使用带启动助手的 Windows 原生包，再从网关托盘登记 Codex 启动入口';
+      }
+      if (setup == 'needs-initialization') {
+        return '请在电脑网关托盘检查 Codex 启动入口和连接状态';
+      }
+    }
     if (stage == 'error' || setup == 'failed') return '连接失败';
     if (stage == 'timeout') return '连接超时';
     if (stage == 'needs-initialization' || setup == 'needs-initialization') {

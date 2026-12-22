@@ -37,7 +37,15 @@ def _remove_owned(path, record):
             time.sleep(.05)
 
 
-def _control_wait(directory, fallback):
+def _control_wait(directory, fallback, *, stop=None, response=None):
+    if sys.platform == 'linux':
+        from bridge.platforms.linux.directory_events import directory_wait
+        if stop is not None:
+            stop_name = os.fsencode(stop.name)
+            return directory_wait([(directory, lambda name: name.endswith(b'.request')),
+                                   (stop.parent, lambda name: name == stop_name)], fallback, cancellable=True)
+        expected = os.fsencode(response.name)
+        return directory_wait([(directory, lambda name: name == expected)], fallback)
     if sys.platform == 'darwin':
         from bridge.platforms.macos.directory_events import directory_wait
         return directory_wait(directory, fallback)
@@ -51,6 +59,7 @@ class GatewayControl:
         self.record = {'pid': os.getpid(), 'token': secrets.token_hex(32)}
         self.closed = threading.Event()
         self.worker = None
+        self._wake = None
 
     def start(self, shutdown, pairing=None, instance_id=None, auth=None, account=None, notifications=None, accounts=None, harness=None, desktop_sessions=None, cli_access=None, restart_impact=None, upgrade=None):
         from bridge.features.accounts.account import AccountError
@@ -136,16 +145,19 @@ class GatewayControl:
                         except (ValueError, TypeError, OSError) as exc:
                             result = {'ok': False, 'error': str(exc)}
                         private_json(request.with_suffix('.response'), result)
-                wait(.2)
+                wait(getattr(wait, 'rescan_interval', .2))
 
         def watch():
-            with _control_wait(self.pairing_dir, self.closed.wait) as wait:
+            with _control_wait(self.pairing_dir, self.closed.wait, stop=self.request_path) as wait:
+                self._wake = getattr(wait, 'wake', None)
                 watch_requests(wait)
         self.worker = threading.Thread(target=watch, daemon=True)
         self.worker.start()
 
     def close(self):
         self.closed.set()
+        if self._wake:
+            self._wake()
         if self.worker:
             self.worker.join(timeout=2)
         if hasattr(self, "pairing_dir"):
@@ -212,7 +224,7 @@ def request_pairing(data_dir, payload, timeout=5, *, expected=None):
     identifier = secrets.token_hex(16)
     request = directory / (identifier + '.request')
     response = request.with_suffix('.response')
-    with _control_wait(directory, time.sleep) as wait:
+    with _control_wait(directory, time.sleep, response=response) as wait:
         try:
             private_json(request, {'control': record, 'payload': payload})
             deadline = time.monotonic() + timeout

@@ -6,6 +6,8 @@
 
 **实施中**　[网关可靠性与三平台分支迁移计划](gateway-reliability-and-branch-migration-plan.md)覆盖八条 Issue、Linux 桌面接管故障，以及只保留 Android 和鸿蒙客户端的迁移步骤。[托盘操作与平台组装](../gateway-hosts.md)列出了本机命令和候选验收路径。
 
+**移动端能力**　[计划问答、逐段呈现、Wegoo 钱包与单窗口串流](mobile-capabilities-design.md)列出已实现的协议、分平台验收和回退路径。鸿蒙执行时正文变化按[阅读诊断](../../scripts/perf/README.md#鸿蒙阅读诊断)排查。
+
 | 需求 | 代码入口 | 配套资料 |
 | --- | --- | --- |
 | 版本更新 | [签名清单](../../bridge/features/releases/manifest.py) · [私网接口](../../bridge/api/releases.py) · [电脑管理](../../manage.py) · [发布工作流](../../.github/workflows/release.yml) | [设备授权](../private-releases.md) · [迁移和回退](../gateway-upgrade.md) · [发布](../mobile-release.md) |

@@ -21,7 +21,7 @@ def describe(meta, scope, generation):
     busy = (meta.get('status') not in ('idle', 'notLoaded') or meta.get('requests') != [] or
             any(meta.get(key) for key in ('queue', 'queued', 'running', 'notFullyIdle')) or
             meta.get('connectionState') in ('active', 'awaiting') or
-            any(r.get('status') in ('pending', 'unknown', 'sending') for r in meta.get('submissions') or []))
+            any(r.get('status') in ('pending', 'queued', 'unknown', 'sending') for r in meta.get('submissions') or []))
     writable = bound and connected and access.get('runtime') == 'desktop' and access.get('readOnly') is False
     attach = (bound and not busy and meta.get('connected') is False and access.get('runtime') in (None, 'desktop')
               and access.get('canReconnect') is True)

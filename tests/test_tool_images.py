@@ -334,6 +334,47 @@ class ToolImageCacheTests(unittest.TestCase):
     def preview(self, thread='images'):
         return self.bridge.desktop_image_preview(thread, self.identifier)[0]['previewBytes']
 
+    def test_inline_user_images_have_same_private_identifier_in_live_and_saved_history(self):
+        url = 'data:image/png;base64,' + PNG
+        for descriptor in (image(), {'type': 'image', 'url': url},
+                           {'type': 'input_image', 'image_url': url},
+                           {'type': 'inputImage', 'imageUrl': url},
+                           {'type': 'image_url', 'image_url': {'url': url}}):
+            state = {'turns': [{'turnId': 'turn', 'items': [
+                {'id': 'sent', 'type': 'userMessage', 'content': [
+                    {'type': 'text', 'text': 'caption'}, descriptor]}]}]}
+            for saved in (False, True):
+                with self.subTest(kind=descriptor['type'], saved=saved):
+                    session = self.sessions['images'] = LiveSession('images', image_cache=self.cache)
+                    if saved:
+                        with session.condition:
+                            session.set_history(copy.deepcopy(state))
+                    else:
+                        session.state = copy.deepcopy(state)
+                        session.connected = True
+                    view = session.view()
+                    row = view['turns'][0]['messages'][0]
+                    self.assertEqual(row['text'], 'caption')
+                    self.assertNotIn(PNG, json.dumps(view))
+                    self.assertEqual(row['attachments'][0]['desktopId'], self.identifier)
+                    self.assertEqual(self.preview(), self.raw)
+                    with self.assertRaises(KeyError):
+                        self.preview('other')
+
+    def test_inline_original_can_reach_the_full_open_limit_but_not_exceed_it(self):
+        from bridge.features.workspace.uploads import MAX_FILE
+        for size in (MAX_FILE, MAX_FILE + 1):
+            with self.subTest(size=size):
+                data = base64.b64encode(self.raw + bytes(size - len(self.raw))).decode()
+                row = normalize_item({'type': 'userMessage', 'content': [image(data)]})
+                attachment = row['attachments'][0]
+                if size == MAX_FILE:
+                    self.assertEqual(attachment['type'], 'toolImage')
+                    self.assertEqual(len(self.cache.preview(attachment)), MAX_FILE)
+                else:
+                    self.assertEqual(attachment, {'type': 'image', 'preview': 'unavailable'})
+                del row, attachment, data
+
     def test_output_changes_in_place_and_removed_images_invalidate_membership(self):
         self.assertEqual(self.preview(), self.raw)
         with self.session.condition:

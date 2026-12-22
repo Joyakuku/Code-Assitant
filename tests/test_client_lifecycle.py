@@ -30,6 +30,19 @@ class ClientLifecycleTests(unittest.TestCase):
         self.assertIn('自动连接', row['reason'])
         self.assertNotEqual(row['setupStatus'], 'needs-initialization')
 
+    def test_source_windows_install_reports_missing_bundle_only_for_unconnected_desktop(self):
+        self.running = True
+        self.bridge.desktop_connection_ready = Mock(return_value=False)
+        self.accounts.desktop_runtime_status = Mock(return_value={'supported': True, 'preparation': {},
+            'setupIssue': 'windows-native-bundle'})
+        row = self.manager.clients(refresh=True)['clients'][0]['entries'][0]
+        self.assertEqual(row['setupIssue'], 'windows-native-bundle')
+        self.assertFalse(row['canInitializeDesktop'])
+        self.bridge.desktop_connection_ready.return_value = True
+        live = self.manager.clients(refresh=True)['clients'][0]['entries'][0]
+        self.assertNotIn('setupIssue', live)
+        self.assertTrue(live['connected'])
+
     def test_codex_running_and_configured_is_not_connection_evidence(self):
         self.running = True
         self.bridge.desktop_connection_ready = Mock(return_value=False)

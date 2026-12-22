@@ -134,3 +134,19 @@ test('A11 finished process uses the last plan and never exposes a partial older 
   const truncated = { read: async () => ({ page: { session: 'session', next: '>one', rows: [entry('one', 'old')] } }) };
   assert.equal((await summary.tasks(owner, truncated, () => true)).length, 0);
 });
+
+test('A11 a negotiated pure command group never triggers a task scan or changes a previous plan key', async () => {
+  const step = (key, version, planRevision) =>
+    new ReadingRow({ ...data.group, key, version, stepsOnly: true, planRevision }, 'process');
+  const empty = step('group', 'v1', '');
+  const review = new TurnReview(proof(empty));
+  assert.equal(review.sources.length, 0);
+  let calls = 0;
+  await review.tasks(proof(empty), {read: async () => { calls++; }}, () => true);
+  assert.equal(calls, 0);
+  const old = new TurnReview(proof(step('a','v1','a'.repeat(24)), empty));
+  const newer = new TurnReview(proof(step('a','v2','a'.repeat(24)), step('b','v2','')));
+  assert.equal(old.planKey, newer.planKey);
+  assert.notEqual(old.planKey, new TurnReview(proof(step('a','v2','b'.repeat(24)))).planKey);
+  assert.equal(new TurnReview(proof(group)).sources.length, 1);
+});

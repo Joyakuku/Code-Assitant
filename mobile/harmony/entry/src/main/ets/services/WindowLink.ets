@@ -45,6 +45,16 @@ async function sign(message: string): Promise<string> {
 export const streamModes: string[] = ['1440p120','1440p90','1440p60','1080p120','1080p90','1080p60','1080p30','720p30'];
 export class WindowLink {
   draftGateway: string = '';
+  // v1 peers predate separate capability flags. A newer partial or unknown
+  // declaration can only restrict the actions available for this link.
+  pointerSupported: boolean = true;
+  resizeSupported: boolean = true;
+  negotiate(caps?: ArchiveObject): void {
+    if (caps === undefined) { return; }
+    if (!caps || caps['protocol'] !== 1 || caps['watch'] !== true) { throw new Error('stream-version'); }
+    this.pointerSupported = this.pointerSupported && caps['pointer'] === true;
+    this.resizeSupported = this.resizeSupported && caps['resize'] === true;
+  }
   private base: string;
   private cookie: string;
   private gateway: string;
@@ -87,6 +97,10 @@ export class WindowLink {
   }
   async catalog(change?: StreamApp): Promise<StreamApp[]> {
     const response = await this.call(change ? { 'action': 'remove', 'app': change.app } : undefined);
+    if (!change) {
+      if (response['protocol'] !== 1) { throw new Error('stream-version'); }
+      this.negotiate(response['capabilities'] as ArchiveObject);
+    }
     if (!Array.isArray(response['apps'])) { throw new Error('catalog'); }
     const apps = (response['apps'] as StreamApp[]).filter((item: StreamApp) => item && item.registered === true &&
       typeof item.app === 'string' && /^[a-z0-9-]{1,48}$/.test(item.app) && typeof item.name === 'string' &&
@@ -137,7 +151,11 @@ export class WindowLink {
     if (this.op !== op) { throw new Error('cancelled'); }
     this.windows = (result['windows'] as WindowChoice[]) || [];
     if (this.windows.length) { this.op = ''; return false; }
-    if (result['protocol'] !== 1 || result['codec'] !== this.codec || !result['ticket']) { throw new Error('stream'); }
+    const generation = result['generation'] as number;
+    if (result['protocol'] !== 1 || result['codec'] !== this.codec ||
+        typeof result['ticket'] !== 'string' || !/^[a-f0-9]{64}$/.test(result['ticket'] as string) ||
+        typeof result['target'] !== 'string' || !/^[a-f0-9]{64}$/.test(result['target'] as string) ||
+        !Number.isInteger(generation) || generation < 1 || generation > 2147483646) { throw new Error('stream'); }
     this.appId = app.app; this.appPin = app.pin; this.target = (result['target'] as string) || '';
     this.readRestoreSize(result);
     this.ticket = result['ticket'] as string; this.generation = result['generation'] as number;
@@ -255,7 +273,8 @@ export class WindowLink {
   async interact(scope: string, width: number, height: number): Promise<string> {
     const op = this.op, ticket = this.ticket;
     const valid = (): boolean => this.playing && this.current() && this.op === op && this.ticket === ticket && this.healthy();
-    if (!valid() || !/^[a-f0-9]{64}$/.test(this.target) || !['mouse','fit','restore','follow'].includes(scope)) {
+    if (!(scope === 'mouse' ? this.pointerSupported : this.resizeSupported) ||
+        !valid() || !/^[a-f0-9]{64}$/.test(this.target) || !['mouse','fit','restore','follow'].includes(scope)) {
       throw new Error('unavailable');
     }
     const challenge = await this.call({ 'action': 'permit', 'scope': scope, 'ticket': ticket, 'width': width, 'height': height });
@@ -344,6 +363,8 @@ export class WindowLink {
     const r = await this.call(feedback);
     if (access && this.access === access && r['controlling'] !== true) { this.release(); }
     const level = r['level'] as number;
+    if (!Number.isInteger(level) || level < 0 || level >= streamModes.length || !(this.mask & (1 << level)) ||
+        !Number.isSafeInteger(r['rate'] as number) || Number(r['rate']) <= 0) { throw new Error('stream-version'); }
     this.width = level < 3 ? 2560 : level < 7 ? 1920 : 1280;
     const source = Number(r['sourceHz']) > 0 ? ' · 源上限 ' + r['sourceHz'] + ' Hz' : '';
     const counts = typeof r['sampled'] === 'number' && typeof r['encoded'] === 'number' ?

@@ -24,7 +24,7 @@ class HostedOwnerTests(unittest.TestCase):
     def test_desktop_readiness_uses_native_endpoint_or_real_desktop_snapshot(self):
         from bridge.app.service import Bridge
         bridge = SimpleNamespace(local=True, observation_enabled=lambda:True, codex_home=Path('/fixture'),
-            ipc=SimpleNamespace(lock=threading.RLock(), socket=object(), client_id='client'),
+            ipc=SimpleNamespace(lock=threading.RLock(), socket=object(), client_id='client', hosted=False),
             lock=threading.RLock(), live={})
         with patch.object(runtime, 'hosted_endpoint', return_value=None) as endpoint:
             self.assertFalse(Bridge.desktop_connection_ready(bridge))

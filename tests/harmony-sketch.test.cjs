@@ -55,7 +55,7 @@ test('no window play on list or declined presence, signed fields cannot be repla
   const context={GatewayHttp:class{
     cancel(){}
     async json(base,path,cookie,body){
-      if (!body) return {apps:[]};
+      if (!body) return {protocol:1,apps:[]};
       const b=JSON.parse(body);actions.push(b.action);
       if(b.action==='challenge'){
         const challenge='0'.repeat(48);
@@ -63,7 +63,7 @@ test('no window play on list or declined presence, signed fields cannot be repla
           b.operation,challenge,Math.floor(Date.now()/1000)+20,b.codec,b.levels])};
       }
       if(b.action==='status')return {state:'closed',reason:'compositor'};
-      if(b.action==='start')return {protocol:1,generation:4,ticket:'t',codec:'hevc'};
+      if(b.action==='start')return {protocol:1,generation:4,ticket:'a'.repeat(64),target:'b'.repeat(64),codec:'hevc'};
       if(b.action==='renew')return {level:2,rate:24000,sourceHz:60,sampled:57,encoded:55};
     }},
     PrivateNetwork:{endpoint:()=> route},display:{getDefaultDisplaySync:()=>({refreshRate:60,supportedRefreshRates:[60,120]})},
@@ -227,6 +227,9 @@ test('application streaming is beside settings and outside the project tools',()
   const workspace=page('WorkspacePage');
   assert.match(workspace,/focusKey: 'sessions-settings'[^{}]+\}\)\.layoutWeight\(1\)\s+ActionButton\(\{ label: '应用串流'/);
   assert.equal(workspace.match(/label: '应用串流'/g).length,1);
+  assert.match(workspace,/label: '应用串流'[\s\S]+QuotaShortcut\(\{[^}]*openPreferences\(true\)/);
+  assert.match(workspace,/pageIndex\(\) === WorkspacePreferences.quotaIndex\)[^{]*\{\s*QuotaPanel/);
+  assert.match(page('QuotaPanel'),/ProgressType.Ring/);
 });
 
 test('launcher settings are passive, app tap plays directly and Back releases the active session',async()=>{
@@ -235,11 +238,11 @@ test('launcher settings are passive, app tap plays directly and Back releases th
   const bars=[],calls=[],saved=[];
   const main={setSpecificSystemBarEnabled:async(name,show)=>bars.push([name,show])};
   const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{
-    XComponentController:class{},SessionWindow:{stage:{getMainWindowSync:()=>main}},StreamStyle:class{}
+    setInterval:()=>1,clearInterval:()=>{},XComponentController:class{},SessionWindow:{stage:{getMainWindowSync:()=>main}},StreamStyle:class{}
   });
   const app={app:'mpv',pin:'old',name:'Player',available:true};
   const p=new Panel(),surface=p.surface;
-  const link={width:1920,choose:async(a,w,motion)=>{calls.push(['choose',a.app,w,motion]);return true;},
+  const link={pointerSupported:true,resizeSupported:true,width:1920,choose:async(a,w,motion)=>{calls.push(['choose',a.app,w,motion]);return true;},
     stop:()=>calls.push('stop'),release:()=>calls.push('release')};
   Object.assign(p,{active:true,visible:()=>true,apps:[app],now:()=>1,getUIContext:()=>({px2vp:n=>n}),
     reader:{windowLink:async()=>link},prefs:{save:async(k,v)=>saved.push([k,{...v}])}});
@@ -272,7 +275,7 @@ test('launcher settings are passive, app tap plays directly and Back releases th
 test('window fit removes only encoder padding across rotation, resize and zoom changes',()=>{
   const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
   const code='class Panel '+src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','')+'}';
-  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{XComponentController:class{}});
+  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{setInterval:()=>1,clearInterval:()=>{},XComponentController:class{}});
   const p=new Panel();
   for(const [w,h] of [[1953,2121],[1080,1920],[2560,1440],[3440,1440],[900,900]]) {
     for(const [vw,vh] of [[720,1130],[1130,720],[380,950]]) {
@@ -301,7 +304,7 @@ test('mouse pad reserves the system edge, separates wheel, tap, right click and 
   const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
   const code='class Panel '+src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','')+'}';
   const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{
-    XComponentController:class{},TouchType:{Down:0,Move:1,Up:2,Cancel:3}
+    setInterval:()=>1,clearInterval:()=>{},XComponentController:class{},TouchType:{Down:0,Move:1,Up:2,Cancel:3}
   });
   const p=new Panel(),events=[];let now=0;
   Object.assign(p,{playing:true,frame:true,viewWidth:900,now:()=>now,enqueue:(...args)=>events.push(args)});
@@ -362,7 +365,7 @@ test('native control signs only the expected active target, refuses cancellation
 test('manual reopen uses only the newly selected window’s restore dimensions and clears on confirmed restore',async()=>{
   const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
   const code='class Panel '+src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','')+'}';
-  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{XComponentController:class{}});
+  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{setInterval:()=>1,clearInterval:()=>{},XComponentController:class{}});
   const p=new Panel(),calls=[];
   let next='1262 × 1374';
   Object.assign(p,{active:true,visible:()=>true,bars:()=>{},now:()=>1,getUIContext:()=>({px2vp:n=>n}),
@@ -399,7 +402,7 @@ test('frame annotation copies pixels before stopping and drops late, protected a
       if(mode==='encode')throw Error('failed');
       return new Promise(resolve=>{resolveCopy=resolve;});
     },release:async()=>events.push('packer')})};
-    const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{image,XComponentController:class{}});
+    const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{image,setInterval:()=>1,clearInterval:()=>{},XComponentController:class{}});
     const p=new Panel(),link={current:()=>true,healthy:()=>true,draftGateway:'gw',stop:()=>events.push('stop')};
     Object.assign(p,{active:true,visible:()=>true,playing:true,frame:true,controls:true,link,
       bars:()=>{},surface:{getXComponentSurfaceId:()=> 'video'}});
@@ -468,7 +471,7 @@ test('launcher ignores unsigned entries and untrusted icon sources, preferences 
     {GatewayHttp:class{},PrivateNetwork:{endpoint:()=> 'tunnel'}});
   const link=new Link('url','cookie','gw','owner','csrf',()=>true);
   const a={app:'mpv',registered:true,name:'Player',pin:'c'.repeat(64),available:true};
-  link.call=async()=>({apps:[{...a,registered:false},{...a,app:'../cmd'},{...a,icon:'https://example.invalid/x.png'},
+  link.call=async()=>({protocol:1,apps:[{...a,registered:false},{...a,app:'../cmd'},{...a,icon:'https://example.invalid/x.png'},
     {...a,app:'other',icon:'data:image/png;base64,iVBORw0KGgoAAAA='}]});
   const apps=await link.catalog(); assert.equal(apps.length,2);assert.equal(apps[0].icon,'');
   assert.match(apps[1].icon,/^data:image/);
@@ -494,7 +497,7 @@ test('each stream option reads current selection for text, background and access
   const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
   const panel=src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','');
   const option=src.slice(src.indexOf('  private optionIndex('),src.indexOf('  @Builder\n  private choices('));
-  const Panel=runInNewContext(stripTypeScriptTypes('class Panel '+panel+option+'}')+'\nPanel',{XComponentController:class{}});
+  const Panel=runInNewContext(stripTypeScriptTypes('class Panel '+panel+option+'}')+'\nPanel',{setInterval:()=>1,clearInterval:()=>{},XComponentController:class{}});
   const p=new Panel(),app={app:'player',pin:'pin'};
   Object.assign(p,{active:true,visible:()=>true,apps:[app],prefs:{save:async()=>{}}});
   p.styles.set(app.app,{quality:0,fit:0,sensitivity:2,askMouse:false,windowMode:0});
@@ -520,12 +523,12 @@ test('each stream option reads current selection for text, background and access
 test('start options wait for a displayed frame and renewal, then request window and mouse separately',async()=>{
   const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
   const code='class Panel '+src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','')+'}';
-  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{XComponentController:class{},
+  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{setInterval:()=>1,clearInterval:()=>{},XComponentController:class{},
     thermal:{getLevel:()=>0,ThermalLevel:{HOT:3,WARNING:4}}});
   const app={app:'player',name:'Player',pin:'pin',available:true};
   async function setup(windowMode,askMouse=true,restoreSize='100 × 200'){
     const p=new Panel(),calls=[],notes=[];
-    const link={width:1920,restoreSize,choose:async()=>true,current:()=>true,healthy:()=>true,
+    const link={pointerSupported:true,resizeSupported:true,width:1920,restoreSize,choose:async()=>true,current:()=>true,healthy:()=>true,
       geometry:()=>0,stats:()=>Array(15).fill(0),renew:async()=>'auto',stop(){},release(){},unfollow(){},
       controlling:()=>true,interact:async(...args)=>{calls.push(args);return 'ok';}};
     Object.assign(p,{active:true,visible:()=>true,apps:[app],now:()=>1,getUIContext:()=>({px2vp:n=>n}),
@@ -582,7 +585,7 @@ test('layout changes coalesce only with explicit tracking and never replay on ti
   const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
   const code='class Panel '+src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','')+'}';
   const jobs=new Map(),calls=[];let n=0;
-  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{XComponentController:class{},
+  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{setInterval:()=>1,clearInterval:()=>{},XComponentController:class{},
     setTimeout:(f,ms)=>{assert.equal(ms,550);jobs.set(++n,f);return n;},clearTimeout:id=>jobs.delete(id)});
   const panel=new Panel(),link={healthy:()=>true,current:()=>true,unfollow(){calls.push('off');},
     stop(){calls.push('stop');},async interact(...args){calls.push(args);return 'ok';},async resize(...args){calls.push(args);}};
@@ -665,7 +668,7 @@ test('blocked movement merges until capacity and clearing the pad discards waiti
   const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
   const code='class Panel '+src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','')+'}';
   const waiters=[],events=[];
-  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{XComponentController:class{},setTimeout:fn=>waiters.push(fn)});
+  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{setInterval:()=>1,clearInterval:()=>{},XComponentController:class{},setTimeout:fn=>waiters.push(fn)});
   const p=new Panel();let ready=false;
   Object.assign(p,{mouse:true,playing:true,now:()=>1000,link:{canSend:()=>ready,inputHz:()=>120,
     gesture:async(kind,x,y)=>events.push([kind,x,y]),release(){}}});
@@ -676,4 +679,51 @@ test('blocked movement merges until capacity and clearing the pad discards waiti
   ready=false;p.enqueue('move',3,4);p.releaseMouse('off');
   ready=true;waiters.shift()();await new Promise(setImmediate);
   assert.equal(events.length,2);
+});
+
+test('window capabilities restrict the v1 control surface without opening a player or posting input',async()=>{
+  const src=read('WindowLink');
+  const Link=runInNewContext(stripTypeScriptTypes(src.slice(src.indexOf('const streamModes')))+'\nWindowLink',
+    {GatewayHttp:class{},PrivateNetwork:{endpoint:()=> 'tunnel'}});
+  const link=new Link('url','cookie','gw','owner','csrf',()=>true);
+  assert.throws(()=>link.negotiate({protocol:2,watch:true}),/stream-version/);
+  assert.throws(()=>link.negotiate({protocol:1,watch:false}),/stream-version/);
+  link.negotiate({protocol:1,watch:true,pointer:false,resize:true});
+  let reads=0;
+  link.call=async body=>{
+    assert.equal(body,undefined);reads++;
+    return {protocol:1,capabilities:{protocol:1,watch:true,pointer:true,resize:false},apps:[]};
+  };
+  await link.catalog();
+  assert.equal(link.pointerSupported,false);assert.equal(link.resizeSupported,false);
+  Object.assign(link,{playing:true,healthy:()=>true,target:'c'.repeat(64)});
+  await assert.rejects(link.interact('mouse',0,0),/unavailable/);
+  await assert.rejects(link.interact('follow',100,100),/unavailable/);
+  assert.equal(reads,1);
+});
+
+test('only the current surface owns the lease timer and disconnect, including late callbacks',async()=>{
+  const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
+  const code='class Panel '+src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','')+'}';
+  const clocks=new Map(),closed=[];
+  const Panel=runInNewContext(stripTypeScriptTypes(code)+'\nPanel',{
+    XComponentController:class{},setInterval(fn){clocks.set(10,fn);return 10;},clearInterval(id){clocks.delete(id);}
+  });
+  const panel=new Panel(), app={app:'player',name:'Player',available:true};
+  let generation=0;
+  Object.assign(panel,{active:true,visible:()=>true,bars:()=>{},now:()=>100,getUIContext:()=>({px2vp:x=>x}),
+    reader:{windowLink:async()=>{
+      const id=++generation;
+      return {width:1920,stop:()=>closed.push(id),choose:async()=>true,pointerSupported:false,resizeSupported:false};
+    }}});
+  panel.styles.set('player',{askMouse:true,windowMode:2});
+  assert.equal(clocks.size,0);
+  await panel.open(app);
+  const prior=panel.epoch,late=clocks.get(10);assert.equal(panel.pendingStart,false);
+  panel.stop();assert.equal(clocks.size,0);
+  await panel.open(app);panel.tick=()=>assert.fail('stale timer tick');
+  late();panel.start(prior);panel.surfaceClosed(prior);
+  assert.equal(panel.playing,true);assert.deepEqual(closed,[1]);
+  panel.surfaceClosed(panel.epoch);assert.equal(clocks.size,0);
+  assert.deepEqual(closed,[1,2]);assert.equal(panel.frame,false);
 });

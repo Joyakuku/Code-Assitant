@@ -8,6 +8,7 @@ import 'package:code_assistant/documents.dart';
 import 'package:code_assistant/project.dart';
 import 'package:code_assistant/project_transfer.dart';
 import 'package:code_assistant/workbench.dart';
+import 'package:flutter/material.dart' show MaterialApp;
 import 'package:flutter_test/flutter_test.dart';
 import 'file_fixture.dart';
 import 'fixture.dart';
@@ -58,6 +59,31 @@ void main() {
       await expectLater(request, throwsStateError);
       expect(file.closed, isTrue);
       expect(io.posted, isEmpty);
+    },
+  );
+  test(
+    'Windows project images keep the original drive path across draft restore',
+    () {
+      DraftAttachment reference(String absolute) =>
+          DraftAttachment.project('assets/图.png', false, {
+            'kind': 'file',
+            'name': '图.png',
+            'path': 'assets/图.png',
+            'absolutePath': absolute,
+          });
+      final path = r'C:\Project files\assets\图.png';
+      final attachment = reference(path);
+      expect(DraftAttachment(attachment.row).reference!['absolutePath'], path);
+      for (final bad in [
+        r'C:assets\图.png',
+        r'C:\project\..\assets\图.png',
+        r'C:\project\assets\图.png:stream',
+        r'C:\project\other\图.png',
+        r'\\server\share\assets\图.png',
+        r'\\?\C:\project\assets\图.png',
+      ]) {
+        expect(() => reference(bad), throwsStateError);
+      }
     },
   );
   test(
@@ -318,6 +344,25 @@ void main() {
       {'type': 'localImage', 'name': 'Atlas.png', ...ref},
     ];
     return HistoryImage(Reading(w, message), 0);
+  }
+
+  for (final mismatch in [true, false]) {
+    testWidgets(
+      'history viewer distinguishes verification and decoding failure ($mismatch)',
+      (tester) async {
+        io.badDigest = mismatch;
+        io.content = Uint8List.fromList([0, 1, 2]);
+        final image = historical({'desktopId': '1' * 64});
+        await tester.pumpWidget(MaterialApp(home: HistoryImagePage(image)));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining(mismatch ? '获取或校验失败' : '无法解码'),
+          findsOneWidget,
+        );
+        expect(io.ranges, hasLength(1));
+        expect(io.writes, isEmpty);
+      },
+    );
   }
 
   test(

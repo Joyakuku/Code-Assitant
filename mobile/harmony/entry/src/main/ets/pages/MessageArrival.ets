@@ -1,6 +1,7 @@
 import { accessibility } from '@kit.AccessibilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
-import { AnimatorResult, FrameCallback } from '@kit.ArkUI';
+import { ReadingMotion } from './ReadingMotion';
+import { AnimatorResult } from '@kit.ArkUI';
 
 export function reducedMotion(): boolean {
   try { return deviceInfo.sdkApiVersion >= 23 && accessibility.isAnimationReduceEnabledSync(); }
@@ -64,38 +65,26 @@ export struct ActivityPulse {
 }
 
 
-// Wait for actual layout and the list's own follow motion. A detached or
-// stalled list never holds a callback indefinitely.
-class ParagraphFrame extends FrameCallback {
-  step: () => void = () => {};
-  onFrame(_nanos: number): void { this.step(); }
-}
-
+// The block is already laid out at its final size. Only the window clock
+// changes opacity; a hidden block cannot receive input or be read aloud.
 @Component
 export struct ParagraphArrival {
-  state: () => number = () => 0;
-  entering: boolean = false;
+  motion: ReadingMotion | null = null;
+  ticket: number = 0;
   @BuilderParam content: () => void;
-  @State private paragraphOpacity: number = 1;
-  private frame: ParagraphFrame = new ParagraphFrame();
+  @State private paragraphOpacity: number = 0;
   aboutToAppear(): void {
-    if (!this.entering || reducedMotion() || !this.state()) { return; }
-    this.paragraphOpacity = 0.64;
-    let frames = 0, settled = 0;
-    const context = this.getUIContext();
-    this.frame.step = () => {
-      const state = this.state();
-      if (!state || ++frames > 120) { this.paragraphOpacity = 1; return; }
-      settled = state === 2 ? settled + 1 : 0;
-      try {
-        if (settled < 2) { context.postFrameCallback(this.frame); return; }
-        context.animateTo({ duration: 165, curve: Curve.EaseOut }, () => { this.paragraphOpacity = 1; });
-      } catch { this.paragraphOpacity = 1; }
-    };
-    try { context.postFrameCallback(this.frame); } catch { this.paragraphOpacity = 1; }
+    if (!this.motion) { this.paragraphOpacity = 1; return; }
+    this.motion.paragraphs.connect(this.ticket, (alpha: number) => { this.paragraphOpacity = alpha; });
   }
-  aboutToDisappear(): void { this.frame.step = () => {}; }
   build() {
     Column() { this.content() }.alignItems(HorizontalAlign.Start).width('100%').opacity(this.paragraphOpacity)
+      .hitTestBehavior(this.paragraphOpacity === 1 ? HitTestMode.Default : HitTestMode.None)
+      .accessibilityLevel(this.paragraphOpacity === 1 ? 'auto' : 'no-hide-descendants')
+      .onAreaChange((before, after) => {
+        if (Number(after.height) > 0 && (before.height !== after.height || before.width !== after.width)) {
+          this.motion?.paragraphs.layout(this.ticket);
+        }
+      })
   }
 }

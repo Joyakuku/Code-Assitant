@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import io
+import select
 import socket
 import os
 import struct
@@ -19,7 +20,7 @@ from unittest.mock import patch, Mock
 import uuid
 
 from bridge.features.sessions import app_stream as stream, sketch
-from bridge.platforms.linux import window_source, window_video, window_release, window_control
+from bridge.platforms.linux import window_apps, window_source, window_video, window_release, window_control
 from bridge.clients.manager import DesktopSessions
 from bridge.clients.uploads import DesktopUploads
 from bridge.clients.deepseek import web
@@ -904,7 +905,19 @@ class SignedWindow(unittest.TestCase):
     def test_static_window_disconnect_invalidates_renewal_immediately(self):
         self.media_listener(True)
 
-    def media_listener(self, disconnect):
+    def test_logout_before_first_frame_wakes_media_even_with_open_pipe(self):
+        self.media_listener(False, mode='logout')
+
+    def test_shutdown_before_first_frame_wakes_media_even_with_open_pipe(self):
+        self.media_listener(False, mode='shutdown')
+
+    def test_moving_stream_preserves_frames_and_concurrent_passive_chat(self):
+        self.media_listener(False, mode='moving')
+
+    def test_stalled_reader_does_not_queue_chat_or_stop_behind_media(self):
+        self.media_listener(False, mode='stalled')
+
+    def media_listener(self, disconnect, mode='static'):
         endpoint = private_workspace_http.workspace_fixture(self)
         endpoint.server.streams = self.s
         login = endpoint.login()
@@ -925,6 +938,14 @@ class SignedWindow(unittest.TestCase):
         proc.terminate.side_effect = closed.set
         proc.poll.return_value = None
         self.worker.return_value = proc
+        released = threading.Event()
+        original_close = self.s.host.close_media
+        def close_media(fd):
+            original_close(fd)
+            released.set()
+        closer = patch.object(self.s.host, 'close_media', side_effect=close_media)
+        close_fd = closer.start()
+        self.addCleanup(closer.stop)
         request = {**headers, 'X-Stream-Ticket':result['ticket'], 'Origin':private_workspace_http.gateway.ORIGIN}
         if disconnect:
             request['X-Window-Geometry'] = '1'
@@ -936,24 +957,72 @@ class SignedWindow(unittest.TestCase):
         self.assertEqual(response.status,200)
         self.assertEqual(response.getheader('Content-Type'),'application/octet-stream')
         self.assertEqual(self.worker.call_args.kwargs['geometry'], disconnect)
-        if disconnect:
-            response.close()
-            client.close()
-            self.assertTrue(closed.wait(1.5))
+        def assert_released():
+            self.assertTrue(released.wait(2))
+            self.assertTrue(closed.wait(2))
+            with self.s.lock:
+                self.assertIsNone(self.s.live)
+                self.assertTrue(proc.stdout.closed and proc.stdin.closed)
+            close_fd.assert_called_once()
+            proc.terminate.assert_called_once()
+            self.worker.assert_called_once()
             with self.assertRaises(PermissionError):
                 self.s.control(self.client,dict(action='renew',ticket=result['ticket'],
                     slow=False,idr=False,decoded=0,displayHz=120))
-            proc.terminate.assert_called_once()
-            self.assertIsNone(self.s.live)
+        if disconnect:
+            response.close()
+            client.close()
+            assert_released()
             return
-        payload = window_video.HEADER.pack(b'CMB1',result['generation'],1,1,1000,2560,1440,120,1,1,7)
+        if mode in ('logout', 'shutdown'):
+            if mode == 'logout':
+                endpoint.server.auth.logout(login['Cookie'].split('=',1)[1])
+            else:
+                endpoint.server.server_close()
+            assert_released()
+            self.assertEqual(response.read(), b'')
+            return
+        def frame(seq):
+            body = bytes([seq % 256]) * (4096 - window_video.HEADER.size)
+            return window_video.frame_header(result['generation'], 1, seq, seq * 1000,
+                                              (2560,1440,120), 'hevc', seq == 1, len(body)) + body
+        payload = frame(1)
         os.write(write,payload)
         self.assertEqual(response.read(len(payload)),payload)
+        if mode == 'stalled':
+            # Leave the real private socket unread. Fill the bounded send
+            # buffer until backpressure also reaches the worker's pipe.
+            os.set_blocking(write, False)
+            for seq in range(2, 514):
+                if not select.select([], [write], [], .05)[1]:
+                    break
+                self.assertEqual(os.write(write, frame(seq)), 4096)
+            else:
+                self.fail('media pipe never reached backpressure')
+        # Chat must make progress without draining the video response.
+        sid = '11111111-1111-4111-8111-111111111111'
+        target = endpoint.server.bridge
+        target.timeline_read = Mock(return_value=dict(meta=dict(id=sid, host='local', cwd='/fixture'),
+                                                      rows=[], index=[], unchanged=[]))
+        target.activate = Mock(side_effect=AssertionError('passive read activated a session'))
+        reads = 1 if mode == 'stalled' else 12
+        for seq in range(2, 2 + reads):
+            if mode == 'moving':
+                self.assertEqual(os.write(write, frame(seq)), 4096)
+            status, _, page = endpoint.request('GET', f'/api/sessions/{sid}/sync?host=local&mode=recent&limit=50',
+                                               headers=headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(page['meta']['id'], sid)
+            if mode == 'moving':
+                self.assertEqual(response.read(4096), frame(seq))
+        self.assertEqual(target.timeline_read.call_count, reads)
+        target.activate.assert_not_called()
+        proc.terminate.assert_not_called()
         self.assertEqual(endpoint.exchange('GET',root+'/media',headers=request)[0],403)
         self.assertEqual(endpoint.request('POST',root,dict(action='stop',operation=self.data['operation']),headers)[0],200)
-        self.assertEqual(response.read(),b'')
-        self.worker.assert_called_once()
-        proc.terminate.assert_called_once()
+        assert_released()
+        if mode != 'stalled':
+            self.assertEqual(response.read(),b'')
 
     def test_only_one_media_reader_and_revocation_reaps_the_worker(self):
         req = self.request()
@@ -1443,7 +1512,7 @@ class LauncherTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.object(window_source,'installed',return_value=[1,2,3,4]) as installed, \
                 patch.object(window_source,'choose',side_effect=AssertionError), \
                 patch.object(window_source,'worker',side_effect=AssertionError), \
-                patch.object(stream.window_apps,'icon',return_value='icon'):
+                patch.object(window_apps,'icon',return_value='icon'):
             r = stream.Registry(root)
             self.assertEqual(r.catalog(),[])
             self.assertEqual(main(r,['add','mpv'])['status'],'已新增')
@@ -1477,7 +1546,7 @@ class LauncherTests(unittest.TestCase):
 
 
     def test_system_desktop_candidates_reject_conflicts_and_untrusted_arguments(self):
-        apps = stream.window_apps
+        apps = window_apps
         with tempfile.TemporaryDirectory() as root, patch.object(apps,'DESKTOP',Path(root)), \
                 patch.object(apps,'system_file',side_effect=lambda path,*args:path.resolve(strict=True)), \
                 patch.dict(apps.EXTRA,{'test':('Fixture',root+'/gui',('a','b'))}):

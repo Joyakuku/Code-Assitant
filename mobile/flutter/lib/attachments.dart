@@ -54,6 +54,15 @@ bool attachmentsReady(Snapshot s, List<DraftAttachment> files) => files.every(
                 (f.reference != null ? canReferenceProject(s) : canUpload(s))),
 );
 
+// Keep the gateway spelling for its exact reference check. A drive-relative
+// path, UNC share or alternate stream cannot stand in for a project file.
+bool _projectAbsolute(String absolute, String relative) {
+  if (absolute.startsWith('/')) return true;
+  if (!RegExp(r'^[A-Za-z]:\\').hasMatch(absolute)) return false;
+  final path = absolute.substring(3).replaceAll('\\', '/');
+  return projectPath(path) && (path == relative || path.endsWith('/$relative'));
+}
+
 class DraftAttachment {
   DraftAttachment(this.row) {
     if (!_uuid.hasMatch(id) ||
@@ -66,7 +75,7 @@ class DraftAttachment {
       if (checking ||
           !projectPath(path) ||
           path.split('/').last != name ||
-          !absolute.startsWith('/') ||
+          !_projectAbsolute(absolute, path) ||
           RegExp(r'[\x00-\x1f\x7f]').hasMatch(absolute) ||
           ref.length != 2 ||
           !['directory', 'file'].contains(row['kind'])) {

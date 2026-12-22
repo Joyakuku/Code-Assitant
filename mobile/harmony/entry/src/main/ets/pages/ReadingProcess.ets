@@ -1,4 +1,5 @@
 import { Motion } from './Motion';
+import { ArchiveObject } from '../services/OfflineArchive';
 import { ProcessChoices, ReadingRow, ReadingChange, ProcessStepGroup, groupProcessSteps, processSummary, visibleProcessSteps } from '../services/ArchiveReader';
 import { ActionButton } from './ActionButton';
 import { TypeScale, PageMetrics } from './TypeScale';
@@ -8,24 +9,76 @@ import { ReadingMessage } from './ReadingMessage';
 export struct ReadingProcess {
   item: ReadingRow = new ReadingRow({});
   section: boolean = false;
-  @BuilderParam sectionContent: (part: ReadingRow, owner: ReadingRow) => void;
+  onDisclosure: (open: boolean) => void = () => {};
+  @BuilderParam sectionContent: (part: ReadingRow, owner: ReadingRow | null, current: () => ReadingRow | null) => void;
   @State sectionKeys: string[] = [];
   watch: (listener: (row: ReadingRow) => void) => () => void = () => () => {};
   private stopWatching: () => void = () => {};
   private parts: Map<string, ReadingRow> = new Map();
+  private prose: Map<string, ReadingRow> = new Map();
+  private cellId: number = 0;
+  private pendingIds: Map<ReadingRow, string> = new Map();
+  @State private header: string = '';
+  private syncHeader(): void {
+    const row = this.item;
+    this.header = row.alert || (row.count && row.count === row.reasoningCount ? 'thinking' :
+      row.ended ? 'ended' : 'running');
+    this.summaryLabel = row.activityLabel;
+  }
+  @State private verifiedText: boolean = false;
+  private plain(part: ReadingRow): boolean {
+    return part.role === 'assistant' && part.phase === 'commentary' && !!part.key && !!part.text &&
+      part.turn === this.item.turn && !part.response && !part.truncated && !part.answer && !part.original &&
+      !part.files.length && !part.attachments.length && !part.attachmentRefs.length && !part.bodyChunks.length &&
+      !part.bodyRole && !part.previewActions && !part.changes.length && !part.turnError &&
+      !part.command && !part.split && !part.toolName && !part.activityType && !part.commandActions.length &&
+      !part.text.includes('](') && !part.text.includes(':codex-file-citation{') &&
+      !/(?:\x60{3}|~{3}|\$\$|\\\[)/.test(part.text);
+  }
+  private currentText(key: string): ReadingRow | null {
+    if (!this.verifiedText || this.item.pendingSections.length) { return null; }
+    const shown = this.parts.get(key);
+    if (!shown) { return null; }
+    return this.item.sections.find((part: ReadingRow) => part.key === shown.key && part.turn === shown.turn &&
+      part.version === shown.version && part.text === shown.text && this.plain(part)) || null;
+  }
   private project(): void {
     const owner = this.item;
     this.parts.clear();
     const pending = !!owner.pendingSections.length;
+    this.verifiedText = !pending;
+    const prose = new Map<string, ReadingRow>();
+    const pendingIds = new Map<ReadingRow, string>();
     for (const part of pending ? owner.pendingSections : owner.sections) {
-      // Only a disclosure can be rebound. Text, attachments and the cursor
-      // button must belong to the current page, including after a correction.
+      // Keep a display-only row, never a former owner's handlers, cursors or
+      // file grants. A fresh scope, version or even a same-length edit gets
+      // a new cell. Neither the text nor a server-wide revision is a UI key.
+      if (this.plain(part)) {
+        const scope = JSON.stringify([this.session, this.online, owner.turn, owner.key, part.key, part.version]);
+        let display = this.prose.get(scope);
+        if (!display || display.text !== part.text) {
+          display = new ReadingRow({ 'role': 'assistant', 'phase': 'commentary', 'turnId': part.turn,
+            'key': part.key, 'version': part.version, 'text': part.text } as ArchiveObject);
+          display.renderId = ++this.cellId;
+        }
+        prose.set(scope, display);
+        this.parts.set('prose:' + String(display.renderId), display);
+        continue;
+      }
       const header = part.role === 'process' && (pending || !!part.inlineSteps.length);
+      // A pending preview can keep its own display-only object. Actual file
+      // and detail actions must always bind to the newly verified owner.
       const key = header ? JSON.stringify([part.role, part.key, part.alert]) :
-        JSON.stringify([part.role, part.key, pending, owner.version, part.version]);
+        (pending && this.pendingIds.get(part)) || 'bound:' + String(++this.cellId);
+      if (pending && !header) { pendingIds.set(part, key); }
       this.parts.set(key, part);
     }
-    this.sectionKeys = Array.from(this.parts.keys());
+    this.pendingIds = pendingIds;
+    this.prose = prose;
+    const keys = Array.from(this.parts.keys());
+    if (keys.length !== this.sectionKeys.length || keys.some((key: string, i: number) => key !== this.sectionKeys[i])) {
+      this.sectionKeys = keys;
+    }
   }
   private rebind(owner: ReadingRow): void {
     if (this.section) {
@@ -33,9 +86,8 @@ export struct ReadingProcess {
       const part = (owner.pendingSections.length ? owner.pendingSections : owner.sections)
         .find((row: ReadingRow) => row.role === 'process' && row.key === key);
       if (!part || part === this.item) { return; }
-      this.item = part;
-      if (this.revealed || this.steps.length || this.waiting) { this.discard(); }
-      this.summaryLabel = part.activityLabel;
+      this.discard();
+      this.item = part; this.syncHeader();
       if (this.revealed && part.inlineSteps.length) { this.load(); }
       return;
     }
@@ -43,8 +95,9 @@ export struct ReadingProcess {
       if (owner.sections.length) { this.project(); }
       return;
     }
-    this.discard(); this.inspected = false; this.retries = 0;
-    this.item = owner; this.project();
+    this.discard(); this.inspected = false; this.retries = 0; this.manual = false;
+    this.item = owner; this.syncHeader(); this.project();
+    this.expanded = this.revealed || this.turnOpen || this.choices.expanded(this.session, this.online, owner, this.processDefault);
     if (this.visible) { this.load(); }
   }
   session: string = '';
@@ -82,7 +135,7 @@ export struct ReadingProcess {
   private cancel: () => void = () => {};
   aboutToAppear(): void {
     this.project();
-    this.summaryLabel = this.item.activityLabel;
+    this.syncHeader();
     this.stopWatching = this.watch((owner: ReadingRow) => this.rebind(owner));
     this.revealed = this.choices.part(this.session, this.online, this.item, 'activity') === true;
     this.expanded = this.revealed || this.turnOpen || this.choices.expanded(this.session, this.online, this.item, this.processDefault);
@@ -94,7 +147,7 @@ export struct ReadingProcess {
     if (open) { this.load(); } else { this.discard(); }
   }
   aboutToDisappear(): void {
-    this.stopWatching(); this.visible = false; this.discard();
+    this.stopWatching(); this.visible = false; this.parts.clear(); this.prose.clear(); this.pendingIds.clear(); this.discard();
   }
   private discard(): void {
     if (this.pending !== -1) { clearTimeout(this.pending); this.pending = -1; }
@@ -104,11 +157,12 @@ export struct ReadingProcess {
   private reveal(): void {
     this.protectSelection();
     this.revealed = !this.revealed;
+    this.onDisclosure(this.revealed);
     this.choices.choosePart(this.session, this.online, this.item, 'activity', this.revealed);
     if (!this.revealed) {
       // A background lookup may still be discovering public commentary.
       // Only stop detail-only work when its disclosure is closed.
-      if (this.item.count === this.item.reasoningCount || this.inspected) {
+      if (this.item.stepsOnly || this.item.count === this.item.reasoningCount || this.inspected) {
         if (this.waiting || this.pending !== -1) { this.discard(); }
       }
       return;
@@ -125,6 +179,9 @@ export struct ReadingProcess {
   private async load(): Promise<void> {
     if (this.item.sections.length || (this.section && (!this.item.inlineSteps.length || !this.revealed))) { return; }
     const local = this.item.inlineSteps;
+    // The current page already contains every public paragraph. Resolving
+    // a collapsed group would only fetch hidden tool payloads again.
+    if (this.item.stepsOnly && !this.revealed && !this.manual) { return; }
     if (!this.revealed && !this.manual && this.item.count > 0 && this.item.count === this.item.reasoningCount) { return; }
     const mixed = !this.inspected && this.item.count > 0 && this.item.count !== this.item.reasoningCount && !local?.length;
     if (!this.visible || (!this.expanded && !mixed && !local?.length) || this.waiting || this.steps.length || this.filtered || this.unavailable) { return; }
@@ -176,11 +233,11 @@ export struct ReadingProcess {
     }
   }
   private summary(): string {
-    if (this.item.alert === 'approval') { return '审批记录'; }
-    if (this.item.alert === 'failed') { return '执行记录 · 有失败步骤'; }
-    if (this.item.alert) { return '执行记录 · 状态待核对'; }
-    if (this.item.count && this.item.count === this.item.reasoningCount) { return '思考摘要'; }
-    return this.summaryLabel || this.item.activityLabel || (this.item.ended ? '执行记录' : '执行过程');
+    if (this.header === 'approval') { return '审批记录'; }
+    if (this.header === 'failed') { return '执行记录 · 有失败步骤'; }
+    if (this.header === 'thinking') { return '思考摘要'; }
+    if (this.header !== 'running' && this.header !== 'ended') { return '执行记录 · 状态待核对'; }
+    return this.summaryLabel || this.item.activityLabel || (this.header === 'ended' ? '执行记录' : '执行过程');
   }
   private status(row: ReadingRow): string {
     if (['failed', 'error', 'errored'].includes(row.status)) { return '执行失败'; }
@@ -191,7 +248,11 @@ export struct ReadingProcess {
     Column({ space: PageMetrics.pair }) {
       if (this.sectionKeys.length) {
         ForEach(this.sectionKeys, (key: string) => {
-          this.sectionContent(this.parts.get(key)!, this.item)
+          if (key.startsWith('prose:')) {
+            this.sectionContent(this.parts.get(key)!, null, () => this.currentText(key))
+          } else {
+            this.sectionContent(this.parts.get(key)!, this.item, () => null)
+          }
         }, (key: string) => key)
         if (this.unavailable && this.pending === -1) {
           StepLink({ label: '重新读取', show: () => this.retry() })
@@ -199,12 +260,12 @@ export struct ReadingProcess {
       } else {
         Button({ type: ButtonType.Normal }) {
           Row({ space: PageMetrics.pair }) {
-            Image(this.item.reasoningCount === this.item.count ? $r('app.media.activity_pause') : $r('app.media.activity_command'))
+            Image(this.header === 'thinking' ? $r('app.media.activity_pause') : $r('app.media.activity_command'))
               .width(TypeScale.inlineIcon).height(TypeScale.inlineIcon)
               .fillColor($r('app.color.activity_text')).accessibilityLevel('no')
             Text(this.summary()).fontSize(this.bodySize).lineHeight(String(this.bodySize * this.leading) + 'fp')
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
-              .fontColor(this.item.alert === 'failed' ? $r('app.color.danger') : $r('app.color.activity_text'))
+              .fontColor(this.header === 'failed' ? $r('app.color.danger') : $r('app.color.activity_text'))
             SymbolGlyph(this.revealed ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_right'))
               .fontSize(TypeScale.caption).fontColor([$r('app.color.subtle')]).accessibilityLevel('no')
           }.width('100%').justifyContent(FlexAlign.Start)
@@ -219,7 +280,7 @@ export struct ReadingProcess {
                     live: !this.item.ended && !this.turnOpen && group === this.groups[this.groups.length - 1], choices: this.choices, session: this.session, online: this.online,
                     inputOpen: this.inputOpen, outputOpen: this.outputOpen, codeWrap: this.codeWrap,
                     bodySize: this.bodySize, codeSize: this.codeSize, leading: this.leading })
-                }, (group: ProcessStepGroup, index: number) => JSON.stringify([index, group.key,
+                }, (group: ProcessStepGroup, index: number) => JSON.stringify([this.revision, index, group.key,
                   group.rows.map((row: ReadingRow) => row.version)]))
               }.alignItems(HorizontalAlign.Start).width('100%')
                 .padding({ left: 0, right: PageMetrics.pair })
@@ -230,8 +291,10 @@ export struct ReadingProcess {
               Text('上下滑动查看运行详情').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
             }
           }
-          if (this.waiting) {
-            LoadingProgress().width(18).height(18).color($r('app.color.subtle')).accessibilityText('正在加载详情')
+          if (this.waiting || this.pending !== -1) {
+            Row() {
+              LoadingProgress().width(18).height(18).color($r('app.color.subtle')).accessibilityText('正在加载详情')
+            }.constraintSize({ minHeight: PageMetrics.touch })
           } else if (this.unavailable) {
             StepLink({ label: '重新读取', show: () => this.retry() })
           } else if (this.needsFullRecord || this.filtered) {

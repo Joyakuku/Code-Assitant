@@ -3,6 +3,7 @@
 // See THIRD_PARTY_NOTICES.md.
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
+import 'paragraph_playback.dart';
 import 'reading_position.dart';
 import 'turn_folding.dart';
 import 'transport.dart';
@@ -156,8 +157,30 @@ mixin ReadingViewport<T extends StatefulWidget> on State<T> {
   void interruptMotion() {
     motion++;
     scroll.stopFollowing();
+    scroll.playback.skip();
     scroll.restoreOffset = null;
   }
+
+  Widget latestShortcut() => Positioned(
+    right: 16,
+    bottom: 8,
+    child: ValueListenableBuilder<bool>(
+      valueListenable: scroll.playback.backlog,
+      builder: (_, backlog, _) => !backlog
+          ? const SizedBox.shrink()
+          : IconButton.filledTonal(
+              tooltip: '直接看最新',
+              onPressed: () {
+                interruptMotion();
+                final ticket = motion;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted && motion == ticket) followEnd(immediate: true);
+                });
+              },
+              icon: const Icon(Icons.keyboard_double_arrow_down),
+            ),
+    ),
+  );
 
   bool get canFollow => following && !touching && !selectionHold;
 
@@ -257,6 +280,19 @@ mixin ReadingViewport<T extends StatefulWidget> on State<T> {
 class ReadingScrollController extends ScrollController {
   ReadingScrollController({super.initialScrollOffset})
     : super(keepScrollOffset: false);
+  final playback = ParagraphPlayback();
+
+  static ReadingScrollController? of(BuildContext context) {
+    final p = Scrollable.maybeOf(context)?.position;
+    return p is _ReadingPosition ? p.owner : null;
+  }
+
+  @override
+  void dispose() {
+    playback.dispose();
+    super.dispose();
+  }
+
   double? restoreOffset;
   VoidCallback? onGrowth;
   bool Function() mayFollow = () => false;
@@ -308,6 +344,9 @@ class _ReadingPosition extends ScrollPositionWithSingleContext {
     }
     corrections = 0;
     owner.restoreOffset = null;
+    if (hasContentDimensions && this.maxScrollExtent != maxScrollExtent) {
+      owner.playback.remeasure();
+    }
     final grew = hasContentDimensions && maxScrollExtent > this.maxScrollExtent;
     final accepted = super.applyContentDimensions(
       minScrollExtent,

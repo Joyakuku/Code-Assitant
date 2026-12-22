@@ -1,3 +1,4 @@
+import { ReadingProbe } from './ReadingProbe';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 
@@ -10,6 +11,7 @@ const stages: string[] = ['配置就绪', '归档就绪', '本机候选就绪', 
 // A short in-memory journal, deliberately without an arbitrary payload,
 // absolute clock, host, user, thread key or content. Nothing is uploaded.
 export class ReadingMetrics {
+  probe: ReadingProbe | null = null;
   private entries: string[] = [];
   private attempt: string = '';
   private document: number = -1;

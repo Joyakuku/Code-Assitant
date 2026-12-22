@@ -446,10 +446,12 @@ class Gateway {
   final Transport io;
   // Capture the owner at dispatch. Even a definitive denial from a previous
   // request cannot withdraw a replacement session on the same gateway.
-  final ({String? entry, void Function() reject}) Function()? authScope;
+  final ({String? entry, void Function(AuthFailure?) reject}) Function()?
+  authScope;
   String identity = '', gatewayId = '';
   List<Entry> entries = [];
   bool supportsQuota = false,
+      supportsWallet = false,
       supportsReleases = false,
       supportsResume = false,
       supportsContinuity = false,
@@ -461,14 +463,17 @@ class Gateway {
     try {
       a = await io.request('/api/auth');
     } on GatewayHttpFailure catch (error) {
-      if (error.denied) scope?.reject();
+      if (error.denied) scope?.reject(null);
+      rethrow;
+    } on GatewayIdentityRejected catch (error) {
+      scope?.reject(error.reason);
       rethrow;
     }
     final sync = obj(a['sessionSync']);
     final enabled = a['enabledClients'];
     final next = jsonEncode([sync['gatewayId'], sync['identity']]);
     Never reject(AuthFailure reason) {
-      scope?.reject();
+      scope?.reject(reason);
       throw GatewayIdentityRejected(reason);
     }
 
@@ -491,6 +496,7 @@ class Gateway {
       reject(AuthFailure.entry);
     }
     supportsQuota = a['online'] != false && a['accountQuota'] == 1;
+    supportsWallet = supportsQuota && a['walletQuota'] == 1;
     supportsReleases =
         a['online'] != false && a['releases'] is int && a['releases'] == 1;
     supportsResume = a['sessionResume'] == 1;

@@ -2,7 +2,7 @@
 import base64
 import hashlib
 import json
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 import os
 from pathlib import Path
 import secrets
@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-from bridge.platforms.linux import window_source as source, window_control, window_apps
+from bridge.platforms.window_stream import window_host
 
 LEVELS = ((2560,1440,120,50000),(2560,1440,90,35000),(2560,1440,60,24000),
           (1920,1080,120,30000),(1920,1080,90,20000),(1920,1080,60,14000),
@@ -32,17 +32,11 @@ def public_key(encoded):
     return raw
 
 
-def verify(key, message, signature):
+def verify(host, key, message, signature):
     sig = base64.b64decode(signature, validate=True)
     if not 8 <= len(sig) <= 72:
         return False
-    with tempfile.TemporaryDirectory() as tmp:
-        pub, proof = Path(tmp)/'key', Path(tmp)/'proof'
-        pub.write_bytes(key)
-        proof.write_bytes(sig)
-        return subprocess.run(['/usr/bin/openssl','dgst','-sha256','-keyform','DER','-verify',pub,
-            '-signature',proof],input=message.encode(),stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,timeout=2).returncode == 0
+    return host.verify(key, message, sig)
 
 
 def store(path, value):
@@ -57,30 +51,27 @@ def store(path, value):
 
 
 class Registry:
-    def __init__(self, root):
+    def __init__(self, root, host=None):
+        self.host = host or window_host()
+        if not self.host.capabilities.watch:
+            raise ValueError('当前系统尚不支持单窗口串流')
         self.root = Path(root)/'window-stream'
 
     def read(self):
         path = self.root/'apps.json'
         return json.loads(path.read_text()) if path.exists() else {}
 
-    @contextmanager
     def editing(self):
-        # The registration CLI also edits the catalog outside the gateway.
-        import fcntl
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (self.root/'.edit.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            yield
+        return self.host.editing(self.root)
 
     def revision(self, app):
-        if app not in source.APPS:
+        if app not in self.host.source.APPS:
             raise ValueError('无效的应用标识')
         path = self.root/('revision-'+app+'.json')
         return json.loads(path.read_text()) if path.exists() else ''
 
     def register(self, app, remove=False, *, mode='replace'):
-        if app not in source.APPS or mode not in ('add','update','replace'):
+        if app not in self.host.source.APPS or mode not in ('add','update','replace'):
             raise ValueError('无效的应用标识')
         with self.editing():
             rows = self.read()
@@ -90,7 +81,7 @@ class Registry:
                 rows.pop(app)
                 result = '已移除'
             else:
-                pin = source.installed(app)
+                pin = self.host.source.installed(app)
                 if rows.get(app) == pin:
                     return '已登记'
                 if mode == 'add' and app in rows:
@@ -110,7 +101,7 @@ class Registry:
     def window_size(self, app, pin, identity, *, save=None, clear=False):
         # Layout belongs to the exact Linux window, never to the ticket.
         # Nothing in this file grants permission to start, watch or resize.
-        if app not in source.APPS:
+        if app not in self.host.source.APPS:
             raise ValueError('无效的应用标识')
         path = self.root/('sizes-'+app+'.json')
         with self.editing():
@@ -118,7 +109,7 @@ class Registry:
                 return None
             if self.read().get(app) != pin:
                 raise ValueError('应用登记已变化')
-            key = pin_id([source.boot_id(),pin,identity])
+            key = pin_id([self.host.source.boot_id(),pin,identity])
             rows = json.loads(path.read_text()) if path.exists() else {}
             if not isinstance(rows,dict):
                 raise ValueError('原尺寸记录错误')
@@ -142,11 +133,11 @@ class Registry:
     def catalog(self, *, discover=False):
         rows = self.read()
         items = []
-        for app,(name,_,ids) in source.APPS.items():
+        for app,(name,_,ids) in self.host.source.APPS.items():
             if app not in rows and not discover:
                 continue
             try:
-                pin = source.installed(app)
+                pin = self.host.source.installed(app)
                 reason = '' if app not in rows or rows[app] == pin else '安装身份已变化'
             except (OSError,ValueError):
                 if app not in rows:
@@ -157,7 +148,7 @@ class Registry:
             if discover:
                 item.update(desktopIds=ids,source='系统安装',verified=bool(pin))
             else:
-                item['icon'] = window_apps.icon(app)
+                item['icon'] = self.host.apps.icon(app)
             items.append(item)
         return items
 
@@ -316,13 +307,23 @@ class Quality:
 
 
 class Streams:
-    def __init__(self, root):
-        self.registry = Registry(root)
+    def __init__(self, root, host=None):
+        self.host = host or window_host()
+        self.capabilities = self.host.capabilities
+        self.registry = Registry(root, self.host) if self.capabilities.watch else None
         self.lock = threading.RLock()
         self.pending = {}
         self.options = {}
         self.live = None
         self.operations = {}
+
+    def catalog(self):
+        return dict(protocol=self.capabilities.protocol, capabilities=self.capabilities.wire(),
+                    apps=self.registry.catalog() if self.registry else [])
+
+    def _require_watch(self):
+        if not self.capabilities.watch:
+            raise PermissionError('当前系统尚不支持单窗口串流')
 
     def restart_impact(self):
         with self.lock:
@@ -333,13 +334,14 @@ class Streams:
             return {'应用串流': [self.live['op']]}
 
     def _expire(self):
-        now = source.lease_clock()
+        now = self.host.source.lease_clock()
         for cache in [self.pending,self.options,self.operations]:
             for k in list(cache):
                 if cache[k]['until'] <= now and not (cache is self.operations and self.live and self.live['op']==k):
                     del cache[k]
 
     def challenge(self, owner, gateway, data):
+        self._require_watch()
         with self.lock, self.registry.editing():
             return self._challenge(owner, gateway, data)
 
@@ -347,7 +349,7 @@ class Streams:
         app = data['app']
         revision = self.registry.revision(app)
         pin = self.registry.read().get(app)
-        if not pin or pin != source.installed(app):
+        if not pin or pin != self.host.source.installed(app):
             raise ValueError('请先登记当前安装')
         key = public_key(data['key'])
         selection = data.get('window','')
@@ -371,34 +373,30 @@ class Streams:
         message = json.dumps(['view-v1',gateway,owner,app,pin_id(pin),selection,'view-only',op,nonce,
                               expires,codec,levels],separators=(',',':'))
         self.pending[nonce] = dict(revision=revision,gateway=gateway,owner=owner,app=app,pin=pin,key=key,op=op,selected=opt and opt['identity'],
-            message=message,until=source.lease_clock()+30,codec=codec,levels=levels,expires=expires)
+            message=message,until=self.host.source.lease_clock()+30,codec=codec,levels=levels,expires=expires)
         return dict(challenge=nonce,message=message)
 
     def valid(self, item):
-        return self.live is item and item['until'] > source.lease_clock()
+        return self.live is item and item['until'] > self.host.source.lease_clock()
 
     def close(self, item=None):
         with self.lock:
             if self.live is None or item is not None and self.live is not item:
                 return
             old, self.live = self.live, None
-            self.operations[old['op']].update(state='closed',until=source.lease_clock()+3600)
+            self.operations[old['op']].update(state='closed',until=self.host.source.lease_clock()+3600)
+            # Wake the reader even if a worker descendant retains a pipe.
+            disconnect = old.pop('disconnect_media', None)
+            if disconnect:
+                with suppress(OSError):
+                    disconnect()
             self._release(old)
             proc = old.get('proc')
             if proc:
-                try:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=.4)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=.5)
-                finally:
-                    with suppress(OSError):
-                        proc.stdin.close()
-                    proc.stdout.close()
+                self.host.stop(proc)
 
     def start(self, owner, data, authorized):
+        self._require_watch()
         nonce = data['challenge']
         with self.lock:
             self._expire()
@@ -409,7 +407,7 @@ class Streams:
             # the lock. A second start cannot claim it concurrently.
             item['verifying'] = True
         try:
-            if not verify(item['key'],item['message'],data['signature']):
+            if not verify(self.host, item['key'],item['message'],data['signature']):
                 raise PermissionError('设备确认无效')
         except BaseException:
             with self.lock:
@@ -424,17 +422,17 @@ class Streams:
                 return False
         with self.lock:
             if (self.pending.pop(nonce, None) is not item or self.live or op in self.operations or
-                    len(self.operations)>=2048 or not allowed() or source.lease_clock()>=item['until'] or
+                    len(self.operations)>=2048 or not allowed() or self.host.source.lease_clock()>=item['until'] or
                     time.time() >= item['expires']):
                 raise ValueError('操作已失效')
-            self.operations[op] = dict(owner=owner,state='opening',until=source.lease_clock()+3600)
+            self.operations[op] = dict(owner=owner,state='opening',until=self.host.source.lease_clock()+3600)
             self.pending.clear()
             self.live = item
-            item['until'] = source.lease_clock()+7
+            item['until'] = self.host.source.lease_clock()+7
         try:
-            if source.installed(app) != item['pin']:
+            if self.host.source.installed(app) != item['pin']:
                 raise ValueError('应用安装已变化')
-            rows = source.choose(app,item['pin'],item['selected'],lambda:self.valid(item) and allowed())
+            rows = self.host.source.choose(app,item['pin'],item['selected'],lambda:self.valid(item) and allowed())
             with self.lock:
                 if not self.valid(item) or not allowed():
                     raise ValueError('操作已取消')
@@ -443,20 +441,20 @@ class Streams:
                     for identity,title in rows[:16]:
                         token = secrets.token_hex(16)
                         self.options[token] = dict(revision=item['revision'],identity=identity,owner=owner,app=app,key=item['key'],pin=item['pin'],
-                                                   until=source.lease_clock()+60)
+                                                   until=self.host.source.lease_clock()+60)
                         choices.append(dict(window=token,title=title))
                     self.close(item)
                     return dict(windows=choices)
                 item.update(allowed=allowed,identity=rows[0][0],target=pin_id(rows[0][0]),token=secrets.token_hex(32),generation=secrets.randbelow(2147483646)+1,
-                            quality=Quality.startup(item['levels']),until=source.lease_clock()+LEASE,slow=False,last=source.lease_clock())
+                            quality=Quality.startup(item['levels']),until=self.host.source.lease_clock()+LEASE,slow=False,last=self.host.source.lease_clock())
                 item['original'] = self.registry.window_size(app,item['pin'],item['identity'])
                 self.operations[op]['state'] = 'ready'
                 def watch():
                     try:
                         while self.valid(item) and allowed():
-                            if item.get('pointer') and source.lease_clock()>=item['access_until']:
+                            if item.get('pointer') and self.host.source.lease_clock()>=item['access_until']:
                                 with self.lock:
-                                    if item.get('pointer') and source.lease_clock()>=item['access_until']:
+                                    if item.get('pointer') and self.host.source.lease_clock()>=item['access_until']:
                                         self._release(item)
                             time.sleep(.15)
                     except (OSError,ValueError):
@@ -468,7 +466,7 @@ class Streams:
                             codec=item['codec'],protocol=1,**self._restore_size(item))
         except BaseException as exc:
             with self.lock:
-                if self.live is item and isinstance(exc, source.WindowUnavailable):
+                if self.live is item and isinstance(exc, self.host.source.WindowUnavailable):
                     self.operations[op]['reason'] = exc.reason
                 self.close(item)
             raise
@@ -483,36 +481,38 @@ class Streams:
             raise PermissionError('设备或应用授权已变化')
         return item
 
-    def media(self, owner, token, *, geometry=False):
+    def media(self, owner, token, *, geometry=False, disconnect=None):
+        self._require_watch()
         with self.lock:
             item = self.session(owner,token)
-            if 'proc' in item or source.installed(item['app']) != item['pin']:
+            if 'proc' in item or self.host.source.installed(item['app']) != item['pin']:
                 raise PermissionError('不能重连')
             q = item['quality']
             try:
-                item['proc'] = source.worker(item['app'],item['pin'],item['identity'],item['generation'],
+                item['proc'] = self.host.source.worker(item['app'],item['pin'],item['identity'],item['generation'],
                                              item['codec'],LEVELS[q.level][:3],q.rate,geometry=geometry)
-                os.set_blocking(item['proc'].stdin.fileno(),False)
-                item['media_fd'] = os.dup(item['proc'].stdout.fileno())
+                item['media_fd'] = self.host.open_media(item['proc'])
+                item['disconnect_media'] = disconnect
             except BaseException:
                 self.close(item)
                 raise
             return item
 
     def attach_input(self, owner, ticket, access, disconnect=None):
+        self._require_watch()
         with self.lock:
             item = self.session(owner, ticket)
             pointer = item.get('pointer')
             if (not pointer or not item.get('proc') or item['proc'].poll() is not None
                     or not secrets.compare_digest(item['access'], access)
-                    or item.get('channel') or item['sequence'] or source.lease_clock() >= item['access_until']):
+                    or item.get('channel') or item['sequence'] or self.host.source.lease_clock() >= item['access_until']):
                 raise PermissionError('鼠标授权无效')
             item.update(channel=pointer, disconnect_input=disconnect)
             return item, pointer
 
     def input_current(self, item, pointer):
         return (self.valid(item) and item.get('channel') is pointer and item.get('pointer') is pointer
-                and source.lease_clock() < item.get('access_until', 0)
+                and self.host.source.lease_clock() < item.get('access_until', 0)
                 and item.get('proc') is not None and item['proc'].poll() is None)
 
     def detach_input(self, item, pointer):
@@ -528,20 +528,21 @@ class Streams:
                     and 0 < deadline-time.time()*1000 <= 400
                     and self.input_current(item, pointer))
         with self.lock:
-            now = source.lease_clock()
+            now = self.host.source.lease_clock()
             credit = min(10., item['credit'] + (now-item['credited'])*120)
             if not self.input_current(item, pointer) or seq != item['sequence']+1 or credit < 1:
                 raise PermissionError('鼠标操作过期')
-            payload = window_control.Pointer.gesture(kind, x, y)
+            payload = self.host.controls.Pointer.gesture(kind, x, y)
             item.update(sequence=seq, credit=credit-1, credited=now, input_at=now)
         if not fresh():
             raise PermissionError('控制已失效')
-        window_control.send(item['app'], item['pin'], item['identity'], fresh, pointer, payload,
+        self.host.controls.send(item['app'], item['pin'], item['identity'], fresh, pointer, payload,
                             center=kind == 'center')
         if not self.input_current(item, pointer):
             raise PermissionError('控制已结束')
 
     def control(self, owner, data):
+        self._require_watch()
         with self.lock:
             action = data['action']
             self._expire()
@@ -570,7 +571,7 @@ class Streams:
                 if op not in self.operations:
                     if len(self.operations) >= 2048:
                         raise ValueError('操作过于频繁，请稍后核对')
-                    self.operations[op] = dict(owner=owner,state='closed',until=source.lease_clock()+60)
+                    self.operations[op] = dict(owner=owner,state='closed',until=self.host.source.lease_clock()+60)
                 return dict(stopped=True)
             item = self.session(owner,data['ticket'])
             if action in ('permit','grant','pointer','release','resize','unfollow'):
@@ -581,9 +582,9 @@ class Streams:
             if action not in ('renew','renew-control'):
                 raise ValueError('未知操作')
             q = item['quality']
-            now = source.lease_clock()
+            now = self.host.source.lease_clock()
             try:
-                stats = source.metrics(item['proc']) if item.get('proc') else {}
+                stats = self.host.source.metrics(item['proc']) if item.get('proc') else {}
             except OSError:
                 self.close(item)
                 raise ValueError('编码进程已断开')
@@ -618,8 +619,8 @@ class Streams:
                 state = (q.level, q.rate, pressure, bool(q.bad), data['displayHz'])
                 if state != item.get('reported') or now - item.get('reported_at', 0) >= 15:
                     item.update(reported=state, reported_at=now)
-                    import syslog
-                    syslog.syslog(syslog.LOG_INFO,
+                    import logging
+                    logging.getLogger(__name__).info(
                         f"window-adapt level={before} next={q.level} display={data['displayHz']} "
                         f"sampled={aligned.get('sampled',0)} encoded={aligned.get('encoded',0)} "
                         f"decoded={round(delta/elapsed)} slow={int(pressure)} bad={q.bad} good={q.good}")
@@ -633,17 +634,13 @@ class Streams:
                     self.close(item)
                     raise ValueError('窗口已关闭')
                 payload = (json.dumps([*LEVELS[q.level][:3],q.rate,bool(data.get('idr'))])+'\n').encode()
-                try:
-                    written = item['proc'].stdin.write(payload)
-                except OSError:
-                    written = None
-                if written != len(payload):
+                if not self.host.feedback(item['proc'], payload):
                     self.close(item)
                     raise ValueError('编码进程无响应')
             if not self.valid(item):
                 self.close(item)
                 raise PermissionError('观看授权已到期')
-            if item.get('pointer') and source.lease_clock() >= item['access_until']:
+            if item.get('pointer') and self.host.source.lease_clock() >= item['access_until']:
                 self._release(item)
             active = bool(action=='renew-control' and item.get('pointer') and
                           secrets.compare_digest(item['access'],data['access']))
@@ -672,7 +669,7 @@ class Streams:
 
     def _interaction(self, item, data):
         action = data['action']
-        now = source.lease_clock()
+        now = self.host.source.lease_clock()
         if action=='release':
             if item.get('access') and secrets.compare_digest(item['access'],data['access']):
                 self._release(item)
@@ -684,7 +681,8 @@ class Streams:
             raise PermissionError('需要活动的观看会话')
         if action=='permit':
             scope, w, h = data['scope'],data['width'],data['height']
-            if scope not in ('mouse','fit','restore','follow') or (scope=='restore' and not item.get('original')):
+            if (scope not in ('mouse','fit','restore','follow') or (scope=='restore' and not item.get('original'))
+                    or not (self.capabilities.pointer if scope == 'mouse' else self.capabilities.resize)):
                 raise ValueError('当前操作不可用')
             nonce, expiry = secrets.token_hex(24),int(time.time()+30)
             message = json.dumps(['interact-v1',item['gateway'],item['owner'],item['app'],pin_id(item['pin']),
@@ -697,7 +695,7 @@ class Streams:
             def remember(size):
                 item['original'] = self.registry.window_size(*args,save=size)
             try:
-                target,restored = window_control.resize(*args,permitted,item.get('original'),w,h,remember)
+                target,restored = self.host.controls.resize(*args,permitted,item.get('original'),w,h,remember)
                 if restored:
                     item['original'] = self.registry.window_size(*args,clear=True)
                 reply = dict(width=target[0],height=target[1],**self._restore_size(item))
@@ -705,7 +703,7 @@ class Streams:
                     # Each size consumes a unique capability bound to this live
                     # window. Neither normal renewal nor a mouse key can resize.
                     item['resize_key'] = reply['resizeKey'] = secrets.token_hex(32)
-                    item['resized'] = source.lease_clock()
+                    item['resized'] = self.host.source.lease_clock()
                     reply['clock'] = int(time.time()*1000)
                 return reply
             except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
@@ -727,32 +725,32 @@ class Streams:
                 raise PermissionError('请重新确认操作')
             _,message,scope,w,h,expiry,until = permit
             def permitted():
-                return current() and time.time()<expiry and source.lease_clock()<until
-            if not verify(item['key'],message,data['signature']) or not permitted():
+                return current() and time.time()<expiry and self.host.source.lease_clock()<until
+            if not verify(self.host, item['key'],message,data['signature']) or not permitted():
                 raise PermissionError('确认已失效')
             if scope!='mouse':
                 item.pop('resize_key',None)
                 return resize(w,h,permitted,scope=='follow')
             self._release(item)
             try:
-                ptr = window_control.enable(*args,permitted)
-                item.update(pointer=ptr,access=secrets.token_hex(32),access_until=source.lease_clock()+LEASE,
-                            sequence=0,credit=10.,credited=source.lease_clock())
+                ptr = self.host.controls.enable(*args,permitted)
+                item.update(pointer=ptr,access=secrets.token_hex(32),access_until=self.host.source.lease_clock()+LEASE,
+                            sequence=0,credit=10.,credited=self.host.source.lease_clock())
                 return dict(access=item['access'],clock=int(time.time()*1000),inputProtocol=1)
             except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
                 raise ValueError('请核对电脑窗口和图形会话') from exc
         if item.get('channel') or not item.get('access') or not secrets.compare_digest(item['access'],data['access']):
             raise PermissionError('鼠标控制已关闭')
         def fresh():
-            return current() and source.lease_clock()<item['access_until'] and 0<data['deadline']-time.time()*1000<=1200
+            return current() and self.host.source.lease_clock()<item['access_until'] and 0<data['deadline']-time.time()*1000<=1200
         try:
             credit = min(10.,item['credit']+(now-item['credited'])*60)
             if data['seq']!=item['sequence']+1 or credit<1 or not fresh():
                 raise PermissionError('过期或重复操作')
-            payload = window_control.Pointer.gesture(data['kind'],data['x'],data['y'])
+            payload = self.host.controls.Pointer.gesture(data['kind'],data['x'],data['y'])
             item.update(sequence=data['seq'],credit=credit-1,credited=now)
             item['input_at'] = now
-            window_control.send(*args,fresh,item['pointer'],payload,center=data['kind']=='center')
+            self.host.controls.send(*args,fresh,item['pointer'],payload,center=data['kind']=='center')
             return dict(seq=data['seq'])
         except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as exc:
             self._release(item)

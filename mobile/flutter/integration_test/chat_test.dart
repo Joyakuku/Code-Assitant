@@ -1727,11 +1727,16 @@ void main() {
         await t.pumpAndSettle();
         await t.tap(target.hitTestable());
         await t.pumpAndSettle();
+        final save = t.widget<IconButton>(
+          find.byWidgetPredicate((w) => w is IconButton && w.tooltip == '另存图片'),
+        );
         if (attempt == 3) {
           expect(find.byType(InteractiveViewer), findsNothing);
-          expect(find.text('图片不可用或超过预览限制'), findsOneWidget);
+          expect(find.text('原图获取或校验失败，请检查连接和文件后重试'), findsOneWidget);
+          expect(save.onPressed, isNull);
         } else {
           expect(find.byType(InteractiveViewer), findsOneWidget);
+          expect(save.onPressed, isNotNull);
         }
         await t.pageBack();
         await t.pumpAndSettle();

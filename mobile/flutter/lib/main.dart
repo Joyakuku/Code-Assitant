@@ -320,6 +320,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
         : null;
     return Scaffold(
       drawerEdgeDragWidth: 56,
+      onDrawerChanged: (open) => w.quota.drawer(open && local == null),
       endDrawer: target != null && target.current
           ? WorkspaceDrawer(target)
           : null,

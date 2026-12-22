@@ -26,6 +26,45 @@ class AppFixture extends Fixture {
 }
 
 void main() {
+  test('only local desktop shows vetted Windows setup steps', () {
+    String detail(Json fields) => ApplicationStatus.parse({
+      'clients': [
+        {
+          'id': 'codex',
+          'enabled': true,
+          'connected': true,
+          'entries': [
+            {
+              'id': 'desktop',
+              'enabled': true,
+              'connected': false,
+              'setupStatus': 'needs-initialization',
+              ...fields,
+            },
+          ],
+        },
+      ],
+    }).single.detail;
+    for (final fields in [
+      {'setupIssue': 'windows-native-bundle'},
+      {'reason': '请使用已编译的网关 App 初始化 Windows 原生连接'},
+    ]) {
+      expect(detail(fields), contains('Windows 原生包'));
+    }
+    expect(detail({'reason': 'secret path'}), isNot(contains('secret')));
+    expect(
+      detail({'connected': true, 'setupIssue': 'windows-native-bundle'}),
+      '已连接',
+    );
+    expect(
+      detail({
+        'connectionState': 'connecting',
+        'setupIssue': 'windows-native-bundle',
+      }),
+      '连接中',
+    );
+  });
+
   Json base = {'id': 'deepseek', 'name': 'DeepSeek', 'enabled': true};
   for (final (fields, label) in <(Json, String)>[
     ({'enabled': false, 'pipeReady': true}, '未启用'),

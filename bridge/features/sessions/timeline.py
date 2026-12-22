@@ -3,6 +3,7 @@
 Cursors belong to one in-memory timeline epoch. Replacement/reordered desktop
 history invalidates them explicitly; appending or editing text does not.
 """
+from copy import copy
 import hashlib
 import json
 import uuid
@@ -114,6 +115,7 @@ class Timeline:
         self.conversation_rows = []
         self.conversation_positions = {}
         self.process_groups = {}
+        self._prose_index = None
         self.positions = {}
         self.versions = OrderedDict()
         self.meta = {}
@@ -122,6 +124,7 @@ class Timeline:
         self.window_anchor = None
         self.source_anchor = None
         self.window_more = False
+        self.partial_turn = None
         self._plain = {}
         self.preview_costs = {}
         self._binding = None
@@ -173,7 +176,6 @@ class Timeline:
         self.source_anchor = next((entry[0] for entry in entries[start:]
                                    if entry[2] is not None and entry[2].get('kind') != 'fileChanges' and not entry[2].get('_historyCarry')), None)
         rows, details, detail_sources, initial_users = [], {}, {}, set()
-        question_cards = set()
         file_patches = {}
         self.source_attachments = {}
         previous = self._plain if binding == self._binding else {}
@@ -197,8 +199,6 @@ class Timeline:
                 base = hashlib.sha256(encoded(identity[:3])).hexdigest()[:24]
                 ordinal = identity[3]
                 key = base + '-' + str(ordinal)
-                if message.get('_questionCard'):
-                    question_cards.add(key)
                 text = _message_text(message)
                 parts = text if isinstance(text, tuple) else (text,)
                 activity = message['role'] in ('activity', 'fileChanges') and not assistant_output(message)
@@ -217,7 +217,7 @@ class Timeline:
                            text=_text_slice(parts, 0, preview_limit),
                            truncated=(activity and bool(text)) or size > TEXT_PREVIEW, turnStatus=turn.get('status'),
                            editable=turn.get('actionable', True) and first_user and message.get('kind') == 'userMessage' and message.get('interaction') != 'response',
-                           forkable=turn.get('actionable', True) and message['role'] == 'assistant' and message.get('phase') != 'commentary' and key not in question_cards and turn.get('status') == 'completed')
+                           forkable=turn.get('actionable', True) and message['role'] == 'assistant' and message.get('phase') != 'commentary' and not message.get('_questionCard') and turn.get('status') == 'completed')
                 row.update(_activity_parts(message))
                 if message.get('kind') == 'commandExecution' and message.get('_detailSource'):
                     source = message['_detailSource'][0]
@@ -277,10 +277,7 @@ class Timeline:
         old_keys = [row['key'] for row in self.rows]
         new_keys = [row['key'] for row in rows]
         conversation_keys, seen_process, boundary, turn_id = [], set(), 'start', None
-        # Native question cards have their own request/response surface.
-        # Retain their original flat records and detail keys for older clients.
-        visible = [row for row in rows if row['key'] not in question_cards]
-        for row in visible:
+        for row in rows:
             if row['turnId'] != turn_id:
                 boundary, turn_id = 'start', row['turnId']
             if process_row(row):
@@ -327,46 +324,14 @@ class Timeline:
         self.detail_sources, self.initial_users = detail_sources, initial_users
         self.detail_image_evidence.clear()
         self.positions = {row['key']: i for i, row in enumerate(rows)}
-        self.initial_positions = {}
-        self.conversation_rows, self.process_groups, boundary, turn_id = [], {}, 'start', None
-        for row in visible:
-            if row['turnId'] != turn_id:
-                boundary, turn_id = 'start', row['turnId']
-            if not process_row(row):
-                if row['key'] in initial_users:
-                    self.initial_positions.setdefault(turn_id, len(self.conversation_rows))
-                self.conversation_rows.append(row)
-                boundary = row['key']
-                continue
-            key = process_key(row, boundary)
-            if key not in self.process_groups:
-                summary = {k: row[k] for k in ('turnId', 'turnStatus', 'turnStartedAt', 'turnCompletedAt', 'order') if k in row}
-                summary.update(key=key, role='activity', kind='processPage', text='', title='执行过程', processCursor=self.cursor(key))
-                self.conversation_rows.append(summary)
-                self.process_groups[key] = []
-            self.process_groups[key].append(row)
-        for row in self.conversation_rows:
-            if row.get('processCursor'):
-                entries = [(r['key'], r['version'], r.get('status'), r.get('title'), r.get('toolName'),
-                            r.get('timestamp'), r.get('model'), r.get('effort'))
-                           for r in self.process_groups[row['key']]]
-                row['version'] = hashlib.sha256(encoded(entries)).hexdigest()[:24]
-                # A collapsed segment may span more than one page. A late
-                # failure must stay discoverable even outside the visible slice.
-                row['processCount'] = len(entries)
-                # A single page of steps need not represent the whole group.
-                # Expose just the split, so a filtered reader can skip groups
-                # without fetching hidden reasoning or command bodies.
-                row['reasoningCount'] = sum(
-                    step.get('role') == 'reasoning' or step.get('kind') == 'reasoning'
-                    for step in self.process_groups[row['key']])
-                states = {entry[2] for entry in entries if isinstance(entry[2], str)}
-                if states.intersection(('pendingApproval', 'waitingForApproval')):
-                    row['processAlert'] = 'approval'
-                elif states.intersection(('failed', 'error', 'errored')):
-                    row['processAlert'] = 'failed'
-        self.conversation_positions = {row['key']: i for i, row in enumerate(self.conversation_rows)}
+        self._prose_index = None
+        self._index_conversation(False)
         self.meta = {k: v for k, v in view.items() if k != 'turns'}
+        # A native rolling window can start in the *last* turn even when
+        # earlier saved turns fill the rest of the requested recent page.
+        last = view['turns'][-1] if view['turns'] else {}
+        self.partial_turn = (last.get('id') if last.get('itemsComplete') is False
+                             and last.get('status') == 'inProgress' else None)
         # The conversation projection can hide a whole process behind a
         # cursor. Carry only its live phase, never its content or permissions.
         if view.get('connected') and view.get('status') == 'active' and view.get('turns'):
@@ -402,6 +367,70 @@ class Timeline:
         self.versions[self.sequence] = versions
         while len(self.versions) > 16:
             self.versions.popitem(last=False)
+
+    def with_prose(self):
+        # Same immutable message rows, watch stamp, permissions and body
+        # versions. Only the conversation order and process cursors differ.
+        # Do not retain a copy of session metadata across control updates.
+        view = copy(self)
+        if self._prose_index is None:
+            view._index_conversation(True)
+            self._prose_index = (view.initial_positions, view.conversation_rows,
+                                 view.process_groups, view.conversation_positions)
+        else:
+            (view.initial_positions, view.conversation_rows,
+             view.process_groups, view.conversation_positions) = self._prose_index
+        return view
+
+    def _index_conversation(self, prose):
+        self.initial_positions = {}
+        self.conversation_rows, self.process_groups, boundary, turn_id = [], {}, 'start', None
+        for row in self.rows:
+            if row['turnId'] != turn_id:
+                boundary, turn_id = 'start', row['turnId']
+            if not process_row(row) or (prose and public_message(row)):
+                if row['key'] in self.initial_users:
+                    self.initial_positions.setdefault(turn_id, len(self.conversation_rows))
+                self.conversation_rows.append(row)
+                boundary = row['key']
+                continue
+            key = process_key(row, 'prose:' + boundary if prose else boundary)
+            if key not in self.process_groups:
+                summary = {k: row[k] for k in ('turnId', 'turnStatus', 'turnStartedAt', 'turnCompletedAt', 'order') if k in row}
+                summary.update(key=key, role='activity', kind='processPage', text='', title='执行过程', processCursor=self.cursor(key))
+                self.conversation_rows.append(summary)
+                self.process_groups[key] = []
+            self.process_groups[key].append(row)
+        for row in self.conversation_rows:
+            if row.get('processCursor'):
+                entries = [(r['key'], r['version'], r.get('status'), r.get('title'), r.get('toolName'),
+                            r.get('timestamp'), r.get('model'), r.get('effort'))
+                           for r in self.process_groups[row['key']]]
+                row['version'] = hashlib.sha256(encoded(entries)).hexdigest()[:24]
+                # A collapsed segment may span more than one page. A late
+                # failure must stay discoverable even outside the visible slice.
+                row['processCount'] = len(entries)
+                if prose:
+                    # The task shelf follows the latest plan tool, not the
+                    # version of every command in this group. An empty stamp
+                    # positively excludes a plan. Absent means legacy.
+                    plan = next((step for step in reversed(self.process_groups[row['key']])
+                                 if step.get('role') == 'activity' and (step.get('kind') == 'todo/write'
+                                 or step.get('toolName') in ('update_plan', 'TodoWrite'))), None)
+                    row['planRevision'] = (hashlib.sha256(encoded([
+                        plan['key'], plan['version'], plan.get('status')])).hexdigest()[:24] if plan else '')
+                # A single page of steps need not represent the whole group.
+                # Expose just the split, so a filtered reader can skip groups
+                # without fetching hidden reasoning or command bodies.
+                row['reasoningCount'] = sum(
+                    step.get('role') == 'reasoning' or step.get('kind') == 'reasoning'
+                    for step in self.process_groups[row['key']])
+                states = {entry[2] for entry in entries if isinstance(entry[2], str)}
+                if states.intersection(('pendingApproval', 'waitingForApproval')):
+                    row['processAlert'] = 'approval'
+                elif states.intersection(('failed', 'error', 'errored')):
+                    row['processAlert'] = 'failed'
+        self.conversation_positions = {row['key']: i for i, row in enumerate(self.conversation_rows)}
 
     def cursor(self, key):
         return self.epoch + '.' + key
@@ -601,6 +630,14 @@ class Timeline:
 
 def assistant_output(row):
     return row.get('role') in ('assistant', 'reasoning') or row.get('kind') == 'reasoning'
+
+
+def public_message(row):
+    # Do not promote reasoning, tool bodies or command metadata. Only the
+    # same public messages which the reader could previously read as steps.
+    return (row.get('role') == 'assistant' and row.get('kind') == 'agentMessage'
+            and row.get('phase') == 'commentary' or
+            row.get('role') == 'user' and row.get('kind') == 'userMessage' and row.get('interaction') == 'response')
 
 
 def process_row(row):

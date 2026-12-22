@@ -1,0 +1,4 @@
+interface:
+  display_name: "鸿蒙正文跳变排查"
+  short_description: "在 Code Assitant 中定位正文闪烁、加载慢和滚动回跳"
+  default_prompt: "使用 $harmony-reading-diagnosis 定位本项目鸿蒙聊天在执行命令时的正文跳闪，对照网关行索引和布局证据。"

@@ -2968,10 +2968,16 @@ class DesktopSessions:
         if (not self.gateway_running or self.instance is not None or self.settings_unavailable
                 or self.closed.is_set() or cancelled.is_set() or not self.native_enabled('codex')
                 or not isinstance(ipc, DesktopIPC) or ipc.codex_home is None
-                or self.bridge.host != 'local' or self.bridge.closed.is_set() or ipc.socket is not None):
+                or self.bridge.host != 'local' or self.bridge.closed.is_set()):
             return
         with self.runtime_probe_lock:
-            if self.closed.is_set() or cancelled.is_set() or self.runtime_probe and self.runtime_probe.is_alive():
+            if self.closed.is_set() or cancelled.is_set():
+                return
+            # During initialize the socket already exists, but its owner is
+            # not verified yet. A manual check must join that same handshake.
+            if self.runtime_probe and self.runtime_probe.is_alive():
+                return self.runtime_probe
+            if ipc.socket is not None:
                 return
             try:
                 stamp = record_stamp(ipc.codex_home)
@@ -3873,6 +3879,10 @@ class DesktopSessions:
                           and runtime_status.get('configured') and not runtime_status.get('disabled')
                           and preparation.get('state') in ('configured', 'ready')):
                         row.update(connectionState='idle', reason='打开已登记的 Codex 桌面入口后将自动连接')
+                    elif (row['canInitializeDesktop'] and not row['connected'] and
+                          runtime_status.get('setupIssue') == 'windows-native-bundle'):
+                        row.update(canInitializeDesktop=False, setupStatus='needs-initialization',
+                                   setupIssue='windows-native-bundle', reason='请使用带有启动助手的 Windows 原生网关包')
                     elif row['canInitializeDesktop'] and not row['connected']:
                         row.update(setupStatus='needs-initialization', reason=preparation.get('reason') or
                                    operation.get('error') or 'Codex 尚未建立原生连接，可初始化连接。')

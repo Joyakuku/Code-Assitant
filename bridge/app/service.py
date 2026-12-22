@@ -40,7 +40,7 @@ from bridge.clients.codex.transport import ipc_endpoint
 from bridge.clients.codex.native_queue import read_native_queue
 from bridge.features.sessions.model import apply_patches, attachment_prompt, computer_use_approval, context_usage, items_array, normalize_state, normalize_request, ordered_turns, pending_requests, async_requests, async_question_answers, request_id, resumable_turn, user_display_text, merge_saved_message_times, prepend_saved_process
 from bridge.features.sessions.store import SessionStore, StoreUnavailable, persisted_submission_ids
-from bridge.features.sessions.model import condensed_completion, proposal_text, restore_indexed_process
+from bridge.features.sessions.model import RollingReadAnchor, condensed_completion, proposal_text, restore_indexed_process
 from bridge.features.workspace.files import artifact_descriptors, artifact_paths, message_file_items, referenced_model_images, host_file_links, visualization_files, visualization_paths
 from bridge.features.workspace.visualize import identifier as visualization_id, read_source as read_visualization
 from bridge.features.workspace.visualize_payload import read_request as visualization_read_request
@@ -119,6 +119,7 @@ class LiveSession:
         self.sync_history_lock = threading.Lock()
         self.sync_history_revision = None
         self.sync_process_evidence = None
+        self.read_anchor = RollingReadAnchor()
         self.sync_history_item_limit, self.sync_history_turn_limit = 40, 2
         self.timeline_limit = 40
         self.timeline_source = None
@@ -182,6 +183,8 @@ class LiveSession:
             for rid in self.approval_epochs.keys() - current:
                 del self.approval_epochs[rid]
                 self.response_attempts.pop(rid, None)
+        if not self.connected:
+            self.read_anchor.previous = None
         self.sequence += 1
         self.timeline_source = None
         self.condition.notify_all()
@@ -332,7 +335,14 @@ class LiveSession:
             if sync_history and self.connected and self.history_state and (not result['historyComplete']
                     or any(turn.get('itemsComplete') is False for turn in result['turns'])):
                 saved_prefix = normalize_state(self.history_state, False, image_cache=self.tool_image_cache, process_bodies=False)
-                prepend_saved_process(result['turns'], saved_prefix['turns'])
+                same_source = all(result.get(k) and result[k] == saved_prefix.get(k) for k in ('id', 'cwd', 'provider'))
+                auth = json.dumps((self.state or {}).get('auth'), sort_keys=True).encode()
+                scope = (self.connection_epoch, self.owner, self.runtime, self.control_scope,
+                         self.id, result.get('cwd'), result.get('provider'), hashlib.sha256(auth).digest())
+                prepend_saved_process(result['turns'], saved_prefix['turns'], rolling=same_source,
+                                      anchor=self.read_anchor, scope=scope if self.runtime == 'desktop' and self.owner else None)
+            elif sync_history:
+                self.read_anchor.previous = None
             if saved_prefix and (not result['historyComplete'] or self.origin in ('cli', 'ide') and self.runtime == 'desktop'):
                 saved = saved_prefix['turns']
                 turns = result['turns']
@@ -531,7 +541,12 @@ class Bridge:
                     worker = manager.observe_codex_runtime(manual=True)
                     if worker:
                         worker.join(2.25)
+                if not manager.native_enabled('codex') or manager.closed.is_set():
+                    return {'state': 'disabled'}
                 from bridge.clients.codex.desktop_runtime import launch_registered
+                worker = manager.runtime_probe
+                if worker and worker.is_alive():
+                    return {'state': 'connecting'}
                 return {'state': 'connected' if self.desktop_connection_ready() else 'disconnected',
                         'registered': launch_registered(self.codex_home)}
             if (not enabled or value.get('confirmed') is not True or
@@ -4138,7 +4153,9 @@ class Bridge:
         except (OSError, ValueError, KeyError, TypeError):
             return False
         with self.ipc.lock:
-            if not self.ipc.socket or not self.ipc.client_id:
+            # A hosted socket without its live publication cannot inherit
+            # readiness from a retained chat. Only the legacy router can.
+            if self.ipc.hosted or not self.ipc.socket or not self.ipc.client_id:
                 return False
         with self.lock:
             sessions = list(self.live.values())

@@ -29,6 +29,8 @@ export struct WindowPanel {
   private surface: XComponentController = new XComponentController();
   private active: boolean = false;
   private timer: number = -1;
+  @State pointerSupported: boolean = true;
+  @State resizeSupported: boolean = true;
   private epoch: number = 0;
   private last: number = 0;
   private next: number = 0;
@@ -452,12 +454,11 @@ export struct WindowPanel {
     this.active = true; this.catalogScroll = new Scroller();
     this.back(() => this.returnStep());
     (getContext(this) as common.UIAbilityContext).eventHub.on('bridge-foreground', this.foreground);
-    this.timer = setInterval(() => this.tick(), 150);
     this.list();
   }
   aboutToDisappear(): void {
     (getContext(this) as common.UIAbilityContext).eventHub.off('bridge-foreground', this.foreground);
-    clearInterval(this.timer); this.stop(); this.clear(); this.active = false;
+    this.stop(); this.clear(); this.active = false;
   }
   private clear(): void { this.focusViewing(false); this.annotating = false; this.picture = null; this.pictureGateway = ''; }
   private dismiss(): void {
@@ -465,6 +466,8 @@ export struct WindowPanel {
     this.stop(); this.active = false; this.close();
   }
   private stop(reason: string = '', keepFocus: boolean = false): void {
+    if (this.timer >= 0) { clearInterval(this.timer); this.timer = -1; }
+    this.previousAge = -1;
     if (this.playing) { this.bars(true); }
     this.stopTracking(); this.resizing = false; this.releaseMouse(''); this.confirming = false; this.canRestore = false;
     this.pendingStart = false; this.askMouse = false; this.windowMode = 0;
@@ -489,8 +492,17 @@ export struct WindowPanel {
       try { this.prefs = new StreamPreferences(getContext(this),link.preferenceScope()); } catch { this.prefs = null; }
       this.styles.clear();
       for (const app of apps) { this.styles.set(app.app, this.prefs?.read(app.app) || new StreamStyle()); }
+      this.pointerSupported = link.pointerSupported; this.resizeSupported = link.resizeSupported;
       this.apps = apps; this.ordered(); this.note = '';
-    } catch { if (this.valid(id)) { this.note = '清单未核实，请刷新后查看'; this.apps = []; this.shownApps = []; } }
+    } catch (error) {
+      if (this.valid(id)) {
+        const reason = (error as Error).message;
+        this.note = reason === 'stream-host' ? '这台电脑的系统暂不支持应用串流' :
+          reason === 'stream-components' ? '电脑缺少串流组件，请检查网关安装' :
+          reason === 'stream-version' ? '串流版本不兼容，请更新电脑网关和平板应用' : '清单未核实，请刷新后查看';
+        this.apps = []; this.shownApps = [];
+      }
+    }
     finally { if (this.valid(id)) { this.busy = false; } }
   }
   private async open(app: StreamApp, windowId: string = ''): Promise<void> {
@@ -515,11 +527,14 @@ export struct WindowPanel {
         this.note = this.windows.length ? '选择一个窗口，仅共享所选窗口' : '已取消';
         return;
       }
-      this.askMouse = style?.askMouse === true; this.windowMode = style?.windowMode || 0;
+      this.pointerSupported = link.pointerSupported; this.resizeSupported = link.resizeSupported;
+      this.askMouse = this.pointerSupported && style?.askMouse === true;
+      this.windowMode = this.resizeSupported ? style?.windowMode || 0 : 0;
       this.pendingStart = this.askMouse || this.windowMode > 0;
       this.canRestore = !!link.restoreSize;
       this.displaySize = '';
       this.pixelWidth = this.getUIContext().px2vp(link.width); this.firstAt = this.now(); this.note = '等待首帧'; this.last = this.now(); this.next = this.last + 900; this.playing = true; this.bars(false);
+      this.timer = setInterval(() => { if (id === this.epoch) { this.tick(); } }, 150);
     } catch {
       if (!this.valid(id)) { return; }
       let reason = '';
@@ -528,8 +543,11 @@ export struct WindowPanel {
         '未能确认观看状态，已请求停止。请检查电脑、设备授权和硬解能力。'); }
     }
   }
-  private start(): void {
-    if (!this.playing) { return; }
+  private surfaceClosed(id: number): void {
+    if (id === this.epoch && this.playing) { this.stop('显示表面已关闭'); }
+  }
+  private start(id: number): void {
+    if (!this.playing || !this.valid(id)) { return; }
     try {
       if (this.link?.play(this.surface.getXComponentSurfaceId())) { this.next = this.now()+850; return; }
     } catch {}
@@ -782,15 +800,17 @@ export struct WindowPanel {
       this.section('交互控制')
       if (this.group === '交互控制') {
         Column({ space: PageMetrics.small }) {
-          ActionButton({ label: this.mouse ? '关闭电脑鼠标' : '开启电脑鼠标', secondary: true,
-            available: this.frame && !this.resizing && !this.confirming && !this.loadingFrame, action: () => {
-              if (this.mouse) { this.releaseMouse('电脑鼠标已关闭'); } else { this.authorize('mouse'); }
-            } })
-          this.hint('会聚焦窗口并移动系统鼠标，可能点到其他窗口。单指移动，轻点左键，长按右键，按住再滑动拖拽，双指滚动。双指轻点打开本次控制。')
-          if (this.mouse) {
-            ActionButton({ label: '窗口与光标居中', secondary: true, action: () => this.enqueue('center') })
-            ActionButton({ label: '灵敏度 · ' + ['低','标准','高'][this.sensitivity-1], quiet: true,
-              action: () => { this.sensitivity = this.sensitivity % 3 + 1; this.rememberStyle(); } })
+          if (this.pointerSupported) {
+            ActionButton({ label: this.mouse ? '关闭电脑鼠标' : '开启电脑鼠标', secondary: true,
+              available: this.frame && !this.resizing && !this.confirming && !this.loadingFrame, action: () => {
+                if (this.mouse) { this.releaseMouse('电脑鼠标已关闭'); } else { this.authorize('mouse'); }
+              } })
+            this.hint('会聚焦窗口并移动系统鼠标，可能点到其他窗口。单指移动，轻点左键，长按右键，按住再滑动拖拽，双指滚动。双指轻点打开本次控制。')
+            if (this.mouse) {
+              ActionButton({ label: '窗口与光标居中', secondary: true, action: () => this.enqueue('center') })
+              ActionButton({ label: '灵敏度 · ' + ['低','标准','高'][this.sensitivity-1], quiet: true,
+                action: () => { this.sensitivity = this.sensitivity % 3 + 1; this.rememberStyle(); } })
+            }
           }
           this.hint('当前电脑未提供键盘和直接触控授权。')
         }.width('100%').transition(Motion.enter(Motion.reveal, 0, -5))
@@ -798,14 +818,16 @@ export struct WindowPanel {
       this.section('窗口')
       if (this.group === '窗口') {
         Column({ space: PageMetrics.small }) {
-          ActionButton({ label: '适配平板', secondary: true, available: this.frame && !this.resizing && !this.confirming && !this.loadingFrame,
-            action: () => this.authorize('fit') })
-          ActionButton({ label: this.trackingSize ? '停止持续适配' : '本次观看持续适配', secondary: true,
-            available: this.frame && !this.resizing && !this.confirming && !this.loadingFrame,
-            action: () => { if (this.trackingSize) { this.stopTracking(); this.feedback = '已停止持续适配'; }
-              else { this.authorize('follow'); } } })
-          ActionButton({ label: '恢复尺寸' + (this.canRestore ? ' ' + (this.link?.restoreSize || '') : ''), secondary: true,
-            available: this.frame && !this.resizing && this.canRestore && !this.confirming && !this.loadingFrame, action: () => this.authorize('restore') })
+          if (this.resizeSupported) {
+            ActionButton({ label: '适配平板', secondary: true, available: this.frame && !this.resizing && !this.confirming && !this.loadingFrame,
+              action: () => this.authorize('fit') })
+            ActionButton({ label: this.trackingSize ? '停止持续适配' : '本次观看持续适配', secondary: true,
+              available: this.frame && !this.resizing && !this.confirming && !this.loadingFrame,
+              action: () => { if (this.trackingSize) { this.stopTracking(); this.feedback = '已停止持续适配'; }
+                else { this.authorize('follow'); } } })
+            ActionButton({ label: '恢复尺寸' + (this.canRestore ? ' ' + (this.link?.restoreSize || '') : ''), secondary: true,
+              available: this.frame && !this.resizing && this.canRestore && !this.confirming && !this.loadingFrame, action: () => this.authorize('restore') })
+          }
           ActionButton({ label: '画面 · ' + ['适配','铺满','实际比例'][this.mode], quiet: true,
             action: () => { this.mode = (this.mode+1)%3; this.fitVideo(); this.rememberStyle(); } })
           this.hint('平板旋转时先调整本地画面。仅开启持续适配后，电脑窗口才会跟随变化。')
@@ -867,14 +889,18 @@ export struct WindowPanel {
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           }.width('100%')
           Divider().color($r('app.color.separator'))
-          this.choices('电脑鼠标', 'askMouse', ['关闭','开始时开启'])
-          if (this.askMouse) {
-            this.hint('会聚焦所选窗口并控制系统鼠标，可能点击到其他窗口。双指轻点打开控制面板。')
+          if (this.pointerSupported) {
+            this.choices('电脑鼠标', 'askMouse', ['关闭','开始时开启'])
+            if (this.askMouse) {
+              this.hint('会聚焦所选窗口并控制系统鼠标，可能点击到其他窗口。双指轻点打开控制面板。')
+            }
+            this.choices('鼠标灵敏度', 'sensitivity', ['低','标准','高'])
           }
-          this.choices('鼠标灵敏度', 'sensitivity', ['低','标准','高'])
-          this.choices('电脑窗口', 'window', ['不调整','适配一次','持续适配','恢复原尺寸'])
-          if (this.windowMode === 2) { this.hint('本次观看中，平板旋转或分屏后，电脑窗口会跟随调整。') }
-          if (this.windowMode === 3) { this.hint('仅恢复同一窗口首次适配前的尺寸。没有记录时保持现状。') }
+          if (this.resizeSupported) {
+            this.choices('电脑窗口', 'window', ['不调整','适配一次','持续适配','恢复原尺寸'])
+            if (this.windowMode === 2) { this.hint('本次观看中，平板旋转或分屏后，电脑窗口会跟随调整。') }
+            if (this.windowMode === 3) { this.hint('仅恢复同一窗口首次适配前的尺寸。没有记录时保持现状。') }
+          }
           this.choices('画质', 'quality', ['自动','清晰优先','流畅优先'])
           this.choices('画面比例', 'fit', ['适配','铺满','实际比例'])
           if (this.feedback) { this.hint(this.feedback) }
@@ -911,12 +937,12 @@ export struct WindowPanel {
     }.width('100%').height('100%')
   }
   @Builder
-  private player() {
+  private player(id: number) {
     Stack({ alignContent: Alignment.Center }) {
       XComponent({ id: 'windowView', type: XComponentType.SURFACE, controller: this.surface })
         .width(this.videoWidth).height(this.videoHeight)
         .scale({ x: this.zoom, y: this.zoom }).hitTestBehavior(HitTestMode.None)
-        .onLoad(() => this.start()).onDestroy(() => { if (this.playing) { this.stop('显示表面已关闭'); } })
+        .onLoad(() => this.start(id)).onDestroy(() => this.surfaceClosed(id))
       if (!this.frame) {
         Column({ space: PageMetrics.group }) {
           if (this.selected) { this.icon(this.selected, 76) }
@@ -951,7 +977,7 @@ export struct WindowPanel {
         SketchBoard({ initial: this.picture, back: cb => { this.leave = cb; }, close: () => this.clear(),
           finish: png => { if (this.active && this.visible()) { this.capture(png, this.pictureGateway); this.dismiss(); } } })
       } else if (this.playing) {
-        this.player()
+        this.player(this.epoch)
       } else if (this.editingApp) {
         this.options(this.editingApp)
       } else {

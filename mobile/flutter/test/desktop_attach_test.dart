@@ -41,6 +41,73 @@ void main() {
       expect(w.view!.canAttachSession, isFalse);
     },
   );
+  test(
+    'legacy notLoaded history respects in-flight submissions and live busy flags',
+    () async {
+      for (final changes in [
+        {'running': true},
+        {
+          'submissions': [
+            {'status': 'queued'},
+          ],
+        },
+        {
+          'submissions': [
+            {'status': 'unknown'},
+          ],
+        },
+        {
+          'submissions': [
+            {'status': 'sending'},
+          ],
+        },
+        {
+          'submissions': [
+            {'status': 'pending'},
+          ],
+        },
+      ]) {
+        io.changes = {'status': 'notLoaded', ...changes};
+        await w.refresh();
+        expect(w.view!.canAttachSession, isFalse, reason: '$changes');
+      }
+      expect(io.writes, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'desktop outage explains where to check without activating history',
+    (t) async {
+      io.changes = {
+        'status': 'notLoaded',
+        'actions': {
+          'attach': true,
+          'read': true,
+          'send': false,
+          'epoch': 'a' * 64,
+          'desktopLink': 'disconnected',
+        },
+      };
+      await w.refresh();
+      await t.pumpWidget(
+        UncontrolledProviderScope(
+          container: store,
+          child: const AssistantApp(),
+        ),
+      );
+      await t.pumpAndSettle();
+      await t.tap(find.text('连接原桌面会话'));
+      await t.pumpAndSettle();
+      expect(find.textContaining('应用管理'), findsOneWidget);
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      expect(io.writes, isEmpty);
+      expect(w.draft, '离线时写下的问题');
+      await t.pumpWidget(const SizedBox.shrink());
+      await w.disconnect();
+    },
+  );
+
   test('confirmed history posts the epoch without a message', () async {
     final epoch = 'a' * 64;
     io.grants['canSend'] = false;

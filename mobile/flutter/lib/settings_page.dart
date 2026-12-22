@@ -1,4 +1,6 @@
-import 'provider_quota.dart';
+import 'dart:async';
+
+import 'quota_page.dart';
 import 'release_page.dart';
 import 'ui_timing.dart';
 import 'draft_usage.dart';
@@ -25,12 +27,14 @@ Future<void> notices(BuildContext context) async {
   }
 }
 
-void settings(BuildContext context, Workbench w) {
+void settings(BuildContext context, Workbench w, {bool quota = false}) {
   w.timing.ui.start(Surface.settings);
   final ticket = w.connection;
   Navigator.push(
     context,
-    MaterialPageRoute<void>(builder: (_) => SettingsPage(w, ticket)),
+    MaterialPageRoute<void>(
+      builder: (_) => SettingsPage(w, ticket, openQuota: quota),
+    ),
   );
 }
 
@@ -55,6 +59,7 @@ enum Section {
   apps('应用管理', Icons.apps_rounded),
   notifications('通知', Icons.notifications_outlined),
   storage('数据与存储', Icons.storage_rounded),
+  quota('服务商额度', Icons.donut_large_rounded),
   about('关于', Icons.info_outline);
 
   const Section(this.label, this.icon);
@@ -63,7 +68,8 @@ enum Section {
 }
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage(this.w, this.ticket, {super.key});
+  const SettingsPage(this.w, this.ticket, {super.key, this.openQuota = false});
+  final bool openQuota;
   final Workbench w;
   final int ticket;
   @override
@@ -82,13 +88,10 @@ class _SettingsPageState extends State<SettingsPage> {
     super.initState();
     originalScope = w.scope;
     w.addListener(resumeSettings);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) loadQuota();
-    });
+    if (widget.openQuota) section = Section.quota;
   }
 
   void resumeSettings() {
-    if (!valid || w.suspended || quotaOwner != quotaKey) clearQuota();
     if (w.suspended && !returning) {
       returning = true;
       revision++;
@@ -210,71 +213,6 @@ class _SettingsPageState extends State<SettingsPage> {
     if (next == Section.apps) loadApps();
     if (next == Section.storage) refresh();
     if (next == Section.notifications) loadDelivery();
-  }
-
-  String quota = '';
-  int quotaRevision = 0;
-  bool quotaBusy = false;
-  Object? quotaOwner;
-  Object get quotaKey => (
-    w.scope,
-    w.connection,
-    w.generation,
-    w.entry?.id,
-    w.view?.account,
-    w.view?.binding,
-  );
-
-  void clearQuota() {
-    quotaRevision++;
-    quotaBusy = false;
-    quotaOwner = null;
-    quota = '';
-  }
-
-  Future<void> loadQuota() async {
-    final entry = w.entry;
-    if (quotaBusy || !valid || entry == null || w.suspended) return;
-    if (!w.api.supportsQuota) {
-      setState(() {
-        quotaOwner = quotaKey;
-        quota = '当前网关不支持额度查询';
-      });
-      return;
-    }
-    final ticket = ++quotaRevision;
-    final key = quotaKey;
-    bool current() =>
-        mounted &&
-        ticket == quotaRevision &&
-        valid &&
-        !w.suspended &&
-        key == quotaKey;
-    setState(() {
-      quotaOwner = key;
-      quotaBusy = true;
-      quota = '';
-    });
-    var next = '暂时无法读取额度';
-    try {
-      final enabled = await w.api.authenticate();
-      if (!current() || !enabled.contains(entry.id) || !w.api.supportsQuota) {
-        return;
-      }
-      final wire = await w.io.request(
-        '/api/account/quota?client=${Uri.encodeQueryComponent(entry.id)}',
-      );
-      if (current()) next = quotaSummary(wire);
-    } catch (_) {
-      // A failed optional read cannot change the current conversation.
-    } finally {
-      if (current()) {
-        setState(() {
-          quota = next;
-          quotaBusy = false;
-        });
-      }
-    }
   }
 
   bool deliveryBusy = false;
@@ -945,6 +883,8 @@ class _SettingsPageState extends State<SettingsPage> {
             label: const Text('刷新统计'),
           ),
         ];
+      case Section.quota:
+        return [QuotaDetails(w.quota)];
       case Section.about:
         return [
           ListenableBuilder(
@@ -956,7 +896,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 title: const Text('Code Assitant'),
                 subtitle: Text(
                   app == null
-                      ? 'Android · 0.3.0+5'
+                      ? 'Android · 0.4.0+6'
                       : 'Android · ${app.version}+${app.build}',
                 ),
               );
@@ -1029,27 +969,6 @@ class _SettingsPageState extends State<SettingsPage> {
               trailing: wide ? null : const Icon(Icons.chevron_right),
               onTap: () => selectSection(page),
             ),
-          const Divider(),
-          ListTile(
-            leading: const Icon(Icons.data_usage_outlined),
-            title: const Text('服务商额度'),
-            subtitle: Text(
-              quotaBusy
-                  ? '正在读取额度'
-                  : quota.isNotEmpty
-                  ? quota
-                  : w.entry == null
-                  ? '请选择接入'
-                  : '请刷新额度',
-            ),
-            trailing: IconButton(
-              onPressed: quotaBusy || w.entry == null || !valid
-                  ? null
-                  : loadQuota,
-              tooltip: '刷新额度',
-              icon: const Icon(Icons.refresh),
-            ),
-          ),
           if (w.preferencesInvalid)
             const ListTile(
               title: Text('本机偏好需要重新读取'),
@@ -1068,7 +987,10 @@ class _SettingsPageState extends State<SettingsPage> {
                 ...content(current),
               ],
             );
-      final nested = !wide && current != null;
+      final nested =
+          !wide &&
+          current != null &&
+          !(widget.openQuota && current == Section.quota);
       return PopScope(
         canPop: !nested,
         onPopInvokedWithResult: (didPop, result) {
@@ -1076,7 +998,7 @@ class _SettingsPageState extends State<SettingsPage> {
         },
         child: Scaffold(
           appBar: AppBar(
-            title: Text(nested ? current.label : '设置'),
+            title: Text(!wide && current != null ? current.label : '设置'),
             leading: nested
                 ? BackButton(onPressed: () => selectSection(null))
                 : null,

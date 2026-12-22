@@ -878,6 +878,16 @@ class IntegrationTests(unittest.TestCase):
         flags = page['meta']['actions']
         self.assertTrue(flags['attach'], flags)
         self.assertFalse(flags['send'])
+        key = THREAD + ':' + str(uuid.uuid4())
+        self.bridge.submissions[key] = {'status': 'queued', 'text': 'waiting', 'mode': 'queue', 'at': 1}
+        try:
+            queued = self.bridge.timeline_read(THREAD, 'sync', sync_mode='recent', limit=50)
+            self.assertFalse(queued['meta']['actions']['attach'])
+            with self.assertRaises(ValueError):
+                self.bridge.attach_history(THREAD, flags['epoch'])
+            self.opened_desktop.assert_not_called()
+        finally:
+            self.bridge.submissions.pop(key, None)
         with self.assertRaises(ValueError):
             self.bridge.attach_history(THREAD, 'b'*64)
         self.opened_desktop.assert_not_called()

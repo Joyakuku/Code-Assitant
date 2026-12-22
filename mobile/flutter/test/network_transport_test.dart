@@ -200,6 +200,31 @@ void main() {
     );
   }
   test(
+    'explicit image reads share revalidation intent on all history routes',
+    () async {
+      await auth();
+      client.respond = (_) async => _Reply(200, const Stream.empty());
+      final id = 'a' * 36, digest = 'b' * 64;
+      final base = '/api/sessions/$id';
+      for (final path in [
+        '$base/files/$digest?host=local',
+        '$base/desktop-images/$digest?host=local',
+        '$base/uploads/$id/preview?host=local&variant=original',
+      ]) {
+        final response = await io.previewImage(path, null);
+        await response.data.drain<void>();
+        final call = client.calls.last;
+        expect(call.method, 'GET');
+        expect(call.headers.value('X-Bridge-Preview'), 'revalidate');
+        expect(call.headers.value('Cookie'), 'sid=test-cookie');
+        expect(call.followRedirects, isFalse);
+      }
+      final thumb = await io.download('$base/uploads/$id/preview?host=local');
+      await thumb.data.drain<void>();
+      expect(client.calls.last.headers.value('X-Bridge-Preview'), isNull);
+    },
+  );
+  test(
     'streamed download preserves Range, If-Range and chunk boundaries',
     () async {
       log.select(NetworkLevel.detailed);

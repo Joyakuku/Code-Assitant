@@ -1,5 +1,6 @@
 """Normalize desktop state without changing the native thread or provider."""
 import copy
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -7,7 +8,7 @@ from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
 import ntpath
 from bridge.clients.codex.ipc_json import StoredString, join_text, json_body
-from bridge.features.sessions.tool_images import extract_tool_images, generated_image_content
+from bridge.features.sessions.tool_images import INLINE_IMAGE_TYPES, extract_tool_images, generated_image_content
 from bridge.features.sessions.store import items_array, native_file_changes, native_turn_file_changes, native_patch_counts
 
 
@@ -250,6 +251,75 @@ def native_activity_type(item):
             'subAgentActivity': 'agent', 'collabAgentToolCall': 'collaboration'}.get(kind)
 
 
+_PLAN_OPEN = re.compile(r' {0,3}:::question_for_user(?:\{(?:recommend=\d+)?\})?[ \t]*')
+_CODE_FENCE = re.compile(r' {0,3}(`{3,}|~{3,})(.*)')
+
+
+def _plan_body(text):
+    """Unwrap only complete plan questions. Never derive requests from Markdown."""
+    if ':::question_for_user' not in text:
+        return None
+    if isinstance(text, StoredString):
+        text = text.verified_text(65536)
+        if text is None:
+            return None
+    lines = text.splitlines(keepends=True)
+    fence = opening = None
+    found = False
+    for index, raw in enumerate(lines):
+        line = raw.rstrip('\r\n')
+        marker = _CODE_FENCE.fullmatch(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+        elif _PLAN_OPEN.fullmatch(line):
+            if opening is not None:
+                return None
+            opening = index
+        elif opening is not None and line.strip() == ':::':
+            body = ''.join(lines[opening + 1:index]).strip()
+            if not body.startswith('### ') or not body[4:].strip():
+                return None
+            lines[opening:index + 1] = [body + raw[len(line):]] + [''] * (index - opening)
+            opening, found = None, True
+    return ''.join(lines) if found and opening is None else None
+
+
+def _question_text(text, questions):
+    # The native transport can send just the question objects, the entire
+    # Markdown directive, or both. Keep this display copy in the normal body
+    # window so reopening it needs neither a live request nor write grants.
+    body = _plan_body(text)
+    if not isinstance(questions, list) or not questions:
+        return body
+    body = text if body is None else body
+    existing = {re.sub(r'^(?:#{1,6}|\d+[.)]|[-*])\s+', '', line.strip()).strip('*_')
+                for line in body.splitlines()}
+    parts = [body] if body.strip() or isinstance(body, StoredString) else []
+    for question in questions:
+        if not isinstance(question, dict) or not isinstance(question.get('title'), str):
+            continue
+        title = question['title'].strip()
+        options = question.get('options')
+        labels = [s.strip() for s in options if isinstance(s, str) and s.strip()] if isinstance(options, list) else []
+        headings = title in existing
+        if headings and all(label in existing for label in labels):
+            continue
+        # Structured fields are literal text, never interpreted as image links.
+        def literal(value):
+            return re.sub(r'([\\`*_{}\[\]()<>#!|~])', r'\\\1', value)
+        lines = [] if headings or not title else ['### ' + literal(title)]
+        lines.extend(f'{i}. {literal(label)}' for i, label in enumerate(labels, 1)
+                     if not headings or label not in existing)
+        if lines:
+            if parts:
+                parts.append('')
+            parts.append('\n\n'.join(lines))
+    return join_text(parts) if parts else body
+
+
 def normalize_item(item, *, image_cache=None, include_body=True, retain_transfer_attachments=False):
     kind = item.get("type", "unknown")
     row = {"id": item.get("id"), "kind": kind, "status": item.get("status")}
@@ -341,6 +411,10 @@ def normalize_item(item, *, image_cache=None, include_body=True, retain_transfer
     elif kind in ("agentMessage", "assistantMessage"):
         row.update(role="assistant", text=item.get("text", ""), phase=item.get("phase"),
                    **{field: item[field] for field in ('model', 'effort') if field in item})
+        if isinstance(row['text'], str) or row['text'] is None:
+            question = _question_text(row['text'] or '', item.get('questions'))
+            if question is not None:
+                row.update(text=question, phase=None, interaction='question', _questionCard=True)
     elif kind in ("ImageView", "imageView"):
         raw = item.get("path", "")
         path = raw
@@ -398,16 +472,15 @@ def normalize_item(item, *, image_cache=None, include_body=True, retain_transfer
     if attachments:
         if retain_transfer_attachments:
             row['_transferAttachments'] = attachments + (row.get('attachments') or [])
-        # An IPC snapshot may carry inline user images in the same shapes
-        # as tool result blocks. Keep source bytes private and use the
-        # existing thread-scoped image endpoint for stored payloads.
+        # IPC leaves small data URLs in memory and spools larger ones to
+        # StoredString. Both must use the same private, thread-bound index.
         visible = []
         for attachment in attachments:
             url = attachment.get('imageUrl', attachment.get('image_url', attachment.get('url')))
             if isinstance(url, dict):
                 url = url.get('url')
-            if (isinstance(attachment.get('data'), StoredString)
-                    or isinstance(url, StoredString) and url.startswith('data:')):
+            if (attachment.get('type') in INLINE_IMAGE_TYPES
+                    and (isinstance(attachment.get('data'), str) or isinstance(url, str) and url.startswith('data:'))):
                 clean, images = extract_tool_images(attachment)
                 visible.extend(images or [clean])
             else:
@@ -518,9 +591,161 @@ def merge_saved_message_times(view, saved):
             rows[0]['_timestampSource'] = prior[0].get('_timestampSource', 'saved-native-message')
 
 
-def prepend_saved_process(live_turns, saved_turns):
+def _rolling_prefix(live, saved):
+    """Match a partial native tail even when its first step has no rollout ID.
+
+    The host evicts one item per command. A command and its stored function
+    call need not share an identity. Use the first public message as a join
+    witness and retain the live side of the intervening tool group. Omitted
+    steps remain a gap, never evidence of a complete turn or authority.
+    """
+    def tool(row):
+        return row.get('role') in ('activity', 'reasoning') and not row.get('interaction')
+
+    def identity(row):
+        return row.get('id'), row.get('kind')
+
+    boundary = next((i for i, row in enumerate(live) if row.get('role') == 'assistant'), None)
+    if not boundary:
+        return None
+    anchor = live[boundary]
+    if (anchor.get('kind') != 'agentMessage' or anchor.get('phase') != 'commentary' or not anchor.get('text')
+            or not isinstance(anchor.get('id'), str) or not anchor['id'] or anchor.get('_syntheticId')
+            or sum(identity(row) == identity(anchor) for row in live) != 1):
+        return None
+    positions = [i for i, row in enumerate(saved) if identity(row) == identity(anchor)]
+    if len(positions) != 1:
+        return None
+    stop = positions[0]
+    witness = saved[stop]
+    if (witness.get('_syntheticId') or not witness.get('text')
+            or not _same_user_text(anchor['text'], witness['text'])
+            or any(anchor.get(k) != witness.get(k) for k in ('role', 'phase', 'interaction', 'attachments'))):
+        return None
+    # A steering input can have a different stored id. Check every intervening
+    # input against the anchored sequence but always keep its live identity.
+    # Never use a matching text as the anchor or join two tool encodings.
+    for row in reversed(live[:boundary]):
+        if tool(row):
+            continue
+        while stop and tool(saved[stop - 1]):
+            stop -= 1
+        if not stop or row.get('role') != 'user' or not row.get('text'):
+            return None
+        stop -= 1
+        other = saved[stop]
+        if (other.get('role') != 'user' or not other.get('text') or row.get('attachments') or other.get('attachments')
+                or other.get('interaction') != row.get('interaction')
+                or not _same_user_text(row['text'], other['text'])):
+            return None
+    # A native tool at the cut overlaps the stored tool run. A verified
+    # intervening user input, however, starts *after* that entire run. Dropping
+    # it here would remove a complete group until the next public anchor.
+    if tool(live[0]):
+        while stop and tool(saved[stop - 1]):
+            stop -= 1
+    prefix = saved[:stop]
+    live_keys = {identity(row) for row in live}
+    if not prefix or any(identity(row) in live_keys or row.get('phase') == 'final_answer' for row in prefix):
+        return None
+    return prefix
+
+
+class RollingReadAnchor:
+    """Bounded native identities only, never a cache of messages or grants."""
+
+    def __init__(self):
+        self.previous = None
+
+    def observe(self, scope, live, saved):
+        # When the last public anchor rolls out, a run of native tools has
+        # no shared rollout ID. Prove a suffix/prefix overlap, then re-read
+        # the public prefix from *this* saved revision, not the old page.
+        old, self.previous = self.previous, None
+        if not scope or not 2 <= len(live) <= 100:
+            return None
+        keys = [(m.get('id'), m.get('kind')) for m in live]
+        if (any(not isinstance(k, str) or not 0 < len(k) <= 256 or not isinstance(kind, str) or m.get('_syntheticId')
+                for (k, kind), m in zip(keys, live))
+                or len(set(keys)) != len(keys)):
+            return None
+
+        def fingerprint(text):
+            if isinstance(text, StoredString):
+                return text.digest
+            return hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()
+
+        def tool(m):
+            return m.get('role') in ('activity', 'reasoning') and not m.get('interaction')
+
+        def witness(m):
+            return (m.get('role') == 'assistant' and m.get('kind') == 'agentMessage'
+                    and m.get('phase') == 'commentary' and not m.get('_syntheticId')
+                    and not m.get('interaction') and not m.get('attachments') and isinstance(m.get('text'), str) and bool(m['text']))
+
+        # A saved projection may span many turns' worth of tool events.
+        # Index only public identities in the two adjacent native windows.
+        needed = {key for key in keys if key[1] == 'agentMessage'}
+        if old and old[0] == scope:
+            needed.update(key for key, _ in old[3].values())
+        if not needed:
+            return None
+        public = {}
+        for i, row in enumerate(saved):
+            if row.get('kind') == 'agentMessage' and isinstance(row.get('id'), str):
+                key = (row['id'], row['kind'])
+                if key in needed:
+                    public[key] = i if key not in public else None
+        anchors = {}
+        for i, row in enumerate(live):
+            pos = public.get(keys[i])
+            if pos is not None and witness(row) and witness(saved[pos]):
+                digest = fingerprint(row['text'])
+                if digest == fingerprint(saved[pos]['text']):
+                    anchors[i] = (keys[i], digest)
+        tools = [tool(m) for m in live]
+        self.previous = (scope, keys, tools, anchors)
+        if not old or old[0] != scope or not tools[0] or keys[0] not in old[1]:
+            return None
+        _, before, prior_tools, marks = old
+        cut = before.index(keys[0])
+        overlap = len(before) - cut
+        if (overlap < 2 or before[cut:] != keys[:overlap] or prior_tools[cut:] != tools[:overlap]
+                or set(before[:cut]).intersection(keys)):
+            return None
+        start = cut - 1
+        while start >= 0 and prior_tools[start]:
+            start -= 1
+        if start not in marks:
+            return None
+        anchor, digest = marks[start]
+        pos = public.get(anchor)
+        if pos is None or not witness(saved[pos]):
+            return None
+        if fingerprint(saved[pos]['text']) != digest:
+            return None
+        prefix = saved[:pos + 1]
+        current = set(keys)
+        if any((r.get('id'), r.get('kind')) in current or r.get('phase') == 'final_answer' for r in prefix):
+            return None
+        anchors[-1] = (anchor, digest)
+        return prefix
+
+
+def prepend_saved_process(live_turns, saved_turns, *, rolling=False, anchor=None, scope=None):
     """Join a paginated owner turn only at an unambiguous native message ID."""
     saved_by_id = {turn['id']: turn for turn in saved_turns}
+    rolling = (rolling and len(saved_by_id) == len(saved_turns)
+               and len({turn['id'] for turn in live_turns}) == len(live_turns))
+    continuation = None
+    if anchor is not None:
+        tail = live_turns[-1] if live_turns else None
+        stored = saved_by_id.get(tail['id']) if tail else None
+        if (rolling and scope and stored and tail.get('status') == 'inProgress'
+                and not tail.get('itemsComplete', True) and stored.get('status') == 'inProgress'):
+            continuation = anchor.observe((*scope, tail['id']), tail['messages'], stored['messages'])
+        else:
+            anchor.previous = None
     for turn in live_turns:
         if turn.get('itemsComplete', True) or not turn['messages']:
             continue
@@ -532,6 +757,16 @@ def prepend_saved_process(live_turns, saved_turns):
             continue
         matches = [i for i, message in enumerate(saved['messages'])
                    if (message.get('id'), message['kind']) == (first['id'], first['kind'])]
+        # Desktop records turn start in milliseconds, rollout records the
+        # independent task-start event in ISO format. Neither is an item ID.
+        if not matches and rolling and turn.get('status') == 'inProgress':
+            prefix = _rolling_prefix(turn['messages'], saved['messages'])
+            if not prefix and turn is live_turns[-1]:
+                prefix = continuation
+            if prefix:
+                turn['messages'] = prefix + [dict(row, _firstUser=False) if row.get('_firstUser') else row
+                                               for row in turn['messages']]
+                continue
         if len(matches) != 1:
             # Rollout tool rows can use different identities from a native
             # window. Its verified native input is independent of that boundary;
@@ -729,8 +964,6 @@ def normalize_state(state, connected=True, *, image_cache=None, item_limit=None,
                 # card). They have no phone-visible content; omit them before
                 # timeline projection so they cannot render model/action/time rows.
                 continue
-            if kind == 'agentMessage' and isinstance(item.get('questions'), list) and item['questions']:
-                message['_questionCard'] = True
             first_user = (item.get('id') == turn['_firstUserItemId']
                           if '_firstUserItemId' in turn else id(item) == first_user_id)
             if delegated is not None:

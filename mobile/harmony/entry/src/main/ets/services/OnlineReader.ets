@@ -1,3 +1,4 @@
+import { QuotaView } from './ProviderQuota';
 import { ArchiveValue } from './ArchiveDatabase';
 import { SessionAction, BranchPoint, deletionMatches } from './SessionAction';
 import { util } from '@kit.ArkTS';
@@ -226,7 +227,7 @@ function queryFor(route: ReadingRoute): string {
     if (cursorPattern.test(route.cursor)) { return 'mode=older&limit=20&before=' + route.cursor; }
   }
   if (route.mode === 'process' && /^process-[0-9a-f]{24}$/.test(route.key)) {
-    const query = 'mode=process&limit=20&key=' + route.key;
+    const query = 'mode=process&limit=' + (route.inlineProcess ? '100' : '20') + '&key=' + route.key;
     if (!route.cursor) { return query; }
     const key = route.cursor.slice(1);
     if (cursorPattern.test(key) && /^[<>]/.test(route.cursor)) {
@@ -331,11 +332,16 @@ export interface SendLookup {
 }
 
 export class ReaderSnapshot {
+  // Local numeric diagnostic only. Never read from the wire.
+  validationEvent: number = 0;
   removedKey: string = '';
   recentDelivery: boolean = false;
   continuitySupported: boolean = false;
+  proseSupported: boolean = false;
+  walletQuota: boolean = false;
   continuity: string = '';
   windowStream: boolean = false;
+  windowCapabilities?: ArchiveObject;
   bodyInterrupted: boolean = false;
   bodyWindow: number = 0;
   // In-memory proof of the original archive binding, shared only by readers
@@ -464,7 +470,8 @@ export class ReaderSnapshot {
     }
     if (caps['attachments'] === true && this.modes.length) { this.uploadVersion = version; }
   }
-  deny(identity: boolean = false): ReaderSnapshot {
+  deny(identity: boolean = false, reason: number = 1): ReaderSnapshot {
+    this.validationEvent = identity ? 2 : reason;
     this.liveLabel = ''; this.liveObservedAt = 0; this.questionCount = 0; this.approvals = []; this.patch = null;
     this.identityRejected = identity;
     this.denied = true; this.canConnectDesktop = false; this.canCompose = false; this.page = null; this.message = '当前记录需要重新验证'; return this;
@@ -497,6 +504,10 @@ export function recentDelta(wire: ArchiveObject, prior: ReaderSnapshot): boolean
           old['interaction'] !== item['interaction']) { return false; }
       const copy: ArchiveObject = {};
       for (const field of Object.keys(old)) { copy[field] = old[field]; }
+      // Older gateways omit message status. A new index can seal one
+      // message without changing the text version or finishing the turn.
+      if (item['status'] !== undefined) { copy['status'] = item['status']; }
+      if (item['kind'] === 'processPage') { copy['planRevision'] = item['planRevision']; }
       // Body versions do not cover changes in turn state or answer eligibility.
       for (const field of ['order', 'turnStatus', 'turnCompletionKnown', 'turnStartedAt', 'turnCompletedAt', 'timestamp',
         'activityType', 'commandActions', 'originalQuestion', 'forkable']) {
@@ -842,7 +853,10 @@ export class OnlineReader {
         clients.some((id: string) => typeof id !== 'string' || !id)) { result.deny(true); return null; }
     result.recentDelivery = auth['recentDelivery'] === 1;
     result.continuitySupported = auth['sessionContinuity'] === 1;
+    result.proseSupported = auth['sessionProse'] === 1;
+    result.walletQuota = auth['accountQuota'] === 1 && auth['walletQuota'] === 1;
     result.windowStream = auth['windowStream'] === 1 && auth['trustedDevice'] === true;
+    result.windowCapabilities = auth['trustedDevice'] === true ? auth['windowStreamCapabilities'] as ArchiveObject : undefined;
     if (auth['online'] !== false && /^[a-f0-9]{64}$/.test(value(auth, 'draftIdentity'))) {
       result.draftGateway = value(auth, 'draftIdentity');
     }
@@ -852,37 +866,22 @@ export class OnlineReader {
     if (this.side || !this.selected() || this.account.status !== 'valid') { return ''; }
     return this.account.gateway + ':' + this.account.identity;
   }
-  async quota(entry: string, visible: () => boolean, reject: () => void): Promise<string> {
+  async quota(entry: string, visible: () => boolean, reject: () => void, refresh: boolean = false): Promise<QuotaView> {
     const ticket = this.generation, cookie = DeviceBinding.cookies(this.base), proof = new ReaderSnapshot();
     const current = (): boolean => ticket === this.generation && !!this.releaseScope() && !!cookie &&
       DeviceBinding.cookies(this.base) === cookie && visible();
-    if (!current()) { return ''; }
+    if (!current()) { return new QuotaView(); }
     const enabled = await this.authenticate(cookie, async (path: string): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('expired'); }
       return await this.http.json(this.base, path, cookie) as ArchiveObject;
     }, proof);
-    if (!current()) { return ''; }
-    if (proof.identityRejected) { reject(); return ''; }
-    if (!enabled?.includes(entry) || !proof.draftGateway) { return '当前接入暂不可用'; }
-    const raw = await this.http.json(this.base, '/api/account/quota?client=' + encodeURIComponent(entry), cookie) as ArchiveObject;
-    if (!await this.bound() || !current()) { return ''; }
-    if (raw['status'] === 'unsupported') { return '当前服务商不支持额度查询'; }
-    const time = raw['updatedAt'], source = value(raw, 'source');
-    if (!value(raw, 'binding') || !source || typeof time !== 'number' || time <= 0 ||
-        !['ok','exhausted'].includes(value(raw, 'status')) || !Array.isArray(raw['windows'])) {
-      return '暂时无法读取额度';
-    }
-    const lines: string[] = [];
-    if (raw['status'] === 'exhausted') { lines.push('额度已用尽'); }
-    for (const item of raw['windows'] as ArchiveObject[]) {
-      const remaining = item['remaining'], unit = value(item, 'unit'), reset = item['resetAt'];
-      if (typeof remaining !== 'number' || !Number.isFinite(remaining) || remaining < 0 || !unit) { continue; }
-      lines.push((value(item, 'label') || '额度') + ' 剩余 ' + remaining.toString() + ' ' + unit +
-        (typeof reset === 'number' && reset > 0 ? '\n重置于 ' + new Date(reset * 1000).toLocaleString() : ''));
-    }
-    if (!lines.length) { return '暂时无法读取额度'; }
-    lines.push(source + ' · 更新于 ' + new Date(time * 1000).toLocaleString());
-    return lines.join('\n');
+    if (!current()) { return new QuotaView(); }
+    if (proof.identityRejected) { reject(); return new QuotaView(); }
+    if (!enabled?.includes(entry) || !proof.draftGateway) { return new QuotaView('当前接入暂不可用'); }
+    const suffix = proof.walletQuota ? (refresh ? '&wallet=1&refresh=1' : '&wallet=1') : '';
+    const raw = await this.http.json(this.base, '/api/account/quota?client=' + encodeURIComponent(entry) + suffix, cookie) as ArchiveObject;
+    if (!await this.bound() || !current()) { return new QuotaView(); }
+    return QuotaView.read(raw, entry, proof.walletQuota);
   }
   async releaseRequest(action: string, fields: ArchiveObject, permitted: () => boolean,
     reject: () => void): Promise<ArchiveObject> {
@@ -920,10 +919,15 @@ export class OnlineReader {
       csrf = value(auth, 'csrf'); return auth;
     }, proof);
     const saved = await DeviceBinding.load(this.base);
-    if (!clients || !proof.windowStream || !saved || DeviceBinding.credential(cookie, saved.name)?.token !== saved.token ||
+    if (!clients || !saved || DeviceBinding.credential(cookie, saved.name)?.token !== saved.token ||
         !/^[a-zA-Z0-9_-]{32,128}$/.test(csrf) || !await this.bound() || !valid()) { throw new Error('expired'); }
+    if (!proof.windowStream) {
+      throw new Error(proof.windowCapabilities?.['reason'] === 'hostUnsupported' ? 'stream-host' :
+        proof.windowCapabilities?.['reason'] === 'hostUnavailable' ? 'stream-components' : 'stream-version');
+    }
     const owner = await Digest.sha256(new util.TextEncoder().encodeInto(saved.token));
     const link = new WindowLink(this.base, cookie, this.account.gateway, owner, csrf, valid, sameDevice);
+    link.negotiate(proof.windowCapabilities);
     link.draftGateway = proof.draftGateway;
     return link;
   }
@@ -1369,7 +1373,7 @@ export class OnlineReader {
         (!rows.length && ((!this.side && !emptyMain && !pendingQuestions(meta)) || route.mode !== 'recent' || !!route.cursor || wire['hasMore'] !== false ||
           meta['historyComplete'] !== true || meta['historyWindowMore'] || !digestPattern.test(result.sourceVersion) ||
           !digestPattern.test(value(wire, 'version')) || !!wire['before'] || !!wire['next'])) ||
-        rows.length > (route.mode === 'process' ? pageRows : maxProjectionRows) || !value(wire, 'version') || wire['indexOnly'] || wire['notModified']) {
+        rows.length > (route.mode === 'process' ? (route.inlineProcess ? 100 : pageRows) : maxProjectionRows) || !value(wire, 'version') || wire['indexOnly'] || wire['notModified']) {
       result.message = rows?.length > pageRows ? '此页超出阅读窗口，请检查电脑端状态' :
         '暂时无法核对消息列表，请检查电脑端状态'; return result;
     }
@@ -1383,9 +1387,10 @@ export class OnlineReader {
           !value(row, 'turnId') || row['textRef'] || (row['id'] && row['id'] !== key)) { return result; }
       for (const name of ['role', 'turnId', 'kind', 'phase', 'turnStatus', 'turnCompletionKnown',
         'turnStartedAt', 'turnCompletedAt', 'activityType',
-        'interaction', 'detailCursor', 'processCursor', 'processCount', 'reasoningCount', 'processAlert', 'order']) {
+        'interaction', 'detailCursor', 'processCursor', 'processCount', 'reasoningCount', 'planRevision', 'processAlert', 'order']) {
         if (row[name] !== item[name]) { return result; }
       }
+      if (item['status'] !== undefined && item['status'] !== row['status']) { return result; }
       if (JSON.stringify(row['commandActions']) !== JSON.stringify(item['commandActions'])) { return result; }
       for (const flag of ['originalQuestion', 'forkable']) {
         if ((row[flag] !== undefined && typeof row[flag] !== 'boolean') ||
@@ -1398,7 +1403,8 @@ export class OnlineReader {
         if (process || row['role'] !== 'activity' || row['processCursor'] !== key ||
             !/^process-[0-9a-f]{24}$/.test(key)) { return result; }
         projected.push({ 'key': key, 'version': row['version'], 'turnId': row['turnId'], 'order': row['order'],
-          'role': 'process', 'title': '执行过程', 'processCount': row['processCount'], 'reasoningCount': row['reasoningCount'], 'turnStatus': row['turnStatus'],
+          'role': 'process', 'title': '执行过程', 'stepsOnly': wire['separateProse'] === 1,
+          'planRevision': row['planRevision'], 'processCount': row['processCount'], 'reasoningCount': row['reasoningCount'], 'turnStatus': row['turnStatus'],
           'turnStartedAt': row['turnStartedAt'], 'turnCompletedAt': row['turnCompletedAt'],
           'turnError': row['turnError'], 'turnCompletionKnown': row['turnCompletionKnown'],
           'processAlert': row['processAlert'] || (row['turnStatus'] === 'failed' ? 'failed' : '') } as ArchiveObject);
@@ -1466,6 +1472,12 @@ export class OnlineReader {
     }
     result.page = new ReadingPage(route, { 'id': route.session, 'title': process ? '执行详情' : value(meta, 'title') || '在线对话',
       'syncedAt': synced, 'rows': projected, 'turns': [], 'before': next, 'next': next ? '>' + next : '' } as ArchiveObject);
+    if (!process && !route.cursor && wire['separateProse'] === 1 && result.page.rows.length) {
+      const end = result.page.rows[result.page.rows.length - 1];
+      if (end.turnStatus === 'inProgress' && end.turn && end.turn !== 'history' && end.turn === wire['partialTurn']) {
+        result.page.partialTurn = end.turn;
+      }
+    }
     result.message = ''; return result;
   }
   // A workspace reader can reopen an already validated plain answer.
@@ -1501,16 +1513,18 @@ export class OnlineReader {
   // a bounded suffix while details arrive, but never use it as a proof.
   private previewBody(page: ReadingPage, show: (page: ReadingPage) => void): void {
     const rows: ArchiveObject[] = [];
-    let length = 0, partial = false;
+    let length = 0;
     for (let i = page.rows.length - 1; i >= 0 && rows.length < 10; i--) {
       const row = page.rows[i];
+      // A process header can be the newest row. It must not block the
+      // preceding public question or reply while another body is fetched.
+      if (row.role === 'process' || row.role === 'event') { continue; }
       if (!['assistant', 'user', 'error'].includes(row.role) || row.response || !row.text.trim() ||
           length + row.text.length > 24000) { break; }
       length += row.text.length;
-      partial = partial || row.truncated;
       rows.unshift({ 'key': row.key, 'role': row.role, 'text': row.text, 'truncated': row.truncated, 'order': i } as ArchiveObject);
     }
-    if (!partial) { return; }
+    if (!rows.length) { return; }
     show(new ReadingPage(new ReadingRoute('recent', page.session), { 'id': page.session, 'title': page.title,
       'syncedAt': page.synced, 'rows': rows, 'turns': [] } as ArchiveObject));
   }
@@ -2006,9 +2020,9 @@ export class OnlineReader {
     result.directory = thread.directory; result.sideParent = thread.parent; result.temporary = thread.temporary;
     return catalog;
   }
-  private writerIdentity(directory: string, meta: ArchiveObject): Promise<string> {
+  private writerIdentity(directory: string, meta: ArchiveObject, compareDesktop: boolean = false): Promise<string> {
     const scope = JSON.stringify([directory, meta['owner'], meta['provider'], meta['auth'], meta['modelProvider'],
-      (meta['access'] as ArchiveObject)?.['runtime'], this.sideRoot?.writerScope]);
+      compareDesktop ? 'desktop' : (meta['access'] as ArchiveObject)?.['runtime'], this.sideRoot?.writerScope]);
     return Digest.sha256(new util.TextEncoder().encodeInto(scope));
   }
   // A new turn changes the conversation stamp. Prove the original row and
@@ -2541,6 +2555,9 @@ export class OnlineReader {
         query += '&deliveryId=' + lookup.id + '&account=' + lookup.account +
           '&gatewayId=' + encodeURIComponent(this.account.gateway);
       }
+      const separate = result.proseSupported && target.entry === 'codex' && target.host === 'local' && !forSend &&
+        !lookup && (route.mode === 'recent' || route.mode === 'process');
+      if (separate) { query += '&prose=1'; }
       let delta = '';
       if (prior) {
         if (prior.verifiedSession !== session || prior.page?.session !== session || prior.denied ||
@@ -2693,7 +2710,7 @@ export class OnlineReader {
             !wire['temporary'] && !wire['attachedParent'] && !wire['pending'] && !wire['reset'] && wire['readable'] !== false &&
             meta && this.allows(target, meta) && !meta['temporary'] && !meta['attachedParent'] && !meta['loadingHistory'] &&
             (!result.directory || !value(meta, 'cwd') || result.directory === value(meta, 'cwd')) &&
-            snapshot.page.rows.some((row: ReadingRow) => row.truncated)) {
+            snapshot.page.rows.some((row: ReadingRow) => row.truncated && ['assistant', 'user', 'error'].includes(row.role))) {
           this.previewBody(snapshot.page, showBody);
           if (!current()) { return null; }
         }
@@ -2846,7 +2863,28 @@ export class OnlineReader {
         snapshot.writerScope = await this.writerIdentity(snapshot.directory, meta);
         if (!current()) { return null; }
         if (prior?.canCompose || prior?.sideEditable) {
-          if (prior.writerScope !== snapshot.writerScope) { return snapshot.deny(); }
+          if (prior.writerScope !== snapshot.writerScope) {
+            // A passive record during Desktop reconnection has runtime=null.
+            // Compare all other ownership fields against the exact old Desktop
+            // digest. The comparison must never be installed as a writer scope.
+            const passive = meta['access'] as ArchiveObject, grants = meta['actions'] as ArchiveObject;
+            if (!forSend && !lookup && !parent && !this.side && target.entry === 'codex' && target.host === 'local' &&
+                meta['connected'] === false && passive?.['source'] === 'desktop' && passive['runtime'] === null &&
+                // Legacy access.canSend describes the reconnect capability.
+                // Only the current action projection decides what is allowed.
+                grants?.['read'] === true && grants['send'] === false && grants['approve'] !== true &&
+                grants['stop'] !== true && prior.canCompose && !!prior.draftGateway && !!prior.draftAccount &&
+                snapshot.draftGateway === prior.draftGateway && value(meta, 'draftAccountIdentity') === prior.draftAccount &&
+                await this.writerIdentity(snapshot.directory, meta, true) === prior.writerScope) {
+              if (!current()) { return null; }
+              const paused = new ReaderSnapshot();
+              paused.validationEvent = 3;
+              paused.desktopLink = '电脑端暂未连接，保留当前阅读位置';
+              paused.message = paused.desktopLink;
+              return paused;
+            }
+            return snapshot.deny(false, 4);
+          }
         }
         snapshot.verifiedSession = session;
         if (this.side) {
@@ -2906,7 +2944,7 @@ export class OnlineReader {
         }
         const access = meta['access'] as ArchiveObject | null, capabilities = meta['capabilities'] as ArchiveObject | null;
         const actions = meta['actions'] as ArchiveObject | undefined;
-        if (meta['actions'] !== undefined && actions?.['read'] !== true) { return snapshot.deny(); }
+        if (meta['actions'] !== undefined && actions?.['read'] !== true) { return snapshot.deny(false, 5); }
         snapshot.attachEpoch = actions ? value(actions, 'epoch') : '';
         if (target.provider === 'codex' && target.host === 'local' && access?.['source'] === 'desktop' &&
             meta['connected'] === false && actions?.['desktopLink'] === 'disconnected') {
@@ -2915,7 +2953,7 @@ export class OnlineReader {
         snapshot.draftAccount = value(meta, 'draftAccountIdentity');
         if (prior && ((prior.draftGateway && snapshot.draftGateway && prior.draftGateway !== snapshot.draftGateway) ||
             (prior.draftAccount && snapshot.draftAccount && prior.draftAccount !== snapshot.draftAccount))) {
-          return snapshot.deny();
+          return snapshot.deny(false, 6);
         }
         snapshot.canCompose = this.composeEnabled && !!snapshot.page && !!snapshot.draftGateway && /^[a-f0-9]{64}$/.test(snapshot.draftAccount) &&
           !meta['readOnly'] && !meta['loadingHistory'] && !meta['activating'] && !meta['preview'] && !access?.['readOnly'] &&

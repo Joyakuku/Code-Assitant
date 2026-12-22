@@ -18,6 +18,10 @@ from bridge.clients.codex.remote import upload_file
 
 THREAD = support.THREAD
 PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR7kAAAAASUVORK5CYII=')
+JPEG = base64.b64decode(
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwc'
+    'KDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAf/EABQQAQAAAAAAA'
+    'AAAAAAAAAAAAAD/2gAIAQEAAD8AH//Z')
 
 
 class ArtifactDescriptors(unittest.TestCase):
@@ -188,6 +192,32 @@ class UploadActivityTests(unittest.TestCase):
         self.bridge.send(THREAD, '', identifier, attachments=[file['id'], image['id']])
         self.assertEqual(len(self.calls()), 1)
         with self.assertRaises(ValueError): self.bridge.send(THREAD, '', identifier, attachments=[file['id']])
+
+    def test_phone_images_survive_owner_dispatch_and_return_as_bound_history(self):
+        photos = [self.upload('样本.png', PNG), self.upload('预览.jpeg', JPEG)]
+        identifier = str(uuid.uuid4())
+        result = self.bridge.send(THREAD, 'caption', identifier, attachments=[photo['id'] for photo in photos])
+        self.assertEqual(result['status'], 'accepted')
+        self.assertEqual(len(self.calls()), 1)
+        call = self.calls()[0]
+        self.assertEqual(call['targetClientId'], 'owner')
+        content = call['params']['turnStart']['request']['input']
+        self.assertEqual(content[0]['text'], 'caption')
+        self.assertEqual([item['type'] for item in content], ['text', 'localImage', 'localImage'])
+        session = self.bridge.session(THREAD)
+        with session.condition:
+            session.state['turns'] = [{'turnId': 'photo', 'status': 'completed', 'items': [
+                {'type': 'userMessage', 'id': 'sent', 'content': content}]}]
+            session.changed()
+        row = self.bridge.timeline_read(THREAD)['rows'][0]
+        self.assertEqual(row['text'], 'caption')
+        self.assertEqual([a['uploadId'] for a in row['attachments']], [p['id'] for p in photos])
+        for part, attachment, sample in zip(content[1:], row['attachments'], (PNG, JPEG)):
+            self.assertNotIn('path', attachment)
+            self.assertEqual(Path(part['path']).read_bytes(), sample)
+            preview, _ = self.bridge.upload_preview(THREAD, attachment['uploadId'], 'original')
+            self.assertEqual(preview['previewSha256'], hashlib.sha256(sample).hexdigest())
+        self.assertEqual(len(self.calls()), 1)
 
     def test_queue_steer_and_goal_keep_attachments_and_objective(self):
         file = self.upload()
@@ -592,6 +622,33 @@ class UploadHttpTests(unittest.TestCase):
         conn=self.private_connection(3);self.addCleanup(conn.close)
         conn.request(method,path,body=data,headers=headers)
         response=conn.getresponse();return response.status,dict(response.getheaders()),response.read()
+
+    def test_explicit_open_revalidates_large_history_images_without_lifting_thumbnail_limit(self):
+        from bridge.features.workspace.uploads import MAX_INLINE
+        data = PNG + bytes(MAX_INLINE + 1 - len(PNG))
+        digest = hashlib.sha256(data).hexdigest()
+        artifact = {'previewBytes': data, 'previewMime': 'image/png',
+                    'previewSha256': digest, 'name': 'photo.png'}
+        self.server.bridge.desktop_image_preview = lambda *args: (artifact, 'desktop')
+        self.server.bridge.upload_preview = lambda *args: (artifact, 'original')
+        credentials = self.login()
+        opened = {**credentials, 'X-Bridge-Preview': 'revalidate'}
+        for suffix in ('desktop-images/' + digest, 'uploads/' + str(uuid.uuid4()) + '/preview?variant=original'):
+            with self.subTest(suffix=suffix):
+                path = '/api/sessions/' + THREAD + '/' + suffix
+                self.assertEqual(self.upload_preview(path, {'X-Bridge-Preview': 'revalidate'})[0], 401)
+                for headers in (credentials, {**credentials, 'X-Bridge-Preview': 'thumbnail'}):
+                    self.assertEqual(self.upload_preview(path, headers)[0], 400)
+                status, headers, raw = self.upload_preview(path, opened)
+                self.assertEqual(status, 200)
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+                self.assertEqual(headers['ETag'], '"' + digest + '"')
+                self.assertIn('X-Bridge-Preview', headers['Vary'])
+                self.assertEqual(headers['Cache-Control'], 'private, no-cache, must-revalidate')
+                self.assertEqual(self.upload_preview(path, {**opened, 'Range': 'bytes=0-19'})[0], 400)
+                conditional = {**opened, 'If-None-Match': headers['ETag']}
+                self.assertEqual(self.upload_preview(path, conditional)[0], 304)
+                self.assertEqual(self.upload_preview(path, {**conditional, 'X-Bridge-Preview': 'thumbnail'})[0], 400)
 
     def test_thumbnail_upload_and_cached_preview_require_auth(self):
         import tempfile

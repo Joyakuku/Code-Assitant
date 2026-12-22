@@ -249,3 +249,48 @@ class CodexRuntimeObservationTests(unittest.TestCase):
         self.assertEqual(gate.active, 0)
         self.assertEqual([r['method'] for r in self.fixture.requests], ['initialize'])
         self.settle()
+
+    def test_manual_check_joins_handshake_before_and_after_socket_publication(self):
+        self.publish('active')
+        started, sent, allow_connect, allow_response = (threading.Event() for _ in range(4))
+        original = self.bridge.ipc.request
+
+        def lookup(home):
+            started.set()
+            if not allow_connect.wait(3):
+                raise TimeoutError()
+            return self.endpoint
+
+        def request(*args, **kwargs):
+            sent.set()
+            if not allow_response.wait(3):
+                raise TimeoutError()
+            return original(*args, **kwargs)
+
+        self.lookup.side_effect = lookup
+        with patch.object(self.bridge.ipc, 'request', side_effect=request):
+            worker = self.manager.observe_codex_runtime()
+            try:
+                self.assertTrue(started.wait(1))
+                self.assertIs(self.manager.observe_codex_runtime(manual=True), worker)
+                allow_connect.set()
+                self.assertTrue(sent.wait(1))
+                self.assertIsNotNone(self.bridge.ipc.socket)
+                self.assertEqual(self.bridge.accounts_control({'action': 'desktopLaunchStatus'}),
+                                 {'state': 'connecting'})
+                self.assertIs(self.manager.observe_codex_runtime(manual=True), worker)
+            finally:
+                allow_connect.set()
+                allow_response.set()
+                self.settle()
+        self.assertTrue(self.bridge.desktop_connection_ready())
+        self.assertEqual([r['method'] for r in self.fixture.requests], ['initialize'])
+
+    def test_missing_publication_invalidates_hosted_status_even_with_retained_live_chat(self):
+        from types import SimpleNamespace
+        self.publish('active')
+        self.tick()
+        self.lookup.return_value = None
+        with patch.object(self.bridge, 'live', {'saved': SimpleNamespace(
+                origin='desktop', runtime='desktop', connected=True)}):
+            self.assertFalse(self.bridge.desktop_connection_ready())

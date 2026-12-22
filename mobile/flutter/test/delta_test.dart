@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:code_assistant/dialogs.dart';
 import 'package:code_assistant/gateway.dart';
 import 'package:code_assistant/main.dart';
+import 'package:code_assistant/live_text.dart';
 import 'package:code_assistant/preferences.dart';
 import 'package:code_assistant/recent_delta.dart';
 import 'package:code_assistant/side_chat.dart';
@@ -30,6 +31,16 @@ void main() {
   tearDown(() async {
     container.dispose();
     await io.events.close();
+  });
+  test('message completion seals reused text inside an active turn', () async {
+    final old = w.messages.last;
+    io.alter = (p) => p['index'].last['status'] = 'completed';
+    await w.refresh(directory: false);
+    expect(w.messages.last['status'], 'completed');
+    expect(w.messages.last['turnStatus'], 'inProgress');
+    expect(w.messages.last['text'], old['text']);
+    expect(liveCandidate(w.messages.last), isFalse);
+    expect(old['status'], isNot('completed'));
   });
   for (final index in [0, 1, 2]) {
     test(

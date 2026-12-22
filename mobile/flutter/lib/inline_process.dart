@@ -207,7 +207,9 @@ class _InlineProcessState extends State<InlineProcess> {
               reading.snapshot.meta['attachedParent']?.toString() &&
           reading.snapshot.meta['readable'] != false &&
           reading.snapshot.access['readable'] != false;
-      discard(retain: retain);
+      // A retained view is only a bridge to a replacement read. A group
+      // reduced to hidden reasoning will not request steps until opened.
+      discard(retain: retain && wanted);
     }
     schedule();
   }
@@ -449,31 +451,25 @@ class _InlineProcessState extends State<InlineProcess> {
                 if (visible)
                   Padding(
                     padding: const EdgeInsets.only(left: 24, right: 16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (part.items.length > 8)
-                          ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxHeight:
-                                  MediaQuery.sizeOf(context).height * .48,
-                            ),
-                            child: ListView.builder(
-                              key: PageStorageKey((
-                                reading.snapshot.binding,
-                                root['turnId'],
-                                part.key,
-                              )),
-                              primary: false,
-                              padding: EdgeInsets.zero,
-                              itemCount: part.items.length,
-                              itemBuilder: (_, index) =>
-                                  step(part.items[index]),
-                            ),
-                          )
-                        else
-                          for (final row in part.items) step(row),
-                      ],
+                    // Keep a single viewport as commands arrive. Changing
+                    // from a Column to a fixed-height list used to displace
+                    // the next paragraph and discard the user's scroll.
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: MediaQuery.sizeOf(context).height * .48,
+                      ),
+                      child: ListView.builder(
+                        key: PageStorageKey((
+                          reading.snapshot.binding,
+                          root['turnId'],
+                          part.key,
+                        )),
+                        primary: false,
+                        shrinkWrap: true,
+                        padding: EdgeInsets.zero,
+                        itemCount: part.items.length,
+                        itemBuilder: (_, index) => step(part.items[index]),
+                      ),
                     ),
                   ),
               ],
@@ -664,8 +660,11 @@ class _Step extends StatelessWidget {
                   ),
                 ),
               ),
-              if (!disabled && ActivityText(row).choices.isNotEmpty)
-                Flexible(flex: 2, child: ActivityCopy(reading, row)),
+              if (ActivityText(row).choices.isNotEmpty)
+                Flexible(
+                  flex: 2,
+                  child: ActivityCopy(reading, row, disabled: disabled),
+                ),
             ],
           ),
           if (planSource(row)) PlanList(row),

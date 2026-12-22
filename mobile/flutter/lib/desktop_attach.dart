@@ -78,6 +78,26 @@ extension AttachmentIdentity on Snapshot {
   }
 
   String get attachEpoch => str(obj(meta['actions'])['epoch']);
+  String get desktopReadHint {
+    if (chat.entry.id != 'codex' ||
+        chat.entry.host != 'local' ||
+        access['source'] != 'desktop' ||
+        meta['connected'] != false) {
+      return '';
+    }
+    final actions = obj(meta['actions']);
+    if (actions['desktopLink'] == 'disconnected') {
+      return '电脑网关尚未连接 Codex，请在设置的「应用管理」中检查接入。';
+    }
+    if (actions['reason'] == 'unverified' || account.isEmpty) {
+      return '原会话归属尚未核实，可编辑草稿';
+    }
+    if (access['canReconnect'] == false || access['readOnly'] == true) {
+      return '当前无连接权限，可编辑草稿';
+    }
+    return '';
+  }
+
   bool get canAttachSession =>
       attachmentIdentity != null &&
       meta['connected'] == false &&
@@ -89,25 +109,32 @@ extension AttachmentIdentity on Snapshot {
                       r['canReconnect'] == true &&
                       r['canSend'] == false &&
                       r['readOnly'] == true,
-                ) &&
-                meta['notFullyIdle'] != true &&
-                !['active', 'awaiting'].contains(meta['connectionState']) &&
-                [
-                  meta['queue'],
-                  meta['queued'],
-                ].every((q) => q == null || q is List && q.isEmpty)
-          : (!meta.containsKey('actions')
-                    ? access['canSend'] == true
-                    : actionAllowed('attach') && attachEpoch.isNotEmpty) &&
-                meta['notFullyIdle'] != true &&
-                !['active', 'awaiting'].contains(meta['connectionState']) &&
-                [
-                  meta['queue'],
-                  meta['queued'],
-                ].every((q) => q == null || q is List && q.isEmpty)) &&
+                )
+          : !meta.containsKey('actions')
+          ? access['canSend'] == true
+          : actionAllowed('attach') && attachEpoch.isNotEmpty) &&
+      meta['notFullyIdle'] != true &&
+      !['active', 'awaiting'].contains(meta['connectionState']) &&
+      [
+        meta['queue'],
+        meta['queued'],
+      ].every((q) => q == null || q is List && q.isEmpty) &&
       ['idle', 'notLoaded'].contains(meta['status']) &&
       meta['requests'] is List &&
       (meta['requests'] as List).isEmpty &&
+      meta['running'] != true &&
+      (meta['submissions'] == null ||
+          meta['submissions'] is List &&
+              (meta['submissions'] as List).every(
+                (item) =>
+                    item is Json &&
+                    !const {
+                      'pending',
+                      'queued',
+                      'unknown',
+                      'sending',
+                    }.contains(item['status']),
+              )) &&
       chat.row['running'] != true &&
       ![
         'active',

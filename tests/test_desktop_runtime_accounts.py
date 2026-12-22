@@ -18,6 +18,13 @@ from bridge.clients.errors import TaskStateUnavailable, TaskAuditIncomplete
 class DesktopRuntimeAccountsTests(unittest.TestCase):
     tearDown = test_accounts.AccountsTests.tearDown
 
+    def test_windows_source_gateway_can_diagnose_missing_component_before_setup(self):
+        with patch.object(accounts_module.sys, 'platform', 'win32'), \
+             patch.object(accounts_module.sys, 'frozen', False, create=True):
+            self.assertEqual(self.manager.desktop_runtime_status()['setupIssue'], 'windows-native-bundle')
+            with patch.object(accounts_module.sys, 'frozen', True):
+                self.assertNotIn('setupIssue', self.manager.desktop_runtime_status())
+
     def setUp(self):
         test_accounts.AccountsTests.setUp(self)
         self.bridge.host = 'local'

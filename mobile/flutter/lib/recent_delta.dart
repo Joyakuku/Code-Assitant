@@ -265,6 +265,9 @@ class RecentDelta {
         return null;
       }
       if (!reuse) {
+        if (item.containsKey('status') && item['status'] != source['status']) {
+          return null;
+        }
         if (_dynamic.any((k) => !_equal(item[k], source[k]))) {
           return null;
         }
@@ -279,6 +282,11 @@ class RecentDelta {
         return null;
       }
       Json? copy;
+      // A message can finish independently of the turn. Legacy indexes
+      // omit status, so only replace it when the gateway supplies it.
+      if (item.containsKey('status') && item['status'] != source['status']) {
+        copy = {...source, 'status': item['status']};
+      }
       for (final field in _dynamic) {
         final present = item.containsKey(field);
         // The assistant index always emits these two optional labels. A

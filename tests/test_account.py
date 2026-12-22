@@ -61,6 +61,14 @@ class AccountTests(unittest.TestCase):
 
     def consumes(self): return [p for method, p in self.rpc.calls if method.endswith('/consume')]
 
+    def test_cached_observation_expires_at_reset_without_busy_retry_of_a_stale_upstream(self):
+        self.rpc.limits['rateLimits']['primary']['resetsAt'] = 1001
+        with patch('bridge.features.accounts.account.time.time', side_effect=lambda: now):
+            for now in (1000, 1000.5, 1001, 1002):
+                self.account.limits(self.rpc, {'accountKey': 'test'})
+        self.assertEqual([name for name, _ in self.rpc.calls].count('account/rateLimits/read'), 2)
+        self.assertEqual(self.consumes(), [])
+
     def test_automatic_reads_share_five_minute_cache_manual_reads_and_resets_bypass_it(self):
         self.account.read(refresh=False);self.account.read(refresh=False)
         count=lambda:len([m for m,_ in self.rpc.calls if m=='account/rateLimits/read'])

@@ -776,5 +776,237 @@ class SyncAuthorizationTests(unittest.TestCase):
                 sync.parse_query(query)
 
 
+class ReadingProseTests(WorkspaceEndpoint):
+    def setUp(self):
+        super().setUp()
+        self.headers = self.login()
+        self.path = f'/api/sessions/{test_bridge.THREAD}/sync?host=local&mode='
+        self.rows = [
+            dict(id='question', role='user', kind='userMessage', text='Question'),
+            dict(id='before', role='activity', kind='commandExecution', text='hidden-command'),
+            dict(id='note', role='assistant', kind='agentMessage', phase='commentary',
+                 status='completed', text='Public paragraph'),
+            dict(id='reason', role='reasoning', kind='reasoning', text='hidden-reasoning'),
+            dict(id='after', role='activity', kind='commandExecution', text='hidden-output'),
+        ]
+        self.tl = projection([dict(id='turn', status='inProgress', messages=self.rows)],
+                             id=test_bridge.THREAD, host='local')
+        self.server.bridge.host = 'local'
+        self.server.bridge.timeline_read = Mock(side_effect=lambda sid, op, sync_mode, **kw:
+                                                 sync.read(self.tl, sync_mode, **kw))
+
+    def test_only_prose_recent_declares_an_incomplete_active_tail_even_after_older_turns(self):
+        turns = example_turns()[:12] + [dict(id='live', status='inProgress', itemsComplete=False, messages=self.rows)]
+        timeline = projection(turns)
+        result = sync.read(timeline, 'recent', prose=True)
+        self.assertEqual(result.get('partialTurn'), 'live')
+        self.assertGreater(len(result['turns']), 1)
+        self.assertNotIn('partialTurn', result['meta'])
+        self.assertFalse(result['range']['complete'])
+        self.assertFalse(result['deleted'])
+        known = {r['key']: r['version'] for r in result['index']}
+        lean = sync.read(timeline, 'recent', known=known, prose=True, indexOnly=True)
+        self.assertEqual((lean['partialTurn'], lean['before'], lean['rows']), ('live', result['before'], []))
+        self.assertEqual(result['index'], lean['index'])
+        self.assertNotIn('partialTurn', sync.read(timeline, 'recent'))
+        self.assertNotIn('partialTurn', sync.read(timeline, 'older', prose=True, before=result['before']))
+        self.assertNotIn('partialTurn', sync.read(timeline, 'range', prose=True,
+                         start=result['index'][-2]['key'], end=result['index'][-1]['key']))
+        turns[-1]['itemsComplete'] = True
+        full = sync.read(projection(turns), 'recent', prose=True, ifVersion=result['version'])
+        self.assertNotIn('partialTurn', full)
+        self.assertFalse(full['notModified'])
+        self.assertEqual(result['index'], full['index'])
+        turns[-1].update(status='completed', itemsComplete=False)
+        self.assertNotIn('partialTurn', sync.read(projection(turns), 'recent', prose=True))
+        turns.append(dict(id='next', status='inProgress', itemsComplete=False, messages=[]))
+        self.assertNotIn('partialTurn', sync.read(projection(turns), 'recent', prose=True))
+
+    def test_public_paragraph_is_visible_without_discovering_tools(self):
+        auth = self.request('GET', '/api/auth', headers=self.headers)[2]
+        self.assertEqual(auth['sessionProse'], 1)
+        path = self.path + 'recent&prose=1'
+        self.assertEqual(self.request('GET', path)[0], 401)
+        self.server.bridge.timeline_read.assert_not_called()
+        status, _, view = self.request('GET', path, headers=self.headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(view['separateProse'], 1)
+        self.assertNotIn('hidden-', json.dumps(view))
+        q, left, note, right = view['rows']
+        self.assertEqual((note['text'], note['status']), ('Public paragraph', 'completed'))
+        self.assertFalse(note['forkable'])
+        self.assertEqual([left['processCount'], right['processCount']], [1, 2])
+        self.assertEqual(sync.watch(self.tl)['version'], view['sourceVersion'])
+        legacy = sync.read(self.tl, 'recent')
+        self.assertEqual(len(legacy['rows']), 2)
+        self.assertNotIn('Public paragraph', json.dumps(legacy))
+        self.assertNotEqual(legacy['rows'][1]['key'], left['key'])
+        for group in (left, right):
+            key = group['key']
+            self.assertFalse(sync.needs_older(self.tl, 'process', dict(key=key, prose=True)))
+            self.assertTrue(sync.needs_older(self.tl, 'process', dict(key=key)))
+            steps = self.request('GET', self.path + 'process&prose=1&key=' + key, headers=self.headers)[2]
+            self.assertEqual(len(steps['rows']), group['processCount'])
+            self.assertNotIn('Public paragraph', json.dumps(steps))
+        self.rows.append(dict(id='extra', role='activity', kind='commandExecution', text='hidden-extra'))
+        self.tl.update(dict(sequence=2, turns=[dict(id='turn', status='inProgress', messages=self.rows)]),
+                       conversation=True)
+        delta = sync.read(self.tl, 'recent', prose=True, known={r['key']: r['version'] for r in view['rows']})
+        self.assertEqual([r['key'] for r in delta['rows']], [right['key']])
+        self.assertEqual(delta['unchanged'], [q['key'], left['key'], note['key']])
+        self.assertEqual(delta['rows'][0]['processCount'], 3)
+        self.assertNotIn('hidden-', json.dumps(delta))
+        older = sync.read(self.tl, 'older', prose=True, before=right['key'])
+        self.assertEqual(older['rows'][-1]['key'], note['key'])
+        scoped = sync.read(self.tl, 'range', prose=True, start=left['key'], end=right['key'])
+        self.assertEqual(scoped['rows'][1]['key'], note['key'])
+
+    def test_projection_cannot_be_selected_for_other_routes(self):
+        for query in ('watch&prose=1', 'recent&prose=0', 'recent&prose=1&prose=1'):
+            self.assertEqual(self.request('GET', self.path + query, headers=self.headers)[0], 400)
+        self.server.bridge.timeline_read.assert_not_called()
+
+    def test_task_shelf_stamp_skips_commands_and_follows_only_plan_input(self):
+        def current(seq):
+            self.tl.update(dict(sequence=seq, turns=[dict(id='turn', status='inProgress', messages=self.rows)]),
+                           conversation=True)
+            page = sync.read(self.tl, 'recent', prose=True)
+            self.assertEqual(page['rows'][-1]['planRevision'], page['index'][-1]['planRevision'])
+            self.assertNotIn('hidden-', json.dumps(page))
+            self.assertNotIn('planRevision', json.dumps(sync.read(self.tl, 'recent')))
+            return page['index'][-1]['planRevision']
+
+        self.assertEqual(current(2), '')
+        self.rows.append(dict(id='plan', role='activity', kind='dynamicToolCall', toolName='update_plan',
+                              status='completed', text='hidden-plan'))
+        plan = current(3)
+        self.assertRegex(plan, r'^[0-9a-f]{24}$')
+        self.rows.append(dict(id='run', role='activity', kind='commandExecution', text='hidden-command'))
+        self.assertEqual(current(4), plan)
+        self.rows[-2]['text'] = 'hidden-new-plan'
+        self.assertNotEqual(current(5), plan)
+        self.rows[-2]['toolName'] = 'not_update_plan'
+        self.assertEqual(current(6), '')
+
+    def test_rolling_native_window_keeps_public_prefix_across_tool_eviction(self):
+        from bridge.app.service import LiveSession
+        source = dict(id='chat', cwd='/fixture', modelProvider='provider')
+        session = LiveSession('chat')
+        session.connected = True
+        def note(i):
+            return dict(type='agentMessage', phase='commentary', id=f'msg-{i}', text=f'paragraph {i}')
+        history = [dict(type='userMessage', id='q', content=[dict(type='text', text='start')])]
+        for i in range(27):
+            history.extend((dict(type='function_call', call_id=f'saved-{i}', name='exec_command',
+                                 arguments='hidden-command'), note(i)))
+        def view(rows, saved=history, identity=source):
+            native = dict(source, turns=[dict(turnId='t', status='inProgress', turnStartedAtMs=1000,
+                                               _itemsComplete=False, items=rows)])
+            with session.condition:
+                session.state = copy.deepcopy(native)
+                session.set_history(dict(identity, turns=[dict(turnId='t', status='inProgress',
+                    startedAt='1970-01-01T00:00:01.109Z', items=saved)]))
+                result = session.timeline_view(True, sync_history=True)
+            self.assertEqual(session.state, native)
+            self.assertFalse(result['requests'])
+            return sync.read(projection(result['turns']), 'recent', prose=True)
+
+        tools = [dict(type='commandExecution', id=f'native-{i}', command='hidden-live') for i in range(99)]
+        previous = None
+        for start in range(100):
+            page = view(tools[start:]+[note(26)])
+            keys = [r['key'] for r in page['index'] if r['role'] == 'assistant']
+            self.assertEqual(len(keys), 20)
+            self.assertEqual(keys, previous or keys)
+            self.assertNotIn('hidden-', json.dumps(page))
+            previous = keys
+        for page in (view(tools + [note(26)], identity=dict(source, cwd='/other')),
+                     view(tools + [note(26)], identity=dict(source, modelProvider='changed')),
+                     view(tools + [note(26)], history + [note(26)]),
+                     view(tools + [dict(note(26), text='edited')]),
+                     view(tools + [dict(note(26), id='different')])):
+            self.assertEqual(sum(r['role'] == 'assistant' for r in page['rows']), 1)
+
+    def test_command_only_window_retains_verified_preceding_commentary_across_eviction(self):
+        from bridge.app.service import LiveSession
+        source = dict(id='chat', cwd='/fixture', modelProvider='provider')
+        session = LiveSession('chat')
+        session.connected = True
+        session.owner = 'desktop'
+        note = dict(type='agentMessage', phase='commentary', id='witness', text='anchor')
+        older = dict(note, id='older', text='prior')
+        saved = [older, note]
+        tools = [dict(type='commandExecution', id=f'native-{i}', command='hidden') for i in range(110)]
+        def view(rows, history=saved):
+            native = dict(source, turns=[dict(turnId='t', status='inProgress', _itemsComplete=False, items=rows)])
+            with session.condition:
+                session.state = copy.deepcopy(native)
+                session.set_history(dict(source, turns=[dict(turnId='t', status='inProgress', _itemsComplete=False, items=history)]))
+                result = session.timeline_view(True, sync_history=True)
+                self.assertEqual(session.state, native)
+                self.assertFalse(result['requests'])
+                self.assertFalse(result['turns'][0]['itemsComplete'])
+                self.assertEqual(len(session.view()['turns'][0]['messages']), len(rows))
+                return [r['id'] for r in result['turns'][0]['messages'] if r['role']=='assistant']
+        warm = [note, *tools[:99]]
+        self.assertEqual(view(warm), ['older', 'witness'])
+        for offset in range(10):
+            self.assertEqual(view(tools[offset:offset+100]), ['older', 'witness'])
+        self.assertEqual(view(tools[10:], [older, dict(note, text='edited')]), [])
+        for change in ('epoch', 'owner', 'auth', 'ambiguous', 'reordered', 'foreign', 'deleted', 'duplicate', 'rollback'):
+            self.assertEqual(view(warm), ['older', 'witness'])
+            fresh = tools[:100]
+            history = saved
+            if change == 'epoch':
+                session.connection_epoch += 1
+            if change == 'owner':
+                session.owner += '2'
+            if change == 'auth':
+                source['auth'] = {'kind': 'different'}
+            if change == 'rollback':
+                fresh = fresh[:-3]
+            if change == 'ambiguous':
+                fresh[2] = fresh[1]
+            if change == 'reordered':
+                fresh[1], fresh[2] = fresh[2], fresh[1]
+            if change == 'foreign':
+                fresh = [dict(row, id='other-'+row['id']) for row in fresh]
+            if change == 'deleted':
+                history = [older]
+            if change == 'duplicate':
+                history = [older, note, note]
+            self.assertEqual(view(fresh, history), [], change)
+
+    def test_first_native_steering_item_does_not_drop_a_prior_complete_tool_group(self):
+        from bridge.features.sessions.model import prepend_saved_process
+        older = dict(id='older', kind='agentMessage', phase='commentary', role='assistant', text='earlier')
+        note = dict(older, id='anchor', text='ready')
+        steer = dict(id='live', kind='steeringUserMessage', role='user', text='current input')
+        tool = dict(id='stored-tool', role='activity', kind='commandExecution')
+        saved = [older, tool, dict(steer, id='storage', kind='userMessage'), note]
+        for before in ([dict(tool, id='live-tool')], []):
+            live = dict(id='turn', status='inProgress', itemsComplete=False, messages=[*before, steer, note])
+            prepend_saved_process([live], [dict(id='turn', messages=saved)], rolling=True)
+            self.assertFalse(live['itemsComplete'])
+            self.assertEqual([item['id'] for item in live['messages']],
+                             ['older', 'live-tool' if before else 'stored-tool', 'live', 'anchor'])
+
+    def test_partial_window_aligned_steering_stays_native_and_unverified_gaps_stay_empty(self):
+        from bridge.features.sessions.model import prepend_saved_process
+        earlier = dict(id='older', kind='agentMessage', phase='commentary', role='assistant', text='earlier')
+        note = dict(earlier, id='witness', text='public')
+        steer = dict(id='live', kind='steeringUserMessage', role='user', text='corrected')
+        tool = dict(id='active', role='activity', kind='commandExecution')
+        saved = [earlier, dict(steer, id='saved', kind='userMessage'), dict(tool, id='other'), note]
+        for name, changed in [('ok', {}), ('edited', {'text': 'altered'}), ('file', {'attachments': [{}]})]:
+            with self.subTest(name=name):
+                live = dict(id='turn', status='inProgress', itemsComplete=False,
+                            messages=[dict(steer, **changed), tool, note])
+                prepend_saved_process([live], [dict(id='turn', messages=saved)], rolling=True)
+                self.assertEqual([r['id'] for r in live['messages']],
+                                 (['older'] if name == 'ok' else []) + ['live', 'active', 'witness'])
+                self.assertFalse(live['itemsComplete'])
+
+
 if __name__ == '__main__':
     unittest.main()

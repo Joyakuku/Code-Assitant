@@ -160,6 +160,12 @@ def serve(directory, origin, bridge, server, private):
     pid_file.write_text(str(os.getpid()), encoding='utf-8')
     control = GatewayControl(directory)
     notifications = Notifications(bridge, directory, lambda: server.origins, lambda: origin, desktop_sessions=server.desktop_sessions)
+    def local_accounts(value):
+        if value.get('action') == 'walletScope':
+            from bridge.features.accounts.wallet import local_scope
+            return local_scope(server, value)
+        return bridge.accounts_control(value)
+
     def valid_push_session(key):
         with server.auth.lock:
             session = server.auth.sessions.get(key)
@@ -175,7 +181,7 @@ def serve(directory, origin, bridge, server, private):
         notifications.start()
         bridge.accounts.monitor.start()
         control.start(server.shutdown, instance_id=server.instance_id, auth=server.auth, account=bridge.account.control,
-                      notifications=notifications.control, accounts=bridge.accounts_control, harness=server.harness.control,
+                      notifications=notifications.control, accounts=local_accounts, harness=server.harness.control,
                       desktop_sessions=server.desktop_sessions.control, cli_access=bridge.cli_access_control,
                       upgrade=private.upgrade_gate, restart_impact=lambda: {**bridge.restart_impact(server.harness),
                                               **(server.streams.restart_impact() if server.streams else {})})

@@ -1,3 +1,4 @@
+import { ReadingFrames } from '../services/ReadingProbe';
 import { patchRows } from '../services/RowUpdates';
 import { Motion } from './Motion';
 import { ReadingMotion } from './ReadingMotion';
@@ -55,6 +56,7 @@ class ReadingSource implements IDataSource {
     return row.role === 'process' ? this.items.find((item: ReadingRow) => item.renderId === row.renderId) || row : row;
   }
   layoutChanged: boolean = false;
+  onPatch: ((oldCount: number, newCount: number, changed: number, rebound: number) => void) | null = null;
   // ReadingWindow can reuse the same row object while changing presentation
   // flags. Keep the last *rendered* values independently of its mutable rows.
   private rendered: Map<string, string> = new Map();
@@ -76,6 +78,26 @@ class ReadingSource implements IDataSource {
     this.rendered.clear();
     for (const row of rows) { this.rendered.set(row.key, this.stateOf(row)); }
   }
+  // Carry only a count across a verified live-to-final prefix. Do not attach
+  // transient animation state or a second copy of the text to a snapshot.
+  private finalRow: ReadingRow | null = null;
+  private finalOffset: number = -1;
+  takeFinal(row: ReadingRow): number {
+    if (row !== this.finalRow || !this.contains(row)) { return -1; }
+    this.finalRow = null;
+    return this.finalOffset;
+  }
+  private startFor(row: ReadingRow): number {
+    const tail = this.items[this.items.length - 1];
+    if (!tail || !row.canAnimateAnswer() || tail.turn !== row.turn) { return -1; }
+    if (row.key === tail.key) { return tail.finalStart(row); }
+    return this.containsKey(row.key) ? -1 : 0;
+  }
+  singleTail(row: ReadingRow): boolean {
+    const tail = this.items[this.items.length - 1];
+    return this.startFor(row) >= 0 || (!!tail && !tail.original && tail.completed && tail.key === row.key &&
+      tail.turn === row.turn && tail.version === row.version && tail.text === row.text && row.canAnimateAnswer());
+  }
   private arrivals: Set<number> = new Set();
   private expires: number = 0;
   takeArrival(item: ReadingRow): boolean {
@@ -93,20 +115,23 @@ class ReadingSource implements IDataSource {
   }
   update(rows: ReadingRow[], keepFiles: boolean = true, animate: boolean = false): void {
     const rebound: ReadingRow[] = [];
+    const last = rows[rows.length - 1];
+    this.finalOffset = animate && keepFiles && last ? this.startFor(last) : -1;
+    this.finalRow = this.finalOffset >= 0 ? last : null;
     const previous = new Map<string, ReadingRow>();
     for (const item of this.items) { previous.set(item.key, item); }
     const next = rows.map((row: ReadingRow, index: number) => {
       const old = previous.get(row.key);
       const tail = index === rows.length - 1;
-      if (old && tail && keepFiles && old === this.items[index] && old.appendTail(row)) { return old; }
+      if (old && tail && keepFiles && old === this.items[index] && old.appendTail(row, animate)) { return old; }
       if (old && !!old.original === !!row.original && (old !== row || this.rendered.get(row.key) === this.stateOf(row)) && old.version === row.version && old.answer === row.answer && old.role === row.role &&
           old.turn === row.turn && (row.role === 'user' || old.turnStatus === row.turnStatus) && old.text === row.text && old.kind === row.kind && old.status === row.status &&
           old.timingOnly === row.timingOnly && old.turnOpen === row.turnOpen && old.completionKnown === row.completionKnown && old.turnError === row.turnError &&
           old.turnStartedAt === row.turnStartedAt && old.turnCompletedAt === row.turnCompletedAt &&
           old.activityType === row.activityType && old.toolName === row.toolName &&
           ((!old.commandActions.length && !row.commandActions.length) || JSON.stringify(old.commandActions) === JSON.stringify(row.commandActions)) &&
-          old.ended === row.ended && old.laterQuestion === row.laterQuestion && old.alert === row.alert && old.count === row.count &&
-          old.messageTime === row.messageTime && old.reasoningCount === row.reasoningCount && old.response === row.response &&
+          old.stepsOnly === row.stepsOnly && old.planRevision === row.planRevision && old.ended === row.ended && old.laterQuestion === row.laterQuestion && old.alert === row.alert && old.count === row.count &&
+          old.messageTime === row.messageTime && old.reasoningCount === row.reasoningCount && old.response === row.response && old.promptQuestion === row.promptQuestion &&
           (row.role !== 'assistant' || old.completed === row.completed) && old.phase === row.phase && old.truncated === row.truncated &&
           ((!row.files.length && !old.sections?.length) || keepFiles) && old.sameFiles(row) &&
           ((!old.attachments.length && !row.attachments.length) || JSON.stringify(old.attachments) === JSON.stringify(row.attachments)) &&
@@ -115,13 +140,14 @@ class ReadingSource implements IDataSource {
         // visual row but use only the newly confirmed descriptors on tap.
         // Completing an assistant turn changes the question's metadata, not
         // the user's bubble. Keep the row and its selection, with fresh flags.
+        if (!tail) { old.finishTail(); }
         if (row.original) { old.original = row.original; }
         if (row.role === 'user') { old.turnStatus = row.turnStatus; old.completed = row.completed; }
         if (row.files.length) { old.files = row.files; }
         return old;
       }
       if (old && old !== row && row.role === 'process' && old.role === 'process' &&
-          row.turn === old.turn && row.turnOpen === old.turnOpen && row.pendingSections.length && keepFiles) {
+          row.turn === old.turn && row.turnOpen === old.turnOpen && keepFiles) {
         row.renderId = old.renderId; rebound.push(row); return row;
       }
       const display = tail ? row.displayTail(animate && !old && !!this.items.length) : row;
@@ -142,6 +168,7 @@ class ReadingSource implements IDataSource {
     const structure = before.length !== next.length || before.some((row: ReadingRow, i: number) => row.key !== next[i].key);
     this.layoutChanged = !!rebound.length || structure || changed.some((change: boolean) => change);
     this.rendered = states;
+    this.onPatch?.(before.length, next.length, changed.filter((v: boolean) => v).length, rebound.length);
     // Completion can replace the previous tail with a disclosure. Start the
     // fade only after the last shared key, never when replaying a whole page.
     let tail = next.length - 1;
@@ -149,7 +176,8 @@ class ReadingSource implements IDataSource {
     if (animate && (tail >= 0 || !before.length) && next.length > tail + 1) {
       this.arrivals.clear(); this.expires = Date.now() + 450;
       for (const item of next.slice(Math.max(tail + 1, next.length - 3))) {
-        if (!previous.has(item.key) && ['assistant', 'user'].includes(item.role) && !!item.text.trim()) {
+        if (item !== this.finalRow && !item.enteringTail() && !previous.has(item.key) &&
+            ['assistant', 'user'].includes(item.role) && !!item.text.trim()) {
           this.arrivals.add(item.renderId);
         }
       }
@@ -158,18 +186,22 @@ class ReadingSource implements IDataSource {
         row.key !== next[i]?.key)) {
       this.items = before.slice();
       patchRows(this.items, next, this.listeners, before.map((row: ReadingRow) => row.key),
-        next.map((row: ReadingRow) => row.key), changed);
+        next.map((row: ReadingRow) => row.key), changed, true);
       for (const row of rebound) { this.publishProcess(row); }
       return;
     }
-    this.items = next;
+    // ArkUI queries totalCount and getData inside each notification. The
+    // next appended record must not exist until its own onDataAdd.
+    const held = before.length;
+    this.items = structure && this.listeners.length ? next.slice(0, held) : next;
     for (const row of rebound) { this.publishProcess(row); }
-    this.listeners.forEach((listener: DataChangeListener) => {
-      for (let i = 0; i < next.length; i++) {
-        if (i >= before.length) { listener.onDataAdd(i); }
-        else if (changed[i]) { listener.onDataChange(i); }
-      }
-    });
+    for (let i = 0; i < this.items.length && i < held; i++) {
+      if (changed[i]) { this.listeners.forEach((listener: DataChangeListener) => listener.onDataChange(i)); }
+    }
+    for (let i = this.items.length; i < next.length; i++) {
+      this.items.push(next[i]);
+      this.listeners.forEach((listener: DataChangeListener) => listener.onDataAdd(i));
+    }
   }
   // Do this before the composer can rebind the list, including refreshes
   // which only change the user's ability to reply.
@@ -213,8 +245,9 @@ class ReadingSource implements IDataSource {
     return at >= 0 && at < this.locate(route);
   }
   load(items: ReadingRow[]): void {
+    this.onPatch?.(this.items.length, items.length, items.length, -1);
     this.layoutChanged = true;
-    this.arrivals.clear();
+    this.arrivals.clear(); this.finalRow = null;
     // New targets and explicit navigation replace the whole projection.
     const last = items.length - 1;
     if (last >= 0) {
@@ -258,8 +291,15 @@ export struct NativeReadingPage {
   @State codeWrap: boolean = false;
   private wide: boolean = false;
   private readingWidth: number = 0;
+  // Seed the lazy list with the actual target before ArkUI builds its first
+  // viewport. A deep conversation must never walk through its old messages.
+  private firstLayoutIndex: number = 0;
   private startAtEnd: boolean = false;
   private listReady(): void {
+    if (this.initialPage && !this.movement && this.source.totalCount()) {
+      this.scroll.scrollToIndex(this.firstLayoutIndex, false, ScrollAlign.END);
+      return;
+    }
     if (!this.startAtEnd) { return; }
     this.startAtEnd = false;
     if (!this.attached || this.movement || this.finding || this.historyOpen || !this.canPrepend) { return; }
@@ -298,7 +338,7 @@ export struct NativeReadingPage {
     this.restoreTimer = setTimeout(() => {
       if (revision === this.revision && route === this.route && movement === this.movement && this.canKeepEnd()) {
         if (this.interrupted || this.readingOnly) { return; }
-        if (this.motion.active()) { this.followBottom(); return; }
+        if (this.motion.active() || this.motion.paragraphs.active()) { this.followBottom(); return; }
         // Newly measured lazy rows can invalidate the previous pixel extent.
         // Target the final row directly unless a live status follows it.
         const last = this.source.totalCount() - 1;
@@ -757,6 +797,7 @@ export struct NativeReadingPage {
   @State interrupted: boolean = false;
   private returning: boolean = false;
   private motion: ReadingMotion = new ReadingMotion();
+  @State private paragraphPending: boolean = false;
   private listHeight: number = 0;
   @State pendingReview: boolean = false;
   private reviewReturned(): void {
@@ -795,7 +836,7 @@ export struct NativeReadingPage {
     const origin = this.route.advance(this.route.cursor);
     origin.newer = this.route.newer.slice();
     this.source.remember(origin, this.first, this.route.offset);
-    this.motion.stop(); this.endRoute = null; this.searchOrigin = origin; this.finding = true; this.movement++;
+    this.motion.stop(); this.motion.paragraphs.skip(); this.endRoute = null; this.searchOrigin = origin; this.finding = true; this.movement++;
     if (this.timeline) { this.source.update(this.projectRows(this.timeline, this.proof, true)); }
     clearTimeout(this.restoreTimer);
     this.queryFocusPending = true;
@@ -871,6 +912,17 @@ export struct NativeReadingPage {
   openSessions: () => void = () => {};
   archive: OfflineArchive | null = null;
   metrics: ReadingMetrics | null = null;
+  private frames: ReadingFrames | null = null;
+  private measureFrames(): void {
+    if (!this.frames || !this.presented) { return; }
+    this.frames.request(this.getUIContext(), () => {
+      if (!this.presented) { return; }
+      const rect = this.scroll.getItemRect(this.first);
+      this.metrics?.probe?.event(12, this.first, rect.y, rect.height, this.scroll.currentOffset().yOffset);
+      this.metrics?.probe?.event(29, this.source.getData(this.first)?.renderId || 0,
+        Number(this.following()), Number(this.scrolling), Number(!!this.questionVersion));
+    });
+  }
   private attempt: string = '';
   transfers: HistoryTransfer | null = null;
   registerInstall: (flush: () => Promise<boolean>) => void = () => {};
@@ -899,6 +951,11 @@ export struct NativeReadingPage {
   private projectRows(timeline: ReadingWindow, proof: ReaderSnapshot | null = this.proof,
     continuous: boolean = false): ReadingRow[] {
     const rows = timeline.rows();
+    if (this.metrics?.probe) {
+      const groups = rows.filter((row: ReadingRow) => row.role === 'process');
+      this.metrics.probe.event(16, Number(!!proof?.proseSupported), groups.length,
+        groups.filter((row: ReadingRow) => row.stepsOnly).length, rows.filter((row: ReadingRow) => row.truncated).length);
+    }
     if (this.finding) { return this.readingItems(rows, false); }
     if (this.initialPage) { return rows; }
     const pending = !!proof && (!!proof.questionCount || !!proof.approvals.length || proof.liveLabel === '等待你的确认');
@@ -909,6 +966,12 @@ export struct NativeReadingPage {
     const items: ReadingRow[] = [];
     const keys = new Set<string>(rows.map((row: ReadingRow) => row.key));
     for (const row of rows) {
+      // A live tail already has one mounted layout. Keep it while delivering
+      // its final blocks, including a long reply. Reopened history still uses
+      // the grouped lazy layout and has no playback ticket.
+      if (continuous && !preview && row === rows[rows.length - 1] && this.source.singleTail(row)) {
+        items.push(row); continue;
+      }
       const saved = prior?.get(row.key);
       const owner = saved?.[0].original;
       // Do not mutate a mounted row before the viewport and proof are accepted.
@@ -922,7 +985,7 @@ export struct NativeReadingPage {
     return items;
   }
   private protectSelection(): void {
-    this.motion.stop();
+    this.motion.stop(); this.motion.paragraphs.skip();
     this.towardEnd = false; this.reachedEnd = false;
     this.anchorRoute = null; clearTimeout(this.reflowTimer); this.reflowTimer = -1;
     this.endRoute = null; this.movement++; clearTimeout(this.restoreTimer);
@@ -951,11 +1014,15 @@ export struct NativeReadingPage {
   private async readSegment(item: ReadingRow, register: (cancel: () => void) => void): Promise<ReadingRow[]> {
     const revision = this.revision, session = this.route.session, generation = this.liveGeneration;
     const route = new ReadingRoute('process', session, item.key, item.version);
+    // One bounded projection replaces up to five authenticated round trips.
+    // The independent detail screen retains its ordinary 20-step cursors.
+    route.inlineProcess = this.snapshot && item.count > 20;
     let cancelled = false;
     const current = (): boolean => !cancelled && revision === this.revision && generation === this.liveGeneration &&
       this.route.mode === 'recent' && this.route.session === session && this.source.contains(item);
     // A suspended reader cannot distinguish that lookup from lost ownership.
     if ((this.snapshot && (this.interrupted || (this.attached && this.readingOnly))) || !current() || this.initialPage || item.role !== 'process') { return []; }
+    this.metrics?.probe?.event(17, item.renderId, Number(item.stepsOnly), Number(item.turnOpen), item.count);
     let proof = this.proof;
     const online = this.snapshot ? this.online?.projectReader() : null;
     const local = !this.snapshot && this.archive ? new ArchiveReader(this.archive, this.account) : null;
@@ -1003,13 +1070,18 @@ export struct NativeReadingPage {
       if (!i) { backward = !!previous; }
       if (backward) { rows.unshift(...page.rows); } else { rows.push(...page.rows); }
       cursor = backward ? previous : page.next;
-      if (!cursor || rows.length >= item.count || item.count === item.reasoningCount) { break; }
+      if (!cursor || rows.length >= item.count || item.count === item.reasoningCount ||
+          (route.inlineProcess && rows.length >= 100 && (!item.pendingSections.length ||
+            item.pendingSections.every((held: ReadingRow) => held.role === 'process' || seen.has(held.key))))) { break; }
     }
     if (!current()) { return []; }
     // A partial or stale page is not evidence that earlier prose vanished.
-    if (item.pendingSections.length && rows.length !== item.count) { return []; }
+    if (item.pendingSections.length && rows.length !== item.count && !(route.inlineProcess && rows.length >= 100 &&
+        item.pendingSections.every((held: ReadingRow) => held.role === 'process' || seen.has(held.key)))) { return []; }
     if (this.source.partition(item, rows)) {
-      if (this.canKeepEnd()) { this.keepEnd(); }
+      this.metrics?.probe?.event(8, item.renderId, item.count, rows.length, item.sections.length);
+      // Row measurement owns live following. A second scrollEdge here
+      // would snap through the in-progress change in the process height.
       return [];
     }
     if (item.pendingSections.length) {
@@ -1064,7 +1136,7 @@ export struct NativeReadingPage {
     if (!offset || source === ScrollSource.SCROLLER || source === ScrollSource.SCROLLER_ANIMATION ||
         source === ScrollSource.EDGE_EFFECT) { return; }
     clearTimeout(this.settleEndTimer);
-    this.motion.stop(); this.towardEnd = offset > 0;
+    this.motion.stop(); this.motion.paragraphs.skip(); this.towardEnd = offset > 0;
     if (!this.scrolling || !this.towardEnd) { this.reachedEnd = false; }
     this.anchorRoute = null; clearTimeout(this.reflowTimer); this.reflowTimer = -1;
     this.endRoute = null; this.scrolling = true; this.movement++; clearTimeout(this.restoreTimer);
@@ -1206,7 +1278,9 @@ export struct NativeReadingPage {
       this.first = Math.max(0, this.source.locate(this.route));
       // A changed prefix must be compensated in the same layout pass. A timer
       // would expose the wrong row before the anchor was restored.
-      if (!pinned && items.length && previous !== this.first) {
+      if (pinned && items.length) {
+        this.scroll.scrollToIndex(items.length - 1, false, ScrollAlign.END);
+      } else if (items.length && previous !== this.first) {
         const offset = items[this.first].key === this.route.anchorKey ? this.route.offset : 0;
         this.scroll.scrollToIndex(this.first, false, ScrollAlign.START, { extraOffset: LengthMetrics.vp(offset) });
       }
@@ -1224,6 +1298,7 @@ export struct NativeReadingPage {
         this.startAtEnd = !!this.online;
       }
       this.first = Math.max(0, this.source.locate(this.route));
+      this.firstLayoutIndex = this.startAtEnd ? Math.max(0, items.length - 1) : this.first;
       if (!this.startAtEnd) { this.restore(this.revision); }
     }
     if (this.online) {
@@ -1260,6 +1335,15 @@ export struct NativeReadingPage {
     return this.readingItems(items, true);
   }
   aboutToAppear(): void {
+    const probe = this.metrics?.probe;
+    if (probe) {
+      probe.event(5, Number(!!this.initialPage), Number(this.side));
+      this.frames = probe.frames();
+      this.source.onPatch = (before, after, changed, rebound) => {
+        probe.event(7, before, after, changed, rebound); this.measureFrames();
+      };
+    }
+    this.motion.paragraphs.changed = (active: boolean) => { this.paragraphPending = active; };
     this.applyStyle(false);
     if (this.initialProof?.page) { this.bindReading(false, false); return; }
     const initial = this.initialPage;
@@ -1268,10 +1352,7 @@ export struct NativeReadingPage {
       this.catalog = false; this.setReadingTitle(initial);
       this.detail = '';
       this.source.load(this.localRows(initial)); this.loading = false;
-      const route = this.route;
-      this.restoreTimer = setTimeout(() => {
-        if (this.initialPage && !this.movement && route === this.route) { this.scroll.scrollEdge(Edge.Bottom); }
-      }, 0);
+      this.firstLayoutIndex = Math.max(0, this.source.totalCount() - 1);
       return;
     }
     if (this.allowDraft) {
@@ -1335,7 +1416,7 @@ export struct NativeReadingPage {
     if (!this.attached) { return; }
     if (!valid) {
       this.cancelBodyRecovery(); this.interrupted = true; this.returning = true;
-      this.motion.stop(); clearTimeout(this.restoreTimer); this.closeBlock();
+      this.motion.stop(); this.motion.paragraphs.skip(); clearTimeout(this.restoreTimer); this.closeBlock();
       if (this.imageReader) { this.closePicture(); }
       this.cancelCopy();
       this.liveGeneration++; this.liveRead?.cancel(); this.dirty = false; this.retryBody = null;
@@ -1357,6 +1438,8 @@ export struct NativeReadingPage {
   private reflowTimer: number = -1;
   private rowResized(item: ReadingRow, before: number, after: number): void {
     if (!this.attached || after <= 0 || Math.abs(after - before) < 0.5 || !this.source.contains(item)) { return; }
+    this.metrics?.probe?.event(9, item.renderId, before, after, Number(this.following()));
+    this.measureFrames();
     if (!this.following()) {
       if (before > 0 && this.anchorRoute === this.route && this.source.beforeAnchor(item, this.route)) { this.correctPosition(); }
       return;
@@ -1382,7 +1465,10 @@ export struct NativeReadingPage {
         return 0;
       }
       if (this.scroll.isAtEnd()) { return 0; }
-      if (immediate || reducedMotion()) { this.scroll.scrollEdge(Edge.Bottom); return 0; }
+      if (immediate || reducedMotion()) {
+        this.metrics?.probe?.event(10, Number(immediate), this.first, this.source.totalCount());
+        this.scroll.scrollEdge(Edge.Bottom); return 0;
+      }
       const status = !!this.activity && !((this.approvals.length || this.questionCount) && this.activity === '等待你的确认');
       const last = this.source.totalCount() - 1 + Number(this.empty) + cards +
         Number(actions && !!this.responseNotice) + Number(status);
@@ -1401,7 +1487,7 @@ export struct NativeReadingPage {
   private rejectReading(identity: boolean): void {
     this.retryBody = null; this.dirty = false; this.cancelChunk(); this.motion.stop();
     this.closePicture(); this.closeBlock();
-    this.activity = ''; this.source.load([]); this.timeline = null; this.detachedTail = null;
+    this.activity = ''; this.source.load([]); this.motion.paragraphs.skip(); this.timeline = null; this.detachedTail = null;
     this.proof = null; this.parents = []; this.setComposer(null);
     if (identity) { this.reject(); } else { this.unavailable(); }
   }
@@ -1418,6 +1504,28 @@ export struct NativeReadingPage {
     }
     if (this.previewRow && !this.source.contains(this.previewRow)) { this.closeBlock(); }
     if (this.imageRow && !this.source.contains(this.imageRow)) { this.closePicture(); }
+  }
+  // A recent page has no deletion proof. An empty placeholder, an
+  // unfinished prefix of the same body or a strict prefix of this active
+  // turn can be observed between two upstream projections. Keep the last
+  // verified display until the reader sees a revision or a new tail.
+  private missingRecentBody(before: ReadingPage, after: ReadingPage): boolean {
+    const previous = before.rows, next = after.rows;
+    if (!previous.length) { return false; }
+    if (!next.length) { return true; }
+    const last = previous[previous.length - 1];
+    if (next.every((row: ReadingRow) => row.role === 'assistant' && !row.text.trim() &&
+        !row.attachments.length && !row.files.length && !row.changes.length && !row.turnError)) { return true; }
+    if (!last.turn || last.turnStatus !== 'inProgress') { return false; }
+    const end = next[next.length - 1];
+    if (end.turn !== last.turn || end.turnStatus !== 'inProgress') { return false; }
+    if (last.key === end.key && last.role === 'assistant' && end.role === last.role) {
+      return last.text.length > end.text.length && last.text.startsWith(end.text) &&
+        (end.truncated || !end.text.trim()) && !end.attachments.length && !end.files.length;
+    }
+    return next.length < previous.length && next.every((row: ReadingRow, i: number) =>
+      row.key === previous[i].key && row.turn === previous[i].turn && row.role === previous[i].role &&
+      row.version === previous[i].version && row.text === previous[i].text);
   }
   private async refreshRecent(intent: string): Promise<void> {
     const explicit = intent === 'latest', body = intent === 'repair';
@@ -1443,8 +1551,21 @@ export struct NativeReadingPage {
     try {
       const result = useTail ? tail : await this.liveRead.refresh(tail || proof);
       if (generation !== this.liveGeneration || !this.attached || this.proof !== proof) { this.retryBody = null; return; }
+      if (result?.validationEvent) {
+        this.metrics?.probe?.event(30, result.validationEvent, this.source.totalCount(), Number(this.following()), Number(explicit));
+      }
       if (result?.denied) { this.rejectReading(result.identityRejected); return; }
-      if (!result?.page) { this.detachedTail = null; this.setComposer(null); this.activity = ''; this.detail = ''; this.notice = result?.message || '更新已中断'; return; }
+      if (!result?.page) {
+        this.metrics?.probe?.event(15);
+        if (result?.desktopLink) {
+          // Use the interrupted editor's existing controls. A temporary
+          // recent-page toolbar would resize the viewport during reconnect.
+          this.hint(false);
+          return;
+        }
+        this.detachedTail = null; this.setComposer(null);
+        this.activity = ''; this.detail = ''; this.notice = result?.message || '更新已中断'; return;
+      }
       if (this.finding || !this.canPrepend || this.paging || this.checking) {
         this.activity = ''; this.notice = '最近页可能有更新'; return;
       }
@@ -1460,7 +1581,14 @@ export struct NativeReadingPage {
         proof.parentAccount === result.parentAccount && proof.temporary === result.temporary &&
         proof.verifiedSession === result.verifiedSession && proof.page?.session === page.session;
       if (!sameReader || (proof.writerScope && result.writerScope && proof.writerScope !== result.writerScope)) {
+        this.metrics?.probe?.event(30, sameReader ? 4 : 7, this.source.totalCount(), Number(this.following()), Number(explicit));
         this.rejectReading(false); return;
+      }
+      if (proof.page && !this.historyOpen && this.missingRecentBody(proof.page, page)) {
+        this.metrics?.probe?.event(14, proof.page.rows.length, page.rows.length);
+        this.detachedTail = null; this.setComposer(null); this.activity = ''; this.detail = '只读';
+        this.notice = result.questionCount ? '有待回答的问题' : '消息列表正在更新';
+        return;
       }
       const resumed = this.interrupted;
       const visible = this.source.getData(this.first), held = this.timeline;
@@ -1481,7 +1609,14 @@ export struct NativeReadingPage {
       }
       const continuous = !this.historyOpen;
       const timeline = new ReadingWindow(page, route);
-      if (continuous && !explicit && this.timeline) { timeline.retainBefore(this.timeline); }
+      if (continuous && !explicit && this.timeline) {
+        const joined = timeline.retainBefore(this.timeline);
+        if (this.metrics?.probe && page.partialTurn && (joined || page.rows[0]?.turn !== page.partialTurn ||
+            proof.page?.partialTurn !== page.partialTurn)) {
+          const count = page.rows.filter((row: ReadingRow) => row.turn === page.partialTurn).length;
+          this.metrics.probe.event(31, page.rows.length, count, joined, Number(this.following()));
+        }
+      }
       const rows = this.projectRows(timeline, result, continuous);
       let anchor = rows.findIndex((row: ReadingRow) => row.key === this.route.anchorKey);
       const pinned = this.following();
@@ -1554,6 +1689,27 @@ export struct NativeReadingPage {
       const synced = readingClock(page.synced);
       this.detail = this.sideReady || this.composeReady ? '' : synced ? '只读 · ' + synced : '只读';
       if (continuous) { this.source.bindOrigins(rows, page.rows); }
+      if (this.metrics?.probe) {
+        const old = new Map<string, ReadingRow>();
+        for (let i = 0; i < this.source.totalCount(); i++) {
+          const mounted = this.source.getData(i); old.set(mounted.key, mounted);
+        }
+        let added = 0, text = 0, versions = 0, states = 0;
+        for (const row of rows) {
+          const held = old.get(row.key);
+          if (!held) { added++; continue; }
+          if (held.text !== row.text) { text++; }
+          if (held.version !== row.version) { versions++; }
+          if (held.turnStatus !== row.turnStatus || held.status !== row.status) { states++; }
+        }
+        this.metrics.probe.event(18, added, text, versions, states);
+        if (previous) {
+          const position = rows.findIndex((row: ReadingRow) => row.key === previous.key);
+          if (position !== this.first) {
+            this.metrics.probe.event(19, this.first, position, previous.renderId, Number(pinned));
+          }
+        }
+      }
       this.source.update(rows, true,
         continuous && !resumed && pinned && !jump && this.presented && !this.questionVersion &&
         !this.imageName && !this.queueOpen && !this.previewBlock);
@@ -1687,6 +1843,7 @@ export struct NativeReadingPage {
   private previewRow: ReadingRow | null = null;
   private presentationChanged(): void {
     this.syncStreamFocus();
+    if (!this.presented || this.streamPaused) { this.motion.stop(); this.motion.paragraphs.skip(); }
     if (this.streamPaused) { return; }
     if (!this.presented) { this.turnDiff = false; this.queryFocusPending = false; this.closeBlock(); this.closePicture(); }
     else if (this.following()) { this.awayFromEnd = false; this.syncQuestion(); this.followBottom(); }
@@ -1790,7 +1947,9 @@ export struct NativeReadingPage {
     } catch { if (current()) { this.imageFailure = true; } }
   }
   aboutToDisappear(): void {
-    this.releasePressure(); this.motion.stop(); this.retainForms([]); this.formBinding = null;
+    this.metrics?.probe?.event(6, this.source.totalCount());
+    this.frames?.stop(); this.frames = null; this.source.onPatch = null;
+    this.releasePressure(); this.motion.paragraphs.changed = () => {}; this.motion.stop(); this.motion.paragraphs.skip(); this.retainForms([]); this.formBinding = null;
     const position = this.sidePosition;
     if (this.side && position && position.session === this.proof?.verifiedSession &&
         position.account === this.proof?.draftAccount && !this.proof?.denied) {
@@ -2111,7 +2270,10 @@ export struct NativeReadingPage {
                   .layoutWeight(1).fontColor($r('app.color.ink')).wordBreak(WordBreak.BREAK_WORD)
               }
               if (!this.readingOnly && !this.initialPage && this.canPrepend && !this.failed && !this.loading) {
-                if (this.awayFromEnd && !this.notice && !this.historyOpen && !this.empty) {
+                if (this.paragraphPending) {
+                  ReadingAction({ label: '直接看最新', icon: $r('sys.symbol.arrow_down'),
+                    action: () => { this.motion.paragraphs.skip(); this.followBottom(true); } })
+                } else if (this.awayFromEnd && !this.notice && !this.historyOpen && !this.empty) {
                   ReadingAction({ label: '回到底部', icon: $r('sys.symbol.arrow_down'),
                     available: !this.paging && !this.checking, action: () => this.returnToEnd() }).transition(Motion.enter(Motion.selection, 0, 6))
                 }
@@ -2180,7 +2342,7 @@ export struct NativeReadingPage {
           }.width('100%')
         }.width('100%').constraintSize({ maxHeight: '30%' })
         Divider().color($r('app.color.separator')).strokeWidth(0.5)
-        List({ scroller: this.scroll }) {
+        List({ scroller: this.scroll, initialIndex: this.firstLayoutIndex }) {
           if (this.loading) { ListItem() { SurfaceMessage({ loading: this.presented, message: '正在读取消息' }) } }
           if (this.failed) {
             ListItem() {
@@ -2250,6 +2412,7 @@ export struct NativeReadingPage {
                         this.fillBody(item, item.chunkLast && (!item.chunkFirst || this.towardEnd));
                       }
                       if (!item.text.trim()) { return; }
+                      this.metrics?.probe?.event(13, item.renderId, Number(!!this.initialPage), this.first);
                       if (this.initialPage) { this.metrics?.mark('候选正文可见'); }
                       else { this.metrics?.mark('可见正文', this.attempt); }
                     }
@@ -2290,9 +2453,10 @@ export struct NativeReadingPage {
             }
           }
         }.width('100%').layoutWeight(1).cachedCount(3)
+          .maintainVisibleContentPosition(true)
           .onAppear(() => this.listReady())
           .onTouch((event: TouchEvent) => {
-            if (event.type === TouchType.Down && (this.interrupted || this.motion.active())) {
+            if (event.type === TouchType.Down && (this.interrupted || this.motion.active() || this.motion.paragraphs.active())) {
               this.protectSelection();
             }
           })
@@ -2301,7 +2465,8 @@ export struct NativeReadingPage {
             if (this.scrolling && this.towardEnd) { this.reachedEnd = true; }
           })
           .onAreaChange((oldArea, area) => {
-            this.listHeight = Number(area.height);
+            this.metrics?.probe?.event(11, Number(oldArea.height), Number(area.height));
+            this.listHeight = Number(area.height); this.measureFrames();
             if (this.returning && Number(oldArea.height) > 0 && oldArea.height !== area.height) {
               this.metrics?.mark('恢复布局位移');
             }
@@ -2551,8 +2716,21 @@ export struct NativeReadingPage {
     }
   }
   @Builder
-  private processSection(part: ReadingRow, owner: ReadingRow) {
-    if (part.role === 'process') {
+  private processSection(part: ReadingRow, owner: ReadingRow | null, current: () => ReadingRow | null) {
+    if (!owner) {
+      // The mounted text is independent of the current detail request. Local
+      // selection and copy remain available. Resolve a quote again on tap.
+      ReadingMessage({ item: part, previewOnly: true, bodySize: this.bodySize, codeSize: this.codeSize,
+        codeWrap: this.codeWrap, leading: this.leading, protectSelection: () => this.protectSelection(),
+        match: this.finding && this.activeResult === part.key ? this.phrase.trim() : '',
+        allowQuote: this.mayQuote() && !!current(),
+        quote: (_row: ReadingRow, text: string) => {
+          const active = current();
+          if (!active || !this.source.contains(active) || !this.mayQuote()) { return; }
+          if (this.snapshot && this.proof) { this.quoteInput(text, active.key); }
+          else { this.quoteDraft(text, active.key); }
+        } })
+    } else if (part.role === 'process') {
       if (part.inlineSteps.length || owner.pendingSections.length) {
         this.processPart(part, owner)
       } else {
@@ -2576,6 +2754,9 @@ export struct NativeReadingPage {
   @Builder
   private processPart(part: ReadingRow, owner: ReadingRow) {
     ReadingProcess({ item: part, section: part !== owner, sectionContent: this.processSection.bind(this),
+      onDisclosure: (open: boolean) => {
+        this.metrics?.probe?.event(28, owner.renderId, Number(open), Number(part !== owner), Number(this.following()));
+      },
       watch: listener => this.source.watchProcess(owner.renderId, listener), protectSelection: () => this.protectSelection(), turnOpen: owner.turnOpen, session: this.route.session, online: this.snapshot, choices: this.disclosures,
       processDefault: this.processDefault, inputOpen: this.inputOpen, outputOpen: this.outputOpen, codeWrap: this.codeWrap,
       limit: this.segmentHeight(), codeSize: this.codeSize, bodySize: this.bodySize, leading: this.leading,
@@ -2584,8 +2765,10 @@ export struct NativeReadingPage {
   @Builder
   private message(item: ReadingRow) {
     ReadingMessage({ ownsRow: () => this.source.contains(item),
-      followState: () => !this.presented || this.interrupted || !this.following() || this.scrolling ||
-        !this.source.contains(item) ? 0 : this.motion.active() || this.offBottom() ? 1 : 2,
+      motion: this.motion, finalStart: () => this.source.takeFinal(item),
+      followState: () => !this.presented || this.interrupted || this.streamFocused || this.readingOnly ||
+        !this.following() || !this.canKeepEnd() || this.questionVersion || !this.source.contains(item) ?
+        0 : this.motion.active() || this.offBottom() ? 1 : 2,
       protectSelection: () => this.protectSelection(), match: this.finding && this.activeResult === item.key ? this.phrase.trim() : '',
       item: item, bodySize: this.bodySize, codeSize: this.codeSize, leading: this.leading,
       choices: this.disclosures, session: this.route.session, online: this.snapshot,

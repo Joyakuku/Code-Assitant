@@ -1,7 +1,7 @@
 // Mutate the exposed data before each LazyForEach notification. Only
 // structural edits use this path. Equal-key refreshes stay linear.
 export function patchRows<T>(current: T[], next: T[], listeners: DataChangeListener[],
-  keys: string[], targets: string[], changed: boolean[]): void {
+  keys: string[], targets: string[], changed: boolean[], replaceSlots: boolean = false): void {
   if (!listeners.length) { return; }
   const wanted = new Set<string>(targets);
   const old = new Set<string>(keys);
@@ -10,10 +10,25 @@ export function patchRows<T>(current: T[], next: T[], listeners: DataChangeListe
   // Unknown identity or a disjoint window is a genuine replacement.
   if (!shared.length || old.size !== keys.length || wanted.size !== targets.length ||
       keys.includes('') || targets.includes('') || !listeners.every((l: DataChangeListener) =>
-      !!l.onDataDelete && !!l.onDataAdd)) {
+      !!l.onDataDelete && !!l.onDataAdd && !!l.onDataChange)) {
     current.splice(0, current.length);
     for (const row of next) { current.push(row); }
     listeners.forEach((l: DataChangeListener) => l.onDataReloaded());
+    return;
+  }
+  // A storage/desktop handoff can replace the identity in a slot while
+  // leaving every shared row at the same index. Never publish a transient
+  // shorter list. A replacement receives a fresh LazyForEach key and owner.
+  if (replaceSlots && keys.length <= targets.length && keys.every((key: string, i: number) =>
+    key === targets[i] || (!wanted.has(key) && !old.has(targets[i])))) {
+    for (let i = 0; i < keys.length; i++) {
+      current[i] = next[i];
+      if (changed[i] || keys[i] !== targets[i]) { listeners.forEach((l: DataChangeListener) => l.onDataChange(i)); }
+    }
+    for (let i = keys.length; i < targets.length; i++) {
+      current.push(next[i]);
+      listeners.forEach((l: DataChangeListener) => l.onDataAdd(i));
+    }
     return;
   }
   // Retain a longest increasing subsequence. ArkUI's single-item move

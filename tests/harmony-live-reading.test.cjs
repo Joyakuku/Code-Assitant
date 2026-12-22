@@ -187,7 +187,7 @@ test('stream focus defers burst reads once, cancels old projection, keeps denial
     const proof={page:{session:'same'}};
     Object.assign(page,{side,attached:true,proof,streamFocused:false,presented:true,liveGeneration:1,liveTimer:-1,
       canPrepend:true,liveRead:{cancel(){cancels++;},refresh(){reads++;return new Promise(r=>resolve=r);}},
-      motion:{stop(){}},cancelBodyRecovery(){},cancelChunk(){},remember(){projection++;},cancelCopy(){},closeBlock(){},setComposer(){},
+      motion:{stop(){},paragraphs:{skip(){}}},cancelBodyRecovery(){},cancelChunk(){},remember(){projection++;},cancelCopy(){},closeBlock(){},setComposer(){},
       draft:{value:'pending'},route:{anchorKey:'k'},first:4});
     const old=page.refreshRecent('tail');
     page.streamFocused=true;page.presented=false;page.syncStreamFocus();page.syncStreamFocus();
@@ -377,5 +377,247 @@ test('T13 arbitrary packet boundaries produce one live message and the same fina
     source.update([final],true,true);
     assert.equal(source.totalCount(),1);assert.deepEqual(events,[0]);
     assert.deepEqual(source.getData(0).presentation(),row(text,{turnStatus:'completed'}).presentation());
+  }
+});
+
+// Execute the production list and paragraph clocks together. Layout below is
+// synthetic. These samples are not device frames or a measurement of ArkUI.
+function paragraphWindow() {
+  const page=read('pages/ReadingPage'), message=read('pages/ReadingMessage'), arrival=read('pages/MessageArrival');
+  const follow=page.slice(page.indexOf('  private followBottom('),page.indexOf('  private rejectReading('));
+  const section=message.slice(message.indexOf('  followState:'),message.indexOf('  private partOpen('));
+  const part=arrival.slice(arrival.indexOf('struct ParagraphArrival'),arrival.indexOf('  build()',arrival.indexOf('struct ParagraphArrival')))
+    .replace('struct ParagraphArrival','class Arrival').replace(/@(BuilderParam|State) /g,'');
+  let reduced=false, following=true, y=0, edge=0, time=1000000;
+  const frames=[],events=[],draws=[],source=new ReadingSource();
+  const ui={postFrameCallback:fn=>frames.push(fn)};
+  const {Page,View,Arrival}=runInNewContext(stripTypeScriptTypes(read('pages/ReadingMotion')+'\nclass Page { motion = new ReadingMotion();\n'+
+    follow+'}\nclass View {\n'+section+'}\n'+part+'}\n({Page,View,Arrival})'),{
+    FrameCallback:class{},reducedMotion:()=>reduced,Edge:{Bottom:1},ScrollAlign:{END:1},clearTimeout
+  });
+  const host=new Page(), current=()=>source.getData(source.totalCount()-1);
+  Object.assign(host,{attached:true,presented:true,route:{},source,revision:1,movement:0,following:()=>following,
+    getUIContext:()=>ui,listHeight:500,approvals:[],
+    scroll:{isAtEnd:()=>y>=edge,getItemRect:()=>({y:edge-y+410,height:90}),
+      scrollBy:(dx,dy)=>{y+=dy;events.push(y);},scrollEdge:()=>{y=edge;}}});
+  let view, cell, mounted=0;
+  function mount() {
+    const item=current(), v=new View();
+    Object.assign(v,{blocks:[],item,ownsRow:()=>source.contains(item),copyId:0,motion:host.motion,getUIContext:()=>ui,
+      finalStart:()=>source.takeFinal(item),followState:()=>!following?0:host.motion.active()||y<edge?1:2});
+    view=v;v.aboutToAppear();
+    return v;
+  }
+  function measure(height=64) {
+    if(view.staged<0)return;
+    if(mounted!==view.ticket){
+      cell=new Arrival();cell.motion=host.motion;cell.ticket=mounted=view.ticket;
+      cell.aboutToAppear();assert.equal(cell.paragraphOpacity,0);
+    }
+    host.motion.paragraphs.layout(mounted);
+    edge+=height;
+    host.followBottom();
+  }
+  function frame(){
+    assert(frames.length>0&&frames.length<=2);
+    time+=16666667;
+    for(const cb of frames.splice(0)){cb.onFrame(time);}
+    if(cell)draws.push({ticket:mounted,y,edge,alpha:cell.paragraphOpacity,shown:view.blocks.length});
+  }
+  return {source,current,mount,host,frame,measure,events,draws,frames,
+    get alpha(){return cell?.paragraphOpacity;},get y(){return y;},
+    reduce(){reduced=true;},interrupt(){following=false;host.motion.stop();host.motion.paragraphs.skip();}};
+}
+
+test('P1 ten paragraphs wait for their own layout and glide before fading, including a keyboard resize',()=>{
+  const win=paragraphWindow(), question=row('请介绍',{role:'user',key:'q'});
+  const text=Array.from({length:10},(_,i)=>'第'+i+'段').join('\n\n')+'\n\n';
+  win.source.load([question]);win.source.update([question,row(text)],true,true);
+  const changed=[];win.host.motion.paragraphs.changed=active=>changed.push(active);
+  const v=win.mount();
+  assert.deepEqual(changed,[],'mounting a lazy cell must not mutate its parent');
+  assert.equal(v.blocks.length,1);
+  for(let i=0;i<10;i++){
+    assert.equal(v.staged,i);
+    const ticket=v.ticket;
+    win.frame();win.frame();
+    assert.equal(v.blocks.length,i+1);
+    win.measure(i===0?0:i===6?700:70);
+    if(i===1){
+      win.frame();win.frame();win.measure(90);
+      assert.equal(win.alpha,0);
+    }
+    let frames=0;
+    while(v.staged===i&&frames++<70)win.frame();
+    const actual=win.draws.filter(s=>s.ticket===ticket);
+    assert(actual.some(s=>s.alpha>0&&s.alpha<1));
+    assert(actual.every(s=>Math.abs(s.y-s.edge)<0.001||s.alpha===0),'no new text in motion');
+    assert(actual.every(s=>s.alpha===1||s.shown===i+1),'the next block cannot enter while fading');
+    const fade=actual.filter(s=>s.alpha>0&&s.alpha<1);
+    assert.equal(new Set(fade.map(s=>s.y)).size,1);
+    assert.equal(win.alpha,1);
+  }
+  assert.equal(v.blocks.length,10);assert.equal(win.frames.length,0);
+  assert.deepEqual(changed,[true,false],'keep one skip action throughout the burst');
+  assert(win.events.length>70);assert(win.events.every((y,i)=>!i||y>win.events[i-1]));
+  assert.equal(win.current().text,text);
+});
+
+test('P1 live-to-final handoff flushes a last line once, holds complete markup, and ignores stale tickets',()=>{
+  const win=paragraphWindow(), question=row('请介绍',{role:'user',key:'q'});
+  const text='已到\n\n~~~txt\n示例\n\n仍在围栏\n~~~\n\n$$\nx\n\ny\n$$\n\n|a|b|\n|---|---|\n|甲|乙|\n\n> 引用\n\n- A\n- B\n\n![示意](./test.png)\n\n末段';
+  win.source.load([question]);win.source.update([question,row('已到\n\n尾')],true,true);
+  const initial=win.mount();win.measure();
+  win.source.update([question,row(text)],true,true);
+  assert.notEqual(win.current(),initial.item,'a rewritten prefix rebinds without replay');
+  initial.aboutToDisappear();
+  const amended=win.mount();assert.equal(amended.staged,-1);
+  assert.equal(amended.blocks.at(-1).text,'末段');
+  amended.aboutToDisappear();
+  win.source.load([question]);win.source.update([question,row(text)],true,true);
+  const live=win.mount();win.measure();
+  assert.equal(live.blocks.length,1);
+  const final=row(text+'结束',{turnStatus:'completed',phase:'final_answer'});
+  win.source.update([question,final],true,true);
+  const v=win.mount();live.aboutToDisappear();
+  assert.equal(v.staged,0,'a measured but invisible live block still has to appear');
+  win.host.motion.paragraphs.layout(live.ticket);win.frame();
+  assert.equal(v.staged,0);
+  while(v.staged>=0){
+    const ticket=v.ticket;win.measure();
+    for(let i=0;i<70&&ticket===v.ticket&&v.staged>=0;i++)win.frame();
+    assert(v.staged<0||v.ticket!==ticket);
+  }
+  assert.deepEqual([...v.blocks.map(block=>block.kind)],['text','code','code','table','quote','list','list','text','text']);
+  assert.equal(v.blocks[1].text,'示例\n\n仍在围栏');assert.equal(v.blocks[2].preview,'math');
+  assert.equal(v.blocks.at(-1).text,'末段结束');
+  v.aboutToDisappear();const reopened=win.mount();
+  assert.equal(reopened.staged,-1);assert.equal(reopened.blocks.length,9);
+});
+
+test('P1 stop, reduce motion, skip, lost transport and a corrected prefix cannot replay or drop text',()=>{
+  for(const action of ['touch','reduce','skip','resume','detach']){
+    const win=paragraphWindow(), question=row('问',{role:'user',key:'q'});
+    const text='正文'.repeat(5000)+'\n\n'+'后续段\n\n'.repeat(140)+'末尾';
+    win.source.load([question]);win.source.update([question,row(text)],true,true);
+    const v=win.mount();win.measure();
+    assert.equal(v.blocks.length,1);win.frame();const y=win.y;
+    if(action==='touch')win.interrupt();
+    if(action==='reduce'){win.reduce();win.frame();}
+    if(action==='skip')win.host.motion.paragraphs.skip();
+    if(action==='resume')win.source.update([question,row(text+'恢复')],true,false);
+    if(action==='detach')v.aboutToDisappear();
+    for(let i=0;i<60&&win.frames.length;i++)win.frame();
+    if(action==='touch')assert.equal(win.y,y);
+    if(action==='detach'){assert.equal(v.blocks.length,1);assert.equal(win.mount().blocks.length,142);}
+    else {assert.equal(v.blocks.length,142);assert.equal(v.blocks.at(-1).text,action==='resume'?'末尾恢复':'末尾');}
+    assert.equal(win.frames.length,0);assert(!win.host.motion.paragraphs.active());
+  }
+});
+
+test('P1 an unanswered prompt exposes the last option even with no trailing blank or complete turn',()=>{
+  const win=paragraphWindow(), question=row('问',{role:'user',key:'q'});
+  win.source.load([question]);
+  win.source.update([question,row('说明\n\n### 选哪个？\n\n1. 甲\n2. 乙',{interaction:'question'})],true,true);
+  const v=win.mount();assert.equal(v.blocks.at(-1).text,'乙');
+  assert.equal(v.staged,-1);assert.equal(win.frames.length,0);
+});
+
+test('P1 a following tool closes a pending last line without waiting for the entire turn',()=>{
+  const win=paragraphWindow(), ask=row('问',{key:'q',role:'user'}), reply=row('末行没有尾空行');
+  win.source.load([ask]);win.source.update([ask,reply],true,true);
+  const view=win.mount();assert.equal(view.blocks.length,0);
+  win.source.update([ask,reply,row('操作',{role:'activity',key:'tool'})],true,true);
+  assert.equal(view.blocks.length,1);assert.equal(view.blocks[0].text,reply.text);
+  assert.equal(win.frames.length,0);assert.equal(view.item.onAppend,null);
+});
+
+test('P1 completing a visible paragraph preserves it and admits the unterminated next paragraph exactly once',()=>{
+  const win=paragraphWindow(), ask=row('问',{key:'q',role:'user'});
+  win.source.load([ask]);win.source.update([ask,row('首段\n\n末段')],true,true);
+  const live=win.mount();win.measure(0);
+  for(let i=0;i<10&&win.alpha===0;i++)win.frame();
+  assert(win.alpha>0&&win.alpha<1);
+  win.source.update([ask,row('首段\n\n末段',{turnStatus:'completed',phase:'final_answer'})],true,true);
+  const final=win.mount();live.aboutToDisappear();
+  assert.equal(final.staged,1);
+  assert.equal(final.blocks[0].text,'首段');assert.equal(final.blocks[1].text,'末段');
+  win.measure();while(win.frames.length)win.frame();
+  assert.equal(win.alpha,1);assert.equal(final.staged,-1);
+});
+
+test('A07 each batch addition publishes its own list size, without replacing the mounted prefix',()=>{
+  const source=new ReadingSource(), events=[];
+  const make=i=>row('文字'+i,{key:'item-'+i,role:'user'});
+  source.load([make(0),make(1)]);
+  const first=source.getData(0);
+  source.registerDataChangeListener({
+    onDataAdd(i){events.push([i,source.totalCount(),source.getData(i).key]);},
+    onDataChange(){assert.fail('existing text changed');},
+    onDataDelete(){assert.fail('existing text removed');},
+    onDataReloaded(){assert.fail('full reload');}
+  });
+  source.update([0,1,2,3,4].map(make));
+  assert.deepEqual(events,[[2,3,'item-2'],[3,4,'item-3'],[4,5,'item-4']]);
+  assert.equal(source.getData(0),first);
+});
+
+test('A07 completed assistant items stay visible inside a running turn, including after recycling',()=>{
+  const win=paragraphWindow(),ask=row('问题',{role:'user',key:'q'}),text='一段很长的说明。'.repeat(300);
+  win.source.load([ask]);
+  win.source.update([ask,row(text,{status:'completed'})],true,true);
+  const v=win.mount();assert.equal(v.blocks.map(b=>b.text).join(''),text);
+  v.aboutToDisappear();
+  assert.equal(win.mount().blocks.map(b=>b.text).join(''),text);
+});
+
+test('A07 replacing an evicted tool before the viewport never exposes a temporary deletion',()=>{
+  const source=new ReadingSource();
+  const make=key=>row(key,{key,role:'user',version:key});
+  const before=['q','old','reply','visible','tail'].map(make);
+  source.load(before);
+  const events=[];
+  const record=(op,i)=>events.push([op,i,source.totalCount(),source.getData(3).key]);
+  source.registerDataChangeListener({onDataAdd:i=>record('+',i),onDataChange:i=>record('=',i),
+    onDataDelete:i=>record('-',i),onDataReloaded:()=>assert.fail('unrelated full reload')});
+  source.update(['q','new','reply','visible','tail','next'].map(make));
+  assert.deepEqual(events,[['=',1,5,'visible'],['+',5,6,'visible']]);
+  assert.equal(source.getData(3),before[3]);assert.notEqual(source.getData(1).renderId,before[1].renderId);
+  assert.match(read('pages/ReadingPage'),/maintainVisibleContentPosition\(true\)/);
+});
+
+test('A07 structural edits ahead of the reader retain the visible identity and publish real insertions and deletions',()=>{
+  const source=new ReadingSource(),events=[];
+  const make=key=>row(key,{key,role:'user',version:key});
+  source.load(['a','b','visible','tail'].map(make));
+  const held=source.getData(2);
+  source.registerDataChangeListener({
+    onDataAdd(i){events.push(['+',i,source.totalCount()]);},
+    onDataDelete(i){events.push(['-',i,source.totalCount()]);},
+    onDataChange(){assert.fail('no replacement');},
+    onDataReloaded(){events.push(['reset',source.totalCount()]);}
+  });
+  source.update(['a','b','insert','visible','tail'].map(make));
+  assert.equal(source.getData(3),held);
+  source.update(['a','insert','visible','tail'].map(make));
+  assert.equal(source.getData(2),held);
+  source.update(['other','window'].map(make));
+  assert.deepEqual(events,[['+',2,5],['-',1,4],['reset',2]]);
+  assert.notEqual(source.getData(0).renderId,held.renderId);
+});
+
+test('A07 slot replacement needs unique identities and the complete listener contract',()=>{
+  const patch=runInNewContext(stripTypeScriptTypes(read('services/RowUpdates'))+'\npatchRows');
+  for(const [keys,targets,complete] of [
+    [['a','b'],['a','c'],false], [['a','a'],['a','c'],true], [['a','b'],['a','a'],true],
+    [['a','b'],['a',''],true], [['a','b'],['c','d'],true]
+  ]){
+    let resets=0;
+    const listener={onDataReloaded(){resets++;},onDataAdd(){assert.fail();},onDataDelete(){assert.fail();}};
+    if(complete)listener.onDataChange=()=>assert.fail();
+    const current=keys.slice();
+    patch(current,targets,[listener],keys,targets,[false,false],true);
+    assert.equal(resets,1);
+    assert.deepEqual(current,targets);
   }
 });

@@ -1,7 +1,5 @@
 """Fixed HTTPS routes behind the normal Serve, device, origin and CSRF checks."""
 import json
-import os
-import select
 import socket
 import time
 
@@ -18,6 +16,15 @@ FIELDS = {'challenge': {'app','operation','window','key','levels','codec'},
           'release': {'ticket','access'},
           'renew-control': {'ticket','slow','idr','displayHz','decoded','access'},
           'renew': {'ticket','slow','idr','displayHz','decoded'}}
+
+
+def capabilities(server, session, headers):
+    streams = getattr(server, 'streams', None)
+    if (not streams or not session or not session.get('trustedDevice') or session.get('source') != 'tailscale'
+            or '-HarmonyOS ' not in headers.get('User-Agent', '')):
+        return {}
+    caps = streams.capabilities
+    return {'windowStreamCapabilities': caps.wire(), **({'windowStream': 1} if caps.watch else {})}
 
 
 def _input(handler, streams, owner, csrf, valid):
@@ -82,6 +89,10 @@ def serve(handler, path, auth, write):
                 server.auth.permitted(ip) and not server.updates_closed.is_set())
     if not valid():
         raise PermissionError('工作台授权已失效')
+    if path == '/api/app-stream' and not write and handler.command == 'GET':
+        return handler.output(200, streams.catalog())
+    if not streams.capabilities.watch:
+        raise PermissionError('当前系统尚不支持单窗口串流')
     if path == '/api/app-stream/input' and not write and handler.command == 'GET':
         return _input(handler, streams, owner, csrf, valid)
     if path == '/api/app-stream/media' and not write and handler.command=='GET':
@@ -91,7 +102,8 @@ def serve(handler, path, auth, write):
         geometry = handler.headers.get_all('X-Window-Geometry', [])
         if geometry not in ([], ['1']):
             raise ValueError('窗口尺寸协议无效')
-        item = streams.media(owner,tickets[0],geometry=bool(geometry))
+        item = streams.media(owner, tickets[0], geometry=bool(geometry),
+                             disconnect=lambda: handler.connection.shutdown(socket.SHUT_RDWR))
         fd = item['media_fd']
         try:
             handler.close_connection = True
@@ -104,25 +116,9 @@ def serve(handler, path, auth, write):
             handler._transport_written = True
             handler.connection.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,131072)
             handler.connection.settimeout(.6)
-            # Static windows can stay silent indefinitely. Observe the Serve
-            # connection itself so a surviving control stream cannot keep
-            # capture alive after the media reader has gone away.
-            events = select.poll()
-            events.register(fd, select.POLLIN)
-            events.register(handler.connection, select.POLLRDHUP)
-            # One bounded staging allocation per stream, reused after each synchronous send.
-            staging = memoryview(bytearray(65536))
-            while streams.valid(item):
-                ready = events.poll(250)
-                if any(descriptor != fd for descriptor, _ in ready):
-                    break
-                if not ready:
-                    continue
-                size = os.readv(fd,[staging])
-                if not size or not streams.valid(item):
-                    break
+            for chunk in streams.host.chunks(fd, handler.connection, lambda: streams.valid(item)):
                 start = time.monotonic()
-                handler.wfile.write(staging[:size])
+                handler.wfile.write(chunk)
                 wait = time.monotonic()-start
                 item['send_peak'] = max(item.get('send_peak', 0), round(wait*1000000))
                 if wait >= .012:
@@ -133,14 +129,12 @@ def serve(handler, path, auth, write):
             pass
         finally:
             try:
-                os.close(fd)
+                streams.host.close_media(fd)
             finally:
                 streams.close(item)
         return
-    if path != '/api/app-stream':
+    if path != '/api/app-stream' or not write:
         raise ValueError('无效的串流请求')
-    if not write:
-        return handler.output(200,dict(protocol=1,apps=streams.registry.catalog()))
     data = handler.read_json()
     if not isinstance(data, dict):
         raise ValueError('串流操作无效')

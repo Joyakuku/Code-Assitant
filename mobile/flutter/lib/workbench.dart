@@ -1,4 +1,5 @@
 import 'release_controller.dart';
+import 'provider_quota.dart';
 import 'ui_timing.dart';
 import 'question_forms.dart';
 import 'terminal_editor.dart';
@@ -48,6 +49,7 @@ import 'gateway.dart';
 import 'transport.dart';
 
 part 'root_feed.dart';
+part 'quota_controller.dart';
 part 'draft_files.dart';
 part 'desktop_attach.dart';
 part 'recovery.dart';
@@ -78,6 +80,7 @@ class Workbench extends ChangeNotifier {
   }
   late final _BackgroundSync? _background;
   late final releases = ReleaseController(io);
+  late final quota = QuotaController(this);
   void _startReleases(int owner) {
     bool active() =>
         owner == connection &&
@@ -725,7 +728,7 @@ class Workbench extends ChangeNotifier {
     notifyListeners();
   }
 
-  ({String? entry, void Function() reject}) _authScope(int ticket) {
+  ({String? entry, void Function(AuthFailure?) reject}) _authScope(int ticket) {
     final target = generation, epoch = _displayEpoch;
     bool current() =>
         !_disposed &&
@@ -736,8 +739,8 @@ class Workbench extends ChangeNotifier {
         _displayEpoch == epoch;
     return (
       entry: current() ? view?.chat.entry.id : null,
-      reject: () {
-        if (current()) _accessDenied();
+      reject: (reason) {
+        if (current()) _accessDenied(reason);
       },
     );
   }
@@ -1512,16 +1515,31 @@ class Workbench extends ChangeNotifier {
     reading = true;
     notifyListeners();
     final ticket = generation;
+    final local = launchReading;
+    final retained =
+        strict &&
+            local is WarmReading &&
+            local.binding == expectedBinding &&
+            local.chat == last
+        ? str(jsonDecode(local.chat)[2])
+        : null;
     try {
-      // Restore from the same directory snapshot that will populate the
-      // sidebar. Ask for a single member only if it can be beyond page one.
-      final result = await api.directory(e);
+      // A bounded list may lag behind the resumed target, even on page one.
+      final result = retained == null
+          ? await api.directory(e)
+          : await _restoreDirectory(e, retained);
       if (ticket != generation) return;
       mark(Stage.listed);
       chats = result.chats;
       moreChats = result.more;
       Chat? chat = chats.where((c) => c.key == last).firstOrNull;
-      if (chat == null && last != null && moreChats) {
+      if (chat == null && retained != null) {
+        final exact = await _restoreDirectory(e, retained, exact: true);
+        if (ticket != generation) return;
+        chat = exact.chats.singleOrNull;
+        if (chat == null) throw TimeoutException('目录仍在核对');
+        chats = [chat, ...chats];
+      } else if (chat == null && last != null && moreChats) {
         final saved = jsonDecode(last);
         if (saved is List &&
             saved.length == 3 &&
@@ -1549,8 +1567,13 @@ class Workbench extends ChangeNotifier {
       if (ticket == generation &&
           (failure is GatewayIdentityRejected ||
               failure is GatewayHttpFailure && failure.denied)) {
-        _accessDenied();
+        _accessDenied(
+          failure is GatewayIdentityRejected ? failure.reason : null,
+        );
       } else if (ticket == generation) {
+        if (retained != null && !transientReadFailure(failure)) {
+          throw ReadingRevoked();
+        }
         reading = false;
         mark(Stage.failed);
         error = '读取对话失败，请刷新';
@@ -2154,7 +2177,9 @@ class Workbench extends ChangeNotifier {
       if (current() &&
           (failure is GatewayIdentityRejected ||
               failure is GatewayHttpFailure && failure.denied)) {
-        _accessDenied();
+        _accessDenied(
+          failure is GatewayIdentityRejected ? failure.reason : null,
+        );
       } else if (current() &&
           failure is GatewayHttpFailure &&
           const [404, 410].contains(failure.status) &&
@@ -2899,6 +2924,7 @@ class Workbench extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    quota.dispose();
     releases.dispose();
     _background?.dispose();
     timing.ui.enable(false);

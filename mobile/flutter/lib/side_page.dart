@@ -1161,6 +1161,14 @@ class _SideConversationState extends State<SideConversation>
     }
   }
 
+  bool get presentTail =>
+      !localChild &&
+      tail.canAnimate &&
+      foreground &&
+      !recoveringChild &&
+      error.isEmpty &&
+      following;
+
   Widget row(BuildContext context, Json item, bool turnOpen, bool arrival) {
     if (isContextCompaction(item)) return const ContextCompaction();
     final user = item['role'] == 'user', body = str(item['text']);
@@ -1239,10 +1247,7 @@ class _SideConversationState extends State<SideConversation>
             child: ChatBody(
               row: item,
               text: value,
-              follow:
-                  tail.canAnimate &&
-                  following &&
-                  item == reader.messages.lastOrNull,
+              follow: presentTail && item == reader.messages.lastOrNull,
               arrival: arrival,
               fontSize: r.w.preferences.fontSize.toDouble(),
             ),
@@ -1484,98 +1489,114 @@ class _SideConversationState extends State<SideConversation>
     return Stack(
       key: viewport,
       children: [
-        NotificationListener<BodyComplete>(
-          onNotification: (_) {
-            setState(() {});
-            return true;
+        Listener(
+          onPointerDown: (_) {
+            touching = true;
+            if (following &&
+                scroll.hasClients &&
+                (scroll.playback.presenting ||
+                    scroll.position.extentAfter > .5)) {
+              setState(() => following = false);
+            }
+            interruptMotion();
           },
-          child: NotificationListener<ReadingSelection>(
-            onNotification: (event) {
-              if (!event.active) return true;
-              interruptMotion();
-              saved = null;
-              selectionHold = true;
-              if (following) setState(() => following = false);
+          onPointerUp: (_) => touching = false,
+          onPointerCancel: (_) => touching = false,
+          child: NotificationListener<BodyComplete>(
+            onNotification: (_) {
+              setState(() {});
               return true;
             },
-            child: NotificationListener<ScrollNotification>(
-              onNotification: (n) {
-                if (n.depth == 0 &&
-                    n is ScrollStartNotification &&
-                    n.dragDetails != null) {
-                  interruptMotion();
-                  saved = null;
-                  selectionHold = false;
-                }
-                if (n.depth == 0 &&
-                    n is ScrollUpdateNotification &&
-                    n.dragDetails != null &&
-                    following) {
-                  setState(() => following = false);
-                }
-                if (n.depth == 0 &&
-                    n is ScrollEndNotification &&
-                    !selectionHold &&
-                    !reveal.moving &&
-                    !following) {
-                  if (n.metrics.extentAfter <= 8) {
-                    saved = null;
-                    setState(() => following = true);
-                  } else {
-                    final ticket = motion;
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (!mounted ||
-                          motion != ticket ||
-                          following ||
-                          touching) {
-                        return;
-                      }
-                      if (localChild) saved = capture();
-                      settleOrigin();
-                      if (!localChild) r.session.viewportAnchor = pivot;
-                    });
-                  }
-                }
-                return false;
+            child: NotificationListener<ReadingSelection>(
+              onNotification: (event) {
+                if (!event.active) return true;
+                interruptMotion();
+                saved = null;
+                selectionHold = true;
+                if (following) setState(() => following = false);
+                return true;
               },
-              child: CustomScrollView(
-                controller: scroll,
-                center: center,
-                physics: FollowPhysics(() => canFollow, glides: () => glide),
-                slivers: [
-                  if (r.before.isNotEmpty && (start > 0 || restoringFirst))
-                    SliverToBoxAdapter(
-                      child: TextButton(
-                        onPressed: localChild || loading || submitting
-                            ? null
-                            : () => load(older: true),
-                        child: const Text('加载更早的消息'),
+              child: NotificationListener<ScrollNotification>(
+                onNotification: (n) {
+                  if (n.depth == 0 &&
+                      n is ScrollStartNotification &&
+                      n.dragDetails != null) {
+                    interruptMotion();
+                    saved = null;
+                    selectionHold = false;
+                  }
+                  if (n.depth == 0 &&
+                      n is ScrollUpdateNotification &&
+                      n.dragDetails != null &&
+                      following) {
+                    setState(() => following = false);
+                  }
+                  if (n.depth == 0 &&
+                      n is ScrollEndNotification &&
+                      !selectionHold &&
+                      !reveal.moving &&
+                      !following) {
+                    if (n.metrics.extentAfter <= 8) {
+                      saved = null;
+                      setState(() => following = true);
+                    } else {
+                      final ticket = motion;
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (!mounted ||
+                            motion != ticket ||
+                            following ||
+                            touching) {
+                          return;
+                        }
+                        if (localChild) saved = capture();
+                        settleOrigin();
+                        if (!localChild) r.session.viewportAnchor = pivot;
+                      });
+                    }
+                  }
+                  return false;
+                },
+                child: CustomScrollView(
+                  controller: scroll,
+                  center: center,
+                  physics: FollowPhysics(() => canFollow, glides: () => glide),
+                  slivers: [
+                    if (r.before.isNotEmpty && (start > 0 || restoringFirst))
+                      SliverToBoxAdapter(
+                        child: TextButton(
+                          onPressed: localChild || loading || submitting
+                              ? null
+                              : () => load(older: true),
+                          child: const Text('加载更早的消息'),
+                        ),
                       ),
+                    if (start > 0) slivers.list(earlier: true),
+                    SliverMainAxisGroup(
+                      key: center,
+                      slivers: [
+                        if (start == 0 &&
+                            r.before.isNotEmpty &&
+                            !restoringFirst)
+                          SliverToBoxAdapter(
+                            child: TextButton(
+                              onPressed: localChild || loading || submitting
+                                  ? null
+                                  : () => load(older: true),
+                              child: const Text('加载更早的消息'),
+                            ),
+                          ),
+                        slivers.list(),
+                        if (lastStatus.isNotEmpty)
+                          SliverToBoxAdapter(
+                            child: TimelineStatus(
+                              lastStatus,
+                              pending: localChild,
+                            ),
+                          ),
+                      ],
                     ),
-                  if (start > 0) slivers.list(earlier: true),
-                  SliverMainAxisGroup(
-                    key: center,
-                    slivers: [
-                      if (start == 0 && r.before.isNotEmpty && !restoringFirst)
-                        SliverToBoxAdapter(
-                          child: TextButton(
-                            onPressed: localChild || loading || submitting
-                                ? null
-                                : () => load(older: true),
-                            child: const Text('加载更早的消息'),
-                          ),
-                        ),
-                      slivers.list(),
-                      if (lastStatus.isNotEmpty)
-                        SliverToBoxAdapter(
-                          child: TimelineStatus(
-                            lastStatus,
-                            pending: localChild,
-                          ),
-                        ),
-                    ],
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -1597,7 +1618,9 @@ class _SideConversationState extends State<SideConversation>
               },
               icon: const Icon(Icons.arrow_downward),
             ),
-          ),
+          )
+        else if (presentTail)
+          latestShortcut(),
       ],
     );
   }
@@ -1988,22 +2011,7 @@ class _SideConversationState extends State<SideConversation>
                           onReturn: returnFromSearch,
                           onClose: () => setState(() => searchHit = null),
                         ),
-                        Expanded(
-                          child: Listener(
-                            onPointerDown: (_) {
-                              touching = true;
-                              if (following &&
-                                  scroll.hasClients &&
-                                  scroll.position.extentAfter > .5) {
-                                setState(() => following = false);
-                              }
-                              interruptMotion();
-                            },
-                            onPointerUp: (_) => touching = false,
-                            onPointerCancel: (_) => touching = false,
-                            child: history(),
-                          ),
-                        ),
+                        Expanded(child: history()),
                         if (!r.w.recovery.compose)
                           const ListTile(
                             leading: Icon(Icons.visibility_outlined),

@@ -271,7 +271,7 @@ export class ReadingMarkup {
     const start = reuse ? this.offset : 0;
     const result = reuse ? this.blocks.slice(0, this.stable) : [];
     this.offset = start; this.stable = result.length; this.original = text;
-    let lines: string[] = [], fence = '', language = '', at = start;
+    let lines: string[] = [], fence = '', language = '', equation = '', at = start;
     let style = '', marker = '', depth = 0, hanging = 0, group = result.length;
     const siblings: ReadingBlock[][] = [];
     const flush = (closed: boolean = false): void => {
@@ -320,16 +320,26 @@ export class ReadingMarkup {
     for (const raw of text.slice(start).split('\n')) {
       at += raw.length + 1;
       const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-      if (fence) {
+      if (equation) {
+        lines.push(line);
+        if (line.trim() === equation) {
+          flush(); equation = '';
+          if (at <= text.length) { this.offset = at; this.stable = result.length; }
+        }
+      } else if (fence) {
         const end = /^ {0,3}([\x60]+|~+)[ \t]*$/.exec(line);
         if (end && end[1][0] === fence[0] && end[1].length >= fence.length) {
           flush(true); fence = ''; language = '';
+          if (at <= text.length) { this.offset = at; this.stable = result.length; }
         } else { lines.push(line); }
       } else {
         const opening = /^ {0,3}([`]{3,}|~{3,})(.*)$/.exec(line);
         const heading = /^ {0,3}(#{1,6})\s+(.+)$/.exec(line);
         const list = /^( *)([-*+]|[0-9]{1,9}[.)])\s+(.+)$/.exec(line);
         if (opening) { flush(); fence = opening[1]; language = opening[2].trim(); }
+        else if (line.trim() === '$$' || line.trim() === '\\[') {
+          flush(); equation = line.trim() === '$$' ? '$$' : '\\]'; lines.push(line);
+        }
         else if (!style && lines.length === 1 && !lines[0].includes('|') && /^ {0,3}(?:=+|-+)[ \t]*$/.test(line)) {
           style = 'heading'; marker = line.trim().startsWith('=') ? '#' : '##'; flush();
         }
@@ -492,16 +502,37 @@ export class ReadingRow {
   // A live display row has no authority, attachments or command metadata.
   // Never edit a row held by an online snapshot to keep an ArkUI key alive.
   private liveDisplay: boolean = false;
-  private onAppend: (() => void) | null = null;
-  watchAppend(callback: () => void): void {
+  private onAppend: ((animate: boolean) => void) | null = null;
+  private admitted: number = -1;
+  admit(count: number): void {
+    if (this.liveDisplay) { this.admitted = count; }
+  }
+  canAnimateAnswer(): boolean {
+    return this.plainReply() && this.completed && this.phase === 'final_answer' &&
+      !this.text.startsWith('<proposed_plan>') && (!this.kind || this.kind === 'agentMessage');
+  }
+  finalStart(next: ReadingRow): number {
+    return this.liveDisplay && this.admitted >= 0 && next.canAnimateAnswer() && this.key === next.key &&
+      this.turn === next.turn && (!this.phase || this.phase === next.phase) && this.kind === next.kind &&
+      next.text.startsWith(this.text) ? this.admitted : -1;
+  }
+  watchAppend(callback: (animate: boolean) => void): void {
     if (this.liveDisplay) { this.onAppend = callback; }
   }
-  unwatchAppend(callback: () => void): void {
+  unwatchAppend(callback: (animate: boolean) => void): void {
     if (!this.liveDisplay || this.onAppend === callback) { this.onAppend = null; }
+  }
+  finishTail(): void {
+    if (!this.liveDisplay) { return; }
+    // A tool or another message can close this reply without completing
+    // the whole turn. The final line has no obligation to end in a blank.
+    this.enteringReply = false;
+    this.onAppend?.(false);
+    this.onAppend = null; this.liveDisplay = false;
   }
   private plainReply(): boolean {
     return this.role === 'assistant' && !!this.key && !!this.turn && this.turn !== 'history' &&
-      !this.original && !this.truncated && !this.response && !this.turnError && !this.bodyRole &&
+      !this.original && !this.truncated && !this.response && !this.promptQuestion && !this.turnError && !this.bodyRole &&
       !this.files.length && !this.attachments.length && !this.attachmentRefs.length &&
       !this.changes.length && !this.alert && !this.command && !this.toolName && !this.activityType &&
       !this.commandActions.length && !this.split && !this.pagedActivity && !this.previewActions;
@@ -516,20 +547,28 @@ export class ReadingRow {
   }
   private streaming(): boolean {
     return this.turnStatus === 'inProgress' && !this.answer && !this.completed && this.plainReply() &&
+      !['completed', 'failed', 'interrupted', 'cancelled', 'canceled', 'stopped'].includes(this.status) &&
       !this.text.startsWith('<proposed_plan>') && (!this.kind || this.kind === 'agentMessage');
   }
   private lineStart: number = 0;
   private scanned: number = 0;
   private fence: string = '';
+  private mathEnd: string = '';
   private boundary: number = 0;
   // Inspect each complete line once. A blank line inside a fenced example
   // belongs to the example, not to the containing answer.
-  sealedLength(): number {
+  sealedLength(after: number = -1): number {
+    // A paced reader requests just the next boundary. Other callers can
+    // query the full sealed prefix without ever re-scanning partial lines.
+    if (after >= 0 && this.boundary > after) { return this.boundary; }
     let end = this.text.indexOf('\n', this.scanned);
     while (end >= 0) {
+      const repeatedBlank = this.boundary === this.lineStart;
       const line = this.text.slice(this.lineStart, end).replace(/\r$/, '');
       this.lineStart = end + 1;
-      if (this.fence) {
+      if (this.mathEnd) {
+        if (line.trim() === this.mathEnd) { this.mathEnd = ''; this.boundary = this.lineStart; }
+      } else if (this.fence) {
         const closing = /^ {0,3}([~]+|[\x60]+)[ \t]*$/.exec(line);
         if (closing && closing[1][0] === this.fence[0] && closing[1].length >= this.fence.length) {
           this.fence = ''; this.boundary = this.lineStart;
@@ -537,8 +576,11 @@ export class ReadingRow {
       } else {
         const opening = /^ {0,3}([~]{3,}|[\x60]{3,})/.exec(line);
         if (opening) { this.fence = opening[1]; }
-        else if (!line.trim()) { this.boundary = this.lineStart; }
+        else if (line.trim() === '$$' || line.trim() === '\\[') {
+          this.mathEnd = line.trim() === '$$' ? '$$' : '\\]';
+        } else if (!line.trim()) { this.boundary = this.lineStart; }
       }
+      if (after >= 0 && this.boundary > after && !repeatedBlank) { this.scanned = this.lineStart; return this.boundary; }
       end = this.text.indexOf('\n', this.lineStart);
     }
     this.scanned = this.text.length;
@@ -550,6 +592,7 @@ export class ReadingRow {
     return this.markup.update(this.text.slice(0, end), false);
   }
   private enteringReply: boolean = false;
+  enteringTail(): boolean { return this.enteringReply; }
   takeReply(): boolean {
     const enter = this.enteringReply;
     this.enteringReply = false;
@@ -565,12 +608,12 @@ export class ReadingRow {
     view.turnStartedAt = this.turnStartedAt; view.turnCompletedAt = this.turnCompletedAt;
     return view;
   }
-  appendTail(next: ReadingRow): boolean {
+  appendTail(next: ReadingRow, animate: boolean = true): boolean {
     if (!this.liveDisplay || !next.streaming() || !next.sameLayout(this) ||
         next.text.length <= this.text.length || !next.text.startsWith(this.text)) { return false; }
     this.text = next.text; this.version = next.version;
     this.pendingMarkup = true;
-    this.onAppend?.();
+    this.onAppend?.(animate);
     return true;
   }
   // A gateway process cursor may cover both public progress messages and
@@ -591,7 +634,10 @@ export class ReadingRow {
   responseTurn: string = '';
   responseQuestion: string = '';
   responseAnswer: string = '';
+  stepsOnly: boolean = false;
+  planRevision: string | undefined = undefined;
   questionMirror: boolean = false;
+  promptQuestion: boolean = false;
   // Preserve the ordered display, never the previous tool payload or grants.
   pendingSections: ReadingRow[] = [];
   activityLabel: string = '';
@@ -618,9 +664,12 @@ export class ReadingRow {
         display.activityLabel = part.alert === 'failed' ? '执行记录 · 有失败步骤' : part.alert === 'approval' ? '审批记录' :
           part.activityLabel || processSummary(groupProcessSteps(part.inlineSteps), part.ended);
         this.pendingSections.push(display);
-      } else if ((part.role === 'assistant' || (part.role === 'user' && part.response)) && !part.truncated && part.text.trim()) {
+      } else if ((part.role === 'assistant' || (part.role === 'user' && part.response)) && part.text.trim()) {
+        // A process preview may contain only the first 1200 bytes of a
+        // paragraph. Losing the next detail request must not erase that
+        // verified prefix. The pending record carries no cursor or action.
         const record = { 'role': part.role, 'turnId': this.turn, 'key': part.key, 'version': part.version,
-          'text': part.text, 'phase': 'commentary' } as ArchiveObject;
+          'text': part.text, 'truncated': part.truncated, 'phase': 'commentary' } as ArchiveObject;
         if (part.response) { record['interaction'] = 'response'; }
         this.pendingSections.push(new ReadingRow(record));
       }
@@ -890,6 +939,7 @@ export class ReadingRow {
     this.version = field(record, 'version');
     this.role = type || field(record, 'role');
     this.response = record['interaction'] === 'response';
+    this.promptQuestion = record['interaction'] === 'question';
     this.turn = this.response ? '' : field(record, 'turnId');
     this.responseTurn = this.response ? field(record, 'turnId') : '';
     this.turnStartedAt = turnInstant(record['turnStartedAt']);
@@ -922,6 +972,11 @@ export class ReadingRow {
     this.command = this.kind === 'commandExecution';
     this.status = field(record, 'status');
     this.alert = field(record, 'processAlert');
+    this.stepsOnly = this.role === 'process' && record['stepsOnly'] === true;
+    const plan = record['planRevision'];
+    if (this.stepsOnly && typeof plan === 'string' && (!plan || /^[a-f0-9]{24}$/.test(plan))) {
+      this.planRevision = plan;
+    }
     const count = record['processCount'] as number;
     this.count = Number.isSafeInteger(count) && count > 0 ? count : 0;
     const reasoning = record['reasoningCount'] as number;
@@ -1230,7 +1285,7 @@ export function foldReadingTurns(rows: ReadingRow[], choices: ProcessChoices, se
     for (let n = 0; n < first; n++) {
       const row = work[n];
       row.turnOpen = summary.turnOpen;
-      if (summary.turnOpen || row.changes.length || (row.role === 'user' && !row.response)) { result.push(row); }
+      if (summary.turnOpen || row.promptQuestion || row.questionMirror || row.changes.length || (row.role === 'user' && !row.response)) { result.push(row); }
     }
     if (!summary.turnOpen) { result.push(summary); }
     result.push(...work.slice(first));
@@ -1245,6 +1300,7 @@ export class ReadingRoute {
   version: string;
   cursor: string;
   wideChunk: boolean = false;
+  inlineProcess: boolean = false;
   rangeStart: string = '';
   rangeEnd: string = '';
   bodyKind: string = '';
@@ -1265,6 +1321,7 @@ export class ReadingRoute {
   }
   advance(cursor: string): ReadingRoute {
     const next = new ReadingRoute(this.mode, this.session, this.key, this.version, cursor);
+    next.inlineProcess = this.inlineProcess;
     next.bodyRole = this.bodyRole; next.bodyStatus = this.bodyStatus; next.bodyPhase = this.bodyPhase; next.bodyResponse = this.bodyResponse;
     next.bodyKind = this.bodyKind; next.bodyTurn = this.bodyTurn; next.activity = this.activity;
     next.inputLength = this.inputLength; next.outputOffset = this.outputOffset;
@@ -1331,6 +1388,8 @@ export class ReadingStyle {
 }
 
 export class ReadingPage {
+  // Online coverage only. Never restore this hint from a local archive.
+  partialTurn: string = '';
   previewOwner: string = '';
   // Only a manual scroll during this launch crosses the preview / live boundary.
   display: Record<string, string> = {};
@@ -1418,27 +1477,78 @@ export class ReadingWindow {
   constructor(page: ReadingPage, route: ReadingRoute) {
     this.pages = [page]; this.newer = route.newer.slice();
   }
+  // A short native tail can be padded with older turns, the carried
+  // question and a cut tool group. Those rows do not prove that the
+  // intervening live rows disappeared. Join only at an unchanged public
+  // row followed by the same ordered suffix. Keep the actual proof intact.
+  private activeBoundary(prior: ReadingWindow, tail: ReadingPage, known: Set<string>): number {
+    const turn = tail.partialTurn;
+    if (!turn) { return 0; }
+    let start = tail.rows.findIndex((row: ReadingRow) => row.turn === turn);
+    if (start < 0) { return 0; }
+    const carried = tail.rows[start].originalQuestion ? tail.rows[start] : null;
+    if (carried) { start++; }
+    if (tail.rows[start]?.role === 'process') { start++; }
+    if (!start) { return 0; }
+    const first = tail.rows[start];
+    if (!first || first.turn !== turn || first.role !== 'assistant' || first.phase !== 'commentary' ||
+        !first.version || !first.text || first.truncated || first.turnError) { return 0; }
+    const old: ReadingRow[] = [];
+    for (const held of prior.pages) {
+      if (held.gaps) { return 0; }
+      for (const row of held.rows) { old.push(row); }
+    }
+    if (carried) {
+      const input = old.find((row: ReadingRow) => row.turn === turn && row.originalQuestion);
+      if (input && (input.key !== carried.key || input.version !== carried.version || input.text !== carried.text)) { return 0; }
+    }
+    const cut = old.findIndex((row: ReadingRow) => row.key === first.key);
+    if (cut <= 0 || old[cut - 1].turn !== turn || old[cut].text !== first.text ||
+        old[cut].version !== first.version || old[cut].truncated) { return 0; }
+    // A partial flag by itself says nothing about what was lost. Never
+    // mask a real edit in the earlier rows of an otherwise current page.
+    let missing = false;
+    for (let i = 0; i < cut; i++) {
+      const row = old[i];
+      if (known.has(row.key)) {
+        const next = tail.rows.find((item: ReadingRow) => item.key === row.key);
+        if (!next || next.turn !== row.turn || next.version !== row.version || next.text !== row.text ||
+            next.turnStatus !== row.turnStatus || next.role !== row.role || next.kind !== row.kind) { return 0; }
+      } else if (row.turn === turn && row.turnStatus === 'inProgress' && row.role === 'assistant' &&
+          row.phase === 'commentary' && row.text && !row.turnError) { missing = true; }
+    }
+    if (!missing) { return 0; }
+    for (let i = cut; i < old.length; i++) {
+      const a = old[i], b = tail.rows[start + i - cut];
+      if (!b || a.turn !== turn || b.turn !== turn || a.turnStatus !== 'inProgress' || b.turnStatus !== 'inProgress' ||
+          a.key !== b.key || a.role !== b.role || a.phase !== b.phase || a.kind !== b.kind ||
+          a.completionKnown !== b.completionKnown) { return 0; }
+    }
+    return start;
+  }
   // The recent response is authoritative only from its real "before"
   // boundary. Context inserted before that key was removed by OnlineReader.
   // Share older rows only at a proved overlap, never by position or text.
-  retainBefore(prior: ReadingWindow): void {
-    const tail = this.pages[0], first = tail.rows[0];
-    if (!first || tail.gaps || tail.cursor || !tail.next || tail.next !== first.key ||
-        prior.hasNewer() || prior.pages[0].session !== tail.session) { return; }
+  retainBefore(prior: ReadingWindow): number {
+    const tail = this.pages[0];
+    if (!tail.rows.length || tail.gaps || tail.cursor || !tail.next || tail.next !== tail.rows[0].key ||
+        prior.hasNewer() || prior.pages[0].session !== tail.session) { return 0; }
     const known = new Set<string>(tail.rows.map((row: ReadingRow) => row.key));
-    if (known.size !== tail.rows.length || known.has('')) { return; }
+    if (known.size !== tail.rows.length || known.has('')) { return 0; }
+    const boundary = this.activeBoundary(prior, tail, known), first = tail.rows[boundary];
+    for (let i = 0; i < boundary; i++) { known.delete(tail.rows[i].key); }
     const earlier: ReadingRow[] = [];
     for (const held of prior.pages) {
-      if (held.gaps) { return; }
+      if (held.gaps) { return 0; }
       for (const row of held.rows) {
         if (row.key === first.key) {
           if (!earlier.length || row.turn !== first.turn || row.role !== first.role ||
-              row.kind !== first.kind || row.phase !== first.phase || row.version !== first.version) { return; }
+              row.kind !== first.kind || row.phase !== first.phase || row.version !== first.version) { return 0; }
           // A partial turn cannot acquire completion or folding evidence
           // from the previous snapshot across a changed turn boundary.
           const last = earlier[earlier.length - 1];
           if (last.turn === first.turn && (row.turnStatus !== first.turnStatus ||
-              row.completionKnown !== first.completionKnown)) { return; }
+              row.completionKnown !== first.completionKnown)) { return 0; }
           // At most two extra online pages, also bounded by the existing
           // plain-text reopen budget. Eviction retains an exclusive cursor.
           let start = earlier.length, units = 0;
@@ -1447,18 +1557,25 @@ export class ReadingWindow {
             if (units > 2097152) { break; }
             start--;
           }
-          if (start === earlier.length) { return; }
-          const route = new ReadingRoute('recent', tail.session, '', '', tail.next);
+          if (start === earlier.length) { return 0; }
+          if (boundary) {
+            const live = new ReadingPage(new ReadingRoute('recent', tail.session),
+              { 'id': tail.session, 'rows': [], 'turns': [] } as ArchiveObject);
+            live.rows = tail.rows.slice(boundary); live.next = first.key; live.synced = tail.synced;
+            this.pages[0] = live;
+          }
+          const route = new ReadingRoute('recent', tail.session, '', '', first.key);
           const prefix = new ReadingPage(route, { 'id': tail.session, 'rows': [], 'turns': [] } as ArchiveObject);
           prefix.rows = earlier.slice(start); prefix.synced = tail.synced;
           prefix.next = start ? prefix.rows[0].key : prior.olderCursor();
           this.pages.unshift(prefix);
-          return;
+          return boundary;
         }
-        if (!row.key || known.has(row.key)) { return; }
+        if (!row.key || known.has(row.key)) { return 0; }
         known.add(row.key); earlier.push(row);
       }
     }
+    return 0;
   }
   // Ask only for the visible anchor, bracketed by real neighbours. A
   // missing endpoint can never prove its own deletion.
@@ -1530,7 +1647,15 @@ export class ReadingWindow {
   rows(): ReadingRow[] {
     const rows: ReadingRow[] = [];
     for (const page of this.pages) {
-      for (const row of page.rows) { if (!row.questionMirror) { rows.push(row); } }
+      for (const row of page.rows) {
+        // A legacy prompt can share its identity with a live request. Keep
+        // its explanatory text and options, never its final-answer actions.
+        if (row.questionMirror) {
+          if (!row.text.trim()) { continue; }
+          row.promptQuestion = true; row.phase = '';
+        }
+        rows.push(row);
+      }
     }
     // Do not infer a complete answer across a gap or an unseen turn edge.
     const prose = new Set<string>();
@@ -1566,7 +1691,7 @@ export class ReadingWindow {
         turn = ''; complete = false; continue;
       }
       if (row.role === 'user' || (row.role === 'event' && row.completed)) { continue; }
-      if (row.role === 'process') { parts = []; complete = true; continue; }
+      if (row.role === 'process' || row.promptQuestion || row.questionMirror) { parts = []; complete = true; continue; }
       // A completed commentary prefix may lead straight into the answer.
       // Commentary inserted between final fragments is ambiguous, so the
       // previous fragments still suppress the whole-turn action.

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:code_assistant/activity_copy.dart';
 import 'package:code_assistant/conversation.dart';
 import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/workbench.dart';
@@ -58,7 +59,16 @@ class Probe extends StartupFixture {
 }
 
 void main() {
-  late List long, two, mixed, pagedProgress, changedFiles, burst;
+  late List long,
+      two,
+      mixed,
+      pagedProgress,
+      changedFiles,
+      burst,
+      commands,
+      rollover,
+      interleave,
+      reasoningOnly;
   setUpAll(() async {
     final result = await Process.run('python3', [
       '-B',
@@ -75,16 +85,44 @@ def turn(n,answer=None,comments=()):
     if answer:
         messages.append(dict(id='a'+n,role='assistant',kind='agentMessage',phase='final_answer',text=answer))
     return dict(id=n,status='completed' if answer else 'inProgress',messages=messages)
-for case in ['long','two','mixed','paged','files','burst']:
+for case in ['long','two','mixed','paged','files','burst','commands','rollover','interleave','reasoningOnly']:
     timeline = Timeline()
     previous = {}
     out=[]
-    for i in range(101 if case=='burst' else 2):
+    for i in range({'burst':101,'interleave':7}.get(case,2)):
         turns=[turn('t',comments=['stable-comment','writing'+str(i)])]
         if case=='burst':
             turns=[turn('old','中'*2000+'EXTRA_BODY'),turn('t')]
             turns[-1]['messages'].append(dict(id='cmd',role='activity',kind='commandExecution',
                 text='command output '+str(i),status='completed' if i==100 else 'inProgress'))
+        elif case=='reasoningOnly':
+            turns=[turn('t',comments=[] if i else ['prior commentary'])]
+            turns[0]['messages'].append(dict(id='why',role='reasoning',kind='reasoning',text='private summary'))
+        elif case=='interleave':
+            turns=[turn('t',comments=['stable-comment'])]
+            messages=turns[0]['messages']
+            messages.insert(0,dict(id='first',role='user',kind='userMessage',text='previous line\n'*30))
+            if i:
+                messages.append(dict(id='why',role='reasoning',kind='reasoning',text='reasoning '+str(i)))
+            if i>=2:
+                messages.extend(dict(id='cmd'+str(k),role='activity',kind='commandExecution',
+                    text='echo '+str(k),commandActions=[dict(type=action)],
+                    status=('completed','failed','interrupted','completed')[k] if i>=5 else 'inProgress',
+                    output='' if i==2 else ('progress '+str(i)+'\n')*(1 if i==3 else 1800))
+                    for k,action in enumerate(['read','search','listFiles','unknown']))
+            if i>=4:
+                messages.append(dict(id='next',role='assistant',kind='agentMessage',phase='commentary',text='follow-up'))
+            if i>=5:
+                messages.append(dict(id='tool',role='activity',kind='webSearch',text='look up'))
+            if i==6:
+                messages.append(dict(id='answer',role='assistant',kind='agentMessage',phase='final_answer',text='final paragraph'))
+        elif case in ('commands','rollover'):
+            current=turns[0]
+            current['messages'][-1]['text']='reading-marker'
+            cmds=[dict(id='cmd'+str(k),role='activity',kind='commandExecution',title='run',text='echo '+str(k),
+                       output='line one\nline two',status='inProgress' if not i else 'completed')
+                  for k in range(1 if case=='commands' else 8+i)]
+            current['messages'][2:2]=cmds
         elif case=='long':
             turns.insert(0,turn('old','中'*2000+'EXTRA_BODY'))
         elif case=='two':
@@ -128,7 +166,11 @@ for case in ['long','two','mixed','paged','files','burst']:
     mixed = frames[2];
     pagedProgress = frames[3];
     changedFiles = frames[4];
-    burst = frames.last;
+    burst = frames[5];
+    commands = frames[6];
+    rollover = frames[7];
+    interleave = frames[8];
+    reasoningOnly = frames[9];
   });
   for (final cold in [false, true]) {
     test(
@@ -229,6 +271,184 @@ for case in ['long','two','mixed','paged','files','burst']:
       await io.events.close();
     },
   );
+  Future<(Workbench, Probe)> display(WidgetTester t, List updates) async {
+    t.view.physicalSize = const Size(412, 820);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final io = Probe(updates);
+    final w = Workbench(io);
+    addTearDown(() async {
+      w.dispose();
+      await io.events.close();
+    });
+    await w.connect(machine);
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: w,
+            builder: (_, _) => Conversation(w),
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    return (w, io);
+  }
+
+  testWidgets(
+    'reasoning replacing commentary retires the obsolete preview without opening steps',
+    (t) async {
+      final (w, io) = await display(t, reasoningOnly);
+      expect(find.text('prior commentary', findRichText: true), findsOneWidget);
+      io.update = 1;
+      await w.refresh(directory: false);
+      await t.pump();
+      expect(find.text('prior commentary', findRichText: true), findsNothing);
+      expect(find.text('思考摘要'), findsOneWidget);
+      expect(find.text('private summary'), findsNothing);
+      await t.pumpAndSettle();
+      expect(io.processesRead, 1);
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await w.disconnect();
+    },
+  );
+
+  for (final mode in ['follow', 'history', 'touch']) {
+    testWidgets('reasoning, parallel commands and prose every frame $mode', (
+      t,
+    ) async {
+      final (w, io) = await display(t, interleave);
+      final list = find.byType(CustomScrollView).first;
+      final scroll = t.widget<CustomScrollView>(list).controller!.position;
+      final marker = find.text('questiont');
+      final editor = find.byType(TextField).last;
+      final input = t.getRect(editor);
+      if (mode == 'history') {
+        await t.drag(list, const Offset(0, 95));
+        await t.pumpAndSettle();
+        expect(scroll.extentAfter, greaterThan(20));
+      }
+      var last = t.getTopLeft(marker).dy;
+      TestGesture? finger;
+      int movements = 0;
+      for (int i = 1; i < interleave.length; i++) {
+        io.update = i;
+        await w.refresh(directory: false);
+        for (int frame = 0; frame < 35; frame++) {
+          await t.pump(const Duration(milliseconds: 16));
+          final stage = '$mode update $i frame $frame';
+          expect(t.getRect(editor), input, reason: stage);
+          expect(marker.hitTestable(), findsOneWidget, reason: stage);
+          expect(
+            find.text('stable-comment', findRichText: true),
+            findsOneWidget,
+            reason: stage,
+          );
+          final now = t.getTopLeft(marker).dy;
+          if (mode == 'history' || finger != null) {
+            expect(now, closeTo(last, .1), reason: stage);
+          } else {
+            expect(now, lessThanOrEqualTo(last + .1), reason: stage);
+            expect(now, greaterThan(last - 24), reason: stage);
+            if (last - now > .1) movements++;
+            if (mode == 'touch' && movements == 2) {
+              finger = await t.startGesture(t.getCenter(list));
+            }
+          }
+          last = now;
+        }
+      }
+      if (mode == 'follow') {
+        expect(movements, greaterThan(4));
+        expect(scroll.extentAfter, lessThan(1));
+      } else if (mode == 'touch') {
+        expect(finger, isNotNull);
+        await finger!.up();
+        await t.pumpAndSettle();
+        expect(scroll.extentAfter, greaterThan(10));
+      }
+      expect(find.text('重新读取过程'), findsNothing);
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await w.disconnect();
+    });
+  }
+
+  for (final rolloverCase in [false, true]) {
+    testWidgets(
+      'reading stays put as expanded commands refresh rollover=$rolloverCase',
+      (t) async {
+        final (w, io) = await display(t, rolloverCase ? rollover : commands);
+        await t.tap(find.byTooltip('展开过程预览'));
+        await t.pumpAndSettle();
+        final marker = find.text('reading-marker', findRichText: true);
+        if (marker.hitTestable().evaluate().isEmpty) {
+          await t.dragFrom(const Offset(9, 460), const Offset(0, -1200));
+          await t.pumpAndSettle();
+        }
+        expect(marker.hitTestable(), findsOneWidget);
+        final y = t.getTopLeft(marker).dy;
+        final list = find.byType(ListView);
+        if (rolloverCase) {
+          await t.drag(list, const Offset(0, -120));
+          await t.pumpAndSettle();
+        }
+        final viewport = find
+            .descendant(of: list, matching: find.byType(Scrollable))
+            .first;
+        ScrollPosition position() =>
+            t.state<ScrollableState>(viewport).position;
+        final scroll = position();
+        final offset = scroll.pixels;
+        if (rolloverCase) expect(offset, greaterThan(0));
+        final actions = find.byType(ActivityCopy);
+        expect(actions, findsWidgets);
+        expect(
+          t.widgetList<ActivityCopy>(actions).every((a) => !a.disabled),
+          isTrue,
+        );
+        io.barrier = Completer<void>();
+        io.update = 1;
+        await w.refresh(directory: false);
+        for (int i = 0; i < 30; i++) {
+          await t.pump(const Duration(milliseconds: 16));
+          expect(
+            t.getTopLeft(marker).dy,
+            closeTo(y, .5),
+            reason: 'pending frame $i',
+          );
+          expect(position(), same(scroll));
+          expect(scroll.pixels, closeTo(offset, .1));
+          expect(actions, findsWidgets);
+          expect(
+            t.widgetList<ActivityCopy>(actions).every((a) => a.disabled),
+            isTrue,
+          );
+        }
+        io.barrier!.complete();
+        for (int i = 0; i < 20; i++) {
+          await t.pump(const Duration(milliseconds: 16));
+          expect(
+            t.getTopLeft(marker).dy,
+            closeTo(y, .5),
+            reason: 'verified frame $i',
+          );
+          expect(position(), same(scroll));
+          expect(scroll.pixels, closeTo(offset, .1));
+        }
+        expect(
+          t.widgetList<ActivityCopy>(actions).every((a) => !a.disabled),
+          isTrue,
+        );
+        expect(io.processesRead, 2);
+        expect(io.writes, isEmpty);
+        await t.pumpWidget(const SizedBox());
+        await w.disconnect();
+      },
+    );
+  }
   testWidgets('100 command updates preserve the earlier body and parser', (
     t,
   ) async {

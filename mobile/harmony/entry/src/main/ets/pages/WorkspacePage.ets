@@ -1,3 +1,5 @@
+import { QuotaView } from '../services/ProviderQuota';
+import { QuotaShortcut, QuotaPanel } from './QuotaPanel';
 import { ReleaseFlow, ReleaseView } from '../services/ReleaseFlow';
 import { ReleasePanel } from './ReleasePanel';
 import { NativePreferences } from '../services/NativePreferences';
@@ -101,7 +103,8 @@ export struct WorkspacePage {
   connectedReader: () => OnlineReader | null = () => null;
   connectedOptions: () => WorkspacePreferences | null = () => null;
   private connectionChanged(): void {
-    if (this.awaitingConnection || this.online) { return; }
+    if (this.awaitingConnection) { this.clearQuota(); return; }
+    if (this.online) { return; }
     this.online = this.connectedReader();
     this.displayOptions = this.connectedOptions();
     if (!this.online || !this.startupPreview()) { this.clearPreview(); }
@@ -231,11 +234,13 @@ export struct WorkspacePage {
     }
     await flow.request(action, action === 'check');
   }
-  private openPreferences(): void {
+  private openPreferences(quota: boolean = false): void {
     if (!this.canNavigate()) { return; }
     this.clearMotion();
-    this.category = -1; this.settings = true; this.settingsLayout();
-    this.showQuota();
+    this.fromQuota = quota;
+    this.category = quota ? WorkspacePreferences.quotaIndex : -1;
+    this.settings = true; this.settingsLayout();
+    if (quota) { this.showQuota(); }
     if (!this.values['theme']) { this.readOptions(); }
   }
   private settingsLayout(): void {
@@ -251,25 +256,40 @@ export struct WorkspacePage {
     this.loadingIcons?.set(id, visible);
     this.catalog.showIcon(id, visible);
   }
-  @State quotaSummary: string = '';
+  @State private quota: QuotaView | null = null;
   @State quotaBusy: boolean = false;
+  private fromQuota: boolean = false;
   private quotaTicket: number = 0;
+  private quotaExpiry: number = -1;
   private clearQuota(): void {
-    this.quotaTicket++; this.quotaSummary = ''; this.quotaBusy = false;
+    clearTimeout(this.quotaExpiry); this.quotaExpiry = -1;
+    this.quotaTicket++; this.quota = null; this.quotaBusy = false;
   }
-  private async showQuota(): Promise<void> {
-    if (this.quotaBusy) { return; }
-    const online = this.online, entry = this.catalog.entry, host = this.catalog.host, ticket = ++this.quotaTicket;
-    if (host !== 'local' && host !== entry) { this.quotaSummary = '当前远程接入不支持额度查询'; return; }
-    const current = (): boolean => this.foreground && this.settings && !this.readingOnly &&
-      !this.awaitingConnection && ticket === this.quotaTicket && this.online === online && this.catalog.entry === entry && this.catalog.host === host;
-    if (!online || !entry || !current()) { this.quotaSummary = '请先连接电脑并选择接入'; return; }
-    this.quotaBusy = true; this.quotaSummary = '';
+  private async showQuota(refresh: boolean = false): Promise<void> {
+    if (this.quotaBusy || (!refresh && this.quota?.lifetime)) { return; }
+    this.clearQuota();
+    const online = this.online, entry = this.catalog.entry, host = this.catalog.host, ticket = this.quotaTicket;
+    const current = (): boolean => this.foreground && !this.readingOnly && !this.viewing && !this.awaitingConnection &&
+      ticket === this.quotaTicket && this.online === online && this.catalog.entry === entry && this.catalog.host === host &&
+      (this.settings ? this.category === WorkspacePreferences.quotaIndex : this.sessionsVisible());
+    if (!current()) { return; }
+    if (host !== 'local' && host !== entry) { this.quota = new QuotaView('当前远程接入不支持额度查询'); return; }
+    if (!online || !entry) { this.quota = new QuotaView('请先连接电脑并选择接入'); return; }
+    this.quotaBusy = true;
     try {
-      const summary = await online.quota(entry, current, this.reject);
-      if (current()) { this.quotaSummary = summary || '暂时无法读取额度'; }
+      const started = Date.now();
+      const view = await online.quota(entry, current, this.reject, refresh);
+      if (!current()) { return; }
+      if (view.lifetime > 0) {
+        const elapsed = Date.now() - started;
+        if (elapsed < 0 || elapsed >= view.lifetime * 1000) { this.clearQuota(); return; }
+        this.quotaExpiry = setTimeout(() => {
+          if (ticket === this.quotaTicket) { this.clearQuota(); }
+        }, view.lifetime * 1000 - elapsed);
+      }
+      this.quota = view;
     } catch {
-      if (current()) { this.quotaSummary = '暂时无法读取额度'; }
+      if (current()) { this.quota = new QuotaView('暂时无法读取额度'); }
     } finally {
       if (this.quotaTicket === ticket) { this.quotaBusy = false; }
     }
@@ -278,7 +298,10 @@ export struct WorkspacePage {
   private selectCategory(index: number): void {
     if (this.writing || this.savingDelivery || this.category === index) { return; }
     this.cancelUsage();
+    this.fromQuota = false;
     this.getUIContext().animateTo(Motion.timing(Motion.reveal), () => { this.category = index; });
+    if (index === WorkspacePreferences.quotaIndex) { this.showQuota(); }
+    else if (this.quotaBusy) { this.clearQuota(); }
     if (index === WorkspacePreferences.storageIndex) { this.refreshUsage(); }
     if (this.sideWidth) { this.settingsScroll.scrollEdge(Edge.Top); }
   }
@@ -495,6 +518,7 @@ export struct WorkspacePage {
     this.dockSessions = true;
     if (!this.leftSize()) { this.panelOpen = false; }
     this.drawer = !this.leftSize();
+    if (this.catalog.entry) { this.showQuota(); }
     this.focus(this.catalog.entry ? 'sessions-filter' : 'sessions-settings');
   }
   private hideSessions(): void {
@@ -619,7 +643,8 @@ export struct WorkspacePage {
   private feed: DirectoryFeed | null = null;
   private railActive = (active: boolean): void => { if (!active) { this.keepFrame(null); } this.foreground = active; this.syncRail(); };
   private syncRail(): void {
-    if (!this.foreground || this.readingOnly || !this.settings || this.awaitingConnection) { this.clearQuota(); }
+    if (!this.foreground || this.readingOnly || this.awaitingConnection || this.viewing ||
+        (this.quotaBusy && !this.settings && !this.sessionsVisible())) { this.clearQuota(); }
     if (this.nativePreferences && (!this.foreground || this.readingOnly || !this.firstLoad)) { this.syncUpdates(); }
     if (this.streamFocused || !this.foreground || !this.sessionsVisible() || this.settings || this.transferring || this.readingOnly ||
         !this.online || this.directoryBusy || !this.catalog.entry) {
@@ -630,6 +655,7 @@ export struct WorkspacePage {
       this.feed = new DirectoryFeed(this.model, () => this.filter(), (fresh: DirectorySnapshot) => {
         // Keep the local icon preferences and the long-press target intact.
         fresh.excluded = this.catalog.excluded; fresh.clients = fresh.filterIcons();
+        if (this.catalog.entry !== fresh.entry || this.catalog.host !== fresh.host) { this.clearQuota(); }
         this.model.replace(fresh); fresh.sessions = []; this.catalog = fresh;
         if (this.selection && this.model.contains(this.selection)) { this.selectedItem = this.model.detail(this.selection); }
         this.filter(); this.syncRail();
@@ -681,10 +707,13 @@ export struct WorkspacePage {
     if (this.settings) {
       if (this.writing || this.savingDelivery) { return; }
       this.cancelUsage();
-      if (!this.sideWidth && this.category >= 0) { this.category = -1; return; }
+      if (!this.sideWidth && this.category >= 0 && !this.fromQuota) {
+        if (this.quotaBusy) { this.clearQuota(); }
+        this.category = -1; return;
+      }
       this.settingsRevision++; this.loadingOptions = false;
       this.settings = false; this.category = -1;
-      this.focus(this.sessionsVisible() ? 'sessions-settings' : this.proof?.page ? 'reading-title' : 'workspace-home'); return;
+      this.focus(this.sessionsVisible() ? (this.fromQuota ? 'sessions-quota' : 'sessions-settings') : this.proof?.page ? 'reading-title' : 'workspace-home'); return;
     }
     if (this.details) { this.originalTitle = ''; this.details = null; this.focus(this.sessionsVisible() ? 'sessions-filter' : 'reading-title'); return; }
     if (this.covering() || (this.sessionsVisible() && !this.panelOpen)) {
@@ -774,6 +803,7 @@ export struct WorkspacePage {
       if (this.selection && this.model.contains(this.selection)) { this.selectedItem = this.model.detail(this.selection); }
       if (initialRead) { this.unread(); }
       data.sessions = [];
+      if (this.catalog.entry !== data.entry || this.catalog.host !== data.host) { this.clearQuota(); }
       this.catalog = data;
       if (!this.model.sources.includes(this.source)) { this.source = ''; }
       this.filter(); ready = true;
@@ -816,6 +846,7 @@ export struct WorkspacePage {
   private async read(key: string, opening: boolean = false): Promise<void> {
     if (!this.canNavigate() || this.directoryBusy || !this.model.contains(key)) { return; }
     this.directoryEpoch++;
+    this.metrics?.probe?.open();
     const operation = GatewayHttp.begin('open');
     const cached = opening && this.startupPage?.session === key ? this.startupPage : null;
     this.dismiss();
@@ -839,6 +870,7 @@ export struct WorkspacePage {
         (page: ReadingPage) => {
           if (revision !== this.generation || !this.loading || this.selection !== key || page.session !== key ||
               this.proof || this.startupPage || this.awaitingConnection || !this.model.contains(key)) { return; }
+          this.metrics?.probe?.event(3, page.rows.length);
           this.bodyPreview = page; operation?.mark('preview');
         }, operation);
       if (revision !== this.generation || this.selection !== key) { return; }
@@ -854,6 +886,7 @@ export struct WorkspacePage {
         this.error = '会话已变化，请重新选择'; return;
       }
       else {
+        this.metrics?.probe?.event(4, response.page.rows.length);
         operation?.mark('ready'); this.metrics?.mark('在线页已核对', this.attempt);
         this.registerSelection(key);
         if (!opening) { this.unread(key); }
@@ -1032,6 +1065,8 @@ export struct WorkspacePage {
               }.width('100%')
             }.layoutWeight(1).constraintSize({ minHeight: 48 }).padding(PageMetrics.pair).borderRadius(PageMetrics.corner)
               .backgroundColor(Color.Transparent).accessibilityText('切换电脑，' + this.computer).onClick(() => this.choose())
+          ReadingAction({ label: '刷新', icon: $r('sys.symbol.arrow_clockwise'), spinning: this.directoryBusy && !this.viewing, available: !this.directoryBusy,
+          action: () => this.load(this.catalog.entry, this.catalog.host, this.catalog.offset) })
           }.width('100%')
           if (this.catalog.clients.length > 1) {
             Scroll() {
@@ -1139,8 +1174,7 @@ export struct WorkspacePage {
             enableSafeArea: true, backgroundColor: $r('app.color.paper'), transition: Motion.enter(Motion.cover, 0, 18),
             onWillDismiss: () => this.leaveStream()
           })
-        ReadingAction({ label: '刷新', icon: $r('sys.symbol.arrow_clockwise'), spinning: this.directoryBusy && !this.viewing, available: !this.directoryBusy,
-          action: () => this.load(this.catalog.entry, this.catalog.host, this.catalog.offset) })
+        QuotaShortcut({ view: this.quota, busy: this.quotaBusy, open: () => this.openPreferences(true) })
       }.width('100%')
     }.height('100%').width(this.navWidth()).padding(PageMetrics.control)
       .backgroundColor($r('app.color.navigation'))
@@ -1246,6 +1280,8 @@ export struct WorkspacePage {
         available: !this.savingAlerts && !this.savingDelivery, action: () => this.toggleAlerts() })
       DeliveryPanel({ online: this.online, preferences: this.displayOptions, saving: $savingDelivery,
         localBusy: this.savingAlerts, reject: this.reject })
+    } else if (this.pageIndex() === WorkspacePreferences.quotaIndex) {
+      QuotaPanel({ view: this.quota, busy: this.quotaBusy, refresh: () => { this.showQuota(true); } })
     } else if (this.pageIndex() === WorkspacePreferences.storageIndex) {
       this.usageGroup('本机加密归档', 'archive')
       PreferenceRow({ label: '管理离线记录', detail: '查看会话、草稿和清理选项',
@@ -1285,6 +1321,7 @@ export struct WorkspacePage {
       case 4: return $r('sys.symbol.person');
       case 5: return $r('sys.symbol.bell');
       case 6: return $r('sys.symbol.archivebox');
+      case WorkspacePreferences.quotaIndex: return $r('sys.symbol.circle');
       default: return $r('sys.symbol.info_circle');
     }
   }
@@ -1311,16 +1348,6 @@ export struct WorkspacePage {
             .accessibilityText(name + (this.sideWidth && this.pageIndex() === index ? '，已选' : ''))
             .onClick(() => this.selectCategory(index))
         }, (name: string) => name)
-        Divider().color($r('app.color.separator'))
-        Column({ space: PageMetrics.small }) {
-          Text('服务商额度').fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine)
-            .fontWeight(TypeScale.bodyWeight).fontColor($r('app.color.ink'))
-          Text(this.quotaBusy ? '正在读取额度' : this.quotaSummary || '请刷新额度')
-            .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
-            .wordBreak(WordBreak.BREAK_WORD).width('100%')
-          ActionButton({ label: '刷新额度', secondary: true, available: !this.quotaBusy && !this.readingOnly,
-            action: () => { this.showQuota(); } })
-        }.alignItems(HorizontalAlign.Start).width('100%').padding(PageMetrics.control)
       }.width('100%').padding({ left: PageMetrics.pair, right: PageMetrics.pair })
     }.height('100%').align(Alignment.Top).width(this.sideWidth || '100%')
       .padding({ top: PageMetrics.control, bottom: PageMetrics.control })

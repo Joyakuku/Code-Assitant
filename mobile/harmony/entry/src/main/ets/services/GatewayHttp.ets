@@ -33,6 +33,7 @@ export interface GatewayResponse {
 
 /** Private native requests never inherit redirects, a page's fetch, or its JS auth claims. */
 export class GatewayHttp {
+  static readSample: ((kind: number, ms: number, status: number, bytes: number) => void) | null = null;
   private static level: number = 0;
   private static epoch: number = 0;
   private static samples: string[] = [];
@@ -206,9 +207,11 @@ export class GatewayHttp {
         throw new Error('请核对附件请求');
       }
     }
+    const sample = !consume && body === undefined ? GatewayHttp.readSample : null;
+    const sampleKind = sample ? ['auth', 'sessions', 'recent', 'process', 'body', 'watch', 'older', 'range'].indexOf(GatewayHttp.category(path)) : -1;
     const epoch = GatewayHttp.epoch, detail = GatewayHttp.level === 2;
     let id = '', start = 0, status = 0, server = '', phases = '';
-    if (GatewayHttp.level) {
+    if (GatewayHttp.level || sampleKind >= 0) {
       try {
         start = GatewayHttp.now();
         if (detail) { id = util.generateRandomUUID().replace(/-/g, '').slice(0, 16); }
@@ -303,7 +306,10 @@ export class GatewayHttp {
       receiving = false;
       if (batch && reusable) { this.park(batch, base, proxy, cookie, session); }
       else { this.close(session); }
-      if (start) {
+      if (start && sampleKind >= 0 && sample && sample === GatewayHttp.readSample) {
+        try { sample(sampleKind, GatewayHttp.now() - start, status, bytes); } catch { /* Debug only. */ }
+      }
+      if (start && GatewayHttp.level) {
         try { this.record(epoch, id, start, path, body !== undefined, status, bytes, server, correlation + phases); }
         catch { /* A missing timing never retries a write. */ }
       }

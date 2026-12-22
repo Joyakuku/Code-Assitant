@@ -1,3 +1,4 @@
+import { ReadingProbe } from '../services/ReadingProbe';
 import { SessionWindow } from '../services/SessionWindow';
 import { BackgroundSession, BackgroundTarget } from '../services/BackgroundSession';
 import { SessionRuntime, SessionTargets } from '../services/SessionRuntime';
@@ -471,6 +472,8 @@ struct Index {
   aboutToAppear(): void {
     const context = getContext(this) as common.UIAbilityContext;
     this.windowTicket = this.runtime.attach(() => this.releaseWindow(context));
+    const app = context.applicationInfo;
+    if (app?.debug && this.metrics) { this.metrics.probe = ReadingProbe.attach(app.debug, app.appProvisionType); }
     context.eventHub.on('bridge-foreground', this.foregroundChanged);
     context.eventHub.on('bridge-memory', this.trimMemory);
     context.eventHub.on('bridge-notification', this.notificationTap);
@@ -535,6 +538,7 @@ struct Index {
     this.runtime.detach(this.windowTicket);
   }
   private releaseWindow(context: common.UIAbilityContext): void {
+    this.metrics?.probe?.close();
     this.closeReader();
     for (const stream of this.streams.values()) { stream.cancel(); }
     this.streams.clear(); this.resumeFeeds.clear();

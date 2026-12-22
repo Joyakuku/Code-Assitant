@@ -8,10 +8,13 @@ import threading
 from collections import OrderedDict
 
 from bridge.clients.codex.ipc_json import StoredString, has_stored_text
-from bridge.features.workspace.uploads import image_type
+from bridge.features.workspace.uploads import MAX_FILE, image_type
 
-MAX_IMAGE_BYTES = 8 * 1024 * 1024
-MAX_TOTAL_BYTES = 16 * 1024 * 1024
+# Preserve full originals for explicit opens. One result shares one bounded
+# budget regardless of how many images it contains. HTTP enforces thumbnail size.
+MAX_IMAGE_BYTES = MAX_FILE
+MAX_TOTAL_BYTES = MAX_FILE
+INLINE_IMAGE_TYPES = ('image', 'image_url', 'output_image', 'input_image', 'inputImage')
 MAX_IMAGES = 20
 MAX_DEPTH = 10
 MAX_NODES = 4096
@@ -154,7 +157,7 @@ def extract_tool_images(output, *, remember=None):
         if not isinstance(value, dict):
             return value
         # Codex rollouts use input_image; app-server dynamic tools use inputImage.
-        if value.get('type') in ('image', 'image_url', 'output_image', 'input_image', 'inputImage'):
+        if value.get('type') in INLINE_IMAGE_TYPES:
             data, mime = value.get('data'), value.get('mimeType')
             url = value.get('imageUrl', value.get('image_url', value.get('url')))
             if isinstance(url, dict):

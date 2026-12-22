@@ -1,4 +1,5 @@
-import { ParagraphArrival } from './MessageArrival';
+import { ParagraphArrival, reducedMotion } from './MessageArrival';
+import { ReadingMotion } from './ReadingMotion';
 import { Motion } from './Motion';
 import { CodePart, languageName } from '../services/ReadingCode';
 import { ReadingThumbnail } from './ReadingThumbnail';
@@ -171,14 +172,19 @@ export struct ReadingMessage {
   private selection(text: string, start: number, end: number): void {
     this.selecting = start >= 0 && end > start && end <= text.length;
     if (this.selecting) { this.protectSelection(); }
-    if (!this.selecting && this.item.text.length > this.shownLength && !this.preset) { this.paint(); }
+    if (!this.selecting && !this.preset && (this.item.text.length > this.shownLength ||
+        this.parsed.length > this.priorBlocks.length)) { this.paint(); }
     this.selected = this.selecting && this.allowQuote && this.item.role === 'assistant' ? text.slice(start, end) : '';
   }
   preset: ReadingBlock | null = null;
   ownsRow: () => boolean = () => true;
   @State private blocks: ReadingBlock[] = [];
   followState: () => number = () => 0;
-  private firstNewBlock: number = -1;
+  motion: ReadingMotion | null = null;
+  finalStart: () => number = () => -1;
+  private staged: number = -1;
+  private ticket: number = 0;
+  private parsed: ReadingBlock[] = [];
   private shownLength: number = 0;
   private priorBlocks: ReadingBlock[] = [];
   private blockKeys: number[] = [];
@@ -193,31 +199,66 @@ export struct ReadingMessage {
     this.blockKeys.length = blocks.length;
     this.priorBlocks = blocks;
     this.blocks = blocks;
+    if (this.item.role === 'assistant' && !this.item.completed && this.staged < 0) { this.item.admit(blocks.length); }
   }
   private paint(): void {
-    this.firstNewBlock = -1;
+    this.staged = -1; this.parsed = [];
     this.shownLength = this.item.text.length;
     this.publish(this.item.presentation());
   }
-  private appended: () => void = () => {
+  private appended: (animate: boolean) => void = (animate: boolean) => {
     if (!this.ownsRow() || this.selecting) { return; }
-    if (this.followState() === 0) { this.paint(); return; }
-    const end = this.item.sealedLength();
-    if (end <= this.shownLength) { return; }
-    this.shownLength = end;
-    const blocks = this.item.sealedBlocks(end);
-    this.firstNewBlock = this.priorBlocks.length;
-    this.publish(blocks);
+    if (!animate || this.followState() === 0) {
+      if (this.staged >= 0) { this.motion?.paragraphs.skip(); }
+      else { this.paint(); }
+      return;
+    }
+    if (this.staged >= 0) { return; }
+    this.advance();
   };
+  private advance(): void {
+    const pace = !!this.motion && !reducedMotion();
+    while (this.parsed.length <= this.priorBlocks.length) {
+      if (this.item.completed) { return; }
+      const end = this.item.sealedLength(pace ? this.shownLength : -1);
+      if (end <= this.shownLength) { return; }
+      this.shownLength = end;
+      this.parsed = this.item.sealedBlocks(end);
+      // An already visible unfinished line can become a table or a heading.
+      // Replace the revised block in place, never fade the line a second time.
+      if (this.parsed.length <= this.priorBlocks.length) { this.publish(this.parsed); }
+    }
+    if (!this.motion || !pace) { this.publish(this.parsed); return; }
+    this.staged = this.priorBlocks.length;
+    this.ticket = this.motion.paragraphs.stage(this.getUIContext(),
+      () => !this.ownsRow() || this.selecting || reducedMotion() ? 0 : this.followState(),
+      () => this.item.admit(this.priorBlocks.length),
+      (skip: boolean) => {
+        this.staged = -1;
+        if (!this.ownsRow() || this.selecting) { return; }
+        if (skip) { this.paint(); } else { this.advance(); }
+      });
+    this.publish(this.parsed.slice(0, this.staged + 1));
+    this.motion.paragraphs.start(this.ticket);
+  }
   aboutToDisappear(): void {
     clearTimeout(this.copyTimer); this.copyId++;
+    this.motion?.paragraphs.detach(this.ticket);
     if (this.item.role === 'assistant') { this.item.unwatchAppend(this.appended); }
   }
   aboutToAppear(): void {
     if (this.preset) { this.publish([this.preset]); }
     else if (!this.item.response) {
       if (this.item.role === 'assistant' && !this.item.completed) { this.item.watchAppend(this.appended); }
-      if (this.item.takeReply() && this.followState() !== 0) { this.appended(); }
+      const start = this.item.completed ? this.finalStart() : -1;
+      if (start >= 0 && this.followState() !== 0 && this.motion && !reducedMotion()) {
+        this.shownLength = this.item.text.length;
+        this.parsed = this.item.presentation();
+        this.publish(this.parsed.slice(0, start));
+        this.advance();
+      } else if (this.item.takeReply() && this.followState() !== 0) {
+        this.item.admit(0); this.appended(true);
+      }
       else { this.paint(); }
     }
     if (this.item.split && this.choices) {
@@ -283,6 +324,70 @@ export struct ReadingMessage {
       if (this.partOpen(input)) { this.executionText(text) }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
+  @Builder
+  private markupBlock(block: ReadingBlock) {
+    if (block.kind === 'text' && block.spans.length === 1 && block.spans[0].reference &&
+        !this.inlineStep && !this.previewOnly) {
+      this.fileLink(block.spans[0])
+    } else if (block.kind === 'code') {
+      Column({ space: PageMetrics.small }) {
+        if (block.preview && this.showBlock && !this.previewOnly) {
+          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(PageMetrics.pair), cross: LengthMetrics.vp(PageMetrics.pair) } }) {
+            ActionButton({ label: block.preview === 'math' ? '预览公式' : '预览图表', secondary: true,
+              action: () => { this.showBlock?.(this.item, block); } })
+            ActionButton({ label: '复制源码', secondary: true, action: () => this.copy(block.text, '已复制源码') })
+          }.width('100%')
+        } else {
+          Row({ space: PageMetrics.pair }) {
+            Text('‹/›').fontSize(TypeScale.body).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+              .accessibilityLevel('no')
+            Text(languageName(block.label)).fontSize(TypeScale.note).fontWeight(TypeScale.bodyWeight).layoutWeight(1).fontColor($r('app.color.ink'))
+              .wordBreak(WordBreak.BREAK_ALL)
+            ReadingAction({ label: '复制代码', icon: $r('sys.symbol.doc_text_on_doc_text'),
+              action: () => this.copy(block.text) })
+          }.width('100%')
+        }
+        Scroll() {
+          Text() {
+            ForEach(block.tokens(), (part: CodePart) => {
+              Span(part.text).fontFamily('monospace').fontSize(this.codeSize)
+                .fontColor(part.kind === 'string' ? $r('app.color.code_string') :
+                  part.kind === 'keyword' ? $r('app.color.code_keyword') :
+                  part.kind === 'value' ? $r('app.color.code_value') :
+                  part.kind === 'comment' ? $r('app.color.subtle') : $r('app.color.ink'))
+            }, (_part: CodePart, index: number) => String(index))
+          }.fontFamily('monospace').fontSize(this.codeSize).lineHeight(this.line(this.codeSize))
+            .fontColor($r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
+            .onTextSelectionChange((start, end) => this.selection(block.text, start, end))
+        }.scrollable(ScrollDirection.Horizontal).width('100%').align(Alignment.Start)
+          .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { event.stopPropagation(); } })
+      }.width('100%').padding({ left: PageMetrics.control, right: PageMetrics.control, bottom: PageMetrics.control })
+        .backgroundColor($r('app.color.code_surface')).borderRadius(PageMetrics.corner)
+        .border({ width: 0.5, color: $r('app.color.separator') })
+    } else if (block.kind === 'table') {
+      this.table(block)
+    } else if (block.kind === 'rule') {
+      Divider().color($r('app.color.separator')).strokeWidth(1)
+        .margin({ top: PageMetrics.pair, bottom: PageMetrics.pair }).accessibilityLevel('no')
+    } else if (block.kind === 'list') {
+      Row({ space: PageMetrics.pair }) {
+        Text(block.label).fontSize(this.bodySize).lineHeight(this.line(this.bodySize)).fontColor($r('app.color.subtle'))
+          .fontFeature('tnum').width(String(Math.max(1.1, block.markerWidth * 0.68) * this.bodySize) + 'fp')
+          .constraintSize({ maxWidth: '36%' }).textAlign(TextAlign.End)
+          .accessibilityText(block.label === '☐' ? '未完成' : block.label === '☑' ? '已完成' : block.label)
+        Column() { this.prose(block) }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      }.alignItems(VerticalAlign.Top).padding({ left: block.indent * PageMetrics.control,
+        top: 0 }).width('100%')
+    } else if (block.kind === 'quote') {
+      Column() { this.prose(block) }.width('100%').alignItems(HorizontalAlign.Start)
+        .padding({ left: block.indent * PageMetrics.control })
+    } else if (block.kind === 'heading') {
+      Column() { this.prose(block) }.width('100%').alignItems(HorizontalAlign.Start)
+        .padding({ top: block === this.blocks[0] ? 0 : PageMetrics.pair })
+    } else {
+      this.prose(block)
+    }
+  }
   build() {
     if (this.previewOnly && this.item.role === 'process') {
       Text('执行过程 · 正在核对').fontSize(TypeScale.note).fontColor($r('app.color.subtle'))
@@ -339,70 +444,11 @@ export struct ReadingMessage {
           if (this.item.editedPlan()) {
             Text('执行此计划').fontSize(TypeScale.note).fontColor($r('app.color.subtle'))
           }
-          ForEach(this.blocks, (block: ReadingBlock) => {
-            if (block.kind === 'text' && block.spans.length === 1 && block.spans[0].reference &&
-                !this.inlineStep && !this.previewOnly) {
-              this.fileLink(block.spans[0])
-            } else if (block.kind === 'code') {
-              Column({ space: PageMetrics.small }) {
-                if (block.preview && this.showBlock && !this.previewOnly) {
-                  Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(PageMetrics.pair), cross: LengthMetrics.vp(PageMetrics.pair) } }) {
-                    ActionButton({ label: block.preview === 'math' ? '预览公式' : '预览图表', secondary: true,
-                      action: () => { this.showBlock?.(this.item, block); } })
-                    ActionButton({ label: '复制源码', secondary: true, action: () => this.copy(block.text, '已复制源码') })
-                  }.width('100%')
-                } else {
-                  Row({ space: PageMetrics.pair }) {
-                    Text('‹/›').fontSize(TypeScale.body).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-                      .accessibilityLevel('no')
-                    Text(languageName(block.label)).fontSize(TypeScale.note).fontWeight(TypeScale.bodyWeight).layoutWeight(1).fontColor($r('app.color.ink'))
-                      .wordBreak(WordBreak.BREAK_ALL)
-                    ReadingAction({ label: '复制代码', icon: $r('sys.symbol.doc_text_on_doc_text'),
-                      action: () => this.copy(block.text) })
-                  }.width('100%')
-                }
-                Scroll() {
-                  Text() {
-                    ForEach(block.tokens(), (part: CodePart) => {
-                      Span(part.text).fontFamily('monospace').fontSize(this.codeSize)
-                        .fontColor(part.kind === 'string' ? $r('app.color.code_string') :
-                          part.kind === 'keyword' ? $r('app.color.code_keyword') :
-                          part.kind === 'value' ? $r('app.color.code_value') :
-                          part.kind === 'comment' ? $r('app.color.subtle') : $r('app.color.ink'))
-                    }, (_part: CodePart, index: number) => String(index))
-                  }.fontFamily('monospace').fontSize(this.codeSize).lineHeight(this.line(this.codeSize))
-                    .fontColor($r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
-                    .onTextSelectionChange((start, end) => this.selection(block.text, start, end))
-                }.scrollable(ScrollDirection.Horizontal).width('100%').align(Alignment.Start)
-                  .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { event.stopPropagation(); } })
-              }.width('100%').padding({ left: PageMetrics.control, right: PageMetrics.control, bottom: PageMetrics.control })
-                .backgroundColor($r('app.color.code_surface')).borderRadius(PageMetrics.corner)
-                .border({ width: 0.5, color: $r('app.color.separator') })
-            } else if (block.kind === 'table') {
-              this.table(block)
-            } else if (block.kind === 'rule') {
-              Divider().color($r('app.color.separator')).strokeWidth(1)
-                .margin({ top: PageMetrics.pair, bottom: PageMetrics.pair }).accessibilityLevel('no')
-            } else if (block.kind === 'list') {
-              Row({ space: PageMetrics.pair }) {
-                Text(block.label).fontSize(this.bodySize).lineHeight(this.line(this.bodySize)).fontColor($r('app.color.subtle'))
-                  .fontFeature('tnum').width(String(Math.max(1.1, block.markerWidth * 0.68) * this.bodySize) + 'fp')
-                  .constraintSize({ maxWidth: '36%' }).textAlign(TextAlign.End)
-                  .accessibilityText(block.label === '☐' ? '未完成' : block.label === '☑' ? '已完成' : block.label)
-                Column() { this.prose(block) }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              }.alignItems(VerticalAlign.Top).padding({ left: block.indent * PageMetrics.control,
-                top: 0 }).width('100%')
-            } else if (block.kind === 'quote') {
-              Column() { this.prose(block) }.width('100%').alignItems(HorizontalAlign.Start)
-                .padding({ left: block.indent * PageMetrics.control })
-            } else if (block.kind === 'heading') {
-              Column() { this.prose(block) }.width('100%').alignItems(HorizontalAlign.Start)
-                .padding({ top: block === this.blocks[0] ? 0 : PageMetrics.pair })
+          ForEach(this.blocks, (block: ReadingBlock, index: number) => {
+            if (this.staged === index) {
+              ParagraphArrival({ motion: this.motion, ticket: this.ticket }) { this.markupBlock(block) }
             } else {
-              ParagraphArrival({ state: this.followState,
-                entering: this.firstNewBlock >= 0 && this.blocks.indexOf(block) >= this.firstNewBlock }) {
-                this.prose(block)
-              }
+              this.markupBlock(block)
             }
           }, (_block: ReadingBlock, index: number) => String(index) + ':' + this.blockKeys[index])
         }

@@ -74,6 +74,10 @@ def measurement(work, folder, build, check_only, trial=None):
     import hashlib
     project, generated, meta, source = build.stage(work, False)
     overlay(project)
+    # Validate the signed probe's page and ability hooks on a disposable
+    # project before a device slot can be consumed. No clips or device I/O.
+    if check_only and trial is None:
+        signed_overlay(project, generated, [], '0' * 24, 5)
     sources = signed_overlay(project, generated, *trial) if trial else {}
     meta_result = dict(source=source, version=meta['versionName'],stage=build.tree(project))
     if trial:
@@ -131,13 +135,13 @@ export const mediaDecode: (clip: ArrayBuffer, codec: number, size: number, fps: 
     patch(ability,'webview.WebviewController.initializeWebEngine();',f"""this.probe = want.parameters?.['mediaTrial'] === '{token}';
     if (this.probe) {{ AppStorage.setOrCreate<string>('mediaEnd', String(want.parameters?.['mediaEnd'] ?? '')); }}
     webview.WebviewController.initializeWebEngine();""")
-    patch(ability,'    SessionWindow.stage = windowStage;',"""    if (this.probe) {
-      SessionWindow.stage = windowStage;
+    # Keep both the ability's owner and the shared stage assignment intact.
+    patch(ability,"    windowStage.loadContent('pages/Index',","""    if (this.probe) {
       AppStorage.setOrCreate<boolean>('mediaAuto', true);
       windowStage.loadContent('pages/MediaProbe');
       return;
     }
-    SessionWindow.stage = windowStage;""")
+    windowStage.loadContent('pages/Index',""")
     sources={}
     for level,codec,*_ in jobs:
         name=f'clip{level}{codec}.bin'

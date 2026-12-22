@@ -57,6 +57,8 @@ def desktop_status(manager, info, *, probe=False):
         result = _account_request(manager, info, value, 5)
         if result.get('state') == 'disabled':
             return '未启用', None
+        if result.get('state') == 'connecting':
+            return '正在连接', None
         label = {'connected': '已连接', 'disconnected': '未连接'}.get(result.get('state'))
         if label and type(result.get('registered')) is bool:
             return label, result['registered']

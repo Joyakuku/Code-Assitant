@@ -1,6 +1,7 @@
 import 'release_page.dart';
 import 'session_menu.dart';
 import 'settings_page.dart';
+import 'quota_page.dart';
 import 'preferences.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
@@ -400,10 +401,16 @@ class _SidebarState extends State<Sidebar> {
         overflow: TextOverflow.ellipsis,
       ),
       subtitle: const Text('切换电脑'),
-      trailing: IconButton(
-        tooltip: '设置',
-        icon: ReleaseBadge(w.releases, Icons.settings_outlined),
-        onPressed: () => settings(context, w),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: '设置',
+            icon: ReleaseBadge(w.releases, Icons.settings_outlined),
+            onPressed: () => settings(context, w),
+          ),
+          QuotaShortcut(w.quota, open: () => settings(context, w, quota: true)),
+        ],
       ),
       onTap: w.disconnect,
     );

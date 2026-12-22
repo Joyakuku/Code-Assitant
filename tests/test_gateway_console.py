@@ -81,6 +81,10 @@ class Console(unittest.TestCase):
         state = snapshot(self.manager)
         self.assertEqual(state.desktop, '已连接')
         self.assertTrue(state.can_register)
+        request.return_value = {'state': 'connecting'}
+        status = snapshot(self.manager)
+        self.assertEqual(status.desktop, '正在连接')
+        self.assertFalse(status.can_register)
         request.return_value = {'state': 'disabled'}
         self.assertFalse(snapshot(self.manager).can_register)
         request.return_value = {'state': 'connected', 'registered': 0}
@@ -132,3 +136,70 @@ class Console(unittest.TestCase):
         with self.assertRaises(ValueError):
             register_desktop(self.manager, 'gw')
         self.assertEqual(request.call_count, 1)
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux local control events')
+class LinuxControlEvents(unittest.TestCase):
+    def setUp(self):
+        from bridge.app import lifecycle as control
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.api = control
+        self.server = control.GatewayControl(self.root)
+        self.addCleanup(self.server.close)
+
+    def test_no_idle_rescans_and_only_exact_stop_record_can_wake_shutdown(self):
+        from threading import Event
+        first, rescan, stopped = Event(), Event(), Event()
+        read = self.api.read_record
+
+        def observe(path):
+            result = read(path)
+            if path == self.server.request_path:
+                (rescan if first.is_set() else first).set()
+            return result
+
+        with patch.object(self.api, 'read_record', side_effect=observe):
+            self.server.start(stopped.set, instance_id='test')
+            self.assertTrue(first.wait(2))
+            self.api.private_json(self.root / 'other', {})
+            self.api.private_json(self.server.pairing_dir / 'noise.response', {})
+            self.assertFalse(rescan.wait(.5))
+            self.api.private_json(self.server.request_path, {'instanceId': 'test'})
+            self.assertTrue(rescan.wait(2))
+            self.assertFalse(stopped.is_set())
+            self.api.private_json(self.server.request_path, self.server.record)
+            self.assertTrue(stopped.wait(2))
+
+    def test_parallel_responses_are_distinct_and_close_interrupts_wait(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.server.start(Mock(), accounts=lambda value: value, instance_id='test')
+
+        def send(i):
+            return self.api.request_pairing(self.root, {'action': 'accounts', 'value': {'i': i}})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertEqual(list(pool.map(send, range(24))), [{'i': i} for i in range(24)])
+        self.assertFalse(list(self.server.pairing_dir.iterdir()))
+        self.server.close()
+        self.assertFalse(self.server.worker.is_alive())
+
+    def test_unavailable_watch_uses_original_control_path(self):
+        with patch('bridge.platforms.linux.directory_events._watch', side_effect=OSError()):
+            self.server.start(Mock(), instance_id='fallback')
+            self.assertEqual(self.api.request_pairing(self.root, {'action': 'status'}),
+                             {'instanceId': 'fallback'})
+
+    def test_moved_directory_requests_rescan_before_returning_to_polling(self):
+        from bridge.platforms.linux.directory_events import directory_wait
+        folder = self.root / 'requests'
+        folder.mkdir()
+        fallback = Mock()
+        with directory_wait([(folder, lambda name: False)], fallback, cancellable=True) as wait:
+            folder.rename(self.root / 'moved')
+            wait(1)
+            fallback.assert_not_called()
+            self.assertEqual(wait.rescan_interval, .2)
+            wait(.05)
+            fallback.assert_called_once_with(.05)

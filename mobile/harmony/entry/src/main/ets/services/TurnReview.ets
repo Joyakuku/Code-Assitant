@@ -94,7 +94,7 @@ export class TurnReview {
             !/^[0-9a-f]{24}-[0-9]+$/.test(row.key) || !/^[0-9a-f]{24}$/.test(row.version)) { this.change = null; continue; }
         this.change = row;
       }
-      if ((row.role === 'process' && row.reasoningCount !== row.count) ||
+      if ((row.role === 'process' && row.reasoningCount !== row.count && row.planRevision !== '') ||
           (row.role === 'assistant' && row.kind === 'plan') || isPlanTool(row)) {
         this.sources.push(row);
       }
@@ -105,7 +105,7 @@ export class TurnReview {
       this.patchKey = JSON.stringify([this.scope, this.change.key, this.change.version]);
       for (const file of this.files) { this.added += file.added; this.removed += file.removed; }
     }
-    this.planKey = JSON.stringify([this.scope, this.sources.map((row: ReadingRow) => row.key + ':' + row.version)]);
+    this.planKey = JSON.stringify([this.scope, this.sources.map((row: ReadingRow) => row.key + ':' + (row.planRevision || row.version))]);
   }
   basis(): string { return this.change?.netChanges ? '净变更' : '累计修改'; }
   async tasks(proof: ReaderSnapshot, reader: OnlineReader, current: () => boolean): Promise<TurnStep[]> {

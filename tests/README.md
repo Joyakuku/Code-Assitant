@@ -1,5 +1,29 @@
 # Code Assitant 验证入口
 
+## 移动端能力与阅读诊断
+
+遇到新的正文跳变，按[项目技能](../.agents/skills/harmony-reading-diagnosis/SKILL.md)取证并补充应对方法。`test_reading_probe` 验证 `--diagnose` 分组、整页与增量区分、行高往返、手动开合、首行位置、报告权限和默认输出兼容。
+
+执行中的阅读回放要覆盖中途回答、操作组换键、首条公开说明被连续命令挤出窗口、运行状态暂缺和真正撤权。逐次检查通知时可见的行数与首行位置，不能只比较最终数组。诊断 28 只标记主动开合，30 记录阅读核验。真机采样中的挂卸载、帧归属和整页重载分开统计。
+
+诊断事件 19 需要区分索引变化、同槽换行和实际屏幕位移。用 `test_pair_visible_geometry_across_index_shifts_without_mistaking_a_new_slot_for_the_old_cell` 复核同一行上移一个索引、零高测量后的替换、缺失帧归属和手势等打断条件。报告时间间隔，不把采样点当连续视频。
+
+运行 `node --test --test-name-pattern="partial active turn cannot" tests/harmony-offline-archive.test.cjs`，用实际 Python 投影依次送入 40 行活动轮、两次带旧轮填充的短页、追加一段后的完整页。确认 40 个显示序号不变、前两次无列表通知，最后只变更末尾操作组并增加两行。按真实请求中的已知索引回填正文，三次增量分别复用 10、40、10 行，阅读器多保留的前文不能冒充上一份响应。版本变化、换会话、错轮、重排、重复键、已有缺页、正文编辑和缺少协商标志不能触发该接续。用事件 31 区分页面行数、本轮行数和跳过的填充行，配对 18、19 查看原首行是否仍在。
+
+[额度页](../docs/quota-display.md)分别检查侧栏直达与设置分类、离开时的迟到结果、不同单位、深浅色和到期撤下。设置首页、挂起与恢复不应触发额度读取。
+
+从仓库根执行下列隔离用例，覆盖公共问答、活动轮次滑窗、计划版本、诊断隐私、钱包和窗口宿主。真实钱包、桌面窗口和移动业务操作不属于这些夹具。
+
+```sh
+PYTHONPATH=tests python3 -B -m unittest test_plan_questions test_session_sync test_reading_probe test_wegoo_wallet test_gateway_contract test_account test_session_resume test_window_hosts test_sketch_stream
+node --test tests/harmony-reading-probe.test.cjs tests/harmony-turn-review.test.cjs tests/harmony-live-reading.test.cjs tests/harmony-native-turn-disclosure.test.cjs tests/harmony-offline-archive.test.cjs
+(cd mobile/flutter && flutter test --no-pub test/plan_question_test.dart test/paragraph_playback_test.dart test/provider_quota_test.dart)
+```
+
+隔离串流用测试密钥、临时监听和合成媒体管道。分别检查静止、连续帧以及客户端停读填满发送缓冲时的会话读取和停止。首帧前注销和关闭服务时故意保持写端打开，验证接收器释放、旧票据不能续租、工作进程只终止一次。结果不代表真实网络、硬解或系统合成帧率。
+
+另按[阅读诊断](../scripts/perf/README.md#鸿蒙阅读诊断)采样同一调试进程。观察长轮运行跨过 100 项时，稳定正文的键、行高、首行与滚动量是否连续。纯命令不应让任务清单读取工具，手动展开仍应读取详情。比较开页、执行、回看、核验和撤权，区分正常追加、历史补齐和无关替换。日志缓冲不是屏幕录像。首次打开没有计时起点时不报点击耗时。
+
 ## 三平台网关与移动端回归
 
 本机自动接入使用 `python3 -B scripts/test-backend.py --source-only -p test_codex_runtime_observation.py` 和 `python3 -B scripts/test-backend.py --source-only -p test_gateway_console.py`。控制通道、临时实例和替身套接字均隔离。覆盖两种启动顺序、登记与连接分离、同一入口重复点击、网关切换、手动检查和零业务激活。另用 `test_codex_linux_desktop.py` 检查旧入口修复、外改保留与登记失败撤回。不要在个人环境调用登记命令代替测试。
@@ -8,6 +32,12 @@
 
 `node --test tests/harmony-native-turn-disclosure.test.cjs tests/harmony-offline-archive.test.cjs` 覆盖摘要首帧、连续追加、详情返回、同一授权刷新和原生通道失效。用 `python3 -B scripts/test-backend.py --source-only` 复验服务端。真机不得用真实发送试探连接。具体结果见[验证记录](../VERIFICATION.md)。
 
+
+### 12 月 21 日八条 Issue 复查
+
+从仓库根运行 `PYTHONPATH=tests python3 -B -m unittest test_gateway_console test_codex_runtime_observation test_gateway_contract test_client_lifecycle test_desktop_runtime_accounts test_tool_images test_uploads_activity`。在 `mobile/flutter` 运行 `flutter test --no-pub test/application_status_test.dart test/desktop_attach_test.dart test/reading_continuity_test.dart test/resume_evidence_test.dart test/network_transport_test.dart test/files_test.dart`。
+
+Linux 本机通道对照使用独立临时目录，启动仅提供合成实例号的 GatewayControl。初始扫描后静置 250 ms，随后三秒计数对 gateway.stop 的读取，再顺序调用 30 次 status 记录往返耗时。并发查询、错误停止记录、监听创建失败、目录移动与关闭唤醒由 test_gateway_console 分别验证。禁止用用户网关做启停压测。
 
 ## 正文窗口与段落滚动
 

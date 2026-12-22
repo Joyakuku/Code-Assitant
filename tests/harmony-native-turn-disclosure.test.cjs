@@ -353,8 +353,12 @@ for (const session of ['main','side']) {
       assert.equal(fresh.renderId,id);assert.equal(mounted.item,fresh);
       assert(!list.contains(previous.sections[0]));assert(!child.item.inlineSteps.length);
       assert.equal(child.summary(),'执行了 2 项操作');assert.equal(mounted.sectionKeys[0],keys[0]);
+      assert.equal(mounted.sectionKeys[1],keys[1],'pending public prose keeps its mounted cell');
+      assert.equal(mounted.sectionKeys[3],keys[3]);
       rows.push(step(String(n)));assert(list.partition(fresh,rows));
       assert.equal(mounted.sectionKeys[0],keys[0]);assert.equal(mounted.sectionKeys[2],keys[2]);
+      assert.equal(mounted.sectionKeys[1],keys[1],'revalidated public prose keeps its mounted cell');
+      assert.equal(mounted.sectionKeys[3],keys[3]);
       assert.equal(child.item,fresh.sections[0]);assert.equal(child.summary(),'执行了 2 项操作');
       assert.equal(child.item.version,fresh.version);assert(!list.takeArrival(fresh));previous=fresh;
     }
@@ -363,3 +367,137 @@ for (const session of ['main','side']) {
     assert.notEqual(other.renderId,id);assert.deepEqual(events,[0]);
   });
 }
+
+test('A07 a truncated public paragraph cannot vanish while tools advance or detail is delayed',()=>{
+  const make=n=>new ReadingRow({key:'g',role:'process',turnId:'t',turnStatus:'inProgress',version:'v'+n,processCount:n});
+  const text='可见说明'.repeat(100),first=make(2);
+  const part=new ReadingRow({...note,text,key:'visible',turnId:'t',version:'stable',truncated:true,
+    attachments:[{name:'secret'}]});
+  part.answer='forbidden';part.bodyNext='stale';part.files=[{version:'old'}];
+  const command=new ReadingRow({role:'activity',key:'tool',turnId:'t',kind:'commandExecution',text:'private'});
+  assert(first.splitProcess([part,command]));
+  const component=new api.ReadingProcess();
+  let last=first, key='';
+  for(let n=3;n<=15;n++){
+    const phase=make(n);phase.retainProcess(last);
+    const [shown]=phase.pendingSections;
+    assert.equal(shown.text,text);
+    assert(shown.truncated&&!shown.answer&&!shown.files.length&&!shown.attachments.length&&!shown.bodyNext);
+    component.item=phase;component.project();
+    if(key)assert.equal(component.sectionKeys[0],key);
+    key=component.sectionKeys[0];last=phase;
+  }
+  assert(last.splitProcess([new ReadingRow({...note,text:'修订',key:'visible',turnId:'t',version:'revised'}),command]));
+  assert.equal(last.sections.find(r=>r.key==='visible').text,'修订');assert.equal(last.pendingSections.length,0);
+});
+
+test('A07 an option prompt remains readable when a completed turn folds its work',()=>{
+  const rows=timeline([q,task,{role:'assistant',interaction:'question',phase:null,text:'选择题'},final('结束')]);
+  const closed=foldReadingTurns(rows,new ProcessChoices(),'session',true);
+  assert.deepEqual(Array.from(closed,r=>r.text),['Question','选择题','用时 1m 1s','结束']);
+  assert.equal(closed.at(-1).answer,'结束');
+});
+
+test('A07 a public cell holds no active owner and rechecks its current quote target on each use',()=>{
+  const make=(version,text='正文',extra={})=>new ReadingRow({...note,key:'p',turnId:'t',version,text,...extra});
+  const group=(n,part)=>{const owner=new ReadingRow({role:'process',key:'g',turnId:'t',version:'v'+n,processCount:n});
+    if(part)owner.sections=[part];return owner;};
+  const first=make('s'), original=group(1,first);
+  const panel=Object.assign(new api.ReadingProcess(),{item:original,session:'main',online:true});
+  panel.aboutToAppear();
+  const key=panel.sectionKeys[0],cell=panel.parts.get(key),current=()=>panel.currentText(key);
+  assert.notEqual(cell,first);assert.equal(cell.text,first.text);assert.equal(current(),first);
+  assert(!cell.files.length&&!cell.attachments.length&&!cell.bodyNext&&!cell.original);
+  let owner=original;
+  for(let i=2;i<=10;i++){
+    const next=group(i);next.retainProcess(owner);panel.rebind(next);
+    assert.equal(panel.sectionKeys[0],key);assert.equal(panel.parts.get(key),cell);
+    assert.equal(current(),null,'nothing in the pending projection can act on the previous row');
+    const latest=make('s');next.pendingSections=[];next.sections=[latest];panel.rebind(next);
+    assert.equal(current(),latest);assert.equal(panel.parts.get(key),cell);
+    owner=next;
+  }
+  panel.rebind(group(11,make('s','修订')));assert.equal(current(),null);
+  const changed=panel.sectionKeys[0];assert.notEqual(changed,key);
+  panel.rebind(group(12,make('new','修订')));assert.notEqual(panel.sectionKeys[0],changed);
+  const last=panel.sectionKeys[0];panel.aboutToDisappear();assert.equal(panel.currentText(last),null);
+});
+
+test('A07 active references, attachments, truncated details and file grants always get fresh cells',()=>{
+  for(const patch of [{text:'[文件](./a.md)'},{text:'![图](./img.png)'},{text:'~~~math\nx+1\n~~~'},
+      {text:'$$x$$'},{truncated:true},{files:[{version:'grant'}]},{attachmentRefs:[{version:'v'}]},
+      {attachments:['image']},{answer:'完整结果'}]){
+    const make=n=>{
+      const owner=new ReadingRow({role:'process',key:'g',turnId:'t',version:'v'+n,processCount:n});
+      const row=Object.assign(new ReadingRow({...note,key:'p',turnId:'t',version:'same'}),patch);
+      owner.sections=[row];return owner;
+    };
+    const original=make(1),panel=Object.assign(new api.ReadingProcess(),{item:original,session:'main',online:true});
+    panel.aboutToAppear();
+    const key=panel.sectionKeys[0];assert(!key.startsWith('prose:'));assert.equal(panel.parts.get(key),original.sections[0]);
+    const pending=make(2);pending.sections=[];pending.retainProcess(original);panel.rebind(pending);
+    assert.notEqual(panel.sectionKeys[0],key);assert(!panel.parts.has(key));assert.equal(panel.currentText(key),null);
+    const fresh=make(2);panel.rebind(fresh);
+    assert.notEqual(panel.sectionKeys[0],key);assert.equal(panel.parts.get(panel.sectionKeys[0]),fresh.sections[0]);
+    panel.aboutToDisappear();
+  }
+});
+
+test('A07 rebinding pure operations or thinking cancels old reads, keeps disclosure and updates an empty label',async()=>{
+  const group=(version,reasoning=0,patch={})=>new ReadingRow({role:'process',key:'g',turnId:'t',
+    version,processCount:1,reasoningCount:reasoning,turnStatus:'inProgress',...patch});
+  const step=(key,kind='commandExecution')=>new ReadingRow({role:kind==='reasoning'?'reasoning':'activity',
+    kind,turnId:'t',key,version:key,text:'text '+key,status:'completed'});
+  const jobs=[],cancelled=[];
+  const read=(row,register)=>new Promise(resolve=>{
+    register(()=>cancelled.push(row.version));jobs.push({version:row.version,resolve});
+  });
+  const panel=Object.assign(new api.ReadingProcess(),{item:group('a'),session:'main',visible:true,read});
+  const gestures=[];panel.onDisclosure=open=>gestures.push(open);
+  panel.aboutToAppear();panel.reveal();assert(panel.revealed&&panel.waiting);
+  panel.rebind(group('b',1));assert.equal(panel.header,'thinking');assert.equal(panel.summary(),'思考摘要');
+  assert.deepEqual(cancelled,['a']);assert.equal(jobs[1].version,'b');assert(panel.revealed);
+  jobs[1].resolve([step('new','reasoning')]);await new Promise(setImmediate);
+  assert.equal(panel.steps[0].key,'new');
+  jobs[0].resolve([step('stale')]);await new Promise(setImmediate);
+  assert.equal(panel.steps[0].key,'new');assert.equal(panel.summary(),'思考摘要');
+  panel.rebind(group('c'));assert.equal(panel.summary(),'执行过程');assert.equal(panel.header,'running');
+  assert.equal(panel.steps.length,0);assert.equal(panel.groups.length,0);assert(panel.waiting);
+  panel.rebind(group('d',0,{processAlert:'failed'}));assert.equal(panel.summary(),'执行记录 · 有失败步骤');
+  jobs[2].resolve([step('stale2')]);jobs[3].resolve([step('active')]);await new Promise(setImmediate);
+  assert.equal(panel.steps[0].key,'active');
+  panel.reveal();assert(!panel.revealed);
+  panel.rebind(group('e',1));assert.equal(panel.summary(),'思考摘要');assert(!panel.revealed);
+  assert.equal(panel.steps.length,0);assert.equal(jobs.length,4);
+  assert.deepEqual(gestures,[true,false]);
+  panel.rebind(group('f',0,{stepsOnly:true}));
+  panel.reveal();assert(panel.waiting);panel.reveal();
+  assert(!panel.waiting);assert.equal(cancelled.at(-1),'f');
+  jobs[4].resolve([step('closed')]);await new Promise(setImmediate);
+  assert.equal(panel.steps.length,0);assert.equal(panel.pending,-1);
+  assert.deepEqual(gestures,[true,false,true,false]);
+  panel.aboutToDisappear();
+});
+
+test('A07 the mounted root switches between command, thinking and an empty summary without remounting',()=>{
+  const page=read('pages/ReadingPage');
+  const Source=vm.runInNewContext(stripTypeScriptTypes(page.slice(page.indexOf('class ReadingSource'),page.indexOf('@Component')))+'\nReadingSource');
+  const source=new Source(),changes=[];
+  const group=(n,patch={})=>new ReadingRow({role:'process',turnId:'t',key:'g',version:'v'+n,
+    turnStatus:'inProgress',processCount:n,reasoningCount:0,...patch});
+  const first=group(1);first.activityLabel='执行了 1 项操作';source.load([first]);
+  const id=first.renderId;
+  const panel=Object.assign(new api.ReadingProcess(),{item:first,session:'main',online:true,
+    watch:listener=>source.watchProcess(id,listener)});
+  source.registerDataChangeListener({onDataChange:i=>changes.push(i),onDataReloaded:()=>changes.push('all')});
+  panel.aboutToAppear();assert.equal(panel.summary(),'执行了 1 项操作');
+  for(const [item,label] of [[group(2,{reasoningCount:2}),'思考摘要'],[group(3),'执行过程'],
+    [group(4,{processAlert:'approval'}),'审批记录'],[group(5,{processAlert:'failed'}),'执行记录 · 有失败步骤']]){
+    source.retainProcesses([item]);source.update([item],true,true);
+    assert.equal(item.renderId,id);assert.equal(panel.item,item);assert.equal(panel.summary(),label);
+    assert.equal(panel.steps.length,0);assert.equal(panel.groups.length,0);
+  }
+  assert.deepEqual(changes,[]);
+  const other=group(6,{turnId:'other'});source.update([other],true,true);
+  assert.notEqual(other.renderId,id);assert.deepEqual(changes,[0]);panel.aboutToDisappear();
+});

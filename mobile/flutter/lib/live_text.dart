@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show ScrollDirection;
+import 'follow_physics.dart';
+import 'paragraph_playback.dart';
 import 'gateway.dart';
 import 'transport.dart';
 
@@ -13,6 +14,7 @@ class TailTracker {
     final sameSession = _ticket == ticket;
     _ticket = ticket;
     final wasLive = _active;
+    final wasAnimating = canAnimate;
     _active = false;
     canAnimate = false;
     final prior = _last;
@@ -25,16 +27,8 @@ class TailTracker {
     _last = (snapshot.binding, turn, key);
     _active = turn.isNotEmpty && snapshot.active && snapshot.turn == turn;
     final sameReader = sameSession && prior?.$1 == snapshot.binding;
-    canAnimate =
-        (_active &&
-            row['turnStatus'] == 'inProgress' &&
-            (prior == null || sameReader)) ||
-        (!snapshot.active &&
-            row['turnStatus'] == 'completed' &&
-            wasLive &&
-            sameReader &&
-            prior == _last);
-    return sameReader &&
+    final appended =
+        sameReader &&
         wasLive &&
         prior != null &&
         prior.$2 == turn &&
@@ -42,9 +36,22 @@ class TailTracker {
         prior.$3 != key &&
         prior.$3.isNotEmpty &&
         messages.length >= 2 &&
-        messages[messages.length - 2]['key'] == prior.$3 &&
-        snapshot.active &&
-        snapshot.turn == turn;
+        messages[messages.length - 2]['key'] == prior.$3;
+    // A live turn sometimes supplies its entire final message in one
+    // snapshot. Only the witnessed append can start it. Later rebuilds may
+    // finish that cursor but must never start the message a second time.
+    final completed =
+        !snapshot.active &&
+        row['turnStatus'] == 'completed' &&
+        liveCandidate(row);
+    canAnimate =
+        (_active &&
+            row['turnStatus'] == 'inProgress' &&
+            (prior == null || sameReader)) ||
+        (completed &&
+            (appended ||
+                sameReader && prior == _last && (wasLive || wasAnimating)));
+    return appended && (_active || completed);
   }
 }
 
@@ -53,6 +60,15 @@ bool liveCandidate(Json row) =>
     str(row['key']).isNotEmpty &&
     !['', 'history'].contains(str(row['turnId'])) &&
     ['inProgress', 'completed'].contains(row['turnStatus']) &&
+    !(row['turnStatus'] == 'inProgress' &&
+        const [
+          'completed',
+          'failed',
+          'interrupted',
+          'cancelled',
+          'canceled',
+          'stopped',
+        ].contains(row['status'])) &&
     ![
       'plan',
       'loading',
@@ -60,6 +76,8 @@ bool liveCandidate(Json row) =>
       'contextCompaction',
     ].contains(row['kind']) &&
     row['interaction'] != 'response' &&
+    // A pending question can keep its turn open until the reader answers.
+    row['interaction'] != 'question' &&
     row['truncated'] != true &&
     row['turnError'] != true &&
     str(row['turnError']).isEmpty &&
@@ -121,110 +139,198 @@ class StreamingProse extends StatefulWidget {
   State<StreamingProse> createState() => _StreamingProseState();
 }
 
-class _StreamingProseState extends State<StreamingProse> {
-  String? pendingDisplay;
+class _StreamingProseState extends State<StreamingProse>
+    with SingleTickerProviderStateMixin {
   String? selected;
-  String get visible => pendingDisplay ?? widget.text;
+  bool enabled = false, motion = false, firstLayout = true;
+  ReadingScrollController? reader;
+  ParagraphCursor? cursor;
+  int reservation = 0;
+  // Only boundaries of already mounted Markdown blocks. Nothing is queued
+  // as a String or Widget, and no stale file opener passes between frames.
+  final starts = <int>[0];
+  AnimationController? _fade;
+  AnimationController get fade => _fade ??= AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 160),
+  );
 
+  String get visible =>
+      widget.text.substring(0, cursor?.shown ?? widget.text.length);
   void release() {
     if (mounted && selected != null) setState(() => selected = null);
   }
 
-  bool enabled = false;
-  int _line = 0, _scanned = 0, _sealed = 0;
-  String _fence = '';
-  void finish() {
-    pendingDisplay = null;
-    _line = _scanned = _sealed = 0;
-    _fence = '';
+  void skip() {
+    if (mounted && cursor != null) setState(finish);
   }
 
-  // Only complete lines participate in the scanner. A partial line can be
-  // revised into a fence, list item or table header by the next fragment.
-  static final opening = RegExp(r'^ {0,3}([\x60]{3,}|~{3,})');
-  static final closing = RegExp(r'^ {0,3}([\x60]+|~+)[ \t]*$');
+  void finish() {
+    if (cursor case final c?) reader?.playback.detach(c);
+    cursor = null;
+    reservation++;
+    _fade?.stop();
+  }
 
-  void append(String previous) {
-    if (!enabled || widget.row['turnStatus'] != 'inProgress') {
-      finish();
-      return;
-    }
-    final text = widget.text;
-    for (
-      var end = text.indexOf('\n', _scanned);
-      end >= 0;
-      end = text.indexOf('\n', _line)
-    ) {
-      final line = text.substring(_line, end).trimRight();
-      _line = end + 1;
-      if (_fence.isNotEmpty) {
-        final match = closing.firstMatch(line)?[1];
-        if (match != null &&
-            match[0] == _fence[0] &&
-            match.length >= _fence.length) {
-          _fence = '';
-          _sealed = _line;
-        }
-      } else if (line.isEmpty) {
-        _sealed = _line;
-      } else {
-        _fence = opening.firstMatch(line)?[1] ?? '';
+  void advance(int previous) {
+    final playback = reader?.playback;
+    final c = cursor ??= ParagraphCursor(previous);
+    final complete = widget.row['turnStatus'] == 'completed';
+    final animate = motion && playback != null;
+    if (animate) playback.attach(c, skip, remeasure);
+    final waiting = c.entering != null;
+    c.advance(widget.text, complete: complete, animate: animate);
+    playback?.sync();
+    if (c.entering case final start?) {
+      if (waiting) return;
+      if (start > starts.last &&
+          widget.text.substring(starts.last, start).trim().isNotEmpty) {
+        starts.add(start);
       }
+      reserve(c);
+    } else if (complete) {
+      finish();
     }
-    _scanned = text.length;
-    final retained = pendingDisplay ?? previous;
-    pendingDisplay = _sealed > retained.length
-        ? text.substring(0, _sealed)
-        : retained;
+  }
+
+  // The existing follow activity owns all scrolling. Begin fading only
+  // after two layouts agree on the measured end and the viewport is idle.
+  void remeasure() {
+    if (_fade?.isAnimating != true || cursor == null) return;
+    fade.stop();
+    reserve(cursor!, resume: true);
+  }
+
+  void reserve(ParagraphCursor c, {bool resume = false}) {
+    final ticket = ++reservation;
+    if (!resume) fade.value = 0;
+    (double, double, Size?)? previous;
+    void settled(Duration _) {
+      if (!mounted || reservation != ticket) return;
+      final view = reader;
+      if (view == null ||
+          !view.hasClients ||
+          view.playback.current != c ||
+          !view.mayFollow()) {
+        skip();
+        return;
+      }
+      final p = view.position;
+      if (!p.hasContentDimensions ||
+          p.extentAfter > .5 ||
+          p.isScrollingNotifier.value) {
+        previous = null;
+        if (p.hasContentDimensions && !p.isScrollingNotifier.value) {
+          view.onGrowth?.call();
+        }
+      } else {
+        final layout = (p.maxScrollExtent, p.viewportDimension, context.size);
+        if (layout == previous) {
+          fade.forward().then((_) {
+            if (!mounted || reservation != ticket) return;
+            setState(() {
+              c.entering = null;
+              advance(c.shown);
+            });
+          });
+          return;
+        }
+        previous = layout;
+      }
+      WidgetsBinding.instance.addPostFrameCallback(settled);
+      WidgetsBinding.instance.scheduleFrame();
+    }
+
+    WidgetsBinding.instance.addPostFrameCallback(settled);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final owner = ReadingScrollController.of(context);
+    if (reader != owner) finish();
+    reader = owner;
     enabled =
         TickerMode.of(context) && (ModalRoute.isCurrentOf(context) ?? true);
-    if (enabled && widget.arrival && widget.follow && _scanned == 0) append('');
+    motion =
+        !MediaQuery.disableAnimationsOf(context) &&
+        !MediaQuery.accessibleNavigationOf(context);
     if (!enabled) {
       selected = null;
       finish();
+    } else if (!motion && cursor?.entering != null) {
+      finish();
+    } else if (firstLayout &&
+        widget.arrival &&
+        widget.follow &&
+        cursor == null &&
+        liveCandidate(widget.row)) {
+      advance(0);
     }
+    firstLayout = false;
   }
 
   @override
   void didUpdateWidget(StreamingProse oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.follow ||
-        !widget.text.startsWith(selected ?? '') ||
-        [
-          'turnId',
-          'key',
-          'phase',
-        ].any((k) => widget.row[k] != oldWidget.row[k])) {
-      selected = null;
-    }
-    if (!widget.follow ||
-        !oldWidget.follow ||
-        !liveCandidate(widget.row) ||
-        !liveCandidate(oldWidget.row) ||
-        oldWidget.row['turnStatus'] != 'inProgress' ||
+    final revised =
         [
           'turnId',
           'key',
           'phase',
         ].any((k) => widget.row[k] != oldWidget.row[k]) ||
-        !widget.text.startsWith(oldWidget.text)) {
+        !widget.text.startsWith(oldWidget.text);
+    if (revised) {
+      selected = null;
+      starts.length = 1;
+    }
+    if (widget.follow) selected = null;
+    final sealing = widget.row['turnStatus'] == 'completed';
+    if (revised ||
+        !enabled ||
+        !widget.follow ||
+        !oldWidget.follow ||
+        !liveCandidate(widget.row) ||
+        !liveCandidate(oldWidget.row) ||
+        (oldWidget.row['turnStatus'] != 'inProgress' &&
+            (!sealing || oldWidget.text != widget.text))) {
       finish();
-    } else if (widget.text != oldWidget.text) {
-      append(oldWidget.text);
-    } else if (widget.row['turnStatus'] == 'completed') {
-      finish();
+    } else if (widget.text != oldWidget.text ||
+        (sealing && oldWidget.row['turnStatus'] != 'completed')) {
+      advance(oldWidget.text.length);
     }
   }
 
   @override
   void dispose() {
     finish();
+    _fade?.dispose();
     super.dispose();
+  }
+
+  Widget blocks(String value) {
+    final entering = cursor?.entering;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final (i, start) in starts.indexed)
+          if (start <= value.length)
+            Padding(
+              padding: EdgeInsets.only(top: i == 0 ? 0 : 12),
+              child: _ParagraphSlot(
+                opacity: entering != null && i == starts.length - 1
+                    ? fade
+                    : null,
+                child: widget.render(
+                  value.substring(
+                    start,
+                    i + 1 < starts.length ? starts[i + 1] : value.length,
+                  ),
+                ),
+              ),
+            ),
+      ],
+    );
   }
 
   @override
@@ -259,7 +365,7 @@ class _StreamingProseState extends State<StreamingProse> {
               }
               return false;
             },
-            child: widget.render(held ?? visible),
+            child: blocks(held ?? visible),
           ),
           if (extra.trim().isNotEmpty)
             if (safeSuffix)
@@ -293,73 +399,21 @@ class ReadingSelection extends Notification {
   }
 }
 
-// Layout reserves the real paragraph height before the follow physics runs.
-// A ticker only samples the nearest viewport while an arrival is pending.
-class ParagraphReveal extends StatefulWidget {
-  const ParagraphReveal({super.key, required this.child, required this.order});
+// Leave the parser mounted when the next paragraph starts. In particular
+// there must be no selectable, tappable or spoken invisible content.
+class _ParagraphSlot extends StatelessWidget {
+  const _ParagraphSlot({required this.opacity, required this.child});
+  final Animation<double>? opacity;
   final Widget child;
-  final int order;
   @override
-  State<ParagraphReveal> createState() => _ParagraphRevealState();
-}
-
-class _ParagraphRevealState extends State<ParagraphReveal>
-    with SingleTickerProviderStateMixin {
-  late final animation = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 160),
-  );
-  int frames = 0;
-  bool started = false;
-  Duration? settled;
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (MediaQuery.disableAnimationsOf(context) ||
-        MediaQuery.accessibleNavigationOf(context) ||
-        !TickerMode.of(context) ||
-        !(ModalRoute.isCurrentOf(context) ?? true)) {
-      animation.value = 1;
-    } else if (!started) {
-      started = true;
-      WidgetsBinding.instance.addPostFrameCallback(waitForLayout);
-    }
-  }
-
-  void waitForLayout(Duration time) {
-    if (!mounted || animation.isCompleted) return;
-    final position = Scrollable.maybeOf(context)?.position;
-    if (position == null ||
-        ++frames > 120 ||
-        position.userScrollDirection != ScrollDirection.idle) {
-      animation.value = 1;
-      return;
-    }
-    if (!position.hasContentDimensions ||
-        position.extentAfter > 0.5 ||
-        position.isScrollingNotifier.value) {
-      settled = null;
-    } else {
-      settled ??= time;
-      if (time - settled! >=
-          Duration(milliseconds: widget.order.clamp(0, 5) * 80)) {
-        animation.forward();
-        return;
-      }
-    }
-    WidgetsBinding.instance.addPostFrameCallback(waitForLayout);
-    WidgetsBinding.instance.scheduleFrame();
-  }
-
-  @override
-  void dispose() {
-    animation.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => FadeTransition(
-    opacity: animation.drive(Tween(begin: .64, end: 1.0)),
-    child: widget.child,
+  Widget build(BuildContext context) => IgnorePointer(
+    ignoring: opacity != null,
+    child: ExcludeSemantics(
+      excluding: opacity != null,
+      child: FadeTransition(
+        opacity: opacity ?? kAlwaysCompleteAnimation,
+        child: child,
+      ),
+    ),
   );
 }

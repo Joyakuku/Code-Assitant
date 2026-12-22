@@ -215,6 +215,11 @@ class Resume(private.WorkspaceEndpoint):
         self.assertEqual((status, result['status']), (200, 'ok'))
         self.assertNotIn('hidden', str(result))
         self.assertNotIn('private-route', str(result))
+        self.assertTrue(0 < result['validFor'] <= 300)
+        account.limits.assert_called_once_with(None, identity, refresh=False)
+        status, _, fresh = self.request('GET', route+'&wallet=1&refresh=1', headers=self.headers)
+        self.assertEqual((status, fresh['binding']), (200, result['binding']))
+        account.limits.assert_called_with(None, identity, refresh=True)
         account.context.side_effect = [identity, dict(identity, _routeCacheKey='changed')]
         result = self.request('GET', route, headers=self.headers)[2]
         self.assertEqual((result['status'], result['windows']), ('unavailable', []))

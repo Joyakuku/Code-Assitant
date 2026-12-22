@@ -106,7 +106,7 @@ class GatewayServer(ThreadingHTTPServer):
         self.transfer_directory = data_dir if shared is None else shared.transfer_directory
         self.auth_owner = shared is None
         self.streams = (getattr(shared,'streams',None) if shared else
-                        Streams(data_dir) if data_dir and platform.system() == 'Linux' else None)
+                        Streams(data_dir) if data_dir else None)
         self.owns_clients = shared is None and data_dir is not None
         borrowed_updates = shared.updates if shared is not None else updates
         self.updates_owner = borrowed_updates is None
@@ -675,9 +675,9 @@ class Handler(BaseHTTPRequestHandler):
                                          "instanceId": self.server.instance_id, "cookieName": self.server.auth.cookie_name,
                                          **({'draftIdentity': self.server.auth.draft_identity, 'sessionSync': self.server.auth.session_sync} if session else {'authStatus': self.rejection()}),
                                          **({'displayPreferences': {'version': 1, 'gatewayId': self.server.display_gateway_id, 'sync': True}} if session else {}),
-                                         **({'windowStream': 1} if session and getattr(self.server,'streams',None) and session.get('trustedDevice') else {}),
+                                         **app_stream.capabilities(self.server, session, self.headers),
                                          **({'releases': 1} if session and getattr(self.server, 'releases', None) else {}),
-                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionContinuity': 1, 'accountQuota': 1, 'backgroundTasks': 1} if session else {}),
+                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionContinuity': 1, 'sessionProse': 1, 'accountQuota': 1, 'walletQuota': 1, 'backgroundTasks': 1} if session else {}),
                                          **({'enabledClients': self.server.desktop_sessions.navigation_clients() if self.server.desktop_sessions else ['codex']} if session else {}),
                                          **({'listCacheIdentity': hashlib.sha256((self.server.instance_id + '\0' + session['csrf']).encode()).hexdigest()} if session else {}),
                                          **({"computer": {"name": socket.gethostname(), "platform": platform.system()}} if session else {}),
@@ -1143,9 +1143,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.output(200, manager.public())
             if path == '/api/account/quota':
                 from bridge.features.accounts import mobile_quota
-                if write or set(query) != {'client'} or len(query['client']) != 1:
+                options = {key: value for key, value in query.items() if key != 'client'}
+                if (write or len(query.get('client', [])) != 1 or
+                        options not in ({}, {'wallet': ['1']}, {'wallet': ['1'], 'refresh': ['1']})):
                     raise ValueError('额度查询参数无效')
-                return self.output(200, mobile_quota.read(self.server, query['client'][0]))
+                return self.output(200, mobile_quota.read(self.server, query['client'][0],
+                    money='wallet' in options, refresh='refresh' in options))
             account_bridge = self.server.bridge
             if path == '/api/account' or path.startswith('/api/accounts') or path == '/api/account/reset':
                 entry = query.get('entry', ['desktop'])[0]
@@ -1838,7 +1841,13 @@ class Handler(BaseHTTPRequestHandler):
                         lookup = delivery_request({**query, 'id': query['deliveryId']},
                                                   self.server.auth.session_sync['gatewayId'], thread_id)
                         query = {k: v for k, v in query.items() if k not in ('deliveryId', 'account', 'gatewayId')}
+                    prose = query.pop('prose', None)
                     mode, options = sync_query(query)
+                    if prose is not None:
+                        if (prose != ['1'] or bridge.host != 'local' or query.get('host') != ['local']
+                                or mode not in ('recent', 'older', 'range', 'process') or lookup):
+                            raise ValueError('此读取不支持独立正文')
+                        options['prose'] = True
                     if 'scan' in options:
                         raise ValueError('此会话不使用原生续页令牌')
                     if mode == 'watch':
@@ -2174,20 +2183,32 @@ class Handler(BaseHTTPRequestHandler):
         return self.attachment_preview(artifact, served_variant, private=side is not None or getattr(bridge, 'temporary', False), download=download)
 
     def attachment_preview(self, artifact, served_variant, private=False, download=False):
-        data = preview_data(artifact, download)
+        # Only an explicit open may request a full-size cacheable image.
+        # Apply the size and membership checks before honoring even a 304.
+        revalidate = (self.headers.get('X-Bridge-Preview') == 'revalidate'
+                      and self.headers.get('Range') is None
+                      and served_variant in ('original', 'desktop', 'tool', 'native'))
+        data = preview_data(artifact, download or revalidate)
         if not self.session_transfer_allowed():
             return
         etag = '"' + artifact["previewSha256"] + '"'
-        cache_control = 'private, no-store' if private or download or served_variant == 'fallback-original' else 'private, max-age=31536000, immutable'
+        if private or download or served_variant == 'fallback-original':
+            cache_control = 'private, no-store'
+        elif revalidate:
+            cache_control = 'private, no-cache, must-revalidate'
+        else:
+            cache_control = 'private, max-age=31536000, immutable'
         if self.headers.get("If-None-Match") == etag:
             self.send_response(304)
             self.headers_common(cache_control)
+            self.send_header("Vary", "X-Bridge-Preview, Cookie")
             self.send_header("ETag", etag)
             self.send_header("X-Preview-Variant", served_variant)
             self.end_headers()
             return
         self.send_response(200)
         self.headers_common(cache_control)
+        self.send_header("Vary", "X-Bridge-Preview, Cookie")
         self.send_header("Content-Type", artifact["previewMime"])
         self.send_header("Content-Length", str(len(data)))
         self.send_header("ETag", etag)
@@ -2199,29 +2220,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def desktop_image_preview(self, bridge, thread_id, image_id, download=False):
         artifact, served_variant = bridge.desktop_image_preview(thread_id, image_id)
-        if download:
-            return self.attachment_preview(artifact, served_variant, download=True)
-        data = preview_data(artifact, download)
-        if not self.session_transfer_allowed():
-            return
-        etag = '"' + artifact["previewSha256"] + '"'
-        if self.headers.get("If-None-Match") == etag:
-            self.send_response(304)
-            self.headers_common("private, max-age=31536000, immutable")
-            self.send_header("ETag", etag)
-            self.send_header("X-Preview-Variant", served_variant)
-            self.end_headers()
-            return
-        self.send_response(200)
-        self.headers_common("private, max-age=31536000, immutable")
-        self.send_header("Content-Type", artifact["previewMime"])
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("ETag", etag)
-        self.send_header("X-Preview-Variant", served_variant)
-        self.send_header("Content-Disposition", "inline; filename*=UTF-8''" + quote(artifact["name"], safe=""))
-        self.end_headers()
-        self.wfile.write(data)
-        self.record_session_bytes(len(data))
+        return self.attachment_preview(artifact, served_variant, download=download)
 
     def sync_watch(self, read, source, options):
         wait_ms = options.pop('waitMs', 0)

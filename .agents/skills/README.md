@@ -7,6 +7,7 @@
 | [write-notes-like-deepseek](write-notes-like-deepseek/SKILL.md) | 记录非平凡决定、备选方案、后果和验证；校验脚本见 `scripts/`。 | [czm15053/write-notes-like-deepseek@72573a5](https://github.com/czm15053/write-notes-like-deepseek/commit/72573a5b179de7798bbb7c4aeacdc0df6bf62439) |
 | [apple-design](apple-design/SKILL.md) | 评审鸿蒙、Apple 和跨平台界面的可读性、层级、触控、无障碍与明暗主题。 | [dickwu/apple-design-skill@ab027f0](https://github.com/dickwu/apple-design-skill/commit/ab027f02f51572fcf494cbc182dd26b888a1d2bd) |
 | [harmony-perf-lab](harmony-perf-lab/SKILL.md) | 复用鸿蒙构建和签名，执行已授权的保数据覆盖安装与八档连接配对测试，支持隔离串流和草图探查。 | 本项目维护 |
+| [harmony-reading-diagnosis](harmony-reading-diagnosis/SKILL.md) | 结合调试包数值事件和网关行索引定位正文跳闪、历史重排、首屏慢与滚动回跳。 | 本项目维护 |
 | [harmony-visual-reply](harmony-visual-reply/SKILL.md) | Codex 与 DSH 请求用户标注草图。 | 本项目维护 |
 | [harmony-stream-apps](harmony-stream-apps/SKILL.md) | Codex 与 DSH 按明确请求管理平板可信应用清单。 | 本项目维护 |
 

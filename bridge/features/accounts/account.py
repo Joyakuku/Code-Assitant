@@ -217,8 +217,15 @@ class Account:
         # Called under the shared account lock by both account views.
         key = context.get('_routeCacheKey', context['accountKey'])
         cached = self.usage_cache.get(key)
-        if not refresh and cached and time.time()-cached['checkedAt'] < 300:
-            return copy.deepcopy(cached['value'])
+        if not refresh and cached:
+            now, checked = time.time(), cached['checkedAt']
+            # Refresh once when an observed window rolls over. A server still
+            # returning the previous reset must not trigger a read on every call.
+            if 0 <= now - checked < 300 and not any(
+                    checked < window['resetsAt'] <= now
+                    for limit in cached['value']['limits'] for window in limit['windows']
+                    if number(window.get('resetsAt'))):
+                return copy.deepcopy(cached['value'])
         value = normalize_limits(rpc.request('account/rateLimits/read'))
         value['updatedAt'] = time.time()
         self.usage_cache[key] = {'checkedAt':value['updatedAt'], 'value':value}

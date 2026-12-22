@@ -721,7 +721,9 @@ class PrivateTransport
       throw StateError('连接已切换');
     }
     if (_cookie.isNotEmpty) req.headers.set('Cookie', _cookie);
-    if (image && uri.path.contains('/files/')) {
+    // Cached history attachments also open through this authenticated route.
+    // Without the intent the gateway applies the automatic thumbnail limit.
+    if (image) {
       req.headers.set('X-Bridge-Preview', 'revalidate');
     }
     if (validator != null) req.headers.set('If-None-Match', validator);
@@ -923,8 +925,15 @@ class PrivateTransport
           await save('cookie:$_host', _cookie);
         }
       }
-      if (_cookie.isEmpty || _csrf.isEmpty || data['authenticated'] != true) {
-        throw GatewayIdentityRejected();
+      if (data['authenticated'] != true) {
+        throw GatewayIdentityRejected(
+          data['authenticated'] == false
+              ? AuthFailure.expired
+              : AuthFailure.protocol,
+        );
+      }
+      if (_cookie.isEmpty || _csrf.isEmpty) {
+        throw GatewayIdentityRejected(AuthFailure.incomplete);
       }
     }
     return data;
