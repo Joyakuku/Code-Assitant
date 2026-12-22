@@ -1,16 +1,17 @@
 """Optional, local-only Qt shell. The gateway never imports Qt."""
 import hashlib
+import math
 import os
 import sys
 import threading
 import time
 
 from PySide6.QtCore import QFileSystemWatcher, QObject, QLockFile, QTimer, Signal, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor, QPen
+from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor, QPen, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QDialog, QLabel, QMenu, QPushButton,
-                               QSystemTrayIcon, QVBoxLayout)
-from .console import Status, register_desktop, snapshot
+                               QCheckBox, QFrame, QHBoxLayout, QSystemTrayIcon, QVBoxLayout)
+from .console import Status, register_desktop, snapshot, watch_snapshot
 
 
 def icon(verified):
@@ -44,6 +45,9 @@ class Tray(QObject):
         self.probing = False
         self.generation = 0
         self.registering = False
+        self.watch_until = 0.0
+        self.watch_timer = QTimer(self)
+        self.watch_timer.timeout.connect(self.watch_tick)
         self.current = Status('正在检查网关', '等待本机核验')
         self.tray = QSystemTrayIcon(self)
         self.menu = QMenu()
@@ -54,69 +58,124 @@ class Tray(QObject):
         self.menu.addAction('检查连接', self.probe)
         self.register_action = self.menu.addAction('下次启动 Codex 时自动接入', self.register)
         self.menu.addAction('版本与更新', self.show_version)
+        self.authorize_action = self.menu.addAction('版本更新授权', self.authorize_updates)
         self.menu.addAction('托盘设置', self.show_settings)
         self.menu.addSeparator()
-        self.menu.addAction('退出托盘（网关继续运行）', QApplication.quit)
+        self.quit_action = self.menu.addAction('退出托盘（网关继续运行）', QApplication.quit)
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self.activated)
         self.menu.aboutToShow.connect(self.refresh)
         self.window = QDialog()
         self.window.setWindowTitle('Code Assitant · 电脑网关')
-        self.window.setMinimumWidth(360)
+        self.window.setMinimumWidth(456)
+        self.window.resize(504, 500)
         layout = QVBoxLayout(self.window)
-        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(14)
-        self.heading = QLabel()
-        font = self.heading.font()
-        font.setPointSizeF(max(16, font.pointSizeF() * 1.35))
-        font.setBold(True)
-        self.heading.setFont(font)
-        self.details = QLabel()
-        self.details.setTextFormat(Qt.PlainText)
-        self.details.setWordWrap(True)
-        self.details.setTextInteractionFlags(Qt.NoTextInteraction)
-        layout.addWidget(self.heading)
-        layout.addWidget(self.details)
-        self.register_button = QPushButton(self.register_action.text())
-        self.register_button.clicked.connect(self.register)
-        layout.addWidget(self.register_button)
-        self.registration = QLabel()
-        self.registration.setWordWrap(True)
-        layout.addWidget(self.registration)
-        for text, callback in [('重新检查连接', self.probe), ('复制私网地址', self.copy_origin),
-                               ('检查网关更新', self.check_update)]:
-            button = QPushButton(text)
-            button.clicked.connect(callback)
-            layout.addWidget(button)
-            if text.startswith('复制'):
-                self.copy_button = button
-            if text.startswith('检查网关'):
-                self.check_button = button
-        self.message = QLabel('更新和维护操作需在本机命令行确认。')
-        self.message.setWordWrap(True)
+
+        def label(text='', role='body', wrap=False):
+            widget = QLabel(text)
+            widget.setObjectName(role)
+            widget.setTextFormat(Qt.PlainText)
+            widget.setWordWrap(wrap)
+            return widget
+
+        def button(text, callback, role=''):
+            widget = QPushButton(text)
+            widget.setObjectName(role)
+            widget.clicked.connect(callback)
+            widget.setCursor(Qt.PointingHandCursor)
+            widget.setAutoDefault(False)
+            return widget
+
+        def section(title):
+            frame = QFrame()
+            frame.setObjectName('section')
+            content = QVBoxLayout(frame)
+            content.setContentsMargins(17, 15, 17, 15)
+            content.setSpacing(10)
+            row = QHBoxLayout()
+            row.addWidget(label(title, 'title'))
+            row.addStretch()
+            badge = label()
+            row.addWidget(badge)
+            content.addLayout(row)
+            layout.addWidget(frame)
+            return content, badge
+
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        self.brand = label()
+        header.addWidget(self.brand)
+        identity = QVBoxLayout()
+        identity.setSpacing(3)
+        identity.addWidget(label('电脑网关', 'heading'))
+        self.version = label('Code Assitant', 'muted')
+        identity.addWidget(self.version)
+        header.addLayout(identity)
+        header.addStretch()
+        self.header = header
+        self.heading = label()
+        header.addWidget(self.heading, 0, Qt.AlignVCenter)
+        layout.addLayout(header)
+
+        private, self.network_state = section('Tailscale 私网')
+        self.address = label('', 'address', True)
+        self.address.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        self.address.setAccessibleName('手机连接地址')
+        private.addWidget(self.address)
+        actions = QHBoxLayout()
+        self.network_note = label('', 'muted', True)
+        actions.addWidget(self.network_note, 1)
+        self.copy_button = button('复制地址', self.copy_origin)
+        actions.addWidget(self.copy_button)
+        private.addLayout(actions)
+
+        desktop, self.desktop_state = section('Codex 桌面端')
+        self.details = label('', 'body', True)
+        desktop.addWidget(self.details)
+        self.registration = label('', 'muted', True)
+        desktop.addWidget(self.registration)
+        controls = QHBoxLayout()
+        self.register_button = button('登记启动入口', self.register, 'primary')
+        self.probe_button = button('检查连接', self.probe)
+        controls.addWidget(self.register_button)
+        controls.addWidget(self.probe_button)
+        controls.addStretch()
+        desktop.addLayout(controls)
+        self.message = label('', 'muted', True)
         layout.addWidget(self.message)
-        self.auto_check = QPushButton('实例变更时自动检查连接（本次运行）')
-        self.auto_check.setCheckable(True)
+
+        self.options = QFrame()
+        self.options.setObjectName('section')
+        self.settings_layout = QVBoxLayout(self.options)
+        self.settings_layout.setContentsMargins(16, 14, 16, 14)
+        self.settings_layout.setSpacing(10)
+        self.auto_check = QCheckBox('实例变更时自动检查连接')
         self.auto_check.setChecked(True)
         self.auto_check.toggled.connect(self.auto_changed)
-        self.auto_check.hide()
-        self.setting = QPushButton('托盘设置与管理命令')
+        self.settings_layout.addWidget(self.auto_check)
+        self.instructions = label('退出托盘后，网关仍会运行。使用 manage.py 管理已登记的网关。', 'muted', True)
+        self.settings_layout.addWidget(self.instructions)
+        self.check_button = button('检查网关更新', self.check_update)
+        self.settings_layout.addWidget(self.check_button, 0, Qt.AlignLeft)
+        self.options.hide()
+        layout.addWidget(self.options)
+        layout.addStretch()
+        self.footer = QHBoxLayout()
+        self.setting = button('设置', self.toggle_settings, 'subtle')
         self.setting.setCheckable(True)
-        self.instructions = QLabel('在原配置目录使用 manage.py，按需指定 --config。\n'
-            '使用 start、stop 或 restart 管理托管实例。\n'
-            '使用 install 或 rollback 切换已验版本。\n'
-            '托盘和网关分别启动，不修改系统登录设置。')
-        self.instructions.hide()
-        self.setting.toggled.connect(self.instructions.setVisible)
-        self.setting.toggled.connect(self.auto_check.setVisible)
-        layout.addWidget(self.setting)
-        layout.addWidget(self.auto_check)
-        layout.addWidget(self.instructions)
-        self.quit = QPushButton('退出托盘，保留网关')
-        self.quit.clicked.connect(QApplication.quit)
-        layout.addWidget(self.quit)
-        for button in self.window.findChildren(QPushButton):
-            button.setAutoDefault(False)
+        self.footer.addWidget(self.setting)
+        self.authorize_button = button('更新授权', self.authorize_updates, 'subtle')
+        self.authorize_button.setToolTip('管理 Android 与鸿蒙设备的本机签名授权')
+        self.footer.addWidget(self.authorize_button)
+        self.footer.addStretch()
+        self.quit = button('退出托盘', QApplication.quit, 'subtle')
+        self.quit.setToolTip('保留后台网关和私网转发')
+        self.footer.addWidget(self.quit)
+        layout.addLayout(self.footer)
+        self.apply_theme()
+        QApplication.instance().paletteChanged.connect(self.apply_theme)
         self.received.connect(self.completed)
         self.update_result.connect(self.updated)
         self.registration_result.connect(self.registered)
@@ -128,6 +187,59 @@ class Tray(QObject):
         self.watcher.fileChanged.connect(self.panel)
         self.last_record = None
         self.panel()
+
+    def apply_theme(self, *_):
+        dark = QApplication.palette().color(QPalette.Window).lightness() < 128
+        bg, surface, border, ink, muted, hover, accent, strong, tint, warm, warning, disabled = (
+            ('#161c23', '#202832', '#394552', '#edf4fc', '#b4c1d0', '#2d3945', '#76e0c3',
+             '#126751', '#193f38', '#ffcd85', '#483722', '#8593a2') if dark else
+            ('#f3f6f8', '#ffffff', '#dbe2e7', '#182b39', '#516578', '#eaf0f4', '#10634f',
+             '#116b56', '#e2f4ed', '#8b5008', '#fff1d8', '#798997'))
+        self.window.setStyleSheet(f"""
+            QDialog {{ background: {bg}; }}
+            QLabel, QCheckBox {{ color: {ink}; background: transparent; }}
+            QFrame#section {{ background: {surface}; border: 1px solid {border}; border-radius: 14px; }}
+            QLabel#heading {{ font-size: 17pt; font-weight: 700; }}
+            QLabel#title {{ font-size: 11pt; font-weight: 600; }}
+            QLabel#body, QLabel#address, QCheckBox {{ font-size: 10pt; }}
+            QLabel#address {{ background: {bg}; border-radius: 6px; padding: 9px; }}
+            QLabel#muted {{ color: {muted}; font-size: 9.5pt; }}
+            QLineEdit, QComboBox {{ background: {surface}; color: {ink}; border: 1px solid {border};
+                                    border-radius: 7px; padding: 7px 9px; font-size: 10pt; min-height: 18px; }}
+            QLineEdit:focus, QComboBox:focus {{ border-color: {accent}; }}
+            QLabel#ok, QLabel#attention, QLabel#neutral {{
+                padding: 4px 10px; border-radius: 10px; font-weight: 600; font-size: 9pt;
+            }}
+            QLabel#ok {{ color: {accent}; background: {tint}; }}
+            QLabel#attention {{ color: {warm}; background: {warning}; }}
+            QLabel#neutral {{ color: {muted}; background: {bg}; }}
+            QPushButton {{ background: {surface}; color: {ink}; border: 1px solid {border};
+                          border-radius: 7px; padding: 7px 13px; font-size: 10pt; min-height: 18px; }}
+            QPushButton#subtle, QPushButton#stop {{ background: transparent; border-color: transparent; }}
+            QPushButton#subtle {{ color: {muted}; }}
+            QPushButton#stop {{ color: {'#ffaaa2' if dark else '#ab3937'}; }}
+            QPushButton:hover, QPushButton#subtle:hover, QPushButton#stop:hover,
+            QPushButton:checked {{ background: {hover}; }}
+            QPushButton#primary {{ background: {strong}; color: white; border-color: {strong}; }}
+            QPushButton#primary:hover {{ background: #167d66; }}
+            QPushButton:focus {{ border: 2px solid {accent}; padding: 6px 12px; }}
+            QPushButton:pressed, QPushButton#primary:pressed {{ background: #11473d; color: white; }}
+            QPushButton:disabled, QPushButton#primary:disabled {{
+                background: {bg}; color: {disabled}; border-color: {border}; }}
+        """)
+
+    @staticmethod
+    def badge(widget, text, role):
+        widget.setText(text)
+        if widget.objectName() != role:
+            widget.setObjectName(role)
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+
+    def toggle_settings(self, checked):
+        self.options.setVisible(checked)
+        self.setting.setText('收起设置' if checked else '设置')
+        self.window.resize(self.window.width(), self.window.sizeHint().height())
 
     def activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -141,12 +253,19 @@ class Tray(QObject):
 
     def show_settings(self):
         self.setting.setChecked(True)
+        self.toggle_settings(True)
         self.show()
         self.auto_check.setFocus()
 
     def show_version(self):
-        self.show()
+        self.show_settings()
         self.check_button.setFocus()
+
+    def authorize_updates(self):
+        from .update_authorization import UpdateAuthorization
+        panel = UpdateAuthorization(self.manager.directory, self.window)
+        panel.exec()
+        panel.deleteLater()
 
     def auto_changed(self, enabled):
         if enabled:
@@ -168,7 +287,7 @@ class Tray(QObject):
         if record != self.last_record:
             self.last_record = record
             self.generation += 1
-            self.message.setText('更新和维护操作需在本机命令行确认。')
+            self.message.clear()
             self.render(Status('正在检查网关', '控制记录已变化'))
             if self.auto_check.isChecked():
                 self.refresh()
@@ -180,15 +299,23 @@ class Tray(QObject):
         if not self.registering:
             self.refresh(probe=True)
 
-    def refresh(self, *, probe=False):
+    def refresh(self, *, probe=False, watch=False):
+        if self.registering:
+            return
         if self.running:
             if not probe or self.probing:
                 return
             self.generation += 1
         self.probing = probe
+        if probe:
+            self.probe_button.setText('正在检查…')
+            self.probe_button.setEnabled(False)
         self.running = True
-        generation = self.generation
-        threading.Thread(target=lambda: self.received.emit(generation, snapshot(self.manager, probe=probe)), daemon=True).start()
+        generation, previous = self.generation, self.current
+        def read():
+            state = watch_snapshot(self.manager, previous) if watch else snapshot(self.manager, probe=probe)
+            self.received.emit(generation, state)
+        threading.Thread(target=read, daemon=True).start()
 
     def completed(self, generation, result):
         if generation == self.generation:
@@ -200,34 +327,103 @@ class Tray(QObject):
         self.tray.setIcon(icon(bool(state.origin)))
         self.title.setText(state.label)
         self.tray.setToolTip(state.label + ' · ' + state.detail + '\nCodex　' + state.desktop_detail)
-        self.heading.setText(state.label)
-        stamp = time.strftime('%H:%M:%S', time.localtime(state.checked)) if state.checked else '未核验'
-        self.details.setText(f'私网　{state.detail}\nCodex　{state.desktop_detail}\n\n版本　{state.version}\n启动方式　{state.mode}\n'
-                             f'已启用接入　{state.entries if state.entries is not None else "未知"}\n'
-                             f'私网核验　{stamp}\n{state.origin}')
+        self.brand.setPixmap(icon(bool(state.instance)).pixmap(44, 44))
+        self.version.setText(f'Code Assitant   {state.version}   ·   {state.mode}' if state.instance else 'Code Assitant')
+        self.version.setToolTip(f'已启用 {state.entries} 个接入' if state.entries is not None else '')
+        self.badge(self.heading, '运行中' if state.instance else state.label, 'ok' if state.instance else 'neutral')
+        stamp = time.strftime('%H:%M:%S', time.localtime(state.checked)) if state.checked else ''
+        local = state.mode == '本机模式'
+        self.badge(self.network_state, '已核验' if state.origin else '仅本机' if local else '待核验',
+                   'ok' if state.origin else 'neutral')
+        self.address.setText(state.origin or state.detail)
+        self.network_note.setText(f'手机连接地址   ·   {stamp} 核验' if state.origin else
+                                  '私网就绪后自动连接' if local else '核验通过后可复制手机连接地址')
+        repair = state.desktop in ('需退出 Codex', '需重新登记')
+        self.watch_until = time.monotonic() + state.watch_seconds if state.watch_seconds else 0.0
+        if self.watch_until:
+            self.watch_timer.start(1000)
+        else:
+            self.watch_timer.stop()
+        if repair:
+            self.badge(self.desktop_state, '登记已失效', 'attention')
+        elif self.watch_until:
+            self.badge(self.desktop_state, '等待启动', 'neutral')
+        else:
+            role = {'已连接': 'ok', '未连接': 'attention'}.get(state.desktop, 'neutral')
+            self.badge(self.desktop_state, state.desktop, role)
+        if state.registered and self.message.text().startswith('未确认登记'):
+            self.message.clear()
+        self.details.setText('启动入口指向其他网关' if repair else
+                             '已登记，下次启动将自动接入' if state.registered else '尚未登记启动入口')
+        self.details.setVisible(repair or state.registered is not None)
+        self.probe_button.setText('检查连接')
+        self.probe_button.setEnabled(not self.registering)
         self.render_registration()
         for action in (self.copy, self.copy_button):
             action.setEnabled(bool(state.origin))
-            action.setToolTip('复制核验过的地址' if state.origin else '请先通过私网映射检查')
+            action.setToolTip('复制已核验的地址' if state.origin else '请先通过私网映射检查')
+
+    def watch_tick(self):
+        if not self.watch_until:
+            return
+        remaining = math.ceil(self.watch_until - time.monotonic())
+        if remaining <= 0:
+            self.watch_timer.stop()
+            self.watch_until = 0.0
+            self.badge(self.desktop_state, '正在核对', 'neutral')
+            self.registration.setText('正在核对连接结果，已登记的启动入口会保留。')
+            self.refresh()
+            return
+        self.watch_label(remaining)
+        if remaining % 5 == 0:
+            self.refresh(watch=True)
+
+    def watch_label(self, remaining):
+        self.registration.setText(f'现在可以从 Windows 开始菜单打开 Codex。自动检测剩余 '
+                                  f'{remaining // 60:02}:{remaining % 60:02}。')
 
     def render_registration(self):
         state = self.current
+        repair = state.desktop in ('需退出 Codex', '需重新登记')
+        caption = '重新登记' if repair else '登记启动入口'
         for action in (self.register_action, self.register_button):
             action.setEnabled(state.can_register and not self.registering)
+            action.setText('正在登记…' if self.registering else caption)
+        self.register_button.setVisible(state.can_register or self.registering)
         text = ''
         if self.registering:
-            text = '正在核验本机启动入口…'
+            self.badge(self.desktop_state, '正在登记', 'neutral')
+            self.details.setText('请等登记完成后再打开 ChatGPT 或 Codex' if sys.platform == 'win32'
+                                 else '请等登记完成后再打开 Codex')
+            self.details.show()
+            text = ('正在核验启动组件。看到 5 分钟倒计时后，就可以打开 Codex。'
+                    if sys.platform == 'win32' else '正在核验启动入口，请稍候。')
+        elif state.desktop == '需退出 Codex':
+            text = '请先保存工作并完全退出 ChatGPT 或 Codex，然后点击“检查连接”。原进程退出后即可重新登记。'
+        elif state.desktop == '需重新登记':
+            text = '请保持 ChatGPT 和 Codex 关闭，点击“重新登记”。看到“等待启动”后再打开桌面应用。'
+        elif self.watch_until:
+            self.registration.show()
+            self.watch_label(state.watch_seconds)
+            return
         elif state.registered and state.desktop == '未连接':
-            text = '已登记。工作结束后，请正常退出 Codex，再从已登记入口打开。'
+            text = ('点击“检查连接”可开始 5 分钟自动检测。若登记时 Codex 已在运行，请保存工作后退出并从开始菜单重开。'
+                    if sys.platform == 'win32' else '请从已登记的入口打开 Codex。如果登记时已在运行，请在工作结束后正常退出并重开。')
         elif state.can_register:
-            text = '只登记以后的启动入口，当前窗口和任务保持不变。'
+            text = '登记后，下次从系统入口打开 Codex 时会自动接入。当前任务不受影响。'
+        elif state.desktop == '未启用':
+            text = '请先启用本机的 Codex 桌面接入。'
         self.registration.setText(text)
         self.registration.setVisible(bool(text))
 
     def register(self):
         if self.registering or not self.current.can_register:
             return
+        self.generation += 1
+        self.running = False
         self.registering = True
+        self.message.clear()
+        self.probe_button.setEnabled(False)
         generation, instance = self.generation, self.current.instance
         self.render_registration()
         self.window.show()
@@ -244,18 +440,21 @@ class Tray(QObject):
     def registered(self, generation, ok):
         self.registering = False
         if generation != self.generation:
-            self.render_registration()
+            self.probe_button.setEnabled(not self.running or not self.probing)
+            self.refresh()
             return
         # Discard older status probes, including those started while registering.
         self.generation += 1
         self.running = False
-        self.message.setText('已登记，当前窗口不受影响。' if ok else
-                             '未确认登记。请核对本机 Codex 安装和启动入口，再检查连接。')
+        self.message.setText('' if ok else '未确认登记。请先核对最新状态。若 Codex 已提前打开，请保存工作并完全退出后再登记。')
+        self.registration.setText('正在复核登记结果，请稍候。')
         self.refresh()
 
     def copy_origin(self):
         if self.current.origin and 0 <= time.time() - self.current.checked <= 120:
             QApplication.clipboard().setText(self.current.origin)
+            self.copy_button.setText('已复制')
+            QTimer.singleShot(1800, lambda: self.copy_button.setText('复制地址'))
         else:
             self.refresh()
 
@@ -277,7 +476,7 @@ class Tray(QObject):
         self.check_button.setEnabled(True)
 
 
-def run(manager):
+def run(manager, *, factory=Tray, wait_for_exit=False):
     if sys.platform.startswith('linux') and not (os.environ.get('WAYLAND_DISPLAY') or os.environ.get('DISPLAY')
                                                   or os.environ.get('QT_QPA_PLATFORM')):
         raise ValueError('没有图形会话，请使用 manage.py status')
@@ -287,7 +486,7 @@ def run(manager):
         raise ValueError('请先指定有效的网关配置目录')
     name = 'assitant-' + hashlib.sha256(str(manager.config).encode()).hexdigest()[:24]
     lock = QLockFile(str(manager.directory / 'tray.lock'))
-    if not lock.tryLock(0):
+    if not lock.tryLock(15000 if wait_for_exit else 0):
         client = QLocalSocket()
         client.connectToServer(name)
         if not client.waitForConnected(1500):
@@ -299,7 +498,7 @@ def run(manager):
     QLocalServer.removeServer(name)
     if not server.listen(name):
         raise ValueError('无法建立只限当前用户的托盘入口')
-    tray = Tray(manager)
+    tray = factory(manager)
     def raise_window():
         while server.hasPendingConnections():
             server.nextPendingConnection().deleteLater()

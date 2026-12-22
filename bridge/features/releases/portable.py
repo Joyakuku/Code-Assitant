@@ -1,0 +1,84 @@
+"""Portable Windows package pinned by the signed stable release inventory."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import secrets
+import shutil
+import tempfile
+import zipfile
+
+from . import cache, manifest
+
+
+def version(tag):
+    if not isinstance(tag, str) or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+        raise ValueError('无法识别网关版本')
+    return tuple(map(int, tag[1:].split('.')))
+
+
+def package(item, current):
+    tag = item['tag']
+    if version(tag) <= version(current):
+        return None
+    if not item['compatible'] or item['version'] != tag[1:]:
+        raise ValueError('请手动升级管理工具')
+    # No URL, program name or arguments are taken from release notes.
+    pins = [line for line in item['notes'].splitlines() if line.startswith('Windows-x64-SHA256:')]
+    if len(pins) != 1 or not re.fullmatch('Windows-x64-SHA256: [0-9a-f]{64}', pins[0]):
+        raise ValueError('新版未提供可核验的便携包')
+    name = f'Code-Assitant-{tag}-Windows-x64'
+    return name, manifest.ROOT + 'windows-' + tag + '/' + name + '.zip', pins[0].split()[1]
+
+
+def unpack(archive, root, name, tag):
+    total, seen = 0, set()
+    with zipfile.ZipFile(archive) as bundle:
+        for part in bundle.infolist():
+            fields = part.filename.split('/')
+            total += part.file_size
+            if (len(fields) < 2 or fields[0] != name or len(seen) >= 20000 or total > 1536 * cache.MIB
+                    or part.filename.casefold() in seen or (part.external_attr >> 16) & 0o170000 == 0o120000
+                    or any(not f or f.endswith(('.', ' ')) or ':' in f or '\\' in f or
+                           f.casefold() == '.local' for f in fields)):
+                raise ValueError('便携包路径或大小异常')
+            seen.add(part.filename.casefold())
+            dest = root.joinpath(*fields[1:])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(part) as source, dest.open('xb') as target:
+                shutil.copyfileobj(source, target)
+    if (not (root/'Code-Assitant.exe').is_file() or
+            not (root/'gateway/native/codex-mobile-gateway.exe').is_file() or
+            json.loads((root/'gateway/gateway-version.json').read_bytes())['tag'] != tag):
+        raise ValueError('便携包版本或内容不符')
+
+
+def stage(directory, current, progress):
+    store = cache.Cache(directory)
+    item = store.entry('gateway', 'public', True, True)
+    spec = package(item, current)
+    if not spec:
+        return None
+    name, url, expected = spec
+    progress('正在下载 ' + item['tag'] + '…')
+    with tempfile.TemporaryDirectory(dir=directory, prefix='download-') as temporary:
+        temp = Path(temporary)
+        archive = temp/'windows.zip'
+        digest = hashlib.sha256()
+        with cache.fetch(url, {}) as response, archive.open('xb') as stream:
+            if response.status != 200:
+                raise ValueError('更新下载失败')
+            while chunk := response.read(cache.MIB):
+                if stream.tell() + len(chunk) > 512 * cache.MIB:
+                    raise ValueError('下载过大')
+                digest.update(chunk)
+                stream.write(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError('更新摘要不符')
+        progress('正在解压并检查新版…')
+        unpack(archive, temp/'app', name, item['tag'])
+        if store.load()[0]['tag'] != item['tag']:
+            raise ValueError('版本已变化')
+        target = Path(directory)/('windows-' + item['tag'] + '-' + secrets.token_hex(6))
+        (temp/'app').rename(target)
+        return target, item['tag']

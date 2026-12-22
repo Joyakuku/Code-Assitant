@@ -75,10 +75,19 @@ def main():
         done = Status('网关运行中', '未核验', 'test', desktop='未连接', registered=True)
         with patch('bridge.app.tray.register_desktop', side_effect=register) as save, \
                 patch('bridge.app.tray.snapshot', return_value=done) as read:
+            tray.render(Status('网关运行中', '未核验', 'test', desktop='需退出 Codex'))
+            assert tray.register_button.isHidden() and not tray.register_action.isEnabled()
+            assert '完全退出' in tray.registration.text()
+            tray.render(Status('网关运行中', '未核验', 'test', desktop='需重新登记', registered=False))
+            assert tray.register_button.text() == '重新登记' and tray.register_button.isEnabled()
             tray.render(initial)
+            assert tray.register_button.text() == '登记启动入口'
             assert tray.register_action.isEnabled() and not tray.copy.isEnabled()
             tray.register_button.click()
             assert entered.wait(3)
+            assert '等登记完成' in tray.details.text()
+            tray.refresh()
+            read.assert_not_called()
             tray.register_action.trigger()
             assert not tray.register_button.isEnabled()
             release.set()
@@ -89,7 +98,7 @@ def main():
             save.assert_called_once()
             read.assert_called_once_with(manager, probe=False)
             assert tray.current == done and not tray.register_action.isEnabled()
-            assert '未连接' in tray.details.text() and '已登记' in tray.details.text()
+            assert tray.desktop_state.text() == '未连接' and '已登记' in tray.details.text()
             tray.probe()
             deadline = time.monotonic() + 3
             while tray.running and time.monotonic() < deadline:
@@ -97,6 +106,56 @@ def main():
                 time.sleep(.005)
             read.assert_called_with(manager, probe=True)
             assert not tray.running and not list(Path(directory).iterdir())
+            tray.render(Status('网关运行中', '未核验', 'test', desktop='未连接', registered=True, watch_seconds=300))
+            assert tray.watch_timer.isActive() and '05:00' in tray.registration.text()
+            assert tray.desktop_state.text() == '等待启动' and tray.register_button.isHidden()
+            with patch.object(tray, 'refresh') as refresh:
+                tray.watch_until = time.monotonic() + 1
+                tray.watch_tick()
+                assert '00:01' in tray.registration.text()
+                tray.watch_until = time.monotonic() - 1
+                tray.watch_tick()
+                refresh.assert_called_once_with()
+                assert not tray.watch_timer.isActive()
+            tray.render(Status('网关运行中', '未核验', 'test', desktop='已连接', registered=True))
+            assert tray.desktop_state.text() == '已连接' and not tray.watch_timer.isActive()
+            save.assert_called_once()
+
+        from bridge.app.update_authorization import QFileDialog, QMessageBox, UpdateAuthorization
+        from bridge.features.releases import desktop
+        panel = UpdateAuthorization(Path(directory), tray.window)
+        panel.show()
+
+        def settle():
+            deadline = time.monotonic() + 5
+            while panel.busy and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.005)
+            assert not panel.busy and panel.isEnabled()
+
+        settle()
+        assert not panel.apply.isEnabled()
+        profile = Path(directory)/'fixture.json'
+        profile.write_text('{}')
+        panel.device.setText('0123456789ABCDEF')
+        with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(profile), '')), \
+             patch.object(QMessageBox, 'question', return_value=QMessageBox.No) as confirm, \
+             patch.object(desktop.android, 'enroll', return_value={'fixture': True}) as enroll:
+            panel.apply.click()
+            confirm.assert_called_once()
+            enroll.assert_not_called()
+            assert not desktop.device_rows(directory)
+            confirm.return_value = QMessageBox.Yes
+            panel.apply.click()
+            settle()
+            enroll.assert_called_once()
+            assert panel.list.count() == 2
+            panel.list.setCurrentIndex(1)
+            assert panel.device.isHidden() and panel.apply.text() == '撤销授权'
+            panel.apply.click()
+            settle()
+            assert not desktop.device_rows(directory) and panel.list.count() == 1
+        panel.close()
 
 
 if __name__ == '__main__':

@@ -9,8 +9,13 @@ import sys
 
 
 def local_origin():
+    command, options = 'tailscale', {}
+    if sys.platform == 'win32' and getattr(sys, 'frozen', False):
+        from bridge.platforms.windows.auto_serve import cli
+        command = cli()
+        options['creationflags'] = subprocess.CREATE_NO_WINDOW
     try:
-        status = json.loads(subprocess.check_output(['tailscale', 'status', '--json'], timeout=8))
+        status = json.loads(subprocess.check_output([command, 'status', '--json'], timeout=8, **options))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError('无法读取 Tailscale 状态，请检查安装、PATH 和登录状态') from exc
     if not isinstance(status, dict) or status.get('BackendState') != 'Running':

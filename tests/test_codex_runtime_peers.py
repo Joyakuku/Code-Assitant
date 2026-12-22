@@ -1,4 +1,5 @@
 """Retained adapters authorize an installation, not arbitrary matching filenames."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -63,6 +64,71 @@ class RuntimePeerTests(unittest.TestCase):
         (self.adapter.parent / '_internal/dependency').write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, '运行时副本'):
             self.require(self.executable)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows portable registration')
+    def test_portable_repair_waits_for_exit_then_changes_the_authorized_bundle(self):
+        from bridge.platforms.windows import codex_launch
+        app, cli, helper = (self.area / name for name in ('app.exe', 'cli.exe', 'helper.exe'))
+        for item in (app, cli, helper):
+            item.write_bytes(item.name.encode())
+        environment = {}
+        def store(value, **kwargs):
+            environment['current'] = {'value': str(value), 'kind': 1}
+        other = self.area / 'new' / self.executable.name
+        shutil.copytree(self.source, other.parent)
+        with (patch.dict(os.environ, {codex_launch.KEY: ''}),
+              patch.object(codex_launch, 'capture_environment', side_effect=lambda: environment.get('current')),
+              patch.object(codex_launch, 'set_environment', side_effect=store) as write,
+              patch.object(codex_launch, 'application_user_model_id', return_value='fixture!App'),
+              patch.object(runtime, 'launcher_settings', return_value={'sandboxFamily': 'fixture'}),
+              patch.object(runtime, 'ordinary_launch_helper', return_value=helper),
+              patch.object(runtime, 'validate_runtime'),
+              patch.object(runtime, '_check_executable'),
+              patch.object(runtime.sys, 'frozen', True, create=True),
+              patch.object(runtime.sys, 'executable', str(self.executable))):
+            runtime.register_desktop_launch(self.home, app, cli)
+            self.assertTrue(runtime.launch_registered(self.home))
+            old = runtime.settings(self.home)
+            self.executable.unlink()
+            runtime.sys.executable = str(other)
+            self.assertIsNone(runtime.registration_issue(self.home))
+            (other.parent / '_internal/dependency').write_bytes(b'new-release')
+            active = runtime.directory(self.home) / 'active.json'
+            record = dict(ready=True, version=runtime.VERSION, home=old['home'], cli=old['cli'],
+                          app={'image': old['application']}, adapter={'image': old['launcher']},
+                          runtime={'pid': 123})
+            runtime._write(active, json.dumps(record))
+            with patch.object(runtime, 'runtime_alive', return_value=True), patch.object(runtime, 'verify_record'):
+                self.assertEqual(runtime.registration_issue(self.home), 'exitRequired')
+                with self.assertRaisesRegex(ValueError, '退出 Codex'):
+                    runtime.register_desktop_launch(self.home, app, cli)
+            self.assertEqual(runtime.settings(self.home), old)
+            self.assertEqual(runtime._read(active), record)
+            with patch.object(runtime, 'runtime_alive', return_value=False):
+                self.assertEqual(runtime.registration_issue(self.home), 'repairRequired')
+                self.assertTrue(runtime.launch_registered(self.home))
+                # The old writer has exited, but a new GUI can already be
+                # booting without having published a replacement active.json.
+                with patch('bridge.clients.desktop_app.DesktopApp.processes', return_value=[4321]), \
+                        patch.object(runtime, '_configure') as configure:
+                    with self.assertRaisesRegex(runtime.DesktopRuntimeBusy, '保留原登记'):
+                        runtime.register_desktop_launch(self.home, app, cli)
+                    configure.assert_not_called()
+                self.assertEqual(runtime.settings(self.home), old)
+                self.assertEqual(runtime._read(active), record)
+                write.assert_called_once()
+                with patch('bridge.clients.desktop_app.DesktopApp.processes', return_value=[]):
+                    runtime.register_desktop_launch(self.home, app, cli)
+            current = runtime.settings(self.home)
+            self.assertEqual(current['gatewayExecutable'], str(other))
+            self.assertNotEqual(old['launcher'], current['launcher'])
+            self.assertTrue(self.adapter.exists())
+            self.assertTrue(runtime.launch_registered(self.home))
+            self.assertIsNone(runtime.registration_issue(self.home))
+            self.require(other, current)
+            with self.assertRaises(bundles.GatewayBundleMismatch):
+                self.require(other, old)
+            self.assertEqual(write.call_count, 2)
 
     def test_wrong_home_and_missing_peer_are_rejected(self):
         with self.assertRaises(ValueError):

@@ -63,6 +63,8 @@ def wait_until(predicate, seconds, reason):
 
 
 class Coordinator:
+    portable = False
+
     def __init__(self, config):
         self.config = config.resolve()
         self.directory = self.config.parent
@@ -87,7 +89,8 @@ class Coordinator:
             raise ValueError('网关未启动或是旧版，请先按迁移说明启动支持升级的源码版')
         instance = record['instanceId']
         info = control(self.directory, instance, 'status')
-        if not info['ready'] or read_record(self.record) != record:
+        local = self.portable and info.get('autoServe') and info.get('localOnly') and not info.get('origin')
+        if not (info['ready'] or local) or read_record(self.record) != record:
             raise ValueError('当前实例未就绪')
         health(info['port'], instance)
         return dict(info, instance=instance, pid=record['pid'])

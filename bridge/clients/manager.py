@@ -220,6 +220,8 @@ class DesktopSessions:
         self.runtime_probe_lock = threading.Lock()
         self.runtime_probe = None
         self.runtime_failure = None
+        self.launch_watch_until = 0.0
+        self.launch_watch = None
         self.client_lock = threading.RLock()
         self.client_cache = None
         self.client_snapshot = None
@@ -2867,8 +2869,19 @@ class DesktopSessions:
                 watch = set(inventory_fingerprint({provider: old}, {}))
                 parents = {str(parent) for native in [old, *old.get('installations', {}).values()]
                            if native.get('executable') for parent in Path(native['executable']).parents}
-                watch.update(set(self.config.get('discoveryFingerprint', {})) & parents)
+                fingerprint = self.config.get('discoveryFingerprint', {})
+                watch.update(set(fingerprint) & parents)
                 fresh = {**fresh, 'installationWatchPaths': sorted(watch)}
+                # Preserve directory membership evidence even while the
+                # manifest that identified the version root is absent.
+                roots = set(old.get('installationWatchRoots', []))
+                for path in watch & parents:
+                    evidence = fingerprint.get(path)
+                    if isinstance(evidence, list) and len(evidence) == 3 and (
+                            isinstance(evidence[2], list) or evidence[2] is None):
+                        roots.add(path)
+                if roots:
+                    fresh['installationWatchRoots'] = sorted(roots)
                 if old.get('packageFamilyName'):
                     fresh['packageFamilyName'] = old['packageFamilyName']
                 result[provider] = fresh
@@ -2960,6 +2973,57 @@ class DesktopSessions:
                 self.observe_codex_runtime()
         self.runtime_preparation_thread = threading.Thread(target=prepare, daemon=True, name='native-side-chat-preparation')
         self.runtime_preparation_thread.start()
+
+    def watch_codex_launch(self):
+        """Follow a newly registered Windows launch without holding the account gate."""
+        from bridge.clients.codex.desktop_runtime_selection import record_stamp
+        if sys.platform != 'win32' or self.closed.is_set() or not self.native_enabled('codex'):
+            return
+        ipc = getattr(self.bridge, 'ipc', None)
+        cancelled = self.runtime_preparation_cancel
+        if cancelled.is_set() or not getattr(ipc, 'codex_home', None) or ipc.client_id:
+            return
+        try:
+            settings, _, takeover = record_stamp(ipc.codex_home)
+        except (OSError, RuntimeError):
+            return
+        if not settings:
+            return
+        with self.runtime_probe_lock:
+            if self.closed.is_set() or cancelled.is_set():
+                return
+            key = (ipc, cancelled, settings, takeover)
+            if self.launch_watch == key and time.monotonic() < self.launch_watch_until:
+                return
+            self.launch_watch = key
+            self.launch_watch_until = time.monotonic() + 300
+            threading.Thread(target=self._watch_codex_launch, args=(key,), daemon=True,
+                             name='codex-launch-watch').start()
+
+    def _watch_codex_launch(self, key):
+        from bridge.clients.codex.desktop_runtime_selection import record_stamp
+        ipc, cancelled, settings, takeover = key
+        try:
+            while self.launch_watch is key:
+                remaining = self.launch_watch_until - time.monotonic()
+                if remaining <= 0 or cancelled.wait(min(3, remaining)):
+                    return
+                if (self.launch_watch is not key or self.closed.is_set() or self.bridge.closed.is_set()
+                        or self.bridge.ipc is not ipc or ipc.client_id or not self.native_enabled('codex')):
+                    return
+                current, active, owner = record_stamp(ipc.codex_home)
+                if (current, owner) != (settings, takeover):
+                    return
+                if active:
+                    # Keep the per-publication retry budget and join any in-flight handshake.
+                    self.observe_codex_runtime()
+        except (OSError, RuntimeError):
+            return
+        finally:
+            with self.runtime_probe_lock:
+                if self.launch_watch is key:
+                    self.launch_watch = None
+                    self.launch_watch_until = 0.0
 
     def observe_codex_runtime(self, *, manual=False):
         """Join an already authorized App after either side starts or reconnects.

@@ -2,6 +2,7 @@
 from contextlib import closing
 import io
 import json
+from pathlib import Path
 import tempfile
 import threading
 import time
@@ -32,6 +33,49 @@ class Distribution(Signed):
         self.store.accept(*self.signed(), 'a')
         self.args = dict(platform='android', channel='public')
         self.item = self.store.entry('android', 'public')
+
+    def test_local_update_discovery_and_confirmed_grant(self):
+        device = '0123456789abcdef'
+        local = dict(platform='harmony', channel='local')
+        self.svc.request('status', self.args, device, lambda: True)
+        self.svc.request('status', local, device, lambda: False)
+        self.assertEqual(desktop.device_rows(self.folder), [])
+        with self.assertRaises(ValueError):
+            self.svc.request('status', dict(local, device=device), device, lambda: True)
+        status = self.svc.request('status', local, device, lambda: True)
+        self.assertFalse(status['authorized'])
+        self.assertEqual(desktop.device_rows(self.folder), [('harmony', device, None)])
+        profile = Path(self.folder)/'local.json'
+        profile.write_text('{}')
+        with patch.object(desktop.harmony, 'enroll', side_effect=lambda _: {'fixture': True}):
+            def grant():
+                desktop.change_grant(self.folder, 'harmony', device, profile=profile)
+                return desktop.device_rows(self.folder)[0][2]
+            first = grant()
+            with self.assertRaises(ValueError):
+                grant()
+            status = self.svc.request('status', local, device, lambda: True)
+            self.assertTrue(status['authorized'])
+            self.assertNotIn(first, json.dumps(status))
+            desktop.change_grant(self.folder, 'harmony', device, revoke_id=first)
+            second = grant()
+            with self.assertRaises(ValueError):
+                desktop.change_grant(self.folder, 'harmony', device, revoke_id=first)
+            self.assertEqual(desktop.binding(self.store, device, 'harmony')['grantId'], second)
+            desktop.change_grant(self.folder, 'harmony', device, revoke_id=second)
+            self.assertEqual(desktop.device_rows(self.folder), [])
+
+    def test_local_update_discovery_limits(self):
+        with self.assertRaises(ValueError):
+            desktop.remember_check(self.store, 'android', 'invalid')
+        with patch.object(desktop.time, 'time', return_value=1000) as now:
+            for i in range(35):
+                desktop.remember_check(self.store, 'android', f'{i:016x}')
+            rows = desktop.device_rows(self.folder)
+            self.assertEqual(len(rows), 32)
+            self.assertNotIn(('android', '0'*16, None), rows)
+            now.return_value += 901
+            self.assertEqual(desktop.device_rows(self.folder), [])
 
     def test_monotonic_persistent(self):
         cache2 = cache.Cache(self.folder)

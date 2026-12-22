@@ -76,9 +76,22 @@ def main():
         start_gateway(args, parser, listener)
 
 
+def _portable_port(port):
+    """Keep the configured loopback port when free. Never evict another listener."""
+    with socket.socket() as probe:
+        try:
+            probe.bind(('127.0.0.1', port))
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) in (10048, 10013):
+                return 0
+            raise
+    return port
+
+
 def start_gateway(args, parser, listener):
+    portable = sys.platform == 'win32' and getattr(args, 'auto_serve', False)
     try:
-        origin = local_origin()
+        origin = '' if portable else local_origin()
     except ValueError as exc:
         parser.error(str(exc))
     if args.origin and args.origin != origin:
@@ -95,10 +108,14 @@ def start_gateway(args, parser, listener):
         private_directory(directory, create=True)
     else:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    config = {'auth': {'mode': 'tailscale'}, 'origins': [origin]}
+    config = {'auth': {'mode': 'tailscale'}, 'origins': [origin] if origin else []}
     bridge = Bridge(args.codex_home, directory, ipc_path=args.ipc_path, codex_bin=args.codex_bin,
                     desktop_account_events=True)
-    server = GatewayServer(('127.0.0.1', args.port), bridge, config, directory)
+    port = _portable_port(args.port) if portable else args.port
+    server = GatewayServer(('127.0.0.1', port), bridge, config, directory)
+    if portable:
+        args.port = server.server_port
+        args.serve_port = _portable_port(args.serve_port)
     control = GatewayControl(directory)
     try:
         windows = sys.platform == 'win32'
@@ -115,6 +132,8 @@ def start_gateway(args, parser, listener):
         address = ('127.0.0.1', args.serve_port) if windows else str(path)
         private = GatewayServer(address, bridge, config, directory,
                                 shared=server, listener=listener, serve_tcp=windows)
+        if portable:
+            args.serve_port = private.server_port
         try:
             try:
                 version = json.loads((ROOT / 'gateway-version.json').read_text(encoding='utf-8'))['tag']
@@ -132,7 +151,7 @@ def start_gateway(args, parser, listener):
             resources_ready = gateway_resources_ready(ROOT)
             private.upgrade_gate = UpgradeGate(
                 server, startup, trial,
-                ready=lambda: resources_ready and private.private_ready(server, origin))
+                ready=lambda: resources_ready and private.private_ready(server, startup['origin']))
             try:
                 from bridge.features.releases.service import Releases
                 private.releases = Releases(directory)
@@ -141,7 +160,8 @@ def start_gateway(args, parser, listener):
                 private.releases = None
                 print('版本检查不可用，请用 manage.py check 核对本机环境', file=sys.stderr)
             try:
-                serve(directory, origin, bridge, server, private, control)
+                serve(directory, origin, bridge, server, private, control,
+                      auto_serve=windows and getattr(args, 'auto_serve', False))
             finally:
                 if private.releases:
                     private.releases.close()
@@ -160,7 +180,7 @@ def start_gateway(args, parser, listener):
             control.close()
 
 
-def serve(directory, origin, bridge, server, private, control):
+def serve(directory, origin, bridge, server, private, control, *, auto_serve=False):
     pid_file = directory / 'gateway.pid'
     pid_file.write_text(str(os.getpid()), encoding='utf-8')
     notifications = Notifications(bridge, directory, lambda: server.origins, lambda: origin, desktop_sessions=server.desktop_sessions)
@@ -180,6 +200,7 @@ def serve(directory, origin, bridge, server, private, control):
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, stop_signal)
     worker = threading.Thread(target=private.serve_forever, daemon=True)
+    forwarding = None
     worker.start()
     try:
         notifications.start()
@@ -190,12 +211,34 @@ def serve(directory, origin, bridge, server, private, control):
                       upgrade=private.upgrade_gate, restart_impact=lambda: {**bridge.restart_impact(server.harness),
                                               **(server.streams.restart_impact() if server.streams else {})})
         server.desktop_sessions.start()
+        if auto_serve:
+            from bridge.platforms.windows.auto_serve import Forwarding, connect, configuration, available
+            def ready():
+                nonlocal origin
+                verified = local_origin()
+                if not origin:
+                    if not available(configuration()):
+                        raise ValueError('已有其他私网转发')
+                    # Admit only the first verified node for this instance.
+                    # Both listeners share the same sets. Publish the host last.
+                    host = verified.removeprefix('https://')
+                    server.secure_hosts.add(host)
+                    server.origins.add(verified)
+                    server.hosts.add(host)
+                    origin = forwarding.origin = private.upgrade_gate.startup['origin'] = verified
+                return (worker.is_alive() and private.private_ready(server, origin)
+                        and verified == origin)
+            forwarding = Forwarding(origin, private.server_port, ready, connect_once=connect)
+            private.upgrade_gate.forwarding = forwarding
+            forwarding.start()
         print(f'Code Assitant Serve {origin}', flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         control.stop_accepting()
+        if forwarding:
+            forwarding.close()
         private.shutdown()
         worker.join()
         bridge.accounts.monitor.close()

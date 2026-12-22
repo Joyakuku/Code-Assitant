@@ -263,7 +263,7 @@ class DesktopRuntimeAccountsTests(unittest.TestCase):
         self.app.start.assert_called_once()
 
     def test_startup_is_passive_for_new_live_missing_disabled_and_uncertain_owners(self):
-        existing = {'application': os.path.normcase(str(self.app.executable)), 'command': [str(Path(__file__))]}
+        existing = {'application': os.path.normcase(str(self.app.executable.resolve())), 'command': [str(Path(__file__))]}
         for platform in ('linux', 'darwin', 'win32'):
             for configured, pending, disabled, expected in (
                 (None, False, False, 'idle'), (existing, False, False, 'configured'),

@@ -23,6 +23,7 @@ from .desktop_stdio import DesktopStdio, MAX_LINE, METADATA_METHODS
 
 
 NAME = 'codex-desktop'
+STARTUP_LOCK_TIMEOUT = 12
 
 
 def inherited_cli(arguments):
@@ -144,11 +145,14 @@ def ordinary_run(configuration, arguments):
                                stderr=sys.stderr, creationflags=subprocess.CREATE_NO_WINDOW)
     from .desktop_runtime import desktop_owner
     desktop_owner(parent, parent['image'])
-    if (config['application'] != parent['image'] or config['cli'] != cli or
-            Path(config['launcher']).resolve() != Path(sys.executable).resolve()):
+    if Path(config['launcher']).resolve() != Path(sys.executable).resolve():
+        raise ValueError('启动入口已更新，请退出并重新打开 ChatGPT 或 Codex')
+    if config['application'] != parent['image'] or config['cli'] != cli:
         # Store updates move the install directory. Match the registered AUMID,
         # not a version path, and never replace a still-running previous writer.
         with initialization_lock(home):
+            if _read(path) != config or _read(directory(home)/'ordinary-launch.json') != record:
+                raise ValueError('启动入口已变化，请退出并重新打开 ChatGPT 或 Codex')
             active = directory(home)/'active.json'
             if active.exists():
                 require_inactive(_read(active))
@@ -212,11 +216,29 @@ def run(configuration, arguments, *, dispatcher=None):
         finally:
             child.stdin.close()
         return child.wait()
-    with exclusive_lock(home, 'runtime'):
+    with _startup_lock(path, config, app, host, dispatcher):
         if host is not None:
             from .desktop_host import serve
             return serve(config, app, host, arguments, initialize, env, dispatcher=dispatcher)
         return _serve(config, app, arguments, initialize, env, native, dispatcher=dispatcher)
+
+
+@contextlib.contextmanager
+def _startup_lock(path, config, app, host, dispatcher):
+    """Wait for a short publication or teardown, never start a second writer."""
+    from .desktop_runtime import desktop_owner, takeover_disabled
+    home = Path(config['home'])
+    with exclusive_lock(home, 'runtime', timeout=STARTUP_LOCK_TIMEOUT):
+        if _read(path) != config or takeover_disabled(home):
+            raise ValueError('启动配置已变化，请退出并重新打开 ChatGPT 或 Codex')
+        if dispatcher is not None and (os.getppid() != dispatcher['pid'] or
+                process_identity(dispatcher['pid']) != dispatcher):
+            raise ValueError('启动分派进程已变化，请重新打开 ChatGPT 或 Codex')
+        parent = process_identity(dispatcher['parent'] if dispatcher else os.getppid())
+        if desktop_owner(parent, config['application']) != (app, host):
+            raise ValueError('桌面进程已变化，请重新打开 ChatGPT 或 Codex')
+        # Both serve paths check the existing runtime record under this lock.
+        yield
 
 
 def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None):

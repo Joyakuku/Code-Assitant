@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
@@ -144,6 +145,69 @@ class WindowsOrdinaryLaunchTests(unittest.TestCase):
              patch.object(windows, 'run', return_value=0) as share:
             self.assertEqual(windows.ordinary_run(path,['app-server']),0)
             share.assert_called_once_with(path,['app-server'],dispatcher=self.dispatcher)
+
+    def test_stale_adapter_cannot_replace_a_newly_registered_launcher(self):
+        path = self.invoke(config={**self.config, 'launcher': str(self.home/'new.exe')})
+        with patch.object(runtime, 'desktop_owner', return_value=(self.parent, None)), \
+                patch.object(windows, '_write') as write, patch.object(windows, 'run') as start:
+            with self.assertRaisesRegex(ValueError, '入口已更新'):
+                windows.ordinary_run(path, ['app-server'])
+            write.assert_not_called()
+            start.assert_not_called()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows runtime file lock')
+    def test_windows_startup_waits_for_publication_then_rechecks_before_admission(self):
+        home = self.home/'private'
+        home.mkdir()
+        root = runtime.private_directory(runtime.directory(home))
+        config = {**self.config, 'home': str(home)}
+        path = root/'settings.json'
+        runtime._write(path, json.dumps(config))
+        tried, entered = threading.Event(), threading.Event()
+        errors = []
+        def attempt():
+            try:
+                with windows._startup_lock(path, config, self.parent, None, None):
+                    entered.set()
+            except Exception as exc:
+                errors.append(exc)
+        def lock(*args, **kwargs):
+            tried.set()
+            return runtime.exclusive_lock(*args, **kwargs)
+        with patch.object(windows, 'exclusive_lock', side_effect=lock), \
+                patch.object(windows, 'process_identity', return_value=self.parent), \
+                patch.object(runtime, 'desktop_owner', return_value=(self.parent,None)):
+            with runtime.exclusive_lock(home, 'runtime'):
+                worker = threading.Thread(target=attempt)
+                worker.start()
+                self.assertTrue(tried.wait(2))
+                self.assertFalse(entered.wait(.15))
+            worker.join(4)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(entered.is_set())
+
+    def test_startup_rejects_config_revocation_and_process_changes_after_wait(self):
+        path = Path(self.invoke())
+        with patch.object(windows, 'exclusive_lock', return_value=nullcontext()) as lock, \
+                patch.object(runtime, 'desktop_owner', return_value=(self.parent, None)) as owner, \
+                patch.object(runtime, 'takeover_disabled', return_value=False) as disabled, \
+                patch.object(windows.os, 'getppid', return_value=4), \
+                patch.object(windows, '_read', return_value=dict(self.config, cli='changed')) as read:
+            def rejected():
+                with self.assertRaises(ValueError), windows._startup_lock(
+                        path, self.config, self.parent, None, self.dispatcher):
+                    self.fail('stale launch admitted')
+            rejected()
+            lock.assert_called_with(self.home, 'runtime', timeout=windows.STARTUP_LOCK_TIMEOUT)
+            read.return_value = self.config
+            disabled.return_value = True
+            rejected()
+            disabled.return_value = False
+            with patch.object(windows, 'process_identity', return_value=dict(self.dispatcher, created=5)):
+                rejected()
+            owner.return_value = (dict(self.parent, created=3), None)
+            rejected()
 
     def test_computer_use_caller_passes_through_registered_cli_without_a_writer(self):
         self.parent = {**self.parent, 'image':str(self.home/'sky/codex-computer-use.exe')}

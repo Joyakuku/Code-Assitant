@@ -13,6 +13,7 @@ class UpgradeGate:
         self.active = 0
         self.trial = trial
         self.draining = False
+        self.forwarding = None
 
     def acquire(self):
         with self.lock:
@@ -69,7 +70,9 @@ class UpgradeGate:
         action = payload.get('action')
         if action == 'upgrade-status':
             entries = server.desktop_sessions.navigation_clients() if getattr(server, "desktop_sessions", None) else None
-            return dict(self.startup, desktopRegistration=True, enabledCount=len(entries) if isinstance(entries, list) else None, gateway=server.auth.gateway_id, trial=self.trial,
+            forwarding = {'autoServe': True, 'serveDetail': self.forwarding.detail,
+                          'localOnly': not self.startup.get('origin')} if self.forwarding else {}
+            return dict(self.startup, **forwarding, desktopRegistration=True, enabledCount=len(entries) if isinstance(entries, list) else None, gateway=server.auth.gateway_id, trial=self.trial,
                         ready=bool(self.ready and self.ready()))
         if action == 'upgrade-impact':
             return self.impact()

@@ -35,7 +35,8 @@ def enroll(config):
     reference = Path(config['reference'])
     if "package: name='io.github.try2love.code_assistant'" not in command(tools, 'aapt', 'dump', 'badging', reference):
         raise ValueError('原 APK 身份不符')
-    return dict(config, certificate=identity(tools, reference))
+    return dict({key: config[key] for key in ('tools', 'keystore', 'password', 'reference', 'alias')},
+                certificate=identity(tools, reference))
 
 
 def sign(source, target, asset, config, authorized):

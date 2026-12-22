@@ -1,5 +1,6 @@
 """Passive native observation, with a private IPC fixture and no real launcher."""
 import os
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -168,6 +169,77 @@ class CodexRuntimeObservationTests(unittest.TestCase):
         self.assertIsNone(self.bridge.ipc.client_id)
         self.assertIsNone(self.bridge.ipc.socket)
         self.assertEqual([r['method'] for r in self.fixture.requests], ['initialize'])
+
+    def test_stale_portable_registration_is_reported_without_connecting_or_writing(self):
+        self.mock(runtime, 'launch_registered', return_value=True)
+        issue = self.mock(runtime, 'registration_issue')
+        observe = self.mock(self.manager, 'observe_codex_runtime')
+        register = self.mock(self.bridge.accounts, 'register_desktop_launch')
+        for state in ('exitRequired', 'repairRequired'):
+            issue.return_value = state
+            self.assertEqual(self.bridge.accounts_control({'action': 'desktopLaunchStatus', 'probe': True}),
+                             {'state': state, 'registered': False})
+        observe.assert_not_called()
+        register.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows launch watch')
+    def test_registered_gateway_observes_last_tick_without_repeating_registration(self):
+        from types import SimpleNamespace
+        from bridge.clients import manager as module
+        self.mock(runtime, 'launch_registered', return_value=True)
+        save = self.mock(self.bridge.accounts, 'register_desktop_launch', return_value={'registered': True})
+        # Drive the worker synchronously with a deterministic clock.
+        with patch.object(module, 'threading') as threads:
+            self.bridge.accounts_control({'action': 'registerDesktopLaunch', 'confirmed': True})
+            threads.Thread.return_value.start.assert_called_once()
+        self.assertIsNotNone(self.manager.launch_watch)
+        seconds = self.bridge.accounts_control({'action': 'desktopLaunchStatus'})['watchSeconds']
+        self.assertTrue(295 <= seconds <= 300)
+        end = self.manager.launch_watch_until
+        self.bridge.accounts_control({'action': 'desktopLaunchStatus', 'probe': True})
+        self.assertEqual(self.manager.launch_watch_until, end)
+        now = end - 300
+        polls = []
+        def advance(delay):
+            nonlocal now
+            self.assertLessEqual(delay, 3)
+            polls.append(delay)
+            now += delay
+            if now >= end:
+                self.publish('active')
+            return False
+        observe = self.mock(self.manager, 'observe_codex_runtime')
+        with patch.object(module, 'time', SimpleNamespace(monotonic=lambda: now)), \
+                patch.object(self.manager.runtime_preparation_cancel, 'wait', side_effect=advance):
+            self.manager._watch_codex_launch(self.manager.launch_watch)
+        self.assertEqual(sum(polls), 300)
+        self.assertEqual(self.manager.launch_watch_until, 0)
+        observe.assert_called_once_with()
+        save.assert_called_once_with()
+        self.settle()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows launch watch')
+    def test_watch_is_read_only_and_stops_on_registration_change_or_disable(self):
+        self.mock(runtime, 'launch_registered', return_value=True)
+        save = self.mock(self.bridge.accounts, 'register_desktop_launch')
+        observe = self.mock(self.manager, 'observe_codex_runtime', return_value=None)
+        for change in ('settings', 'takeover', 'disable'):
+            self.manager.config['enabled']['codex'] = True
+            with patch('bridge.clients.manager.threading'):
+                self.bridge.accounts_control({'action': 'desktopLaunchStatus', 'probe': True})
+            observe.assert_called_once_with(manual=True)
+            observe.reset_mock()
+            if change == 'disable':
+                self.manager.config['enabled']['codex'] = False
+            else:
+                runtime._write(self.root / (change + '.json'), '{"changed":true}')
+            self.publish('active')
+            with patch.object(self.manager.runtime_preparation_cancel, 'wait', return_value=False) as wait:
+                self.manager._watch_codex_launch(self.manager.launch_watch)
+            wait.assert_called_once()
+            observe.assert_not_called()
+            self.assertEqual(self.manager.launch_watch_until, 0)
+        save.assert_not_called()
 
     def test_local_registration_is_distinct_from_passive_status_and_mobile_actions(self):
         register = self.mock(self.bridge.accounts, 'register_desktop_launch', return_value={'registered': True})

@@ -537,23 +537,37 @@ class Bridge:
             if value in ({'action': 'desktopLaunchStatus'}, {'action': 'desktopLaunchStatus', 'probe': True}):
                 if not enabled:
                     return {'state': 'disabled'}
+                from bridge.clients.codex.desktop_runtime import launch_registered, registration_issue
+                registered = launch_registered(self.codex_home)
+                if registered:
+                    issue = registration_issue(self.codex_home)
+                    if issue:
+                        return {'state': issue, 'registered': False}
                 if value.get('probe') is True:
+                    if registered and sys.platform == 'win32':
+                        manager.watch_codex_launch()
                     worker = manager.observe_codex_runtime(manual=True)
                     if worker:
                         worker.join(2.25)
                 if not manager.native_enabled('codex') or manager.closed.is_set():
                     return {'state': 'disabled'}
-                from bridge.clients.codex.desktop_runtime import launch_registered
                 worker = manager.runtime_probe
                 if worker and worker.is_alive():
                     return {'state': 'connecting'}
-                return {'state': 'connected' if self.desktop_connection_ready() else 'disconnected',
-                        'registered': launch_registered(self.codex_home)}
+                connected = self.desktop_connection_ready()
+                result = {'state': 'connected' if connected else 'disconnected', 'registered': registered}
+                if registered and not connected and sys.platform == 'win32':
+                    remaining = manager.launch_watch_until - time.monotonic()
+                    if remaining > 0:
+                        result['watchSeconds'] = min(300, int(remaining) + 1)
+                return result
             if (not enabled or value.get('confirmed') is not True or
                     set(value) != {'action', 'confirmed'} or value['action'] != 'registerDesktopLaunch'):
                 raise ValueError('请在本机启用并确认 Codex 桌面接入')
             result = self.accounts.register_desktop_launch()
             manager.observe_codex_runtime()
+            if sys.platform == 'win32' and result.get('registered') is True:
+                manager.watch_codex_launch()
             return result
         target = self.account_target(value.pop('entry', 'desktop'))
         with target.entry_gate if target.entry_gate is not None else nullcontext():

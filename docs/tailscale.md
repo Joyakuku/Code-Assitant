@@ -22,6 +22,8 @@
 
 ## 前台维护
 
+[Windows 自动转发便携版](windows-app.md)由网关进程维护临时 Serve，停机请选择“停止网关并退出”。以下 Windows 手动流程适用于源码版。
+
 Windows 使用前台 Serve，先启动网关再开转发。网关关闭后其端口可能由别的进程占用，因此不要保留后台转发。macOS 和 Linux 的 `--bg` 只保持 Serve 规则。切换版本前检查 `tailscale serve status`、健康检查中的实例标识和仓库内的 `.local/gateway.pid`，确认当前账号与工作目录。
 
 在仓库根目录读取重启影响。Windows PowerShell 用 `py -3` 替换 `python3`。查询失败时先排查原因。

@@ -95,6 +95,58 @@ class Console(unittest.TestCase):
         self.assertNotIn('secret', str(state))
 
     @patch('bridge.app.console.request_pairing')
+    def test_portable_repair_is_available_only_after_the_old_runtime_exits(self, request):
+        from bridge.app.console import register_desktop
+        self.registration_fixture()
+        request.return_value = {'registered': False, 'state': 'exitRequired'}
+        state = snapshot(self.manager, probe=True)
+        self.assertFalse(state.can_register)
+        self.assertEqual(state.desktop, '需退出 Codex')
+        with self.assertRaisesRegex(ValueError, '退出 Codex'):
+            register_desktop(self.manager, 'gw')
+        self.assertTrue(all(c.args[1]['value']['action'] == 'desktopLaunchStatus' for c in request.call_args_list))
+        request.return_value = {'registered': False, 'state': 'repairRequired'}
+        state = snapshot(self.manager)
+        self.assertTrue(state.can_register)
+        self.assertEqual(state.desktop, '需重新登记')
+        request.side_effect = [request.return_value, {'registered': True}]
+        register_desktop(self.manager, 'gw')
+        self.assertEqual(request.call_args.args[1]['value'], {'action': 'registerDesktopLaunch', 'confirmed': True})
+
+    @patch('bridge.app.console.request_pairing')
+    def test_countdown_never_renews_serve_evidence_or_reuses_another_instance(self, request):
+        from bridge.app.console import Status, watch_snapshot
+        self.registration_fixture()
+        origin = 'https://computer.example.ts.net'
+        previous = Status('网关运行中', '已核验', 'gw', origin=origin, checked=100, watch_seconds=100)
+        self.manager.inspect.return_value['origin'] = origin
+        request.return_value = {'state': 'connected', 'registered': True}
+        with patch('bridge.app.console.time.time', return_value=110) as clock, \
+                patch('bridge.app.console.snapshot') as full:
+            state = watch_snapshot(self.manager, previous)
+            full.assert_not_called()
+            self.assertEqual((state.desktop, state.watch_seconds, state.checked), ('已连接', 0, 100))
+            self.assertEqual(request.call_args.args[1]['value'], {'action': 'desktopLaunchStatus'})
+            clock.return_value = 220
+            watch_snapshot(self.manager, previous)
+            full.assert_called_once_with(self.manager)
+            clock.return_value = 115
+            self.manager.inspect.return_value['instance'] = 'new'
+            watch_snapshot(self.manager, previous)
+            self.assertEqual(full.call_count, 2)
+            request.assert_called_once()
+
+    @patch('bridge.app.console.request_pairing')
+    def test_watch_countdown_only_applies_to_verified_disconnected_registration(self, request):
+        self.registration_fixture()
+        for state, registered, seconds, expected in (
+                ('disconnected', True, 300, 300), ('disconnected', True, 1, 1),
+                ('disconnected', False, 300, 0), ('disconnected', True, 301, 0),
+                ('connected', True, 30, 0), ('disconnected', True, True, 0)):
+            request.return_value = dict(registered=registered, state=state, watchSeconds=seconds)
+            self.assertEqual(snapshot(self.manager).watch_seconds, expected)
+
+    @patch('bridge.app.console.request_pairing')
     def test_local_registration_once_and_uncertain_reply_is_not_replayed(self, request):
         from bridge.app.console import register_desktop
         self.registration_fixture()
@@ -107,6 +159,8 @@ class Console(unittest.TestCase):
             {'action': 'desktopLaunchStatus'}, {'action': 'registerDesktopLaunch', 'confirmed': True},
             {'action': 'desktopLaunchStatus'}])
         self.assertTrue(all(c.kwargs['expected']['instanceId'] == 'gw' for c in request.call_args_list))
+        if sys.platform == 'win32':
+            self.assertEqual(request.call_args_list[1].kwargs['timeout'], 300)
         request.reset_mock()
         request.side_effect = [pending, {}]
         with self.assertRaises(ValueError):

@@ -298,6 +298,36 @@ def launch_registered(home):
         return False
 
 
+def _accepts_gateway(value):
+    """Test the actual peer policy, including identical relocated Windows bundles."""
+    if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
+        return True
+    from .desktop_runtime_bundle import GatewayBundleMismatch
+    try:
+        require_gateway_image(value, {'image': str(Path(sys.executable).resolve(strict=True))})
+    except GatewayBundleMismatch:
+        return False
+    return True
+
+
+def registration_issue(home):
+    """Called after validating the ordinary launch registration. Never modify a live writer."""
+    if sys.platform != 'win32' or not getattr(sys, 'frozen', False):
+        return None
+    value = settings(home)
+    if not value:
+        raise ValueError('登记信息已变化，请重新检查')
+    if _accepts_gateway(value):
+        return None
+    active = directory(home) / 'active.json'
+    if active.exists() or active.is_symlink():
+        try:
+            require_inactive(_read(active))
+        except ValueError:
+            return 'exitRequired'
+    return 'repairRequired'
+
+
 def _registered_launch(home):
     state = takeover_state(home)
     if not state or not state['enabled'] or not state.get('registration'):
@@ -440,7 +470,10 @@ def register_desktop_launch(home, application, cli):
                 verify_record(record)
                 require_adapter_image(current, record['adapter'])
                 live = record
-        if live is not None or selected and launch_registered(home):
+        compatible = selected and _accepts_gateway(current)
+        if live is not None and not compatible:
+            raise ValueError('当前 Codex 使用其他网关的运行时，请在工作结束后退出 Codex，再重新登记')
+        if live is not None or compatible and launch_registered(home):
             # Reuse the immutable generation the App is actually using. Do not
             # wait on its runtime lock or supersede its settings on disk.
             command = current.get('command') or []
@@ -455,10 +488,20 @@ def register_desktop_launch(home, application, cli):
             return
         validate_runtime(cli)
         prepared = prepare_command(home, cli, registration=True)
+        # Resolve the Store app and its alias outside the writer lock. The
+        # application, CLI and launch files are checked again under the lock.
+        windows_launcher = launcher_settings(application) if sys.platform == 'win32' else None
+        if sys.platform == 'win32' and current:
+            # A legacy dispatcher fails immediately on contention. The GUI can
+            # already be starting before it publishes active.json. Give it
+            # priority after the slow bundle preparation, before taking its lock.
+            from bridge.clients.desktop_app import DesktopApp
+            if DesktopApp(application, home).processes():
+                raise DesktopRuntimeBusy('ChatGPT 或 Codex 已启动，保留原登记。请完全退出后再重新登记')
         with exclusive_lock(home, 'runtime'):
             if launch_inputs(home, application, cli, registration=True) != inputs:
                 raise ValueError('原生桌面程序或配置正在变化，请重新登记')
-            _configure(home, application, cli, prepared=prepared,
+            _configure(home, application, cli, prepared=prepared, windows_launcher=windows_launcher,
                        after_publish=lambda value: _register_ordinary(home, application, value))
 
 
@@ -619,7 +662,7 @@ def _publish_launch(root, value, files, *, after_publish=None):
         journal.unlink()
 
 
-def _configure(home, application, cli, *, prepared=None, after_publish=None):
+def _configure(home, application, cli, *, prepared=None, windows_launcher=None, after_publish=None):
     root = private_directory(directory(home))
     active = root / 'active.json'
     if active.exists() or active.is_symlink():
@@ -637,7 +680,7 @@ def _configure(home, application, cli, *, prepared=None, after_publish=None):
         verify(root / 'bundles', prepared[-1], private_directory)
         _check_executable(prepared, '--check-codex-runtime', 'codex-desktop-runtime v1')
     if sys.platform == 'win32':
-        value.update(launcher_settings(application))
+        value.update(windows_launcher if windows_launcher is not None else launcher_settings(application))
         value['command'] = prepared or _runtime_command(home)
         value['launcher'] = value['command'][0]
         files = {}

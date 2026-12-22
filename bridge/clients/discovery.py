@@ -1,5 +1,7 @@
 """Discover installed desktops without launching them or reading credentials."""
+import hashlib
 import os
+import stat
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -55,9 +57,10 @@ def inventory_registration(rows):
 
 def inventory_fingerprint(rows, preferences):
     """Cheap installation change evidence, never task or process evidence."""
-    paths, version_roots = set(), set()
+    paths, version_roots, entries = set(), set(), set()
     for row in rows.values():
         paths.update(Path(value) for value in row.get('installationWatchPaths', []))
+        version_roots.update(Path(value) for value in row.get('installationWatchRoots', []))
         pending = row.get('pendingInstallation') or {}
         for native in [row, *row.get('installations', {}).values(), pending, *pending.get('installations', {}).values()]:
             for key in ('application', 'executable', 'runtime', 'discoveryPath', 'discoveryFile'):
@@ -66,6 +69,8 @@ def inventory_fingerprint(rows, preferences):
                     continue
                 path = Path(value).expanduser()
                 paths.add(path)
+                if key == 'discoveryFile' and path.suffix == '.desktop':
+                    entries.add(path)
                 if path.suffix == '.app':
                     paths.add(path/'Contents/Info.plist')
                 if key == 'executable':
@@ -89,6 +94,10 @@ def inventory_fingerprint(rows, preferences):
             values = path.lstat(), path.stat()
             result[str(path)] = [[value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns]
                                  for value in values]
+            # Repointing a desktop entry can preserve both size and timestamp.
+            if path in entries and stat.S_ISREG(values[1].st_mode) and values[1].st_size <= 256 * 1024:
+                with path.open('rb') as stream:
+                    result[str(path)].append(hashlib.sha256(stream.read(256 * 1024)).hexdigest())
             if path in version_roots:
                 # Directory timestamps can collide during a fast side-by-side update.
                 # A protected package root may expose stat metadata but deny enumeration.

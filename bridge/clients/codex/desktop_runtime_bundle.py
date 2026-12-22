@@ -60,6 +60,10 @@ def verify(root, executable, private_directory):
     return executable
 
 
+class GatewayBundleMismatch(ValueError):
+    """A verified retained adapter belongs to a different installation."""
+
+
 def require_matching_bundle(adapter, peer):
     """The adapter's private retained bundle has already been verified."""
     adapter, peer = Path(adapter), Path(peer)
@@ -67,7 +71,7 @@ def require_matching_bundle(adapter, peer):
             not (peer.parent / '_internal').is_dir() or
             (peer.parent / '_internal').is_symlink() or
             _digest(peer.parent, _signature(peer.parent)) != adapter.parent.name):
-        raise ValueError('网关程序与已核验的完整运行时副本不匹配')
+        raise GatewayBundleMismatch('网关程序与已核验的完整运行时副本不匹配')
 
 
 def install(root, executable, private_directory):

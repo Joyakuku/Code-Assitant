@@ -117,8 +117,12 @@ class InventoryFingerprintTests(InstallationFixtures):
         self.assertIn(old, list(linux.candidates('codex', ('Codex',), self.root, env, metadata=metadata)))
         rows = self.rows(old); rows['codex'].update(metadata[old])
         config = self.cached(rows); self.assertTrue(inventory_current(config, {}))
+        old_stat, old_lstat = entry.stat(), entry.lstat()
         entry.write_text('[Desktop Entry]\nType=Application\nName=Codex\nExec='+shlex.quote(new.as_posix())+'\n')
-        self.assertTrue(old.is_file()); self.assertFalse(inventory_current(config, {}))
+        original_stat, original_lstat = Path.stat, Path.lstat
+        with patch.object(Path, 'stat', lambda p, *a, **k: old_stat if p == entry else original_stat(p, *a, **k)), \
+             patch.object(Path, 'lstat', lambda p, *a, **k: old_lstat if p == entry else original_lstat(p, *a, **k)):
+            self.assertTrue(old.is_file()); self.assertFalse(inventory_current(config, {}))
         self.assertIn(new, list(linux.candidates('codex', ('Codex',), self.root, env)))
 
     def test_new_version_invalidates_inventory_when_parent_stat_is_unchanged(self):
@@ -517,6 +521,7 @@ class InstallationHandoffTests(InstallationFixtures):
         self.assertFalse(self.manager.config['discovered']['codex']['installed'])
         self.assertTrue(inventory_current(self.manager.config, self.preferences))
         self.manager.scan(inventory_only=True); self.assertEqual(self.discovery.call_count, 1)
+        self.assertIn(str(old_package.parent), self.manager.config['discovered']['codex']['installationWatchRoots'])
         new_image = self.file('WindowsApps/OpenAI.Codex_2.10/app/Codex.exe')
         self.file('WindowsApps/OpenAI.Codex_2.10/AppxManifest.xml')
         self.assertFalse(old_package.exists())

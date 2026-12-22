@@ -17,15 +17,18 @@ def _runtime(role):
     return run
 
 
-def _serve(directory):
+def _serve(directory, *, auto_serve=False):
     import run
     from bridge.app.desktop import Desktop
     from bridge.platforms.host import verify
     verify(run.ROOT)
     controller = Desktop(directory)
-    controller.check_startup(controller.preferences())
+    # The portable app can manage other clients before Codex has a profile.
+    if not auto_serve:
+        controller.check_startup(controller.preferences())
     parser = run.runtime_parser()
     args = parser.parse_args(controller.argv())
+    args.auto_serve = auto_serve
     if args.port == getattr(args, 'serve_port', None):
         raise ValueError('私网转发端口与健康检查端口冲突')
     with run.inherited_listener() or run.nullcontext() as listener:
@@ -91,6 +94,9 @@ def main(argv):
         return _runtime(role)(args[1], args[3:])
     if role == 'serve' and len(args) == 2 and args[0] == '--data-dir' and Path(args[1]).is_absolute():
         return _serve(Path(args[1]))
+    if (frozen and sys.platform == 'win32' and role == 'serve-auto' and len(args) == 2
+            and args[0] == '--data-dir' and Path(args[1]).is_absolute()):
+        return _serve(Path(args[1]), auto_serve=True)
     if (role == 'zcode-pipe-host' and len(args) == 4 and args[::2] == ['--data-dir', '--application']
             and all(Path(p).is_absolute() for p in args[1::2])):
         if sys.platform == 'darwin':
@@ -110,7 +116,7 @@ def main(argv):
             from bridge.platforms.posix.terminal import child_main
         return child_main(args[0])
     if (frozen and sys.platform == 'win32' and role not in
-            ('serve', 'zcode-pipe-host', '--terminal-child', 'codex-desktop-runtime', 'codex-desktop-launch')):
+            ('serve', 'serve-auto', 'zcode-pipe-host', '--terminal-child', 'codex-desktop-runtime', 'codex-desktop-launch')):
         from bridge.clients.codex.desktop_runtime_windows import inherited_cli
         result = inherited_cli(argv)
         if result is not None:
@@ -122,5 +128,9 @@ if __name__ == '__main__':
     try:
         sys.exit(main(sys.argv[1:]))
     except ValueError as error:
+        if (sys.platform == 'win32' and len(sys.argv) > 1 and sys.argv[1] in ('codex-desktop-launch', 'codex-desktop-runtime')
+                and hasattr(sys.stderr, 'reconfigure')):
+            # The Desktop diagnostic pipe decodes UTF-8 even on a legacy code page.
+            sys.stderr.reconfigure(encoding='utf-8')
         print(str(error), file=sys.stderr)
         sys.exit(2)

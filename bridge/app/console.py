@@ -22,6 +22,7 @@ class Status:
     entries: int | None = None
     desktop: str = '状态未知'
     registered: bool | None = None
+    watch_seconds: int = 0
 
     @property
     def can_register(self):
@@ -29,6 +30,8 @@ class Status:
 
     @property
     def desktop_detail(self):
+        if self.desktop in ('需退出 Codex', '需重新登记'):
+            return self.desktop + ' · 启动入口指向其他网关'
         if self.registered is None:
             return self.desktop
         return self.desktop + (' · 已登记下次启动' if self.registered else ' · 未登记启动入口')
@@ -48,36 +51,66 @@ def _account_request(manager, info, value, timeout):
 
 
 def desktop_status(manager, info, *, probe=False):
+    return _desktop_status(manager, info, probe=probe)[:2]
+
+
+def _desktop_status(manager, info, *, probe=False):
     if info.get('desktopRegistration') is not True:
-        return '请升级电脑网关后检查', None
+        return '请升级电脑网关后检查', None, 0
     try:
         value = {'action': 'desktopLaunchStatus'}
         if probe:
             value['probe'] = True
-        result = _account_request(manager, info, value, 5)
+        result = _account_request(manager, info, value, 12 if sys.platform == 'win32' else 5)
         if result.get('state') == 'disabled':
-            return '未启用', None
+            return '未启用', None, 0
         if result.get('state') == 'connecting':
-            return '正在连接', None
+            return '正在连接', None, 0
+        if result.get('state') == 'exitRequired':
+            return '需退出 Codex', None, 0
+        if result.get('state') == 'repairRequired' and result.get('registered') is False:
+            return '需重新登记', False, 0
         label = {'connected': '已连接', 'disconnected': '未连接'}.get(result.get('state'))
         if label and type(result.get('registered')) is bool:
-            return label, result['registered']
+            seconds = result.get('watchSeconds', 0)
+            if label != '未连接' or not result['registered'] or type(seconds) is not int or not 0 < seconds <= 300:
+                seconds = 0
+            return label, result['registered'], seconds
     except Exception:
         pass  # Never display account worker errors or allow actions on uncertain state.
-    return '状态未知，请重新检查', None
+    return '状态未知，请重新检查', None, 0
 
 
 def register_desktop(manager, expected_instance=None):
     info = manager.inspect()
     if expected_instance is not None and info['instance'] != expected_instance:
         raise ValueError('网关实例已变化，请重新检查连接')
-    _, registered = desktop_status(manager, info)
+    desktop, registered = desktop_status(manager, info)
+    if desktop == '需退出 Codex':
+        raise ValueError('请保存工作并正常退出 Codex，再重新登记当前网关')
     if registered is None:
         raise ValueError('请检查本机网关版本及 Codex 接入是否启用')
     if not registered:
-        result = _account_request(manager, info, {'action': 'registerDesktopLaunch', 'confirmed': True}, 140)
+        result = _account_request(manager, info, {'action': 'registerDesktopLaunch', 'confirmed': True},
+                                  300 if sys.platform == 'win32' else 140)
         if result.get('registered') is not True:
             raise ValueError('未确认启动入口，请重新检查连接')
+
+
+def watch_snapshot(manager, previous):
+    """Refresh only the desktop during the countdown. Never extend Serve evidence."""
+    try:
+        info = manager.inspect()
+        if (info['instance'] != previous.instance or info.get('trial') or
+                previous.origin and (info.get('origin') != previous.origin or
+                                     not 0 <= time.time() - previous.checked < 120)):
+            return snapshot(manager)
+        desktop, registered, seconds = _desktop_status(manager, info)
+        if (read_record(manager.record) or {}).get('instanceId') != previous.instance:
+            return Status('实例已变化', '请重新检查连接。')
+        return replace(previous, desktop=desktop, registered=registered, watch_seconds=seconds)
+    except Exception:
+        return Status('无法核验实例', '请重新检查连接。')
 
 
 def snapshot(manager, *, probe=False):
@@ -92,12 +125,14 @@ def snapshot(manager, *, probe=False):
         if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version):
             version = '未知'
         mode = '按需唤醒' if info['socketActivation'] else '用户服务' if info['systemd'] else '独立进程'
+        if info.get('autoServe') and info.get('localOnly'):
+            mode = '本机模式'
         count = info.get('enabledCount')
         if type(count) is not int or count < 0:
             count = None
-        desktop, registered = desktop_status(manager, info, probe=probe)
-        status = Status('网关运行中', '私网映射尚未核验', info['instance'], version, mode,
-                        entries=count, desktop=desktop, registered=registered)
+        desktop, registered, watch_seconds = _desktop_status(manager, info, probe=probe)
+        status = Status('网关运行中', info.get('serveDetail') or '私网映射尚未核验', info['instance'], version, mode,
+                        entries=count, desktop=desktop, registered=registered, watch_seconds=watch_seconds)
         origin = info['origin']
         if not re.fullmatch(r'https://[a-zA-Z0-9.-]+[.]ts[.]net', origin):
             return status

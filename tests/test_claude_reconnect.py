@@ -122,6 +122,9 @@ class ClaudeConnectionProbe(unittest.TestCase):
             if name == 'check': return {'setupState': 'ready'}
             self.assertEqual(name, 'connect')
             self.reply({'seq': 0})  # Old renderer heartbeat, not a bootstrap or RPC receipt.
+            # Simulate two signed heartbeats with identical file metadata.
+            stat = (self.adapter.directory/'response.json').stat()
+            self.desktop.stamp = (stat.st_mtime_ns, stat.st_size)
             return {'setupState': 'submitted'}
         call = self.desktop.call
         async def bounded_call(surface, method, *args, **kwargs):

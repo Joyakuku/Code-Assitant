@@ -7,6 +7,8 @@
 > [!IMPORTANT]
 > 网关只供个人 Tailscale 私网使用，没有额外的登录密码或配对码。获准访问电脑 TCP 443 的设备可以操作文件和终端。配置 Serve 前先核对访问范围，保持 Funnel 关闭。不要把登录链接、私网网址或设备信息发到公开页面。
 
+**Windows 自动转发便携版**　如果压缩包内有 `Code-Assitant.exe` 和“使用说明”，请按[便携版操作说明](windows-app.md)安装并登录系统 Tailscale，完整解压后双击应用。托盘核验成功后复制地址，直接前往第 5 步。以下手动启动和转发命令适用于源码版。
+
 ## 1. 在电脑上准备网关
 
 在原开发工具里确认能找到要接续的项目和会话。用同一个普通用户打开终端，准备 [Git](https://git-scm.com/downloads) 和 [Python](https://www.python.org/downloads/)，建议使用 Python 3.13。基础网关只需要 Python 标准库。下面的命令从仓库根目录运行，两个终端都要进入同一目录。
@@ -78,7 +80,7 @@ sudo tailscale up
 
 ### Windows 启动
 
-在终端一使用普通 PowerShell。
+使用自动转发便携版时，双击应用即可，不要再运行以下命令。源码版在终端一使用普通 PowerShell。
 
 ```powershell
 py -3 -B run.py --port 8787 --serve-port 8788

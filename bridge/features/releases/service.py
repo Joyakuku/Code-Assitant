@@ -3,13 +3,14 @@ from contextlib import closing
 import hashlib
 import json
 import re
+import sqlite3
 from pathlib import Path
 import threading
 import time
 
 from . import android, harmony, manifest
 from .cache import Cache
-from .desktop import binding
+from .desktop import binding, remember_check
 
 
 class Releases:
@@ -201,6 +202,12 @@ class Releases:
             else:
                 self.transfer(item, device, action == 'cancel', gate)
         grant = binding(self.cache, device, platform) if channel == 'local' else None
+        if (channel == 'local' and not grant and action in ('check', 'status')
+                and re.fullmatch('[a-f0-9]{16}', device) and session_valid()):
+            try:
+                remember_check(self.cache, platform, device)
+            except sqlite3.Error:
+                pass  # Local discovery must not block a verified update check.
         item.update(gatewayVersion=self.version, gatewayBuild=self.build)
         item.update(device=device, authorized=channel == 'public' or bool(grant), state='idle', received=0, error='')
         with self.lock:

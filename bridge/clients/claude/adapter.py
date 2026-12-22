@@ -547,6 +547,10 @@ class Claude:
                         return
                     self._setup_state('needs-retry', result.get('reason', 'Claude 自动连接未完成，请点击连接重试'))
                     return
+                if force_console:
+                    # The renderer can rewrite an equal-size heartbeat in the
+                    # same filesystem tick. Reverify it once after submission.
+                    self.desktop.stamp = None
                 deadline = time.monotonic() + (8 if sys.platform == 'win32' else 18)
                 inspect_at = time.monotonic() + 2
                 while not cancel.is_set() and time.monotonic() < deadline:

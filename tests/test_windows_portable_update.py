@@ -1,0 +1,135 @@
+"""Synthetic signed desktop updates. No real service, launcher or profile."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+import zipfile
+
+from bridge.app import portable_update as update
+from bridge.app.lifecycle import private_json
+from bridge.features.releases import portable, cache
+from test_release_manifest import Signed, record
+
+
+class Response(io.BytesIO):
+    status = 200
+
+
+class PortableUpdate(Signed):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name).resolve()
+        self.root = self.data/'previous'
+        (self.root/'gateway').mkdir(parents=True)
+        (self.root/'gateway/gateway-version.json').write_text('{"tag":"v0.0.9"}')
+        self.manager = SimpleNamespace(directory=self.data, record=self.data/'gateway-control.json', inspect=Mock())
+        self.tag = 'v0.1.0'
+        self.start(self.manager, self.root)
+        self.check, self.launch = Mock(), Mock()
+        self.requests = self.enterContext(patch.object(update, 'request_pairing', side_effect=self.control))
+        self.busy = False
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w') as bundle:
+            name = 'Code-Assitant-v0.1.0-Windows-x64/'
+            bundle.writestr(name+'Code-Assitant.exe', b'test')
+            bundle.writestr(name+'gateway/native/codex-mobile-gateway.exe', b'test')
+            bundle.writestr(name+'gateway/gateway-version.json', '{"tag":"v0.1.0"}')
+        self.payload = stream.getvalue()
+        self.doc = record()
+        self.doc['notes'] = 'Windows-x64-SHA256: ' + hashlib.sha256(self.payload).hexdigest()
+        self.raw = json.dumps(self.doc).encode()
+        self.signature = self.key.sign(self.raw)
+        self.enterContext(patch.object(cache, 'read_small', side_effect=self.metadata))
+        self.download = self.enterContext(patch.object(cache, 'fetch', side_effect=lambda *_: Response(self.payload)))
+
+    def metadata(self, url, *args):
+        return (self.signature if url.endswith('.sig') else self.raw), ''
+
+    def control(self, directory, value, timeout, expected):
+        self.assertEqual(expected['instanceId'], 'old')
+        if value['action'] == 'upgrade-impact':
+            return ['unknown'] if self.busy else []
+        self.assertEqual(value['action'], 'upgrade-stop')
+        self.manager.record.unlink()
+        return {}
+
+    def start(self, manager, target):
+        instance = 'old' if target == self.root else 'new'
+        private_json(manager.record, {'instanceId': instance})
+        manager.inspect.return_value = dict(autoServe=True, trial='', instance=instance,
+            root=str(target/'gateway'), gateway='unchanged', version=self.tag if instance == 'new' else 'v0.0.9')
+
+    def install(self, start=None):
+        return update.install(self.manager, self.root, 'old', Mock(), self.check, start or self.start, self.launch)
+
+    def test_one_click_signed_update_and_shortcut(self):
+        self.assertEqual(self.install(), '')
+        self.check.assert_called_once()
+        target = self.check.call_args.args[0]
+        self.launch.assert_called_once_with(target, ['--after-update'])
+        self.assertEqual(update.active_app(self.data, self.root), (target, self.root))
+        self.assertEqual(update.active_app(self.data, target), (target, self.root))
+        self.assertEqual(update.active_app(self.data, self.data), (self.data, self.data))
+        self.assertIsNone(portable.stage(self.data, self.tag, Mock()))
+        self.download.assert_called_once()
+
+    def test_unknown_tasks_defer_until_clean_start(self):
+        self.busy = True
+        self.assertIn('下次', self.install())
+        self.assertIn('下次', self.install())
+        self.download.assert_called_once()
+        self.requests.assert_called_once()
+        self.launch.assert_not_called()
+        def next_start():
+            return update.pending_app(self.manager, self.root, self.root, self.check, self.start)
+        self.assertEqual(next_start(), self.root)
+        self.manager.record.unlink()
+        target = next_start()
+        self.assertNotEqual(target, self.root)
+        self.assertEqual(update.active_app(self.data, self.root)[0], target)
+        self.assertFalse((self.data/'portable-pending.json').exists())
+
+    def test_bad_signature_or_archive_never_stops(self):
+        signature = self.signature
+        self.signature = b'x'*64
+        with self.assertRaises(ValueError):
+            self.install()
+        self.download.assert_not_called()
+        self.signature = signature
+        self.payload += b'changed'
+        with self.assertRaises(ValueError):
+            self.install()
+        self.check.assert_not_called()
+        self.requests.assert_not_called()
+
+    def test_stale_instance_does_not_stop(self):
+        self.check.side_effect = lambda _: private_json(self.manager.record, {'instanceId': 'replaced'})
+        with self.assertRaises(update.Deferred):
+            self.install()
+        self.requests.assert_not_called()
+
+    def test_failed_start_recovers_original_only_when_no_successor(self):
+        def start(manager, root):
+            if root != self.root:
+                raise OSError()
+            self.start(manager, root)
+        with self.assertRaisesRegex(update.Deferred, '原版本'):
+            self.install(start)
+        self.assertEqual(self.manager.inspect()['instance'], 'old')
+        self.launch.assert_not_called()
+
+    def test_ambiguous_or_unpinned_build_and_unsafe_paths(self):
+        for notes in ('', self.doc['notes']+'\n'+self.doc['notes']):
+            with self.assertRaises(ValueError):
+                portable.package(dict(tag=self.tag, notes=notes, version='0.1.0', compatible=True), 'v0.0.9')
+        for path in ('../bad', 'C:/bad', 'file:stream', 'folder\\bad', '.local/config'):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, 'w') as bundle:
+                bundle.writestr('app/'+path, b'test')
+            with self.assertRaises(ValueError):
+                portable.unpack(stream, self.data/'unpack', 'app', self.tag)

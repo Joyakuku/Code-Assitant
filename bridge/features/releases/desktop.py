@@ -1,4 +1,4 @@
-"""CLI-only administrative operations. No network route may grant trust."""
+"""Local administrative operations. No network route may grant trust."""
 import argparse
 from contextlib import closing
 import json
@@ -39,6 +39,79 @@ def binding(cache, device, platform):
     with closing(registry(cache)) as db:
         row = db.execute('SELECT value FROM grants WHERE device=? AND platform=?', (device, platform)).fetchone()
         return json.loads(row[0]) if row else None
+
+
+def _device(platform, device):
+    if platform not in ('android', 'harmony') or not re.fullmatch('[a-f0-9]{16}', device or ''):
+        raise ValueError('请核对平台和 16 位设备编号')
+
+
+def _recent(db):
+    db.execute('CREATE TABLE IF NOT EXISTS recent_updates (device TEXT, platform TEXT, seen INTEGER, '
+               'PRIMARY KEY(device,platform))')
+    now = int(time.time())
+    db.execute('DELETE FROM recent_updates WHERE seen < ? OR seen > ?', (now - 900, now))
+
+
+def remember_check(cache, platform, device):
+    """Short-lived local discovery. Never accept an ID supplied in a request body."""
+    _device(platform, device)
+    with closing(cache.db()) as db, db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recent_updates'").fetchone():
+            last = db.execute('SELECT seen FROM recent_updates WHERE device=? AND platform=?',
+                              (device, platform)).fetchone()
+            if last and 0 <= time.time() - last[0] < 60:
+                return
+        db.execute('BEGIN IMMEDIATE')
+        _recent(db)
+        db.execute('INSERT OR REPLACE INTO recent_updates VALUES (?,?,?)', (device, platform, int(time.time())))
+        db.execute('DELETE FROM recent_updates WHERE rowid NOT IN '
+                   '(SELECT rowid FROM recent_updates ORDER BY seen DESC,rowid DESC LIMIT 32)')
+
+
+def device_rows(directory):
+    with closing(registry(Cache(directory))) as db:
+        _recent(db)
+        rows = [(platform, device, json.loads(raw)['grantId']) for platform, device, raw in
+                db.execute('SELECT platform,device,value FROM grants ORDER BY platform,device')]
+        rows += [(platform, device, None) for platform, device in db.execute(
+            'SELECT r.platform,r.device FROM recent_updates r LEFT JOIN grants g USING(device,platform) '
+            'WHERE g.device IS NULL ORDER BY r.seen DESC')]
+        return rows
+
+
+def _profile(platform, path):
+    try:
+        config = json.loads(path.read_text(encoding='utf-8-sig'))
+        return (android if platform == 'android' else harmony).enroll(config)
+    except (KeyError, TypeError) as exc:
+        raise ValueError('请核对设备签名配置') from exc
+
+
+def change_grant(directory, platform, device, *, profile=None, revoke_id=None):
+    """Apply one locally confirmed action. Concurrent grants must be reviewed again."""
+    _device(platform, device)
+    if (profile is None) == (revoke_id is None):
+        raise ValueError('请指定单项授权操作')
+    cache = Cache(directory)
+    if profile is not None:
+        if binding(cache, device, platform):
+            raise ValueError('该设备已经授权')
+        config = _profile(platform, Path(profile))
+        config['grantId'] = secrets.token_hex(16)
+    with closing(registry(cache)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        if profile is not None:
+            result = db.execute('INSERT OR IGNORE INTO grants VALUES (?,?,?)', (device, platform, json.dumps(config)))
+        else:
+            row = db.execute('SELECT value FROM grants WHERE device=? AND platform=?', (device, platform)).fetchone()
+            if not row or not revoke_id or json.loads(row[0]).get('grantId') != revoke_id:
+                raise ValueError('授权已变化，请刷新列表')
+            result = db.execute('DELETE FROM grants WHERE device=? AND platform=?', (device, platform))
+        if result.rowcount != 1:
+            raise ValueError('授权已变化，请刷新列表')
+        _recent(db)
+        db.execute('DELETE FROM recent_updates WHERE device=? AND platform=?', (device, platform))
 
 
 def devices(directory: Path, argv: list) -> int:
@@ -86,11 +159,7 @@ def devices(directory: Path, argv: list) -> int:
             raise ValueError('请在本机终端确认设备授权')
         if not args.profile:
             parser.error('请使用 --profile 指定本机签名配置')
-        config = json.loads(args.profile.read_text(encoding='utf-8'))
-        try:
-            config = (android if args.platform == 'android' else harmony).enroll(config)
-        except (KeyError, TypeError) as exc:
-            raise ValueError('请核对设备签名配置') from exc
+        config = _profile(args.platform, args.profile)
         if input(f'授权 {args.platform} 设备 {args.device} 使用本机签名，输入 YES 确认 > ') != 'YES':
             return 1
         config['grantId'] = secrets.token_hex(16)
