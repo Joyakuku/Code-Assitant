@@ -1,6 +1,6 @@
 # Code Assitant · linux 网关
 
-本分支独立维护 linux 宿主。构建需要完整 Git 历史、Python 3.13 和本机工具链。当前有 14 个平台专属文件。运行时仍是用户自有电脑的系统 Tailscale Serve 私网服务。客户端为 Android、鸿蒙。
+本分支独立维护 linux 宿主。构建需要完整 Git 历史、Python 3.13 和本机工具链。当前有 20 个平台专属文件。运行时仍是用户自有电脑的系统 Tailscale Serve 私网服务。客户端为 Android、鸿蒙。
 
 ## 本地构建
 
@@ -18,3 +18,7 @@ python -B scripts/test-host-package.py .tmp/package --zip .tmp/candidate.zip
 ## 更新共享核心
 
 先获取并审核目标提交、兼容性和核心树变化。运行 `python -B scripts/gateway_assembly.py linux --lock-core <完整提交号>`，单独提交锁文件后重复上述测试。升级宿主版本时同步维护 gateway-version.json。构建流水线仅产生候选，统一清单审核由主线负责。发布、回退及维护规则可在锁定提交查看 docs/gateway-hosts.md。
+
+## 平台版本
+
+本分支使用独立的 `gateway-version.json`，当前宿主版本为 `v0.13.1`。平台标签格式为 `linux-vX.Y.Z`。共享源码来自锁定的 `v0.13.1` 提交。更新其他平台或主线发布批次不会自动提高本分支版本。候选构建不代表正式发布。
