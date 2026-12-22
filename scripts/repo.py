@@ -154,7 +154,7 @@ def prepare(host, branch):
         raise ValueError('commit the reviewed core lock locally before assembly')
     tmp = ROOT/'.tmp'
     tmp.mkdir(exist_ok=True)
-    dest = Path(tempfile.mkdtemp(prefix='debug-', dir=tmp))/'source'
+    dest = Path(tempfile.mkdtemp(prefix='', dir=tmp))/'s'
     ga.assemble(host,source,dest)
     # Rebuild only owned files from the working tree. Release assembly stays commit-only.
     paths = set(ga.git('ls-files','-z','--cached','--others','--exclude-standard',
