@@ -104,6 +104,87 @@ class MetadataClient:
         self.closed = True  # The App, not this Bridge connection, owns native stdin.
 
 
+def matches_store_registration(home, config, state):
+    """Recognize only the two Store paths refreshed by ordinary_run.
+
+    The dispatcher and takeover record retain the exact approved generation.
+    Reconstruct that generation first. Never refresh its digests during a read.
+    """
+    from bridge.platforms.windows import codex_launch
+    from .desktop_runtime import _registration_digest
+    root = directory(home)
+    record = _read(root/'ordinary-launch.json')
+    if (not isinstance(record, dict) or not state.get('enabled') or
+            _registration_digest(record) != state.get('dispatcherDigest')
+            or record.get('dispatcher') != state.get('installedEnvironment')):
+        return False
+    original = dict(config, application=record['application'], cli=record['cli'])
+    command = original.get('command')
+    if (not command or command != [original.get('launcher')] or
+            _registration_digest(original) != state.get('registration') or
+            record.get('command') != command + ['codex-desktop-launch', '--configuration',
+                                                str(root/'settings.json'), '--'] or
+            any(record.get(k) != v for k, v in original.items() if k != 'command')):
+        return False
+    identity = record.get('applicationUserModelId')
+    relative = record.get('cliRelative')
+    if (not isinstance(identity, str) or not identity or not isinstance(relative, str) or not relative or
+            not config.get('sandboxFamily') or identity.split('!', 1)[0] != config['sandboxFamily']):
+        return False
+    old = Path(original['application']).parent
+    if not Path(config['application']).is_file():
+        # Between a Store upgrade and the first launch, only the original,
+        # still fully pinned registration can refer to a missing executable.
+        if original != config or Path(config['cli']).exists():
+            return False
+        from bridge.platforms.windows.discovery_ext import installed_codex_application
+        current = installed_codex_application(identity)
+        if current is None:
+            return False
+        config = dict(config, application=os.path.normcase(str(current)),
+                      cli=codex_launch.bundled_cli(current, relative))
+    application = Path(config['application']).resolve(strict=True)
+    cli = Path(config['cli']).resolve(strict=True)
+    # Never infer identity from a WindowsApps directory name or accept an
+    # external CLI, a different relative path, or a path escaping the package.
+    return (application != Path(original['application']) and application.is_file() and cli.is_file() and
+            os.path.normcase(str(application)) == config['application'] and str(cli) == config['cli'] and
+            Path(original['cli']).is_relative_to(old) and cli.is_relative_to(application.parent) and
+            Path(original['cli']).relative_to(old) == Path(relative) == cli.relative_to(application.parent) and
+            codex_launch.application_user_model_id(application) == identity and
+            codex_launch.registered_cli(dict(record, application=config['application'])) == config['cli'])
+
+
+def _save_store_update(home, config, record, updated):
+    """Advance a registered Store pair under initialization_lock before creating a writer."""
+    from . import desktop_runtime as runtime
+    from bridge.platforms.windows import codex_launch
+    root = directory(home)
+    state = runtime.takeover_state(home)
+    if not state or not state.get('registration') or not record.get('applicationUserModelId'):
+        return False
+    if (runtime._registration_digest(config) != state['registration'] or
+            not matches_store_registration(home, updated, state)):
+        return False
+    next_record = dict(record, application=updated['application'], cli=updated['cli'])
+    approved = dict(state, registration=runtime._registration_digest(updated),
+                    dispatcherDigest=runtime._registration_digest(next_record))
+    with exclusive_lock(home, 'ordinary-launch'):
+        active = root/'active.json'
+        if active.exists() or active.is_symlink():
+            require_inactive(_read(active))
+        if (runtime.takeover_state(home) != state or _read(root/'settings.json') != config or
+                _read(root/'ordinary-launch.json') != record or
+                runtime._registration_digest(record) != state['dispatcherDigest'] or
+                codex_launch.capture_environment() != {'value': record['dispatcher'], 'kind': 1}):
+            raise ValueError('商店应用更新时登记已变化，保留原配置')
+        runtime._peer_adapter(config)
+        files = {name: (json.dumps(content), 0o600) for name, content in (
+            ('settings.json', updated), ('ordinary-launch.json', next_record), ('takeover.json', approved))}
+        runtime._publish_launch(root, updated, files)
+        return True
+
+
 def ordinary_run(configuration, arguments):
     """Validate the immutable dispatcher and the caller before sharing stdio."""
     from bridge.platforms.windows import codex_launch
@@ -158,7 +239,10 @@ def ordinary_run(configuration, arguments):
                 require_inactive(_read(active))
             updated = {**config, 'application': parent['image'], 'cli': cli,
                        'launcher': str(Path(sys.executable).resolve())}
-            _write(path, json.dumps(updated))
+            if not _save_store_update(home, config, record, updated):
+                # Unregistered, legacy and independently selected CLI launches
+                # retain the prior setting-only behavior, without granting consent.
+                _write(path, json.dumps(updated))
     if process_identity(dispatcher['pid']) != dispatcher or process_identity(parent['pid']) != parent:
         raise ValueError('普通启动进程已变化')
     os.environ['CODEX_HOME'] = str(home)

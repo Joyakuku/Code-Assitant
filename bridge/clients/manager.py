@@ -221,6 +221,7 @@ class DesktopSessions:
         self.runtime_probe_lock = threading.Lock()
         self.runtime_probe = None
         self.runtime_failure = None
+        self.runtime_recovery = None
         self.runtime_notifications = None
         self.launch_watch_until = 0.0
         self.launch_watch = None
@@ -3195,17 +3196,22 @@ class DesktopSessions:
             attempts = 0
             if self.runtime_failure and self.runtime_failure[0] == stamp:
                 _, attempts, after = self.runtime_failure
-                # Only a deliberate local check can probe an exhausted generation.
-                # It neither resets the automatic budget nor queues another attempt.
-                if (attempts >= 3 and not manual) or time.monotonic() < after:
+                now = time.monotonic()
+                if now < after:
                     return
+                if attempts >= 3 and not manual:
+                    # A late Windows pipe may outlive the fast attempts. Never
+                    # retry rejected identities, handshakes, or user commands.
+                    retry = self.runtime_recovery
+                    if not retry or retry[0] != stamp or now < retry[1]:
+                        return
             self.runtime_probe = threading.Thread(target=self._observe_codex_runtime,
                 args=(ipc, cancelled, stamp, attempts), daemon=True, name='codex-desktop-observer')
             self.runtime_probe.start()
             return self.runtime_probe
 
     def _observe_codex_runtime(self, ipc, cancelled, stamp, attempts):
-        from bridge.clients.codex.ipc import IPCError
+        from bridge.clients.codex.ipc import DesktopEndpointUnavailable, IPCError
         accounts = self.bridge.accounts
         if not accounts.gate.acquire(timeout=0):
             return  # A live operation wins. The next maintenance tick can try.
@@ -3225,6 +3231,13 @@ class DesktopSessions:
             # current verified App and private endpoint establish a live link.
             if Path(ipc.codex_home).resolve() != accounts.home.resolve():
                 return
+            if attempts >= 3 and sys.platform == 'win32' and self.runtime_recovery:
+                from bridge.clients.codex import desktop_runtime
+                if (not desktop_runtime.launch_registered(accounts.home)
+                        or desktop_runtime.registration_issue(accounts.home) or not enabled()):
+                    with self.runtime_probe_lock:
+                        self.runtime_recovery = None
+                    return
             selected = self._codex_executable(accounts)
             if not selected:
                 raise IPCError('尚未确认已登记的桌面程序')
@@ -3236,11 +3249,15 @@ class DesktopSessions:
             ipc.connect(deadline=time.monotonic() + 2, observe_hosted=authorized)
             with self.runtime_probe_lock:
                 self.runtime_failure = None
+                self.runtime_recovery = None
             self.client_cache = None
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, IPCError):
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, IPCError) as exc:
             # A new native publication bypasses the old generation's budget.
             with self.runtime_probe_lock:
                 self.runtime_failure = (stamp, attempts + 1, time.monotonic() + (3 if not attempts else 15))
+                self.runtime_recovery = None
+                if sys.platform == 'win32' and attempts >= 2 and isinstance(exc, DesktopEndpointUnavailable):
+                    self.runtime_recovery = (stamp, time.monotonic() + 60)
         finally:
             accounts.gate.release()
 

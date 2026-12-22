@@ -125,6 +125,9 @@ def main():
             tray.render(Status('网关运行中', '未核验', 'test', desktop='未连接', registered=True, watch_seconds=300))
             assert tray.watch_timer.isActive() and '05:00' in tray.registration.text()
             assert tray.desktop_state.text() == '等待启动' and tray.register_button.isHidden()
+            tray.render(Status('网关运行中', '未核验', 'test', desktop='正在连接', registered=True, watch_seconds=298))
+            assert tray.watch_timer.isActive() and '04:58' in tray.registration.text()
+            assert tray.desktop_state.text() == '等待启动' and not tray.register_action.isEnabled()
             with patch.object(tray, 'refresh') as refresh:
                 tray.watch_until = time.monotonic() + 1
                 tray.watch_tick()
@@ -136,6 +139,19 @@ def main():
             tray.render(Status('网关运行中', '未核验', 'test', desktop='已连接', registered=True))
             assert tray.desktop_state.text() == '已连接' and not tray.watch_timer.isActive()
             save.assert_called_once()
+
+        with patch('bridge.app.tray.register_desktop', side_effect=ValueError('已有登记设置被外部修改，已保留原文件')), \
+                patch('bridge.app.tray.snapshot', return_value=initial):
+            tray.render(initial)
+            tray.register_button.click()
+            deadline = time.monotonic() + 3
+            while (tray.registering or tray.running) and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.005)
+            assert not tray.registering and not tray.running and not tray.watch_timer.isActive()
+            assert '不一致' in tray.message.text() and tray.register_button.isEnabled()
+            tray.render(done)
+            assert not tray.message.text()
 
         from bridge.app.update_authorization import UpdateAuthorization
         from PySide6.QtWidgets import QLineEdit

@@ -96,6 +96,9 @@ def _desktop_status(manager, info, *, probe=False):
         if result.get('state') == 'disabled':
             return '未启用', None, 0
         if result.get('state') == 'connecting':
+            seconds = result.get('watchSeconds')
+            if result.get('registered') is True and type(seconds) is int and 0 < seconds <= 300:
+                return '正在连接', True, seconds
             return '正在连接', None, 0
         if result.get('state') == 'exitRequired':
             return '需退出 Codex', None, 0
@@ -114,6 +117,21 @@ def _desktop_status(manager, info, *, probe=False):
     return '状态未知，请重新检查', None, 0
 
 
+def registration_message(exc):
+    """Only show known, fixed diagnostics. Worker exceptions may contain private data."""
+    reason = str(exc) if isinstance(exc, ValueError) else ''
+    if reason in ('已有登记设置被外部修改，已保留原文件', '已有接入调度配置被外部修改，已保留原文件'):
+        return '未确认登记。启动配置与原登记不一致，已保留原文件。请核对桌面应用和启动入口。'
+    if reason in ('当前 Codex 使用其他网关的运行时，请在工作结束后退出 Codex，再重新登记',
+                  '请保存工作并正常退出 Codex，再重新登记当前网关',
+                  'ChatGPT 或 Codex 已启动，保留原登记。请完全退出后再重新登记'):
+        return '未确认登记。请保存工作，完全退出 ChatGPT 或 Codex，点击“检查连接”后重新登记。'
+    if reason in ('无法核验 Codex 安装包身份；尚未改变原生连接设置',
+                  '无法核验 Codex 应用启动别名；尚未改变原生连接设置'):
+        return '未确认登记。请检查 ChatGPT 或 Codex 的安装和 Windows 应用执行别名。'
+    return '未确认登记。请点击“检查连接”核对结果。若桌面应用已提前打开，请保存工作并完全退出后再登记。'
+
+
 def register_desktop(manager, expected_instance=None):
     info = manager.inspect()
     if expected_instance is not None and info['instance'] != expected_instance:
@@ -128,6 +146,9 @@ def register_desktop(manager, expected_instance=None):
                                   300 if sys.platform == 'win32' else 140)
         if result.get('registered') is not True:
             raise ValueError('未确认启动入口，请重新检查连接')
+        if sys.platform == 'win32' and getattr(manager, 'portable', False) is True:
+            from .portable_update import remember_entry
+            remember_entry(manager, info)
 
 
 def watch_snapshot(manager, previous):

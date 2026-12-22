@@ -333,11 +333,19 @@ def _registered_launch(home):
     if not state or not state['enabled'] or not state.get('registration'):
         return False
     value = settings(home)
-    if not value or state['registration'] != _registration_digest(value):
+    if not value:
         return False
+    application_present = Path(value['application']).is_file() and Path(value['cli']).is_file()
+    if state['registration'] != _registration_digest(value) or not application_present:
+        if sys.platform != 'win32':
+            return False
+        from .desktop_runtime_windows import matches_store_registration
+        if (not matches_store_registration(home, value, state) or
+                settings(home) != value or takeover_state(home) != state):
+            return False
     root = directory(home)
     command = value.get('command') or []
-    if (not command or not all(Path(part).is_file() for part in [*command, value['application'], value['cli']])
+    if (not command or not all(Path(part).is_file() for part in command)
             or not os.access(command[0], os.X_OK)):
         return False
     _peer_adapter(value)  # Recheck retained dependencies, not just the executable.
@@ -453,7 +461,14 @@ def register_desktop_launch(home, application, cli):
         state = takeover_state(home)
         if (state and state.get('registration') and
                 (not current or _registration_digest(current) != state['registration'])):
-            raise ValueError('已有登记设置被外部修改，已保留原文件')
+            # An older Windows dispatcher may already have moved the registered
+            # Store app and its bundled CLI. Verify the entire launch chain,
+            # including the registry and retained runtime, before any rewrite.
+            if (sys.platform != 'win32' or not current or
+                    current['application'] != os.path.normcase(str(application)) or
+                    current['cli'] != str(cli) or not launch_registered(home) or
+                    settings(home) != current or takeover_state(home) != state):
+                raise ValueError('已有登记设置被外部修改，已保留原文件')
         selected = bool(current and current['application'] == os.path.normcase(str(application))
                         and current['cli'] == str(cli))
         active = root/'active.json'

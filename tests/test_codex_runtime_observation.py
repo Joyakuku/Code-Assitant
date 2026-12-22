@@ -197,6 +197,10 @@ class CodexRuntimeObservationTests(unittest.TestCase):
         self.assertIsNotNone(self.manager.launch_watch)
         seconds = self.bridge.accounts_control({'action': 'desktopLaunchStatus'})['watchSeconds']
         self.assertTrue(295 <= seconds <= 300)
+        with patch.object(self.manager, 'runtime_probe', SimpleNamespace(is_alive=lambda: True)):
+            status = self.bridge.accounts_control({'action': 'desktopLaunchStatus'})
+            self.assertEqual((status['state'], status['registered']), ('connecting', True))
+            self.assertTrue(295 <= status['watchSeconds'] <= seconds)
         end = self.manager.launch_watch_until
         self.bridge.accounts_control({'action': 'desktopLaunchStatus', 'probe': True})
         self.assertEqual(self.manager.launch_watch_until, end)
@@ -387,6 +391,37 @@ class CodexRuntimeObservationTests(unittest.TestCase):
         self.assertEqual(self.bridge.accounts_control(command), {'registered': True})
         register.assert_called_once_with()
         self.settle()
+
+    def exhaust_windows_pipe(self, error):
+        self.publish('active')
+        self.mock(runtime, 'launch_registered', return_value=True)
+        self.mock(runtime, 'registration_issue', return_value=None)
+        with patch('bridge.clients.codex.ipc.connect_stream', side_effect=error) as connect:
+            for attempt in range(3):
+                self.tick()
+                stamp, count, _ = self.manager.runtime_failure
+                self.assertEqual(count, attempt + 1)
+                self.manager.runtime_failure = stamp, count, 0
+            self.tick()
+            self.assertEqual(connect.call_count, 3)
+        return stamp
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows named pipe')
+    def test_late_windows_pipe_recovers_after_slow_interval(self):
+        stamp = self.exhaust_windows_pipe(ConnectionRefusedError())
+        self.assertEqual(self.manager.runtime_recovery[0], stamp)
+        self.manager.runtime_recovery = stamp, 0
+        self.tick()
+        self.assertTrue(self.bridge.desktop_connection_ready())
+        self.assertIsNone(self.manager.runtime_recovery)
+        self.assertEqual([r['method'] for r in self.fixture.requests], ['initialize'])
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows named pipe')
+    def test_windows_access_denied_never_schedules_slow_retry(self):
+        self.exhaust_windows_pipe(PermissionError())
+        self.assertIsNone(self.manager.runtime_recovery)
+        self.tick()
+        self.assertFalse(self.fixture.requests)
 
     def test_local_check_can_recover_exhausted_publication_without_automatic_retry(self):
         self.publish('active')

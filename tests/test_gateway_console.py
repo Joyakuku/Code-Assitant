@@ -169,11 +169,19 @@ class Console(unittest.TestCase):
             self.assertEqual(full.call_count, 2)
             request.assert_called_once()
 
+    def test_registration_errors_are_actionable_without_showing_worker_details(self):
+        from bridge.app.console import registration_message
+        self.assertIn('不一致', registration_message(ValueError('已有登记设置被外部修改，已保留原文件')))
+        self.assertIn('完全退出', registration_message(ValueError('请保存工作并正常退出 Codex，再重新登记当前网关')))
+        self.assertNotIn('secret', registration_message(ValueError('worker secret')))
+
     @patch('bridge.app.console.request_pairing')
-    def test_watch_countdown_only_applies_to_verified_disconnected_registration(self, request):
+    def test_watch_countdown_only_applies_to_verified_pending_registration(self, request):
         self.registration_fixture()
         for state, registered, seconds, expected in (
                 ('disconnected', True, 300, 300), ('disconnected', True, 1, 1),
+                ('connecting', True, 299, 299), ('connecting', False, 299, 0),
+                ('connecting', True, True, 0), ('connecting', True, 301, 0),
                 ('disconnected', False, 300, 0), ('disconnected', True, 301, 0),
                 ('connected', True, 30, 0), ('disconnected', True, True, 0)):
             request.return_value = dict(registered=registered, state=state, watchSeconds=seconds)

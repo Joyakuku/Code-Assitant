@@ -10,7 +10,7 @@ import zipfile
 
 from bridge.app import portable_update as update
 from bridge.app.lifecycle import private_json
-from bridge.features.releases import portable, cache
+from bridge.features.releases import portable, cache, windows_entry
 from test_release_manifest import Signed, record
 
 
@@ -69,6 +69,72 @@ class PortableUpdate(Signed):
 
     def install(self, start=None):
         return update.install(self.manager, self.root, 'old', Mock(), self.check, start or self.start, self.launch)
+
+    def movable(self):
+        from test_windows_entry import private
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        external = Path(temp.name).resolve()
+        source = external/'first'
+        (source/'gateway/native').mkdir(parents=True)
+        (source/'Code-Assitant.exe').write_bytes(b'first')
+        (source/'gateway/native/codex-mobile-gateway.exe').write_bytes(b'first')
+        (source/'gateway/gateway-version.json').write_text('{"tag":"v0.0.9"}')
+        windows_entry.build_index(source)
+        self.root = windows_entry.prepare(self.data, source, private)
+        self.start(self.manager, self.root)
+        update.remember_entry(self.manager, self.manager.inspect())
+        name = 'Code-Assitant-v0.1.0-Windows-x64'
+        newer = external/'new'
+        portable.unpack(io.BytesIO(self.payload), newer, name, self.tag)
+        windows_entry.build_index(newer)
+        stream = io.BytesIO(self.payload)
+        with zipfile.ZipFile(stream, 'a') as bundle:
+            bundle.write(newer/windows_entry.INDEX, name+'/'+windows_entry.INDEX)
+        self.payload = stream.getvalue()
+        (external/(name+'.zip')).write_bytes(self.payload)
+        self.doc['notes'] = ('Windows-x64-SHA256: ' + hashlib.sha256(self.payload).hexdigest()
+                             + '\n' + self.doc['notes'].splitlines()[1])
+        self.raw = json.dumps(self.doc).encode()
+        self.signature = self.key.sign(self.raw)
+        return newer, windows_entry.prepare(self.data, newer, private)
+
+    def test_manual_signed_update_follows_original_login_and_registration(self):
+        source, entry = self.movable()
+        with self.assertRaisesRegex(ValueError, '停止'):
+            update.external_entry(self.manager, source, entry)
+        self.manager.record.unlink()
+        self.assertEqual(update.external_entry(self.manager, source, entry), self.root)
+        self.requests.assert_not_called()
+        self.download.assert_not_called()
+        target = update.pending_app(self.manager, self.root, self.root, self.check, self.start)
+        self.assertNotEqual(target, self.root)
+        self.assertEqual(update.active_app(self.data, self.root), (target, self.root))
+        self.assertEqual(update.external_entry(self.manager, source, entry), self.root)
+        pointer = update.read_record(self.data/'portable-current.json')
+        update.verify_active(self.data, target, pointer)
+        (target/'Code-Assitant.exe').write_bytes(b'replaced')
+        with self.assertRaises(ValueError):
+            update.verify_active(self.data, target, pointer)
+
+    def test_changed_local_zip_never_replaces_original(self):
+        source, entry = self.movable()
+        self.manager.record.unlink()
+        next(source.parent.glob('*.zip')).write_bytes(b'bad')
+        with self.assertRaisesRegex(ValueError, '核验新版'):
+            update.external_entry(self.manager, source, entry)
+        self.assertFalse((self.data/'portable-pending.json').exists())
+        self.assertEqual(update.active_app(self.data, self.root), (self.root, self.root))
+        self.requests.assert_not_called()
+
+    def test_in_app_upgrade_and_later_launch_from_new_folder_share_one_entry(self):
+        source, entry = self.movable()
+        self.assertEqual(self.install(), '')
+        target = self.check.call_args.args[0]
+        self.assertEqual(update.external_entry(self.manager, source, entry), self.root)
+        self.assertEqual(update.active_app(self.data, self.root), (target, self.root))
+        self.assertEqual(update.read_record(self.data/'portable-entry.json')['entry'], self.root.name)
+        self.download.assert_called_once()
 
     def test_one_click_signed_update_and_shortcut(self):
         self.assertEqual(self.install(), '')

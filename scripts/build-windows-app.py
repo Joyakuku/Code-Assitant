@@ -20,6 +20,7 @@ QT_LICENSES = {
 
 def build(native, dest, cache):
     from bridge.app.tray import QApplication, icon
+    from bridge.features.releases.windows_entry import build_index
     app = QApplication(['icon'])
     entry = ROOT / 'scripts/windows_app.py'
     cert = native / 'native/_internal/bridge/features/auth/cacert.pem'
@@ -61,6 +62,7 @@ def build(native, dest, cache):
         shutil.copyfile(Path(sys.base_prefix)/'LICENSE.txt', notices/'Python.txt')
         shutil.copyfile(entry, notices/entry.name)
         shutil.copyfile(ROOT/'docs/windows-app.md', folder/'使用说明.md')
+        build_index(folder)
         subprocess.run([folder/'Code-Assitant.exe', '--self-check'], check=True, timeout=40)
         with zipfile.ZipFile(work/'app.zip', 'x', compression=zipfile.ZIP_DEFLATED) as out:
             for path in sorted(folder.rglob('*')):

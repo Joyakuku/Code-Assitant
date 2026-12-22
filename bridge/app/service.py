@@ -556,15 +556,20 @@ class Bridge:
                         worker.join(2.25)
                 if not manager.native_enabled('codex') or manager.closed.is_set():
                     return {'state': 'disabled'}
+                seconds = 0
+                if registered and sys.platform == 'win32':
+                    remaining = manager.launch_watch_until - time.monotonic()
+                    if remaining > 0:
+                        seconds = min(300, int(remaining) + 1)
                 worker = manager.runtime_probe
                 if worker and worker.is_alive():
+                    if seconds:
+                        return {'state': 'connecting', 'registered': True, 'watchSeconds': seconds}
                     return {'state': 'connecting'}
                 connected = self.desktop_connection_ready()
                 result = {'state': 'connected' if connected else 'disconnected', 'registered': registered}
-                if registered and not connected and sys.platform == 'win32':
-                    remaining = manager.launch_watch_until - time.monotonic()
-                    if remaining > 0:
-                        result['watchSeconds'] = min(300, int(remaining) + 1)
+                if seconds and not connected:
+                    result['watchSeconds'] = seconds
                 return result
             if (not enabled or value.get('confirmed') is not True or
                     set(value) != {'action', 'confirmed'} or value['action'] != 'registerDesktopLaunch'):

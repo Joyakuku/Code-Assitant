@@ -49,6 +49,106 @@ class WindowsOrdinaryLaunchTests(unittest.TestCase):
                 codex_launch.install(self.root, self.config, self.helper, ['gateway.exe'])
             write.assert_not_called();environment.assert_not_called()
 
+    def store_update(self):
+        """Old ordinary_run refreshed settings after the Store removed the previous app."""
+        config = dict(self.config, command=[self.config['launcher']], gatewayExecutable='old-gateway',
+                      portableLauncher='old-installation')
+        old = dict(config, application=os.path.normcase(str(self.home/'Old/ChatGPT.exe')),
+                   cli=str(self.home/'Old/resources/codex.exe'))
+        record = {**self.record, **old, 'command': old['command'] + [
+            'codex-desktop-launch', '--configuration', str(self.root/'settings.json'), '--']}
+        state = dict(enabled=True, registration=runtime._registration_digest(old),
+                     dispatcherDigest=runtime._registration_digest(record), installedEnvironment=str(self.helper))
+        def fake(target, name, **kwargs):
+            mock = patch.object(target, name, **kwargs)
+            self.addCleanup(mock.stop)
+            return mock.start()
+        self.enterContext(patch.object(runtime.sys, 'platform', 'win32'))
+        self.enterContext(patch.object(runtime.sys, 'frozen', True, create=True))
+        fake(runtime, 'takeover_state', return_value=state)
+        fake(runtime, 'settings', return_value=config)
+        fake(runtime, '_read', return_value=record)
+        fake(windows, '_read', return_value=record)
+        fake(runtime, 'owned_cli_override', return_value=True)
+        fake(runtime, '_peer_adapter', return_value=Path(config['launcher']))
+        fake(runtime, '_accepts_gateway', return_value=False)
+        fake(codex_launch, 'capture_environment', return_value={'value': str(self.helper), 'kind': 1})
+        fake(codex_launch, 'application_user_model_id', return_value=self.record['applicationUserModelId'])
+        return config, record, state
+
+    def test_store_update_keeps_approved_paths_read_only_and_allows_explicit_repair(self):
+        config, _, state = self.store_update()
+        self.assertNotEqual(runtime._registration_digest(config), state['registration'])
+        with patch.object(runtime, '_write') as write:
+            self.assertTrue(runtime.launch_registered(self.home))
+            self.assertEqual(runtime.registration_issue(self.home), 'repairRequired')
+            active = self.root/'active.json'
+            active.touch()
+            with patch.object(runtime, 'require_inactive', side_effect=ValueError('busy')):
+                self.assertEqual(runtime.registration_issue(self.home), 'exitRequired')
+            active.unlink()
+            write.assert_not_called()
+        with patch.object(runtime, 'exclusive_lock', return_value=nullcontext()), \
+                patch.object(runtime, 'launcher_settings', return_value={}), \
+                patch.object(runtime, 'launch_inputs', return_value='stable'), \
+                patch.object(runtime, 'validate_runtime'), patch.object(runtime, 'prepare_command'), \
+                patch('bridge.clients.desktop_app.DesktopApp.processes', return_value=[]), \
+                patch.object(runtime, '_configure') as configure:
+            runtime.register_desktop_launch(self.home, self.application, self.cli)
+            configure.assert_called_once()
+            config['gatewayExecutable'] = 'edited'
+            with self.assertRaisesRegex(ValueError, '外部修改'):
+                runtime.register_desktop_launch(self.home, self.application, self.cli)
+            configure.assert_called_once()
+
+    def test_store_update_before_first_launch_requires_a_unique_registered_app(self):
+        config, record, _ = self.store_update()
+        config.update(application=record['application'], cli=record['cli'])
+        with patch('bridge.platforms.windows.discovery_ext.installed_codex_application',
+                   return_value=self.application) as installed, patch.object(runtime, '_write') as write:
+            self.assertTrue(runtime.launch_registered(self.home))
+            installed.assert_called_once_with(record['applicationUserModelId'])
+            installed.return_value = None
+            self.assertFalse(runtime.launch_registered(self.home))
+            write.assert_not_called()
+
+    def test_store_refresh_advances_both_digests_without_replacing_gateway_or_environment(self):
+        updated, record, state = self.store_update()
+        old = dict(updated, application=record['application'], cli=record['cli'])
+        windows._read.side_effect = lambda path: old if path.name == 'settings.json' else record
+        with patch.object(windows, 'exclusive_lock', return_value=nullcontext()), \
+                patch.object(runtime, '_publish_launch') as publish, patch.object(codex_launch, 'set_environment') as env:
+            self.assertTrue(windows._save_store_update(self.home, old, record, updated))
+            files = publish.call_args.args[2]
+            newer = dict(record, application=updated['application'], cli=updated['cli'])
+            self.assertEqual(json.loads(files['settings.json'][0]), updated)
+            self.assertEqual(json.loads(files['ordinary-launch.json'][0]), newer)
+            self.assertEqual(json.loads(files['takeover.json'][0]), dict(
+                state, registration=runtime._registration_digest(updated), dispatcherDigest=runtime._registration_digest(newer)))
+            with patch.object(codex_launch, 'capture_environment', return_value=None), self.assertRaises(ValueError):
+                windows._save_store_update(self.home, old, record, updated)
+            publish.assert_called_once()
+            env.assert_not_called()
+
+    def test_store_update_rejects_changes_to_either_generation_or_package(self):
+        config, record, state = self.store_update()
+        self.assertTrue(runtime.launch_registered(self.home))
+        for target, key, changed in (
+                (config, 'portableLauncher', 'other-installation'), (config, 'sandboxFamily', 'Other'),
+                (config, 'cli', str(self.helper)), (config, 'command', ['other.exe']),
+                (record, 'cliRelative', 'other.exe'), (record, 'dispatcher', 'other.exe'),
+                (state, 'installedEnvironment', 'other.exe'), (state, 'enabled', False),
+                (state, 'registration', 'invalid'), (state, 'dispatcherDigest', 'invalid')):
+            with self.subTest(key=key), patch.dict(target, {key: changed}):
+                self.assertFalse(runtime.launch_registered(self.home))
+        for identity in ('', 'Other!App', 'OpenAI.Codex_fixture!AnotherApp'):
+            with patch.object(codex_launch, 'application_user_model_id', return_value=identity):
+                self.assertFalse(runtime.launch_registered(self.home))
+        with patch.object(codex_launch, 'capture_environment', return_value=None):
+            self.assertFalse(runtime.launch_registered(self.home))
+        with patch.object(runtime, '_peer_adapter', side_effect=ValueError('changed retained adapter')):
+            self.assertFalse(runtime.launch_registered(self.home))
+
     def test_registration_requires_current_user_dispatcher_and_matching_record(self):
         from sys import executable
         config = {**self.config, 'command': [executable]}

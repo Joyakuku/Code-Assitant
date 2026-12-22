@@ -3,6 +3,7 @@ import json
 import logging
 import socket
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -84,6 +85,10 @@ def validate_stream_state(version, state):
 
 class IPCError(Exception):
     pass
+
+
+class DesktopEndpointUnavailable(IPCError):
+    """A verified desktop was selected but no local stream was opened."""
 
 
 class DesktopIPC:
@@ -195,6 +200,10 @@ class DesktopIPC:
                         sock.close()
                         raise IPCError('原生桌面连接对端身份无法核验，请查看网关诊断。') from exc
             except OSError as exc:
+                if (sys.platform == 'win32' and hosted and observe_hosted and
+                        (isinstance(exc, (FileNotFoundError, ConnectionRefusedError, TimeoutError)) or
+                         getattr(exc, 'winerror', None) in (121, 231, 232, 233))):
+                    raise DesktopEndpointUnavailable('桌面接入服务暂不可用') from exc
                 raise IPCError("桌面 App 未连接，请打开 Codex App。") from exc
             with self.lock:
                 if generation != self.generation or deadline is not None and time.monotonic() >= deadline:

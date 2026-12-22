@@ -75,20 +75,25 @@ def unpack(archive, root, name, tag):
         raise ValueError('便携包版本或内容不符')
 
 
-def stage(directory, current, progress):
+def stage(directory, current, progress, *, local_archive=None, requested=None):
     store = cache.Cache(directory)
-    item = store.entry('gateway', 'public', True, True)
+    known = store.load() if requested else None
+    refresh = not known or known[0]['tag'] != requested
+    item = store.entry('gateway', 'public', refresh, refresh)
+    if requested and item['tag'] != requested:
+        raise ValueError('新目录版本与正式发布清单不匹配，请使用已登记网关的更新功能')
     spec = package(item, current)
     if not spec:
         return None
     name, url, expected = spec
-    progress('正在下载 ' + item['tag'] + '…')
+    progress('正在核验 ' + item['tag'] + '…' if local_archive else '正在下载 ' + item['tag'] + '…')
     with tempfile.TemporaryDirectory(dir=directory, prefix='download-') as temporary:
         temp = Path(temporary)
         archive = temp/'windows.zip'
         digest = hashlib.sha256()
-        with cache.fetch(url, {}) as response, archive.open('xb') as stream:
-            if response.status != 200:
+        incoming = local_archive.open('rb') if local_archive else cache.fetch(url, {})
+        with incoming as response, archive.open('xb') as stream:
+            if not local_archive and response.status != 200:
                 raise ValueError('更新下载失败')
             while chunk := response.read(cache.MIB):
                 if stream.tell() + len(chunk) > 512 * cache.MIB:

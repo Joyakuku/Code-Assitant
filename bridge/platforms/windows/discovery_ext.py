@@ -207,6 +207,15 @@ def _package_entries(folder, binaries):
         return
 
 
+def installed_codex_application(identity):
+    """A Store update may remove the previously registered directory before the next GUI launch."""
+    if not isinstance(identity, str) or not re.fullmatch(r'[A-Za-z0-9._-]+![A-Za-z0-9._-]+', identity):
+        return None
+    candidates = {Path(row['executable']).resolve() for row in registered_candidates('codex', windows_installations())
+                  if row.get('applicationUserModelId') == identity and Path(row['executable']).is_file()}
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
 def application_user_model_id(executable):
     """Resolve only the selected GUI's registered package and manifest entry."""
     executable = Path(executable).resolve()

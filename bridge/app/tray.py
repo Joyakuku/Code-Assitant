@@ -11,7 +11,7 @@ from PySide6.QtGui import QIcon, QPainter, QPixmap, QColor, QPen, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QDialog, QLabel, QMenu, QPushButton,
                                QCheckBox, QFrame, QHBoxLayout, QSystemTrayIcon, QVBoxLayout)
-from .console import Status, network_report, register_desktop, snapshot, watch_snapshot
+from .console import Status, network_report, register_desktop, registration_message, snapshot, watch_snapshot
 
 
 def icon(verified):
@@ -36,7 +36,7 @@ def icon(verified):
 class Tray(QObject):
     received = Signal(int, object)
     update_result = Signal(str)
-    registration_result = Signal(int, bool)
+    registration_result = Signal(int, str)
     network_result = Signal(str)
 
     def __init__(self, manager):
@@ -467,13 +467,13 @@ class Tray(QObject):
         def worker():
             try:
                 register_desktop(self.manager, instance)
-            except Exception:
-                self.registration_result.emit(generation, False)
+            except Exception as exc:
+                self.registration_result.emit(generation, registration_message(exc))
             else:
-                self.registration_result.emit(generation, True)
+                self.registration_result.emit(generation, '')
         threading.Thread(target=worker, daemon=True).start()
 
-    def registered(self, generation, ok):
+    def registered(self, generation, failure):
         self.registering = False
         if generation != self.generation:
             self.probe_button.setEnabled(not self.running or not self.probing)
@@ -482,7 +482,7 @@ class Tray(QObject):
         # Discard older status probes, including those started while registering.
         self.generation += 1
         self.running = False
-        self.message.setText('' if ok else '未确认登记。请先核对最新状态。若 Codex 已提前打开，请保存工作并完全退出后再登记。')
+        self.message.setText(failure)
         self.registration.setText('正在复核登记结果，请稍候。')
         self.refresh()
 

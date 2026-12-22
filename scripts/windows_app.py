@@ -12,6 +12,7 @@ from bridge.app import tray
 from bridge.platforms.windows.local_service import directory
 from bridge.app.lifecycle import read_record, request_pairing
 from bridge.app import portable_update
+from bridge.features.releases import windows_entry
 from bridge.platforms.windows.login_start import login_start
 from bridge.features.auth.tls import client_context
 from PySide6.QtCore import QLockFile, QTimer, Signal
@@ -289,11 +290,21 @@ def main():
     base.mkdir(parents=True, exist_ok=True)
     data = directory(base/'.local', create=True)
     manager = Coordinator(data/'config.json')
+    # A signed in-app update already has a private directory. All other copies
+    # use the same per-user entry even if the downloaded folder is later moved.
+    if ROOT.parent != data:
+        entry = windows_entry.prepare(data, ROOT, directory)
+        if entry != ROOT:
+            entry = portable_update.external_entry(manager, ROOT, entry)
+            launch(entry, sys.argv[1:])
+            return 0
     active, launcher = portable_update.active_app(data, ROOT)
     if not after:
         active = portable_update.pending_app(manager, launcher, active,
                                             lambda path: launch(path, ['--self-check'], check=True), ensure_running)
     if active != ROOT:
+        pointer = read_record(data/'portable-current.json') or {}
+        portable_update.verify_active(data, active, pointer)
         launch(active, sys.argv[1:])
         return 0
     ensure_running(manager)
