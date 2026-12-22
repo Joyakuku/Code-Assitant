@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "gatewaySkills": ["project-coordinator", "gateway-maintainer", "release-manager", "write-notes-like-deepseek", "apple-design"],
+  "mobileSkills": ["harmony-perf-lab", "harmony-reading-diagnosis", "harmony-stream-apps", "harmony-visual-reply"],
+  "sharedFiles": [
+    ".agents/governance/manifest.json", ".agents/governance/coordination.md",
+    ".github/ISSUE_TEMPLATE/cross-platform.md", ".github/workflows/gateway-host.yml",
+    ".agents/governance/fixtures.json", "scripts/repo.py", "scripts/repo_privacy.py", "scripts/repo_sync.py",
+    "scripts/gateway_assembly.py", "tests/test_repo_coordination.py"
+  ],
+  "labels": {
+    "platform:linux": "Linux", "platform:windows": "Windows", "platform:macos": "macOS",
+    "platform:android": "Android", "platform:harmony": "HarmonyOS",
+    "area:core": "共享核心", "area:protocol": "协议", "area:mobile": "移动端", "area:tooling": "工具和规范",
+    "cross-platform": "跨平台协调", "needs-adaptation": "待适配", "needs-verification": "待验证"
+  }
+}
