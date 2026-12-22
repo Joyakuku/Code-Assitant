@@ -224,7 +224,7 @@ class WindowsDiscoveryTests(unittest.TestCase):
         with patch.dict(os.environ, self.env, clear=True), \
                 patch('bridge.clients.discovery.windows_installations', return_value={}) as inventory:
             discover_clients(platform='win32', home=self.home)
-        inventory.assert_called_once_with(cancel=None)
+        inventory.assert_called_once_with()
 
     def test_explicit_environment_does_not_inspect_host_installations(self):
         with patch('bridge.clients.discovery.windows_installations') as inventory:

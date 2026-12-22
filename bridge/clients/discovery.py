@@ -152,7 +152,9 @@ def discover_clients(preferences=None, *, platform=None, home=None, env=None, ap
              'deepseek': _path(preferences.get('deepseekHome') or env.get('DSH_HOME'), home) or home/'.dsh'}
     native = native_discovery(platform)
     if platform == 'win32' and windows_inventory is None:
-        windows_inventory = windows_installations(cancel=cancel) if native_windows else {}
+        windows_inventory = {}
+        if native_windows:
+            windows_inventory = windows_installations() if cancel is None else windows_installations(cancel=cancel)
         if cancel is not None and cancel.is_set():
             return {}
     homes['zcode'] = home/'.zcode/v2'
