@@ -130,8 +130,15 @@ def directory(path, *, create=False):
 
 
 def read_record(path):
+    directory(Path(path).parent.parent)
+    return read_private_record(path)
+
+
+def read_private_record(path):
+    """Read a protected record directly inside a private application directory."""
     import msvcrt
-    path = Path(path);directory(path.parent.parent);directory(path.parent)
+    path = Path(path)
+    directory(path.parent)
     handle = _open(path)
     try:
         _check(handle, directory=False)

@@ -68,6 +68,8 @@ def _desktop_status(manager, info, *, probe=False):
             return '正在连接', None, 0
         if result.get('state') == 'exitRequired':
             return '需退出 Codex', None, 0
+        if result.get('state') == 'migrationPending':
+            return '等待迁移', None, 0
         if result.get('state') == 'repairRequired' and result.get('registered') is False:
             return '需重新登记', False, 0
         label = {'connected': '已连接', 'disconnected': '未连接'}.get(result.get('state'))

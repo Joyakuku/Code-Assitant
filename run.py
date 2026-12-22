@@ -212,6 +212,8 @@ def serve(directory, origin, bridge, server, private, control, *, auto_serve=Fal
                                               **(server.streams.restart_impact() if server.streams else {})})
         server.desktop_sessions.start()
         if auto_serve:
+            from bridge.app import portable_registration
+            portable_registration.start(directory, bridge, server.desktop_sessions)
             from bridge.platforms.windows.auto_serve import Forwarding, connect, configuration, available
             def ready():
                 nonlocal origin

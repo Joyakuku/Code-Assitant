@@ -75,6 +75,8 @@ def build(native, dest, cache):
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         Path(str(archive)+'.sha256').write_text(digest+'  '+archive.name+'\n', encoding='ascii')
         print(archive, digest)
+        from bridge.clients.codex.desktop_runtime_bundle import bundle_digest
+        print('Windows-native-SHA256:', bundle_digest(dest/'gateway/native'))
 
 
 if __name__ == '__main__':

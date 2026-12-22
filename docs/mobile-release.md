@@ -72,4 +72,4 @@ python3 -B scripts/release.py verify "$out/public" --tag "$TAG" --commit "$commi
 
 ### Windows 便携版
 
-同一提交用 `windows-vX.Y.Z` 预发行版分发 `Code-Assitant-vX.Y.Z-Windows-x64.zip` 和同名 `.sha256`。验收解压包并逐字节复核草稿后，将一行 `Windows-x64-SHA256: <64 位小写十六进制摘要>` 写进对应正式版说明。该行授权 Windows 便携程序执行此包，必须纳入签名前的人工审核。发布前确认签名清单中的摘要与预发行版下载一致。先公开便携包，再公开正式版。缺失或重复摘要均不可自动安装。便携包不加入正式版附件和原生候选列表。
+同一提交用 `windows-vX.Y.Z` 预发行版分发 `Code-Assitant-vX.Y.Z-Windows-x64.zip` 和同名 `.sha256`。验收解压包并逐字节复核草稿后，将一行 `Windows-x64-SHA256: <64 位小写十六进制摘要>` 写进对应正式版说明。自 v0.12.3 起，另写一行打包脚本输出的 `Windows-native-SHA256: <64 位小写十六进制摘要>`，在 Windows 上复算解压后 `gateway/native` 完整目录摘要。两行分别授权安装包和已登记的桌面接入组件，必须纳入签名前的人工审核。发布前确认签名清单中的摘要与预发行版下载一致。先公开便携包，再公开正式版。缺失或重复摘要均不可自动安装。便携包不加入正式版附件和原生候选列表。

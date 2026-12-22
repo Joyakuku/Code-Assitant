@@ -46,6 +46,10 @@ def _digest(root, signature):
     return digest.hexdigest()
 
 
+def bundle_digest(root):
+    return _digest(root, _signature(root))
+
+
 def verify(root, executable, private_directory):
     """Verify a recorded generation without copying or selecting a newer one."""
     executable = Path(executable)
@@ -55,7 +59,7 @@ def verify(root, executable, private_directory):
         raise ValueError('共享运行时副本路径无法确认')
     private_directory(root)
     private_directory(target)
-    if _digest(target, _signature(target)) != target.name:
+    if bundle_digest(target) != target.name:
         raise ValueError('共享运行时副本已变化，请检查接入目录')
     return executable
 

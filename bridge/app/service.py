@@ -542,6 +542,11 @@ class Bridge:
                 if registered:
                     issue = registration_issue(self.codex_home)
                     if issue:
+                        pending = getattr(self, 'portable_registration', None)
+                        if pending:
+                            from bridge.clients.codex.desktop_runtime import settings
+                            if pending == settings(self.codex_home):
+                                return {'state': 'migrationPending', 'registered': False}
                         return {'state': issue, 'registered': False}
                 if value.get('probe') is True:
                     if registered and sys.platform == 'win32':

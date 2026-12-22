@@ -398,6 +398,8 @@ class Tray(QObject):
             self.details.show()
             text = ('正在核验启动组件。看到 5 分钟倒计时后，就可以打开 Codex。'
                     if sys.platform == 'win32' else '正在核验启动入口，请稍候。')
+        elif state.desktop == '等待迁移':
+            text = '已保留原登记。请在工作结束后完全退出 ChatGPT 或 Codex，等网关显示“等待启动”后再打开，无需重新登记。'
         elif state.desktop == '需退出 Codex':
             text = '请先保存工作并完全退出 ChatGPT 或 Codex，然后点击“检查连接”。原进程退出后即可重新登记。'
         elif state.desktop == '需重新登记':

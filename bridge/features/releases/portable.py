@@ -11,6 +11,28 @@ import zipfile
 from . import cache, manifest
 
 
+def native_pin(info):
+    prefix = 'Windows-native-SHA256: '
+    pins = [line for line in info['notes'].splitlines() if line.startswith('Windows-native-SHA256:')]
+    if len(pins) != 1 or not re.fullmatch(prefix + '[0-9a-f]{64}', pins[0]):
+        raise ValueError('无法核验便携版原生组件')
+    return pins[0][len(prefix):]
+
+
+def installed_release(target, *, legacy=False):
+    """Keep each signed inventory independent of subsequent update checks."""
+    proof = target/'portable-release.bin'
+    if legacy and not proof.exists():
+        # v0.12.1/2 kept the signed inventory only in the local release cache.
+        current = cache.Cache(target.parent).load()
+        if not current:
+            raise ValueError('找不到原更新清单')
+        return current[0]
+    with proof.open('rb') as stream:
+        signature = stream.read(64)
+        return manifest.verify(stream.read(manifest.LIMIT + 1), signature)
+
+
 def version(tag):
     if not isinstance(tag, str) or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
         raise ValueError('无法识别网关版本')
@@ -77,8 +99,11 @@ def stage(directory, current, progress):
             raise ValueError('更新摘要不符')
         progress('正在解压并检查新版…')
         unpack(archive, temp/'app', name, item['tag'])
-        if store.load()[0]['tag'] != item['tag']:
+        info, raw, signature, _ = store.load()
+        if info['tag'] != item['tag']:
             raise ValueError('版本已变化')
+        with (temp/'app/portable-release.bin').open('xb') as proof:
+            proof.write(signature + raw)
         target = Path(directory)/('windows-' + item['tag'] + '-' + secrets.token_hex(6))
         (temp/'app').rename(target)
         return target, item['tag']

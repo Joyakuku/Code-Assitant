@@ -105,6 +105,10 @@ class Console(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '退出 Codex'):
             register_desktop(self.manager, 'gw')
         self.assertTrue(all(c.args[1]['value']['action'] == 'desktopLaunchStatus' for c in request.call_args_list))
+        request.return_value = {'registered': False, 'state': 'migrationPending'}
+        waiting = snapshot(self.manager)
+        self.assertEqual(waiting.desktop, '等待迁移')
+        self.assertFalse(waiting.can_register)
         request.return_value = {'registered': False, 'state': 'repairRequired'}
         state = snapshot(self.manager)
         self.assertTrue(state.can_register)

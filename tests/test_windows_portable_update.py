@@ -42,6 +42,9 @@ class PortableUpdate(Signed):
         self.payload = stream.getvalue()
         self.doc = record()
         self.doc['notes'] = 'Windows-x64-SHA256: ' + hashlib.sha256(self.payload).hexdigest()
+        from bridge.clients.codex.desktop_runtime_bundle import bundle_digest
+        portable.unpack(io.BytesIO(self.payload), self.data/'preview', name.rstrip('/'), self.tag)
+        self.doc['notes'] += '\nWindows-native-SHA256: ' + bundle_digest(self.data/'preview/gateway/native')
         self.raw = json.dumps(self.doc).encode()
         self.signature = self.key.sign(self.raw)
         self.enterContext(patch.object(cache, 'read_small', side_effect=self.metadata))
@@ -74,6 +77,10 @@ class PortableUpdate(Signed):
         self.launch.assert_called_once_with(target, ['--after-update'])
         self.assertEqual(update.active_app(self.data, self.root), (target, self.root))
         self.assertEqual(update.active_app(self.data, target), (target, self.root))
+        self.assertEqual(portable.installed_release(target)['tag'], self.tag)
+        (target/'portable-release.bin').write_bytes(b'bad')
+        with self.assertRaises(ValueError):
+            portable.installed_release(target)
         self.assertEqual(update.active_app(self.data, self.data), (self.data, self.data))
         self.assertIsNone(portable.stage(self.data, self.tag, Mock()))
         self.download.assert_called_once()
@@ -110,6 +117,14 @@ class PortableUpdate(Signed):
     def test_stale_instance_does_not_stop(self):
         self.check.side_effect = lambda _: private_json(self.manager.record, {'instanceId': 'replaced'})
         with self.assertRaises(update.Deferred):
+            self.install()
+        self.requests.assert_not_called()
+
+    def test_signed_wrong_native_pin_never_stops(self):
+        self.doc['notes'] = self.doc['notes'][:-64] + '0'*64
+        self.raw = json.dumps(self.doc).encode()
+        self.signature = self.key.sign(self.raw)
+        with self.assertRaisesRegex(ValueError, '原生组件'):
             self.install()
         self.requests.assert_not_called()
 

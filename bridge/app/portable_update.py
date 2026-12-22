@@ -83,6 +83,9 @@ def install(manager, root, instance, progress, check, start, launch):
     if not staged:
         return '已是最新版本 ' + current
     target, tag = staged
+    from bridge.clients.codex.desktop_runtime_bundle import bundle_digest
+    if portable.native_pin(portable.installed_release(target)) != bundle_digest(target/'gateway/native'):
+        raise ValueError('新版网关原生组件摘要不符，保留当前版本')
     check(target)
     progress('正在核对任务和运行实例…')
     if active != root or owner(manager, root, instance)[1] != record:

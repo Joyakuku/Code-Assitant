@@ -675,6 +675,11 @@ def _configure(home, application, cli, *, prepared=None, windows_launcher=None, 
         # Bind the replaceable installation separately from its retained reader.
         # A later upgrade at this location must not retire the App-owned writer.
         value['gatewayExecutable'] = str(Path(sys.executable).resolve())
+        if sys.platform == 'win32':
+            from .desktop_portable import installation
+            origin = installation(Path(value['gatewayExecutable']))
+            if origin:
+                value['portableLauncher'] = str(origin)
     if prepared is not None:
         from .desktop_runtime_bundle import verify
         verify(root / 'bundles', prepared[-1], private_directory)
@@ -845,6 +850,10 @@ def require_gateway_image(config, peer):
     source = config.get('gatewayExecutable')
     if source and os.path.normcase(str(image)) == os.path.normcase(source):
         return  # Exact installation authority survives an in-place upgrade.
+    if sys.platform == 'win32' and source and config.get('portableLauncher'):
+        from .desktop_portable import successor
+        if successor(config, image):
+            return
     # Legacy records have no installation authority. Prove all dependencies,
     # without migrating settings or copying a new bundle during a read.
     from .desktop_runtime_bundle import require_matching_bundle
