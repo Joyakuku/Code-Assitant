@@ -11,7 +11,7 @@
 | [apple-design](apple-design/SKILL.md) | 评审鸿蒙、Apple 和跨平台界面的可读性、层级、触控、无障碍与明暗主题。 | [dickwu/apple-design-skill@ab027f0](https://github.com/dickwu/apple-design-skill/commit/ab027f02f51572fcf494cbc182dd26b888a1d2bd) |
 | [harmony-perf-lab](harmony-perf-lab/SKILL.md) | 复用鸿蒙构建和签名，执行已授权的保数据覆盖安装与八档连接配对测试，支持隔离串流和草图探查。 | 本项目维护 |
 | [harmony-reading-diagnosis](harmony-reading-diagnosis/SKILL.md) | 结合调试包数值事件和网关行索引定位正文跳闪、历史重排、首屏慢与滚动回跳。 | 本项目维护 |
-| [harmony-visual-reply](harmony-visual-reply/SKILL.md) | Codex 与 DSH 请求用户标注草图。 | 本项目维护 |
+| [harmony-visual-reply](harmony-visual-reply/SKILL.md) | Codex 与 DSH 按底图来源选择鸿蒙手绘、用户上图标注或助手发图圈改，等待并核对回图。 | 本项目维护 |
 | [harmony-stream-apps](harmony-stream-apps/SKILL.md) | Codex 与 DSH 按明确请求管理平板可信应用清单。 | 本项目维护 |
 
 ## 在本项目中使用
