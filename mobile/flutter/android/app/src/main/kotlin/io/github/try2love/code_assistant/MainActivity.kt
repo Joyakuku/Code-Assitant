@@ -30,6 +30,7 @@ class MainActivity : FlutterActivity() {
     private val alerts by lazy {
         TaskAlerts(this, { read("alert-routes")?.decodeToString() }, { save("alert-routes", it.toByteArray()) })
     }
+    private val reading by lazy { ReadingJournal(File(noBackupFilesDir, "reading-v2"), key) }
     private val archive by lazy { OfflineFiles(File(noBackupFilesDir, "offline")) { key } }
     private val installer by lazy { ReleaseInstaller(this) }
     private var installVisit = 0L
@@ -203,6 +204,7 @@ class MainActivity : FlutterActivity() {
         val waits = Executors.newSingleThreadExecutor()
         val packages = Executors.newSingleThreadExecutor()
         val records = Executors.newSingleThreadExecutor()
+        val readingWorker = Executors.newSingleThreadExecutor()
         val operations = setOf("draftDirectory", "draftUsage", "read", "readEditor", "save", "replaceDraft")
     }
 
@@ -421,6 +423,24 @@ class MainActivity : FlutterActivity() {
         alerts.receive(intent)
         syncChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "code_assistant/background")
         syncChannel.setMethodCallHandler(::handleSync)
+        MethodChannel(engine.dartExecutor.binaryMessenger, "code_assistant/reading")
+            .setMethodCallHandler { call, result ->
+                readingWorker.execute {
+                    try {
+                        val host = requireNotNull(call.argument<String>("host"))
+                        val value: Any? = when (call.method) {
+                            "read" -> reading.read(host)
+                            "erase" -> { reading.erase(host); true }
+                            "write" -> reading.write(host, call.argument<String>("receipt"),
+                                requireNotNull(call.argument<ByteArray>("data")))
+                            else -> error("unsupported reading operation")
+                        }
+                        handler.post { if (!detached) result.success(value) }
+                    } catch (_: Exception) {
+                        handler.post { if (!detached) result.error("reading", "本机阅读记录不可用", null) }
+                    }
+                }
+            }
         channel = MethodChannel(engine.dartExecutor.binaryMessenger,"code_assistant/private")
         channel.setMethodCallHandler { call, result ->
             if (call.method in operations) {
@@ -490,7 +510,7 @@ class MainActivity : FlutterActivity() {
                         val allowed = if (route.has("backgroundGeneration")) {
                             sync.permitsAlert(route.optString("host"), route.getLong("backgroundGeneration"))
                         } else foreground
-                        allowed && alerts.post(route, call.argument<String>("title").orEmpty(),
+                        if (!allowed) "refused" else alerts.post(route, call.argument<String>("title").orEmpty(),
                             call.argument<String>("body").orEmpty())
                     }
                     "transferCache" -> cacheDir.canonicalPath

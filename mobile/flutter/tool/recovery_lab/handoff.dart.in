@@ -1,0 +1,32 @@
+// Only included in the isolated trial. Keep the node, rotate HTTP clients
+// and invalidate the passive reader before any new foreground request.
+extension TrialReturn on PrivateTransport {
+  Future<void> returnNode(String host, (int, int) expected) async {
+    if (authenticationEpoch != expected ||
+        host != _host ||
+        _reader == null ||
+        _client == null ||
+        _port <= 0 ||
+        !WidgetsBindingState.foreground ||
+        Zone.current[PrivateTransport._readerKey] != null) {
+      throw StateError('stale reader');
+    }
+    final ticket = ++_epoch;
+    _client!.close(force: true);
+    _reader = null;
+    _csrf = '';
+    _client = _newClient(_port);
+    if ((await _phase('status')).phase != 'ready:$_port' ||
+        ticket != _epoch ||
+        !WidgetsBindingState.foreground) {
+      throw StateError('route changed');
+    }
+    final reply = await NetworkProbeAttempt().read(this);
+    if (reply.length != 1 ||
+        reply['ok'] != true ||
+        ticket != _epoch ||
+        !WidgetsBindingState.foreground) {
+      throw StateError('probe rejected');
+    }
+  }
+}

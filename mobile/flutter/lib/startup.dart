@@ -79,7 +79,12 @@ extension StartupConnection on Workbench {
     }
     Future<LaunchReading?> excerpt(String expected) async {
       try {
-        final page = await LaunchReading.read(io, target, expected);
+        final page = await LaunchReading.read(
+          io,
+          target,
+          expected,
+          journal: _journal,
+        );
         if (page != null &&
             visible() &&
             await io.read('offline-owner:$target') == expected &&

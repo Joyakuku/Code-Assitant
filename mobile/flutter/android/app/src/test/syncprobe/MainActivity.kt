@@ -93,8 +93,8 @@ private fun verifyAlertRoutes() {
     }
     check(interrupted.isFailure && token.length == 64)
     var posted = 0
-    registry().post(event().put("backgroundGeneration", 2)) { check(it == token); posted++ }
-    registry().post(event()) { error("repeated notification") }
+    check(registry().post(event().put("backgroundGeneration", 2)) { check(it == token); posted++ })
+    check(!registry().post(event()) { error("repeated notification") })
     check(posted == 1)
     val received = JSONObject(checkNotNull(registry().take(token)))
     check(received.getLong("sequence") == 42L && !received.has("backgroundGeneration") &&

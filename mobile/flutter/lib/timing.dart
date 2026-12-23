@@ -5,6 +5,9 @@ import 'dart:collection';
 enum Stage {
   connect('开始连接'),
   resume('恢复连接'),
+  cacheFailure('本机阅读记录保存失败'),
+  historyWait('等待历史就绪'),
+  handoffDone('后台读取已交回'),
   sideResume('恢复侧聊'),
   localFrame('恢复布局'),
   displayed('本机首帧'),
@@ -58,6 +61,22 @@ class TimingLog {
   TimingLog([NetworkTiming? network]) : network = network ?? NetworkTiming();
   final ui = UiTiming();
   final NetworkTiming network;
+  final _alerts = Queue<String>();
+  List<String> get alertEvents => _alerts.toList().reversed.toList();
+  void alert(Map event, String action) {
+    final trace = event['trace'];
+    final code = trace is String && RegExp(r'^[0-9a-f]{16}$').hasMatch(trace)
+        ? trace
+        : '—';
+    final kind = switch (event['kind']) {
+      'completion' => '完成',
+      'request' => '选择',
+      _ => '异常',
+    };
+    _alerts.add('$kind · $action · $code');
+    if (_alerts.length > 32) _alerts.removeFirst();
+  }
+
   final _events = Queue<({int id, Stage stage, int ms})>();
   int _id = 0, _epoch = 0;
   List<({int id, Stage stage, int ms})> get events =>
@@ -66,6 +85,7 @@ class TimingLog {
     network.clear();
     ui.clear();
     _events.clear();
+    _alerts.clear();
     _epoch++;
   }
 

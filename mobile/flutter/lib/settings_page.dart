@@ -684,7 +684,9 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           SwitchListTile(
             title: const Text('启动时显示最近一屏'),
-            subtitle: const Text('每台电脑加密保留一个主聊的有限文字。联网核验前只读，关闭后清除。'),
+            subtitle: const Text(
+              '每台电脑仅保留上次主聊的加密正文和阅读位置，最多 8 MiB，总计最多 32 MiB。发送前需要联网核验。关闭后清除。',
+            ),
             value: w.localLaunchEnabled,
             onChanged: w.savingScreen || w.recoveryError.isNotEmpty
                 ? null
@@ -981,7 +983,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 title: const Text('Code Assitant'),
                 subtitle: Text(
                   app == null
-                      ? 'Android · 0.5.1+8'
+                      ? 'Android · 0.5.2+9'
                       : 'Android · ${app.version}+${app.build}',
                 ),
               );

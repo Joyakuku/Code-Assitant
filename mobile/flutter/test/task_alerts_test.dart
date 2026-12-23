@@ -47,6 +47,7 @@ void main() {
       w.scope,
       () => w.visibleEntries,
       (s) => status = s,
+      timing: w.timing,
     );
   });
   tearDown(() async {
@@ -68,6 +69,40 @@ void main() {
     return port.posted.single;
   }
 
+  test(
+    'body, tools, retry and ordinary errors stay quiet, distinct choices survive',
+    () async {
+      await feed.refresh();
+      for (final kind in [
+        ...List.filled(30, 'body'),
+        'tool',
+        'retry',
+        'attention',
+        'request',
+        'request',
+        'completion',
+      ]) {
+        io.inbox.add({
+          ...io.alert(++io.cursor),
+          'kind': kind,
+          'trace': kind == 'completion'
+              ? '0123456789abcdef'
+              : 'not-a-safe-identifier',
+        });
+      }
+      await feed.refresh();
+      await feed.refresh();
+      expect(port.posted.map((e) => e['sequence']), [35, 36, 37]);
+      expect(cursor(), 37);
+      final journal = w.timing.alertEvents.join(' ');
+      expect(journal, contains('0123456789abcdef'));
+      expect(journal, isNot(contains('not-a-safe-identifier')));
+      expect(journal, isNot(contains(second)));
+      expect(journal, isNot(contains('离线草稿')));
+      w.timing.clear();
+      expect(w.timing.alertEvents, isEmpty);
+    },
+  );
   test(
     'unknown enabled entry retries discovery on the next alert signal',
     () async {

@@ -86,6 +86,20 @@ node --test tests/harmony-background.test.cjs tests/harmony-session-runtime.test
 
 必须分别检查系统授予执行时间、私网可收发、隐藏后产生的事件在返回前已合并，以及待机后停止请求。用不含正文的版本和计数核对。测未获授权、只剩等待、自然结束晚到、突然撤权、划掉、断线和旧网关。按[原位置与输入验收](#后台恢复无感验收)检查中间帧。真实能量、唤醒、流量及长时冻结需单列，不能由进程或服务状态推断。
 
+## Android 冻结与私网恢复独立包
+
+在 mobile 检出的 `mobile/flutter/tool/recovery_lab` 执行 `python3 test_run.py` 和 `bash build.sh`。需已准备 Flutter、Gradle、Android SDK、两种 ABI 的私网库及离线依赖。构建在仓库忽略的临时副本内进行，应用 ID 后缀为 `.recoverylab`，使用本机调试证书，入口限定系统调试权限。包和脱敏结果留在仓库根的 `.tmp/recovery-lab`。不要分发或用来覆盖正式应用。
+
+在本地环境用 `ANDROID_SERIAL` 选择设备。取得设备操作授权后先选专用模拟器，依次运行 `python3 run.py install`、`python3 run.py check`、`python3 run.py run 5`。再用同摘要包在真机重复前三步，运行 `python3 run.py run 30 180 600`。测试会把独立包送回桌面，期间不要切换应用。电脑侧仅查询进程、前台归属和系统冻结状态，返回后再读取应用内存中的枚举和耗时。每轮要求进程未变、只有一次停止与恢复、首帧时 100 条合成记录的最后一条和草稿可用、模拟接续后核对加密副本和草稿。系统不支持查询、抽样未冻结、进程被回收和窗口被打断须分别记录。单次抽样不能证明全程连续冻结。
+
+私网测试单独运行。用本地环境变量 `RECOVERY_HOST` 指定已选电脑的 Serve 域名，执行 `python3 run.py private`，按系统浏览器提示完成新节点授权并返回测试包。使用 `python3 run.py inspect` 核对前台身份阶段，出现 identity 才能执行 `python3 run.py resume 5 30 180 600`。测试使用正式私网传输和网关身份核验，分别报告暂停、唤醒、探测、复用或重建、首次 HTTPS 发起和身份核验完成。首次登录和退后台后的恢复分开计时。只请求身份，不打开真实对话、不操作任务，不能据此推断原会话恢复或可发送耗时。结束后对各设备执行 `python3 run.py remove`，只清理摘要匹配的实验包。私网控制台中测试节点的管理独立于卸载。
+
+### 持久在线交接对照
+
+在同一独立包上执行 `python3 run.py arm`，使用上述授权流程，返回后用 `python3 run.py inspect` 确认 identity 和 armed。执行 `python3 run.py compare 5 5 30 30 180 180`。每档先测现有的回前台暂停再唤醒，再测保留节点。期间不要手动切换测试包。两组都通过正式 Android 前台服务获取执行资格，在只读通道核验身份、读取任务状态、订阅任务事件。电脑对每档抽查三次服务及进程冻结状态。回前台时核对该代服务授权、路由、订阅帧数和末帧时间，重新核验身份。没有任务变更时心跳也计入帧数。授权失效、订阅不新鲜和多次进出后台的样本不能用于比较。
+
+实验组保留 tsnet 节点与本地代理，销毁后台 HTTP 客户端，前台重新探测并核验身份。记录中 probe 到 retained 包含 HTTPS 路由探测，https 到 identity 为身份核验。出现 fallback 单列。该测试仅在临时构建副本加入交接接口，不授予业务写入能力，不保证复用同一 TCP 连接，也不验证真实对话的接续。
+
 ## 后台恢复无感验收
 
 Android 和鸿蒙先验[阅读与输入连续性](../docs/frontend-maintenance.md#后台恢复无感)。对受影响的主聊、侧聊分别测试。固定窗口、字号和键盘状态，对比退后台前、本机首帧、重连中、在线接续、回答结束、长文补齐和图片解码后的画面。检查中间帧，记录可见消息与行内位置、输入框和工具栏坐标、草稿及选区。
@@ -103,6 +117,30 @@ Android 和鸿蒙先验[阅读与输入连续性](../docs/frontend-maintenance.m
 Android 从 Flutter 的[前后台切换](../mobile/flutter/test/foreground_session_test.dart)、[主聊交接](../mobile/flutter/test/resume_handoff_test.dart)、[侧聊断线与重试](../mobile/flutter/test/side_resume_test.dart)、[历史折叠](../mobile/flutter/test/folding_test.dart)、[滚动与输入](../mobile/flutter/test/comfort_test.dart)和[文件引用](../mobile/flutter/test/reference_continuity_test.dart)开始。鸿蒙从[前台阅读](harmony-live-reading.test.cjs)、[本机预览](harmony-native-startup-preview.test.cjs)和[私网恢复](harmony-private-network.test.cjs)开始。具体运行环境见下文。
 
 设备报告分列[本轮实际结果](../VERIFICATION.md)和[仍需补测的场景](../docs/architecture/mobile-session-continuity-plan.md#4-验收与测量)。覆盖安装核对原签名、包名、版本、设备身份和数据目录。仅完成安装时，不把该设备计入阅读、输入或私网验证。比较稳定画面时注明键盘状态和取样区域，逐帧检查另记。
+
+### Android 主聊增量和任务提醒
+
+在 `mobile/flutter` 运行下列检查。原生服务用例只在专用模拟器运行。
+
+```sh
+flutter test --no-pub test/reading_journal_test.dart test/background_sync_test.dart test/task_alerts_test.dart test/resume_latency_test.dart
+bash tool/check_node.sh
+CODE_ASSISTANT_EMULATOR="$TEST_EMULATOR" bash tool/check_sync_service.sh
+```
+
+用合成主聊核对持续生成、同键改写、任务收尾、关闭预览、旧格式迁移、写入中断和跨电脑隔离。回看历史和贴底各测一次。系统通知按来源回放正文、工具、重试、连续选择和最终回答。对照网关事件和「本次运行耗时」的提醒记录，分别统计收到事件、系统接受和重复回执。不得把提交成功算作用户实际看到提醒。
+
+真机按相同负载交替运行基线与候选，后台 5 秒、30 秒、3 分钟和 10 分钟各场景至少 30 次，覆盖生成、完成、等待选择、空闲、锁屏、进程回收、断网换网、弱网和网关重启。分列 P50 和 P95，热首帧目标 100 ms，冷启本机正文 500 ms。核对已提交消息、锚点、选区、草稿、合法提醒和无额外后台唤醒。相同亮度、电量、网络和温度下复测持续输出与待机，功耗、卡顿或内存持续退化超过 5% 时暂停对应优化，排查后重验。
+
+产品分组日志由 `bash tool/check_node.sh` 中的 ReadingJournalTest 验证。覆盖可变长度补丁、1 至 128 条逐次新建读取器、合并边界短写、原线性格式、篡改、清除和容量。独立策略对照仍显式使用线性格式作基线。应用实验包需在模拟器先核对 30 次恢复和两种深度的回读，再用同摘要包上真机。两端分别停止测试进程后重开，核验最后正文与草稿。记录见[接入验收](../VERIFICATION.md)。
+
+#### CA Storage Lab 独立存储测试
+
+在 `mobile/flutter/tool/storage_lab` 运行 `python3 -B test_results.py` 校验结果解析。配置 JDK 17、Android SDK 平台 36、Build Tools 35.0.0、`ANDROID_HOME` 和 adb 后，`python3 -B run.py` 只构建和验签。执行设备测试前显式设置 `ANDROID_SERIAL` 并取得当次安装授权。`python3 -B run.py --run` 会临时安装独立包、显示进度、逐组输出微秒样本并核对清理。专用模拟器可加 `--self-test` 先注入一次超时。仅在比较无窗口行为时加 `--headless`。
+
+测试包无联网权限，使用一次性测试签名和自身的 Android KeyStore。只允许主用户且不覆盖已有测试包。设备 20 秒无进度会报告最后阶段，宿主另设 240 秒总上限。断连时须重新核对安装和清理状态。成功必须具有内容逐帧校验、清理、正常完成和十组各 30 个完整样本，按升序第 15、29 个值复算 P50、P95。只把固定深度结果用于比较相同工作量。递增回读用于观察趋势。旧预览使用合成偏好存储，进程内回读可能命中内存。该实验不测 Flutter 渲染、网络或电池。
+
+同目录运行 `bash check.sh` 核对四种策略每一步的还原、未发布临时文件、中间分组缺失与分位数解析。授权后用 `python3 -B run.py --run --strategies` 运行对照模式。合并相同长度的相邻增量块，合并前后分别回读。对照模式要求 20 组共 998 个完整计时样本，含 7 组写入、13 组回读和 7 个累计字节值，另在第 127 条校验一次逐条追加内容。运行结果见[真机记录](../VERIFICATION.md)。这些格式仅供实验，不能直接迁移应用缓存。
 
 ### 会话接续隔离回放
 

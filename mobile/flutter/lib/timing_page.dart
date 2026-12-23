@@ -45,6 +45,7 @@ class _TimingPageState extends State<TimingPage> {
             tooltip: '清除耗时',
             onPressed:
                 events.isEmpty &&
+                    widget.log.alertEvents.isEmpty &&
                     !widget.log.network.hasData &&
                     widget.log.ui.visits.isEmpty
                 ? null
@@ -85,6 +86,15 @@ class _TimingPageState extends State<TimingPage> {
                       ),
                   ],
                   NetworkTimingView(widget.log.network, () => setState(() {})),
+                  if (widget.log.alertEvents.isNotEmpty)
+                    ExpansionTile(
+                      title: const Text('任务提醒记录'),
+                      subtitle: const Text('仅本次运行，按事件摘要与网关核对'),
+                      children: [
+                        for (final event in widget.log.alertEvents)
+                          ListTile(title: Text(event)),
+                      ],
+                    ),
                   if (widget.log.network.offered > 0)
                     Text(
                       '热恢复消息复用 ${widget.log.network.reused} / ${widget.log.network.offered}（${(100 * widget.log.network.reused / widget.log.network.offered).toStringAsFixed(1)}%）',

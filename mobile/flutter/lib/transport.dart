@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart' show compute;
 import 'network_timing.dart';
+import 'reading_journal.dart';
 import 'dart:async';
 import 'update_frames.dart';
 import 'draft_usage.dart';
@@ -225,6 +226,7 @@ class NetworkProbeAttempt {
 }
 
 class PrivateTransport
+    with AndroidReadingPort
     implements
         Transport,
         BinaryTransport,

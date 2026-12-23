@@ -31,6 +31,7 @@ extension WorkspaceAlerts on Workbench {
         alertStatus = status;
         _alertChanged();
       },
+      timing: timing,
       discover: () => requestDirectory(forAlert: true),
       reject: () {
         if (_feed == feed) _accessDenied();

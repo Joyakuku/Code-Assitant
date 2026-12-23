@@ -48,8 +48,11 @@ extension SessionLifecycle on Workbench {
     final port = io;
     if (port is PrivateTransport) port.resumeAuthorization();
     if (runtime.show()) {
-      _background?.foreground();
       beginForeground();
+      _background?.foreground();
+      if ((launchReading?.revision ?? 0) > 0) {
+        _changedStartup();
+      }
     }
     if (!picking || !pickerPaused) return true;
     unawaited(resumePicker());

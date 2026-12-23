@@ -1,0 +1,387 @@
+import 'dart:async';
+import 'dart:io';
+import 'package:flutter/services.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:code_assistant/main.dart';
+import 'package:code_assistant/transport.dart';
+import 'package:code_assistant/workbench.dart';
+import 'package:code_assistant/gateway.dart' show Gateway;
+import 'package:code_assistant/reading_journal.dart';
+import 'package:code_assistant/draft_usage.dart';
+import 'fixture.dart';
+import 'package:code_assistant/background.dart';
+
+const channel = MethodChannel('lab/report');
+void report(String text) =>
+    unawaited(channel.invokeMethod<void>('report', text));
+
+class Synthetic extends PrivateTransport {
+  final data = Fixture();
+  @override
+  Future<void> connect(
+    String host,
+    void Function(String) report, {
+    bool restoreOnly = false,
+    void Function(bool timedOut)? onRebuild,
+    void Function()? onProbe,
+  }) async {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await data.connect(host, report);
+  }
+
+  @override
+  Future<void> close() async {}
+  @override
+  Future<void> park() async {}
+  @override
+  Future<void> forget(String host) async {}
+  @override
+  Future<Json> request(String path, [Json? body]) async {
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    return data.request(path, body);
+  }
+
+  @override
+  Stream<Set<int>> observedUpdates(
+    List<Json> specs,
+    void Function() observed,
+  ) => data.events.stream.map((_) => specs.asMap().keys.toSet());
+}
+
+class CheckReading extends WidgetsBindingObserver {
+  CheckReading(this.w, this.io);
+  final Workbench w;
+  final Synthetic io;
+  int cycle = 0;
+  bool hidden = false;
+  static const draft = '恢复检查草稿';
+  static const last = '恢复检查末行';
+  Future<void> verify() async {
+    final tick = Stopwatch()..start();
+    final current = ++cycle;
+    await WidgetsBinding.instance.endOfFrame;
+    final frame = tick.elapsedMicroseconds;
+    final local = w.launchReading;
+    final text = local?.rows.lastOrNull?['text'] == last;
+    final edit = w.draft == draft || local?.input == draft;
+    report('frame $current $frame ${text ? 1 : 0} ${edit ? 1 : 0}');
+    while (!hidden && current == cycle && tick.elapsed.inSeconds < 15) {
+      if (w.connected && w.view != null && !w.resumingScreen) {
+        final ms = tick.elapsedMilliseconds;
+        await w.screenSaved;
+        final copy = await LaunchReading.read(
+          io,
+          w.host,
+          DraftUsage.owner(w.scope),
+          journal: ReadingJournal(io),
+        );
+        final ok =
+            copy?.rows.lastOrNull?['text'] == last &&
+            w.draft == draft &&
+            copy?.rows.length == 100;
+        report('checked $current $ms ${ok ? 1 : 0}');
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    report('timeout $current');
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      hidden = true;
+    }
+    if (state == AppLifecycleState.resumed && hidden) {
+      hidden = false;
+      unawaited(verify());
+    }
+  }
+}
+
+class Link extends WidgetsBindingObserver {
+  final io = PrivateTransport();
+  late final gateway = Gateway(io);
+  final String host;
+  final label = ValueNotifier<String>('准备连接');
+  final bool paired;
+  final service = AndroidBackground();
+  Link(this.host, this.paired) {
+    service.listen((id, reason) {
+      if (id == generation && hidden) fail(id);
+    });
+  }
+  int generation = 0, packets = 0, changes = 0, lastMs = -1;
+  bool armed = false, direct = false, accepted = false, lost = false;
+  StreamSubscription<Set<int>>? events;
+  Stopwatch? background;
+  (int, int)? reader;
+
+  void fail(int id) {
+    if (id != generation || !hidden || lost) return;
+    lost = true;
+    report('lost $id');
+    unawaited(events?.cancel());
+    unawaited(service.stop(id));
+    closing = io.close();
+  }
+
+  Future<void> observe(int id, Future<bool> grant) async {
+    bool active() => hidden && !lost && id == generation;
+    try {
+      final ok = await grant.timeout(const Duration(seconds: 4));
+      if (!active()) return;
+      if (!ok) return fail(id);
+      accepted = true;
+      report('granted $id');
+      await gateway.authenticate(passive: true);
+      if (!active()) return;
+      if (!gateway.supportsBackground) return fail(id);
+      TaskSnapshot.parse(await io.request('/api/mobile/tasks'));
+      if (!active()) return;
+      reader = io.authenticationEpoch;
+      report('tasks $id');
+      events = io
+          .observedUpdates(
+            [
+              {'kind': 'tasks'},
+            ],
+            () {
+              if (active()) {
+                packets++;
+                lastMs = background!.elapsedMilliseconds;
+              }
+            },
+          )
+          .listen(
+            (changed) {
+              if (active() && changed.contains(0)) changes++;
+            },
+            onError: (Object e) => fail(id),
+            onDone: () => fail(id),
+            cancelOnError: true,
+          );
+    } catch (_) {
+      fail(id);
+    }
+  }
+
+  void handoff() {
+    final id = generation;
+    background = Stopwatch()..start();
+    packets = changes = 0;
+    lastMs = -1;
+    accepted = lost = false;
+    reader = null;
+    report('handoff $id ${direct ? "retain" : "park"}');
+    if (!armed) return fail(id);
+    armed = false;
+    final grant = service.start(host, 'always', id);
+    try {
+      io.asBackgroundReader(() => unawaited(observe(id, grant)));
+    } catch (_) {
+      fail(id);
+    }
+  }
+
+  Future<bool> reclaim(void Function(String) record) async {
+    final id = generation;
+    final snapshot = reader;
+    final elapsed = background!.elapsedMilliseconds;
+    report('stream $id $packets $changes $lastMs $elapsed');
+    unawaited(events?.cancel());
+    events = null;
+    final receipt =
+        await channel.invokeMethod<bool>('receipt', {'id': id}) == true;
+    await service.stop(id);
+    if (hidden || id != generation) throw StateError('interrupted');
+    final healthy =
+        receipt &&
+        accepted &&
+        !lost &&
+        snapshot != null &&
+        packets > 0 &&
+        elapsed - lastMs <= 18000;
+    record(healthy ? 'grantedReturn' : 'lostReturn');
+    if (direct && healthy) {
+      record('probe');
+      try {
+        await io.returnNode(host, snapshot);
+        record('retained');
+        return true;
+      } catch (error) {
+        if (error is GatewayIdentityRejected ||
+            error is GatewayHttpFailure && error.denied) {
+          rethrow;
+        }
+        if (hidden || id != generation) rethrow;
+        record('fallback');
+      }
+    }
+    record('park');
+    await io.park();
+    return false;
+  }
+
+  int epoch = 0;
+  bool hidden = false, login = false, verified = false;
+  Future<void> closing = Future.value();
+  Future<void> run() async {
+    final id = ++epoch;
+    final clock = Stopwatch()..start();
+    bool current() => id == epoch && !hidden;
+    void record(String stage) =>
+        report('link $id $stage ${clock.elapsedMilliseconds}');
+    record('begin');
+    try {
+      await closing;
+      if (!current()) return;
+      final kept = paired && verified && await reclaim(record);
+      if (!current()) return;
+      if (!kept) {
+        await io.connect(
+          host,
+          (phase) {
+            if (!current()) return;
+            label.value = phase;
+            switch (phase) {
+              case '请在浏览器中授权后返回':
+                record('login');
+              case '正在复核私网节点':
+                record('wake');
+              case '已复用私网节点':
+                record('reuse');
+              case '正在启动私网':
+                record('start');
+            }
+          },
+          restoreOnly: verified,
+          onProbe: () => record('probe'),
+          onRebuild: (timeout) => record(timeout ? 'timeout' : 'rebuild'),
+        );
+        if (!current()) return;
+      }
+      record('https');
+      await gateway.identify();
+      if (!current()) return;
+      record('identity');
+      if (paired) {
+        if (!gateway.supportsBackground) throw StateError('unsupported');
+        if (verified) direct = !direct;
+        final next = ++generation;
+        armed = await service.arm(host, 'always', next);
+        if (!current()) return;
+        if (!armed) throw StateError('not armed');
+        report('armed $next ${direct ? "retain" : "park"}');
+      }
+      verified = true;
+      label.value = '私网身份已核验 · 仅只读测试';
+    } catch (error) {
+      if (id != epoch) return;
+      record(
+        error is GatewayIdentityRejected
+            ? 'denied'
+            : error is GatewayHttpFailure
+            ? 'httpFailed'
+            : 'failed',
+      );
+      label.value = '未通过核验，请重新启动测试';
+      verified = false;
+      if (paired) unawaited(service.stop(generation));
+      closing = io.close();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    WidgetsBindingState.foreground = state == AppLifecycleState.resumed;
+    if (state == AppLifecycleState.resumed && hidden) {
+      hidden = false;
+      if (login) {
+        login = false;
+        io.resumeAuthorization();
+        return;
+      }
+      if (verified) unawaited(run());
+    } else if ((state == AppLifecycleState.hidden ||
+            state == AppLifecycleState.paused) &&
+        !hidden) {
+      hidden = true;
+      login = io.suspendAuthorization();
+      if (!login) {
+        epoch++;
+        if (paired && verified) {
+          handoff();
+          return;
+        }
+        closing = io.park();
+        report('park $epoch');
+      }
+    } else if (state == AppLifecycleState.detached) {
+      epoch++;
+      unawaited(io.close());
+    }
+  }
+}
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (!Directory.systemTemp.path.contains('code_assistant.recoverylab/')) {
+    throw StateError('lab only');
+  }
+  final host = await channel.invokeMethod<String>('target') ?? '';
+  if (host.isNotEmpty) {
+    if (serveHost('https://$host') != host) throw StateError('invalid host');
+    final link = Link(host, await channel.invokeMethod<bool>('paired') == true);
+    WidgetsBinding.instance.addObserver(link);
+    runApp(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: ValueListenableBuilder<String>(
+              valueListenable: link.label,
+              builder: (_, value, child) =>
+                  Text('CA Recovery Lab\n$value', textAlign: TextAlign.center),
+            ),
+          ),
+        ),
+      ),
+    );
+    await WidgetsBinding.instance.endOfFrame;
+    await link.run();
+    return;
+  }
+  final io = Synthetic();
+  final bus = ProviderContainer(
+    overrides: [transportProvider.overrideWithValue(io)],
+  );
+  final w = bus.read(workbenchProvider);
+  await w.initialized;
+  io.data.messages
+    ..clear()
+    ..addAll(
+      List.generate(
+        100,
+        (i) => <String, dynamic>{
+          'key': 'msg-$i',
+          'role': i.isEven ? 'user' : 'assistant',
+          'version': 'rev-$i',
+          'text': i == 99 ? CheckReading.last : '测试 $i ${'合成内容 ' * 10}',
+        },
+      ),
+    );
+  await w.connect(machine);
+  if (w.view == null) throw StateError('fixture');
+  await w.edit(CheckReading.draft);
+  runApp(
+    UncontrolledProviderScope(
+      container: bus,
+      child: const IgnorePointer(child: AssistantApp()),
+    ),
+  );
+  await WidgetsBinding.instance.endOfFrame;
+  WidgetsBinding.instance.addObserver(CheckReading(w, io));
+  report('ready');
+}

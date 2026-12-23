@@ -103,6 +103,7 @@ extension SessionResume on Workbench {
     bool Function() current,
   ) async {
     if (ready(value)) return value;
+    resumeTiming?.call(Stage.historyWait);
     if (!current()) throw StateError('恢复已取消');
     final signal = _waitingHistory = _ReadySignal();
     if (api.discoveredTopics.contains('session')) signal.listen(io, chat);
