@@ -1,10 +1,12 @@
 # 新建项目聊天 / Create a project chat
 
-鸿蒙从左侧会话栏新建。按实际接入选择主机与项目，成功后按创建回执打开空会话。目录同步较慢时先核对结果，避免重复创建。下文介绍 Web、Android 和 iOS 的项目选择器。
+**Android**　在「新建对话」选择当前接入下的项目，可以搜索项目名或路径，按需填写标题并点「创建」。找不到项目时先刷新，再到电脑核对原客户端和工作目录。若提示上次创建的结果待确认，先回会话列表核对，避免重复创建。
 
-在 Web、Android 或 iOS 的聊天列表点击 **新建**，先选择运行环境，再选择已有项目或点击 **选择目录**。目录选择器可以打开其他文件夹，也可以展开 **新建文件夹**，在选定的父目录中创建项目文件夹。不要求该目录以前有过聊天，不会初始化 Git 或覆盖已有文件。
+**鸿蒙**　从左侧会话栏新建。按当前接入选择主机与项目，成功后按创建回执打开会话。目录同步较慢时先查看原列表。
 
-只有一个运行环境时直接显示其名称；多个环境时可以切换。项目路径默认显示末两级目录，展开后可查看完整路径。更换环境会清除尚未确认的目录选择，避免把另一台电脑或另一种接入的目录带入新聊天。
+### 不同接入的创建方式
+
+下表说明各接入的创建条件，按钮和可选目录以当前客户端返回的能力为准。切换电脑或接入后重新核对目录。
 
 | 接入 | 项目目录所在位置 | 最后一步 |
 | --- | --- | --- |
@@ -29,9 +31,9 @@ Claude Desktop Code 若提示需要信任工作区，请在电脑的 Claude Desk
 
 ## English
 
-Select **New** in Web or mobile, choose a runtime environment, then select an existing project or **Choose directory**. The directory picker also offers a collapsed **New folder** action. A directory does not need an existing chat. Creating a folder does not initialize Git or overwrite files.
+On Android, open **New conversation**, search by project name or path, select a project and optionally enter a title. On HarmonyOS, start from the conversation sidebar. Check the selected host before creating a chat.
 
-The same picker serves Codex App, local/SSH Codex CLI, WSL Codex, Claude Desktop Code/Cowork, local/SSH Claude Code CLI, and the existing DeepSeek Harness Desktop connection. Paths belong to the selected environment. Changing environments clears an unconfirmed directory selection. Expand the short path summary to see the full path.
+Available projects and creation actions depend on the active client. Paths belong to the selected runtime environment. Recheck the selection after switching hosts.
 
 Browsing does not create a chat or send a message. Codex App and DSH use **Create and open**; Codex CLI and WSL use **Create chat**. Claude requires an initial message and explicitly uses **Create and send**. An uncertain submission is not replayed automatically. Codex App and DSH reuse the native project for the selected directory. A new local Codex directory opens an empty Desktop creation page so the App can register the project. Complete any folder confirmation on the computer before retrying. The bridge waits for the native project record before creating a chat and does not repeat an unconfirmed registration. Existing chats and project settings are retained. Older runtimes retain the saved-project path. For a new SSH directory, add it as a project in the computer App first; existing SSH projects and Codex CLI creation keep their current behavior. Arbitrary DSH directories require an updated connector and Harness native workspace support. DSH does not offer a separate CLI or SSH connection.
 

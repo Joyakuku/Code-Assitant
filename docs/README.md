@@ -1,9 +1,17 @@
 # Code Assitant 文档
 
+**[选择正式安装包并核对 SHA-256](downloads.md)** · [首次连接](getting-started.md) · [检查更新](private-releases.md) · [本次发布验证](../VERIFICATION.md#v0133-发行核验)
+
+v0.13.3 更新 Android 至 0.5.2（9）。已安装的鸿蒙 2.6.1（150）、Linux v0.13.1 和 Windows v0.13.2 可继续使用。macOS 尚未正式发布。
+
 ## 安装与日常使用
 
 | 目标 | 入口 |
 | --- | --- |
+| 选择电脑端程序 | [Windows 桌面便携版](windows-app.md) · [Linux 原生网关和托盘](gateway-hosts.md) · [升级与回退](gateway-upgrade.md) |
+| 找回上次主聊，处理断线后的待发 | [Android 阅读预览](../mobile/flutter/README.md#回到原会话) · [草稿、待发和回执](message-management.md) |
+| 处理重复提醒或后台不同步 | [Android 提醒与连接排查](../mobile/flutter/README.md#提醒与连接排查) · [Webhook](webhook-notifications.md) |
+| 查询接入额度 | [服务商额度和 Wegoo 密钥](quota-display.md) · [额度恢复后自动继续](quota-continuation.md) |
 | 第一次使用，从注册 Tailscale、部署网关到手机连接 | [操作说明](getting-started.md) · [获取电脑网址](getting-started.md#4-获取电脑设备网址) · [下载应用](getting-started.md#5-下载和安装应用) |
 | 切回应用、断网后继续写，或核对上一次发送 | [恢复阅读与编辑](getting-started.md#7-切回应用或断线后继续工作) · [连接排查](tailscale.md#连接恢复与排查) |
 | 配置访问范围、开机自启或排查连接 | [Windows、macOS、Linux 与 Tailscale Serve](tailscale.md) |
@@ -19,7 +27,7 @@
 
 [检查更新和授权设备](private-releases.md) · [网关迁移与回退](gateway-upgrade.md)
 
-[架构导航](architecture/README.md) · [私网链路](architecture/private-link.md) · [测试入口](../tests/README.md) · [发布 APK 和 HAP](mobile-release.md) · [各版本验证范围](../VERIFICATION.md)
+[新电脑初始化与分支协作](architecture/coordination.md) · [架构导航](architecture/README.md) · [私网链路](architecture/private-link.md) · [测试入口](../tests/README.md) · [发布 APK 和 HAP](mobile-release.md) · [各版本验证范围](../VERIFICATION.md)
 
 [移动端首要要求与鸿蒙界面规范](frontend-maintenance.md) · [ArkUI 实现](architecture/harmony-arkts-visual-handoff.md) · [功能矩阵](architecture/harmony-native-coverage.md) · [草图与串流](architecture/harmony-sketch-stream.md) · [工作台验收](architecture/harmony-workbench-polish.md)
 

@@ -1,8 +1,10 @@
 # Webhook 通知
 
-网关以 HTTP POST 向明确配置的接收服务发送 JSON。可通过 Web、Android 和 iOS 上的「第三方通知 → Webhook」或桌面控制器「消息通知 → Webhook」管理。通知属于出站请求，设备接入仍只用[个人私网](tailscale.md)。
+网关通过 HTTP POST 向已配置的服务发送通知。Android 可在「设置 → 通知 → 第三方通知」控制网关自动投递和已配置的渠道。地址、密钥和模板在电脑端配置。关闭第三方投递会保留渠道配置，手机上的[任务提醒与后台同步](getting-started.md#android-通知与后台排查)分别管理。设备接入仍只用[个人私网](tailscale.md)。
 
 ## 配置与测试
+
+以下操作需要支持 Webhook 配置的电脑端管理入口。移动端仅显示已提供的渠道状态和开关。
 
 1. 新建接收目标并命名，填写完整 HTTPS 地址，选择“自动识别”，或选择通用自定义、飞书、钉钉、Discord、Telegram。可添加多个同类机器人；旧版单个 Webhook 配置作为独立的默认目标保留。签名或密钥查询参数会保留；普通 HTTP 仅允许本机测试地址。
 2. 在“高级设置”按服务要求填写请求头，例如 `{"Authorization":"Bearer YOUR_TOKEN"}`。请求头必须是 JSON 字符串键值对象。
@@ -76,7 +78,7 @@
 
 ## English
 
-Configure **Push alerts → Webhook** in the browser, Android or iOS, or **Notifications → Webhook** in the desktop controller. The gateway sends outbound notifications to configured destinations.
+Configure endpoints, headers and secrets on the computer. On Android, open **Settings → Notifications → Third-party notifications** to control gateway delivery and configured channels. Local task alerts and background sync have separate settings.
 
 Create and name each destination, then set its HTTPS endpoint, optional JSON string-to-string headers and JSON body template. You can add multiple bots of the same service; an existing single Webhook remains available as the default destination. Save before testing: a test uses saved settings only, and saving does not send anything. Enable each destination after confirming receipt; you can edit, test, disable or delete it independently. Existing global/per-chat, gateway-entry, security and account notification preferences remain in control.
 

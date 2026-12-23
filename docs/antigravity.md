@@ -1,8 +1,8 @@
 # Antigravity 接入
 
-以下操作针对桌面控制器及 Web、Android、iOS 的接入页面。鸿蒙按实际返回的应用与会话能力开放操作。
+以下说明适用于已配置 Antigravity 的电脑。Android 和鸿蒙按实际返回的应用与会话能力开放操作。
 
-安装并使用过 Antigravity 后，在电脑网关重新扫描应用，启用 Antigravity，即可从浏览器或手机查看 App、IDE 和 CLI 的本机历史。
+安装并使用过 Antigravity 后，在电脑网关重新扫描应用，启用 Antigravity，即可从已授权的移动端查看 App、IDE 和 CLI 的本机历史。
 
 非默认安装位置可在“客户端与接入 → 添加客户端 → Antigravity”选择 App、IDE 或官方 `agy` 程序。三种程序共用一个 Antigravity 管理入口，保留各自原生资料中的账号和会话。已有安装清单会在下次启动时复用；新安装客户端后可点击“重新扫描”。
 

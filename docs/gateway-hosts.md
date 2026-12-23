@@ -1,5 +1,9 @@
 # 维护电脑网关
 
+[当前正式包与校验](downloads.md) · [源码安装](getting-started.md) · [升级和回退](gateway-upgrade.md)
+
+Linux x86_64 v0.13.1 可从解压目录运行网关，图形界面按[托盘步骤](#打开托盘)配置。Windows x64 v0.13.2 桌面版自带启动器和托盘。macOS 仅有开发分支。只升级 Android 时，无需切换本机网关或修改核心锁。
+
 [多平台协作与新电脑初始化](architecture/coordination.md) · 本机只维护 main、当前系统网关和 mobile。
 
 Android 和鸿蒙使用同一个私网 API。电脑运行网关和可选托盘。托盘可以查看本机状态、诊断连接、登记 Codex 的启动入口和检查可用版本。退出托盘不会停止网关。运行源码版无需图形依赖。
@@ -19,7 +23,7 @@ py -3.13 -m venv .tmp/qt-env
 .\.tmp\qt-env\Scripts\python.exe -B scripts/build-windows-app.py .tmp/windows-native dist/Code-Assitant-Windows-x64
 ```
 
-便携版输出包含应用目录、ZIP 和校验文件。Windows 首次下载使用独立的[便携正式版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2)。后续可点“更新网关”，其校验方式见[发布说明](mobile-release.md)。正式跨平台源码包和原生候选仍沿用下文流程。
+便携版输出包含应用目录、ZIP 和校验文件。Windows 首次下载使用独立的[便携正式版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2)。便携更新要求主线同批提供对应包，见[更新限制](windows-app.md#更新电脑网关)和[签名说明](mobile-release.md)。正式跨平台源码包和原生候选仍沿用下文流程。
 
 ## 打开托盘
 

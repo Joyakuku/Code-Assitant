@@ -1,6 +1,8 @@
 # 在电脑上更新私网网关
 
-网关只在电脑的交互命令行确认迁移、安装和回退。移动端可以查询和下载。每台电脑独立从 GitHub 获取清单并验签，安装时使用本机已校验的网关包。应用的本机签名授权另由 `manage.py devices` 管理，详见[发布与升级](mobile-release.md)。
+先按[版本与下载表](downloads.md)辨认安装渠道。Windows 桌面版从[便携应用](windows-app.md#更新电脑网关)操作，Linux 和 Windows 原生版本按对应平台清单判断。主线 v0.13.3 的兼容源码批次号不代表原生网关需要升级。
+
+以下步骤适用于使用 `manage.py` 的部署。迁移、安装和回退在电脑的交互命令行确认。移动端可以查询和下载。每台电脑独立从 GitHub 获取清单并验签，安装时使用本机已校验的网关包。应用的本机签名授权另由 `manage.py devices` 管理，详见[发布与升级](mobile-release.md)。
 
 使用启动网关的普通用户和 Python 环境。先确认系统 Tailscale 已联网、HTTPS 根地址和目标正确，Funnel 关闭。清单验签需要 Python 的 `cryptography` 或 OpenSSL 3。命令示例在含 `manage.py` 的目录运行，Windows 将 `python3` 换成 `py -3`。
 

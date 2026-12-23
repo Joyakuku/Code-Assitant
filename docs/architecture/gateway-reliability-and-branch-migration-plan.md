@@ -1,5 +1,7 @@
 # 网关可靠性改造与三平台分支迁移计划
 
+**后续状态**　五条长期分支及本机三条维护线已建立。Linux 与 Windows 已有独立版本，移动端已联合发行，macOS 仍待验收。日常操作以[现行协作说明](coordination.md)和[正式下载表](../downloads.md)为准。以下保留当时的问题、决策和验收范围。
+
 **本地实施与验收记录 · 2026-12-21**　起点为 [v0.11.0](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.11.0) 和 [e30169b](https://github.com/Joyakuku/Code-Assitant/commit/e30169b6169c9e9e431bf6569f219f995d4392d1)。本轮在开发分支实施。平台原生验收、迁移周期与公开放行仍分别设门槛。见[验证记录](../../VERIFICATION.md)和[电脑维护说明](../gateway-hosts.md)。
 
 [问题与证据](#问题与证据) · [架构边界](#架构边界) · [退役浏览器工作台](#退役浏览器工作台) · [分支迁移](#分支迁移) · [协议与发布兼容](#协议与发布兼容) · [实施顺序](#实施顺序) · [验收与交付](#验收与交付) · [决策记录](../../.agents/notes/implemented/architecture/2026-12-21-gateway-platform-branches.md)

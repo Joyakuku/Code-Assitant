@@ -4,25 +4,28 @@
 
 # Code Assitant
 
-[多平台协作与新电脑初始化](docs/architecture/coordination.md) · 本机只维护 main、当前系统网关和 mobile。
-
 **在手机和平板上接着电脑里的 AI 编程会话工作。**
 
 在电脑上交给 Codex 的任务还在运行？用手机看进度、回答问题、审批下一步，或者在平板上打开项目文件、检查 Git 差异。任务仍由电脑上的原客户端执行，切回电脑时可以继续同一段对话。
 
-**[首次使用操作说明](docs/getting-started.md)** · **[下载 Android APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk)** · **[下载鸿蒙 HAP（需自行签名）](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap)**
+**[首次使用](docs/getting-started.md)** · **[下载与校验](docs/downloads.md)** · [English](README_EN.md) · [更新记录](CHANGELOG.md) · [文档中心](docs/README.md) · [开发指南](CONTRIBUTING.md) · [多平台协作](docs/architecture/coordination.md)
 
-[最新版本与校验文件](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [English](README_EN.md) · [更新记录](CHANGELOG.md) · [文档中心](docs/README.md) · [开发指南](CONTRIBUTING.md)
+### 当前正式版
 
-[版本更新与签名授权](docs/private-releases.md) · [电脑网关迁移与回滚](docs/gateway-upgrade.md) · [下载电脑网关](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Gateway.zip)
+[主线 v0.13.3](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.3) 只更新 Android。已用私网协议 v2 的用户可单独升级手机。Android 现在可以加密保存上次主聊的最近正文和阅读位置，系统任务提醒只保留需要处理的请求与任务完成。详见[恢复与提醒](docs/getting-started.md#7-切回应用或断线后继续工作)。
 
-[Linux x86_64 网关](https://github.com/Joyakuku/Code-Assitant/releases/tag/linux-v0.13.1) · [Android 与鸿蒙联合版](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.3) · macOS 仍在开发，尚未发布。
+| 平台 | 下载 | 操作说明 |
+| --- | --- | --- |
+| Android | [0.5.2（9）官方签名 APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk) | [安装与最近主聊](mobile/flutter/README.md) |
+| Windows x64 | [v0.13.2 桌面便携版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2) | [完整解压后打开 Code-Assitant.exe](docs/windows-app.md) |
+| Linux x86_64 | [v0.13.1 原生网关](https://github.com/Joyakuku/Code-Assitant/releases/tag/linux-v0.13.1) | [系统 Serve 与托盘](docs/gateway-hosts.md) |
+| HarmonyOS | [2.6.1（150）未签名 HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap) | [用原设备证书签名](mobile/harmony/INSTALL.md) |
 
-**Windows x64** 可下载[便携正式版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2)，完整解压后双击 `Code-Assitant.exe`。本机可单独接入 ChatGPT 或 DSH。手机访问需要系统 Tailscale。启动、登记和授权步骤见[Windows 使用说明](docs/windows-app.md)。
+macOS 尚未发布正式包。[移动端联合版](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.3) · [最新发行清单](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [更新与签名授权](docs/private-releases.md) · [网关迁移与回退](docs/gateway-upgrade.md)
 
 **本分支使用私网协议 v2。** 从 v0.12.3 网关和对应移动端[首次切换](docs/private-releases.md#首次切换到私网协议-v2)时，先备齐匹配的两端安装包，再手动升级。保留原签名和应用数据。新版网关与旧版移动端不能混用。
 
-此后在「设置 → 关于 → 版本更新」检查、下载和确认安装。默认只检查。需要本机签名的设备可在网关概览中点「更新授权」。Windows 便携版点「更新网关」自动验签并安装，源码版升级仍在电脑命令行确认。
+此后在「设置 → 关于 → 版本更新」检查、下载和确认安装。默认只检查。需要本机签名的设备可在网关概览中点「更新授权」。Windows 便携版按[桌面版更新说明](docs/windows-app.md#更新电脑网关)操作。源码版升级在电脑命令行确认。
 
 连接后，在手机或平板的「设置 → 电脑与连接 → 测试当前网络」查看到这台电脑的延迟、波动与成功次数。电脑托盘的「设置 → 测试当前网络」检查本机到中继的连接。[如何判断测试结果](docs/architecture/private-link.md#测试当前网络)
 
@@ -33,7 +36,7 @@
 
 | | 适合做什么 | 使用条件 |
 | --- | --- | --- |
-| [电脑网关](docs/tailscale.md) | 连接本机开发工具，统一处理会话、审批、项目文件和终端 | Windows、macOS 或 Linux，Python 和系统 Tailscale Serve |
+| [电脑网关](docs/tailscale.md) | 连接本机开发工具，统一处理会话、审批、项目文件和终端 | Windows 或 Linux 正式版，移动接入需要系统 Tailscale Serve。源码部署需 Python |
 | [Android](mobile/flutter/README.md) | 手机上追踪进度、搜索消息、引用代码，离线整理草稿与待发内容 | Flutter，Android 8.0+，ARM64 或 x86_64 |
 | [HarmonyOS](mobile/harmony/README.md) | 平板上连续阅读、管理主侧聊、审阅代码，按需用草图回答 | ArkTS / ArkUI，ARM64，主要适配 8.8 英寸 MatePad Mini |
 
@@ -64,7 +67,7 @@ Android 与鸿蒙均内嵌 Tailscale 节点，无需另装系统 Tailscale。And
 第一次使用请按[完整操作说明](docs/getting-started.md)逐步操作。已部署网关的用户可以从第 3 项开始。
 
 1. [准备电脑网关](docs/getting-started.md#1-在电脑上准备网关)，[注册 Tailscale 并添加电脑](docs/getting-started.md#2-注册-tailscale-并添加电脑)，开启 MagicDNS 和 HTTPS，限制私网访问权限。
-2. [启动网关并配置 Serve](docs/getting-started.md#3-启动网关并配置-serve)，按系统选择转发目标。[Windows](docs/getting-started.md#windows-启动) 使用 `127.0.0.1:8788`，[macOS](docs/getting-started.md#macos-安装) 使用 Homebrew 开源版 tailscaled，与 [Linux](docs/getting-started.md#linux-安装) 一样转发到 `.local/serve.sock`。`8787` 仅用于本机健康检查。
+2. Windows 便携版按[桌面版说明](docs/windows-app.md)自动配置转发。源码版[启动网关并配置 Serve](docs/getting-started.md#3-启动网关并配置-serve)，按系统选择转发目标。[Windows](docs/getting-started.md#windows-启动) 使用 `127.0.0.1:8788`，[macOS](docs/getting-started.md#macos-安装) 使用 Homebrew 开源版 tailscaled，与 [Linux](docs/getting-started.md#linux-安装) 一样转发到 `.local/serve.sock`。`8787` 仅用于本机健康检查。
 3. 在电脑运行 `tailscale serve status`，[复制电脑设备网址](docs/getting-started.md#4-获取电脑设备网址)，格式如 `https://workpc.example.ts.net`。
 4. [下载应用](docs/getting-started.md#5-下载和安装应用)，填入网址并[完成设备授权](docs/getting-started.md#6-连接设备并核对会话)。
 

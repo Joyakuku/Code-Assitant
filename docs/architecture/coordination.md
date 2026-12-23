@@ -40,14 +40,16 @@ WSL 明确面向 Linux 时在子命令前指定 --host linux。WSL 不代替 Win
 
 规则分发以[清单](../../.agents/governance/manifest.json)为准。公共段落同步更新主线 AGENTS 和 coordination.md，网关副本按提交和文件摘要验收。新规则不得改变已锁定的核心。平台补丁独立增加宿主版本。使用既有锁的 minProtocol 和 maxProtocol 记录安装器兼容范围，移动端私网路径另按 /api/v2/ 验收。
 
-| 产品 | 初始基线 | 正式标签 |
+| 产品 | v0.13.3 批次中的版本 | 正式标签 |
 | --- | --- | --- |
-| 主线批次 | v0.13.1 | vX.Y.Z |
-| Linux | v0.13.1 | linux-vX.Y.Z |
-| Windows | v0.13.2 | windows-vX.Y.Z |
-| macOS | v0.13.0 | macos-vX.Y.Z |
-| Android | 0.5.1（8） | android-vX.Y.Z |
-| HarmonyOS | 2.6.1（150） | harmony-vX.Y.Z |
+| 主线批次 | v0.13.3 | `vX.Y.Z`，唯一 Latest |
+| Linux | v0.13.1 | `linux-vX.Y.Z` |
+| Windows | v0.13.2 | `windows-vX.Y.Z` |
+| macOS | 尚未发布 | 全链路验收前不创建正式标签 |
+| Android | 0.5.2（9） | 与鸿蒙共用 `mobile-v0.13.3` |
+| HarmonyOS | 2.6.1（150） | 与 Android 共用 `mobile-v0.13.3` |
+
+移动端使用 `mobile-vX.Y.Z` 联合下载页，后缀对应创建该页时的主线批次。各应用独立比较构建号。仅改文档时不改产品版本、签名清单、核心锁或已发布标签。当前附件见[正式下载表](../downloads.md)。
 
 标签只在对应产品完成验收后创建。平台候选同批保存 candidate.json 和包，记录来源、核心、版本、架构、大小与摘要。按[官方发布](../mobile-release.md)在 main 复核来源和独立验收，沿用 v1 和 v2 清单。未升级的平台沿用上次通过验收的文件及记录。只有主线正式批次设为 Latest。回退前核对前一稳定包、数据格式、配置、身份和运行任务，禁止降低签名验证要求。
 

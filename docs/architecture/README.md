@@ -1,5 +1,7 @@
 # 开发架构与修改导航
 
+[当前正式包](../downloads.md) · [发行验收](../../VERIFICATION.md#v0133-发行核验) · [Android 主聊存储及回退](mobile-session-continuity-plan.md#android-052-正式构建) · [运行与交接](mobile-background-plan.md)
+
 [多平台协作与新电脑初始化](coordination.md) · 本机只维护 main、当前系统网关和 mobile。
 
 从[运行架构](../../ARCHITECTURE.md)了解执行边界，从[使用文档](../README.md)了解部署。网关宿主支持 Windows、macOS 和 Linux。[平台入口](../../.agents/notes/implemented/architecture/2026-12-19-serve-hosts.md)负责本机 Serve 守护进程核验，原客户端与业务 SSH 的权限各自独立。

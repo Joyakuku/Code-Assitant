@@ -1,5 +1,9 @@
 # Code Assitant 运行架构
 
+[正式版本和下载渠道](docs/downloads.md) · [发布与验签](docs/mobile-release.md) · [分支协作](docs/architecture/coordination.md)
+
+主线批次汇总签名清单，原生网关各自锁定共享核心。Android 和鸿蒙在 mobile 共同开发，联合提供安装文件，版本与构建号独立。私网 API v2、移动更新清单 v1 和原生网关清单 v2 分别演进。
+
 [仓库导航](docs/architecture/README.md) · [部署](docs/tailscale.md) · [测试](tests/README.md)
 
 ## 从设备到电脑网关
@@ -31,6 +35,10 @@ Android 使用 Flutter、Kotlin 和 JNI，HarmonyOS 使用 ArkUI、N-API 和 C++
 | 在线操作 | 当前身份、成员资格、原执行者与操作权限 | 重连后逐项复核。网关拒绝当前身份时撤下主侧聊，单个侧聊的成员拒绝只影响该目标 |
 
 例如，用户发送一句话后又输入了下一句。即使上一句的成功回执晚于重连到达，也只能清理对应版本的原稿。结果不明时先查回执，禁止自动重放。两端的实现入口见[架构导航](docs/architecture/README.md)，行为与回退条件见[会话接续计划](docs/architecture/mobile-session-continuity-plan.md)。
+
+### Android 主聊恢复副本
+
+[Flutter 阅读日志](mobile/flutter/lib/reading_journal.dart)整理最近正文与阅读锚点，[原生存储](mobile/flutter/android/app/src/main/java/io/github/try2love/code_assistant/ReadingJournal.java)在设备端保护加密文件。打开预览后，每台电脑保留一个符合条件的主聊。热恢复优先内存，进程回收后恢复已提交内容。保留缺口，联网核对后补齐。副本不能代替草稿、发送回执或在线授权。[格式与回退](docs/architecture/mobile-session-continuity-plan.md#android-052-正式构建)列出容量与兼容规则。
 
 ### 后台只读范围
 
