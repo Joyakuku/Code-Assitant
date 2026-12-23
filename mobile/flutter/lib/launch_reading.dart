@@ -28,6 +28,10 @@ class LaunchReading {
   final List<(String, String)> open;
   // Transient only. The encrypted projection never contains editor contents.
   List<Json>? mountedRows;
+  int revision = 0;
+  bool newTail = false;
+  final resized = <String>{};
+  bool get durable => rows.isNotEmpty && prefs.startup == 'recent';
   Set<String> mountedGaps = const {};
   BodyShelf? completed;
   final comments = <(String, String, String), List<Json>>{};
@@ -47,7 +51,14 @@ class LaunchReading {
   bool get editable => mayEdit && _partitionVerified;
   String get editorKey => jsonEncode([scope, binding]);
   String get chat => jsonDecode(binding)[0] as String;
-  String get encoded => jsonEncode({
+  Json get journalData => {
+    'schema': 2,
+    'newTail': newTail,
+    'gaps': mountedGaps.toList(),
+    ..._record,
+  };
+  String get encoded => jsonEncode(_record);
+  Json get _record => {
     'scope': scope,
     'binding': binding,
     'title': title,
@@ -56,7 +67,7 @@ class LaunchReading {
     'open': [
       for (final t in open) [t.$1, t.$2],
     ],
-  });
+  };
 
   static String _excerpt(String text, int limit, {bool partial = false}) {
     if (!partial && text.length <= limit) return text;
@@ -190,6 +201,10 @@ class LaunchReading {
         w.suspended ||
         w.pickerPaused ||
         !w.archiveAvailable ||
+        w.selected?.key != s.chat.key ||
+        w.entry != s.chat.entry ||
+        s.access['readable'] == false ||
+        s.wire['readable'] == false ||
         w.preferencesInvalid ||
         w.preferences.startup != 'recent' ||
         w.preferences.hidden.contains(s.chat.entry.id) ||
@@ -202,6 +217,7 @@ class LaunchReading {
               m['sideChat'] == true ||
               m['attachedParent'] != null ||
               m['archived'] == true ||
+              m['readable'] == false ||
               m['loadingHistory'] == true,
         )) {
       return null;
@@ -212,6 +228,9 @@ class LaunchReading {
     final anchor = owner != null && w.location!.unique(w.messages)
         ? ReadingPosition.at(owner)
         : w.location;
+    if (w._journal != null) {
+      return _rolling(w, s, items, anchor);
+    }
     final start = anchor == null ? -1 : items.indexWhere(anchor.matches);
     final list = <Json>[];
     int remaining = 24000;
@@ -315,14 +334,178 @@ class LaunchReading {
     );
   }
 
+  // Keep the reading position independent of the recent tail. Preserve
+  // discontinuities and never serialize tools, live file capabilities or drafts.
+  static LaunchReading? _rolling(
+    Workbench w,
+    Snapshot s,
+    List<Json> items,
+    ReadingPosition? anchor,
+  ) {
+    final projected = <Json>[];
+    final gaps = <String>{};
+    var gap = false;
+    for (final r in items) {
+      gap = gap || w.session.timeline.gaps.contains(r['key']);
+      final comments = w._screenComments[_groupKey(r)];
+      for (final row in comments ?? [r]) {
+        if (!publicRow(row) && row['role'] != 'fileChanges') continue;
+        if (gap) gaps.add(str(row['key']));
+        projected.add(row);
+        gap = false;
+      }
+    }
+    final saved = _select(projected, gaps, anchor, (r, budget) {
+      if (r['role'] == 'fileChanges') {
+        final meta = decoration(Reading(w, r), '', warm: false);
+        return meta.isEmpty
+            ? null
+            : {
+                'key': r['key'],
+                'version': str(r['version']),
+                'role': 'fileChanges',
+                'text': '',
+                ...meta,
+              };
+      }
+      final body = r['truncated'] == true ? w.bodies.lookup(s, r) : null;
+      final shown = w.bodies.display(s, r);
+      final text = _tail(shown?.text ?? body?.text ?? str(r['text']), budget);
+      if (text.trim().isEmpty &&
+          (r['attachments'] is! List || (r['attachments'] as List).isEmpty)) {
+        return null;
+      }
+      // Do not rescan old Markdown or megabyte-long text on every tick.
+      // Rows without a manifest can resolve paths lazily when mounted.
+      final simple =
+          shown == null &&
+          body == null &&
+          r['attachments'] == null &&
+          w.replyFiles.files(r).isEmpty;
+      final meta = simple
+          ? <String, dynamic>{
+              'parsePaths': true,
+              if (r['truncated'] == true) 'paged': true,
+              if (w.answers.containsKey(r['key'])) 'answer': true,
+            }
+          : decoration(Reading(w, r), text, warm: false);
+      return {
+        'key': r['key'],
+        'role': r['role'],
+        'text': text,
+        'version': str(r['version']),
+        ...meta,
+        if ((r['truncated'] == true &&
+                shown == null &&
+                body?.complete != true) ||
+            (s.active &&
+                identical(r, projected.last) &&
+                r['role'] == 'assistant'))
+          'partial': true,
+        if (delegatedInput(r)) 'kind': 'functionCallOutput',
+        if (r['role'] == 'user' &&
+            (r['timestamp'] is num ||
+                r['timestamp'] is String && r['timestamp'].length <= 64))
+          'timestamp': r['timestamp'],
+        if (w.answers.containsKey(r['key']) || legacyReply(r)) 'actions': true,
+        if (w._expanded.any((t) => t.$2 == r['key'])) 'expanded': true,
+        if (w._headers.containsKey(r['key'])) 'summary': w._headers[r['key']],
+      };
+    });
+    if (saved.rows.isEmpty) return null;
+    return LaunchReading(
+        w.scope,
+        s.binding,
+        s.chat.title,
+        saved.rows,
+        w.preferences,
+        anchor,
+        w._expanded,
+      )
+      ..newTail = anchor != null && w._unreadTail
+      ..mountedGaps = saved.gaps;
+  }
+
+  static String _tail(String text, int budget) {
+    if (text.length <= budget) return text;
+    int start = text.length - budget + 1;
+    if ((text.codeUnitAt(start) & 0xfc00) == 0xdc00) start++;
+    return '…${text.substring(start)}';
+  }
+
+  static ({List<Json> rows, Set<String> gaps}) _select(
+    List<Json> source,
+    Set<String> gaps,
+    ReadingPosition? mark,
+    Json? Function(Json, int) project,
+  ) {
+    final anchor = mark == null ? -1 : source.indexWhere(mark.matches);
+    final kept = <int, Json>{};
+    final seen = <String>{};
+    var remaining = 1200000;
+    void take(int i, int limit) {
+      final key = str(source[i]['key']);
+      if (key.isEmpty || seen.contains(key) || limit < 2) return;
+      final item = project(source[i], limit);
+      if (item == null) return;
+      kept[i] = item;
+      seen.add(key);
+      remaining -= str(item['text']).length;
+    }
+
+    // Reserve space for a distant bookmark before taking the latest rows.
+    if (anchor >= 0 && anchor < source.length - 1) {
+      for (
+        int i = anchor;
+        i < source.length - 1 && i < anchor + 10 && remaining > 1100000;
+        i++
+      ) {
+        take(i, remaining - 1100000);
+      }
+    }
+    int count = 0;
+    for (
+      int i = source.length - 1;
+      i >= 0 && remaining >= 2 && count < 100;
+      i--
+    ) {
+      take(i, remaining);
+      if (kept.containsKey(i)) count++;
+    }
+    final order = kept.keys.toList()..sort();
+    final breaks = <String>{};
+    int previous = -1;
+    for (final i in order) {
+      final row = kept[i]!, key = str(row['key']);
+      if (i > previous + 1 ||
+          gaps.contains(key) ||
+          str(row['text']).startsWith('…') &&
+              str(row['text']) != str(source[i]['text'])) {
+        breaks.add(key);
+      }
+      previous = i;
+    }
+    return (rows: [for (final i in order) kept[i]!], gaps: breaks);
+  }
+
   static Future<LaunchReading?> read(
     Transport io,
     String host,
-    String owner,
-  ) async {
-    final raw = await io.read(_screenKey(host));
-    if (raw == null || raw.length > 160000) return null;
-    final data = obj(jsonDecode(raw));
+    String owner, {
+    ReadingJournal? journal,
+  }) async {
+    final frames = await journal?.port.readFrames(host);
+    final extended = frames != null && frames.isNotEmpty;
+    final Json data;
+    if (extended) {
+      data = frames.fold<int>(0, (sum, f) => sum + f.length) > 65536
+          ? await compute(ReadingJournal.restore, frames)
+          : ReadingJournal.restore(frames);
+    } else {
+      final raw = await io.read(_screenKey(host));
+      if (raw == null || raw.length > 160000) return null;
+      data = obj(jsonDecode(raw));
+    }
     final scope = str(data['scope']), binding = str(data['binding']);
     final identity = jsonDecode(scope), parts = jsonDecode(binding);
     if (identity is! List ||
@@ -345,8 +528,8 @@ class LaunchReading {
     if (prefs.startup != 'recent' || prefs.hidden.contains(entry)) return null;
     final list = (data['rows'] as List).cast<Json>();
     final keys = <String>{};
-    int remaining = 24000;
-    if (list.isEmpty || list.length > 10) return null;
+    int remaining = extended ? 1200000 : 24000;
+    if (list.isEmpty || list.length > (extended ? 110 : 10)) return null;
     for (final row in list) {
       if (row['role'] == 'fileChanges') {
         if (row['changes'] case [
@@ -402,6 +585,8 @@ class LaunchReading {
               !(row['timestamp'] is String && row['timestamp'].length <= 64) ||
           row.keys.any(
             (k) => !{
+              if (extended && row['partial'] == true) 'partial',
+              if (extended && row['parsePaths'] == true) 'parsePaths',
               'key',
               'role',
               'text',
@@ -426,14 +611,18 @@ class LaunchReading {
         (item[0] as String, item[1] as String),
     ];
     return LaunchReading(
-      scope,
-      binding,
-      str(data['title']),
-      list,
-      prefs,
-      ReadingPosition.parse(data['mark']),
-      open,
-    );
+        scope,
+        binding,
+        str(data['title']),
+        list,
+        prefs,
+        ReadingPosition.parse(data['mark']),
+        open,
+      )
+      ..newTail = extended && data['newTail'] == true
+      ..mountedGaps = extended
+          ? (data['gaps'] as List).cast<String>().where(keys.contains).toSet()
+          : const {};
   }
 }
 
@@ -492,6 +681,7 @@ final class WarmReading extends LaunchReading {
     final editable =
         w.recovery.compose && !w.busy && !w.projectBusy && w.pending.isEmpty;
     return WarmReading._(w, s, point, cold)
+      ..newTail = cold?.newTail ?? false
       .._retainVisible(w)
       ..mayEdit = editable;
   }
@@ -646,7 +836,12 @@ extension ReadingRecovery on Workbench {
 
   Future<void> _writeScreen(String name, String? data) {
     final result = _screenWrites.then((_) async {
-      await io.save(_screenKey(name), data);
+      if (data == null) _migratedHost = null;
+      await Future.wait([
+        if (data == null && io is ReadingPort)
+          (_journal ?? ReadingJournal(io as ReadingPort)).erase(name),
+        io.save(_screenKey(name), data),
+      ]);
       if (data == null) _lastScreen = null;
     });
     _screenWrites = result.catchError((Object _) {});
@@ -654,15 +849,18 @@ extension ReadingRecovery on Workbench {
   }
 
   Future<void> clearLaunchReading({bool all = false}) async {
+    _passiveSave?.cancel();
     _screenTimer?.cancel();
     _screenComments.clear();
     _screenSuppressed = generation;
     _lastScreen = null;
     launchReading = null;
-    for (final name in all ? computers : [host]) {
-      await _writeScreen(name, null);
-      if (await io.read(_screenKey(name)) != null) throw StateError('清除未确认');
-    }
+    await Future.wait(
+      (all ? computers.toList() : [host]).map((name) async {
+        await _writeScreen(name, null);
+        if (await io.read(_screenKey(name)) != null) throw StateError('清除未确认');
+      }),
+    );
   }
 
   Future<void> setLaunchReading(bool value) async {
@@ -687,6 +885,7 @@ extension ReadingRecovery on Workbench {
   }
 
   void _forgetScreen(String name) {
+    _passiveSave?.cancel();
     _screenTimer?.cancel();
     launchReading = null;
     _lastScreen = null;
@@ -729,6 +928,13 @@ extension ReadingRecovery on Workbench {
         _screenSuppressed == generation) {
       return;
     }
+    if (_journal != null) {
+      // A trailing debounce never fires during continuous output.
+      if (_screenTimer?.isActive != true) {
+        _screenTimer = Timer(const Duration(seconds: 1), saveScreen);
+      }
+      return;
+    }
     _screenTimer?.cancel();
     _screenTimer = Timer(const Duration(milliseconds: 650), saveScreen);
   }
@@ -736,14 +942,24 @@ extension ReadingRecovery on Workbench {
   LaunchReading? saveScreen() {
     _screenTimer?.cancel();
     if (!localLaunchEnabled || _screenSuppressed == generation) return null;
-    final local = LaunchReading.capture(this);
+    final LaunchReading? local;
+    try {
+      local = LaunchReading.capture(this);
+    } catch (_) {
+      timing.start(Stage.cacheFailure);
+      return null;
+    }
     if (local != null) {
       // Queue the immutable, bounded disk projection. Erasure uses the same
       // lane so a delayed save cannot restore a cleared preview.
       final name = host;
+      if (_journal != null) {
+        _queueReading(local.journalData, idle: view?.active != true);
+        return local;
+      }
       _screenWrites = _screenWrites
           .then((_) async {
-            final data = local.encoded;
+            final data = local!.encoded;
             if (data.length > 160000 || data == _lastScreen) return;
             await io.save(_screenKey(name), data);
             _lastScreen = data;
@@ -753,6 +969,93 @@ extension ReadingRecovery on Workbench {
           });
     }
     return local;
+  }
+
+  void _savePassive(WarmReading local, {required bool finalPage}) {
+    if (_journal == null ||
+        !local.durable ||
+        !localLaunchEnabled ||
+        !identical(launchReading, local)) {
+      return;
+    }
+    void persist() {
+      if (!identical(launchReading, local) ||
+          !localLaunchEnabled ||
+          _disposed) {
+        return;
+      }
+      final mark = local.moved ? local.currentMark : local.mark;
+      final live = <Json>[];
+      final gaps = <String>{};
+      var gap = false;
+      for (final row in local.mountedRows!) {
+        gap = gap || local.mountedGaps.contains(row['key']);
+        final nested = row['comments'];
+        for (final visible in nested is List<Json> ? nested : [row]) {
+          if (visible['slot'] == true ||
+              !(LaunchReading.publicRow(visible) ||
+                  visible['role'] == 'fileChanges')) {
+            continue;
+          }
+          if (gap) gaps.add(str(visible['key']));
+          gap = false;
+          live.add(visible);
+        }
+      }
+      final metadata = {for (final row in local.rows) row['key']: row};
+      final saved = LaunchReading._select(live, gaps, mark, (row, budget) {
+        if (row['role'] == 'fileChanges') return metadata[row['key']];
+        if (row['slot'] == true || !LaunchReading.publicRow(row)) return null;
+        final text = LaunchReading._tail(str(row['text']), budget);
+        final old = metadata[row['key']];
+        if (old != null &&
+            old['version'] == row['version'] &&
+            old['text'] == text &&
+            old['partial'] == row['partial']) {
+          return old;
+        }
+        if (text.trim().isEmpty) return null;
+        return {
+          'key': row['key'],
+          'role': row['role'],
+          'text': text,
+          'version': str(row['version']),
+          if (row['partial'] == true) 'partial': true,
+          'parsePaths': true,
+        };
+      });
+      if (saved.rows.isEmpty) return;
+      _queueReading({
+        ...local.journalData,
+        'rows': saved.rows,
+        'mark': mark?.coordinates.encoded,
+        'newTail': mark != null && local.newTail,
+        'gaps': saved.gaps.toList(),
+      }, idle: finalPage);
+    }
+
+    if (finalPage) {
+      _passiveSave?.cancel();
+      persist();
+    } else if (_passiveSave?.isActive != true) {
+      _passiveSave = Timer(const Duration(seconds: 1), persist);
+    }
+  }
+
+  void _queueReading(Json record, {required bool idle}) {
+    final name = host, journal = _journal!;
+    _screenWrites = _screenWrites
+        .then((_) async {
+          await journal.save(name, record, idle: idle);
+          if (_migratedHost != name) {
+            await io.save(_screenKey(name), null);
+            _migratedHost = name;
+          }
+        })
+        .catchError((Object _) {
+          journal.reset();
+          timing.start(Stage.cacheFailure);
+        });
   }
 
   // Read only the original encrypted partition. Never consult a different

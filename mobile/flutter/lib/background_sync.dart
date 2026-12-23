@@ -209,6 +209,11 @@ final class _BackgroundSync {
 
   void _end(String message) {
     final active = _run != null;
+    if (active &&
+        w._passiveSave?.isActive == true &&
+        w.launchReading is WarmReading) {
+      w._savePassive(w.launchReading! as WarmReading, finalPage: true);
+    }
     status = message;
     reset();
     if (active) {
@@ -243,6 +248,7 @@ final class _PassiveRun {
         owner,
         () => entries,
         (_) {},
+        timing: w.timing,
         backgroundGeneration: generation,
         reject: _reject,
       );
@@ -619,13 +625,45 @@ final class _PassiveRun {
       final anchor = reader == null
           ? (local.moved ? local.currentMark : local.mark)?.key
           : reader.session.protectedKey;
-      final next = _displayPage(old, data, reader?.pausedRows, anchor);
+      final next = _displayPage(
+        old,
+        data,
+        reader?.pausedRows,
+        anchor,
+        generating:
+            reader == null && (page.active || wire['pendingFinal'] == true),
+      );
       if (next == null) return false;
       if (reader == null) {
         if (!page.canListSides && side != null) _removeSide();
         local.retained = RecentDelta.retain(page, LaunchReading.publicRow);
-        local.mountedRows = next.items;
-        local.mountedGaps = next.gaps;
+        final changed =
+            !samePayload(old.items, next.items) ||
+            !setEquals(old.gaps, next.gaps);
+        if (changed) {
+          final prior = {for (final row in old.items) row['key']: row};
+          for (final row in next.items) {
+            if (!samePayload(prior[row['key']], row)) {
+              local.resized.add(str(row['key']));
+            }
+          }
+          local.newTail =
+              local.newTail ||
+              old.items.lastOrNull?['key'] != next.items.lastOrNull?['key'] ||
+              old.items.lastOrNull?['text'] != next.items.lastOrNull?['text'];
+          local.resized.retainAll(
+            next.items.map((row) => str(row['key'])).toSet(),
+          );
+          local.mountedRows = next.items;
+          local.mountedGaps = next.gaps;
+          local.revision++;
+        }
+        if (changed || !page.active && w._passiveSave?.isActive == true) {
+          w._savePassive(
+            local,
+            finalPage: !page.active && wire['pendingFinal'] != true,
+          );
+        }
       } else {
         reader.session.timeline = next;
         reader.pausedRows
@@ -698,8 +736,9 @@ final class _PassiveRun {
     TimelineWindow old,
     List<Json> fresh,
     Map<String, Json>? slots,
-    String? anchor,
-  ) {
+    String? anchor, {
+    required bool generating,
+  }) {
     final previous = {
       for (final r in old.items)
         r['key']:
@@ -723,6 +762,24 @@ final class _PassiveRun {
               prior['turnId'] != null && prior['turnId'] != row['turnId'])) {
         return null;
       }
+      if (LaunchReading.publicRow(row) &&
+          row['role'] == 'assistant' &&
+          row['truncated'] == true &&
+          row['text'] is String &&
+          str(row['text']).isNotEmpty &&
+          row['textRef'] == null &&
+          prior?['slot'] != true &&
+          (prior == null || str(row['text']).startsWith(str(prior['text'])))) {
+        safe.add({
+          'key': row['key'],
+          'version': str(row['version']),
+          'role': 'assistant',
+          'text': row['text'],
+          'partial': true,
+          if (row['turnId'] is String) 'turnId': row['turnId'],
+        });
+        continue;
+      }
       if (!LaunchReading.publicRow(row) ||
           row['text'] is! String ||
           row['truncated'] == true ||
@@ -731,9 +788,14 @@ final class _PassiveRun {
         continue;
       }
       if (prior?['slot'] == true) return null;
+      final partial =
+          generating &&
+          identical(row, fresh.last) &&
+          row['role'] == 'assistant';
       if (prior != null &&
           prior['version'] == row['version'] &&
-          prior['text'] == row['text']) {
+          prior['text'] == row['text'] &&
+          (prior['partial'] == true) == partial) {
         safe.add(prior);
         continue;
       }
@@ -750,6 +812,7 @@ final class _PassiveRun {
           'phase',
         ])
           if (row[k] is String || row[k] is num) k: row[k],
+        if (partial) 'partial': true,
         if (prior?['expanded'] == true) 'expanded': true,
       });
     }

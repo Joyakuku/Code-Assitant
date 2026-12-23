@@ -22,6 +22,7 @@ import 'recent_delta.dart';
 import 'task_alerts.dart';
 import 'reply_files.dart';
 import 'reply_layout.dart';
+import 'reading_journal.dart';
 import 'reading.dart'
     show Reading, readBodyPage, isProcess, isReasoning, legacyReply;
 import 'turn_review.dart' show TurnChanges, TurnReview;
@@ -240,6 +241,17 @@ class Workbench extends ChangeNotifier {
   List<(String, String)> get restoredTurns => _expanded;
   Timer? _screenTimer;
   String? _lastScreen;
+  late final ReadingJournal? _journal =
+      io is ReadingPort &&
+          const bool.fromEnvironment('ANDROID_READING_V2', defaultValue: true)
+      ? ReadingJournal(io as ReadingPort)
+      : null;
+  String? _migratedHost;
+  String? _lastLiveKey;
+  bool _wasActive = false;
+  bool _unreadTail = false;
+  Timer? _passiveSave;
+
   Future<void> _screenWrites = Future.value();
   Future<void> get screenSaved => _screenWrites;
   List<Json> previewRows = const [];
@@ -683,6 +695,7 @@ class Workbench extends ChangeNotifier {
         ? ReadingPosition.at(messages.singleWhere(mark.matches), mark.offset)
         : mark;
     location = mark != null && mark.term.isNotEmpty ? mark : position;
+    if (position == null) _unreadTail = false;
     final data = position?.encoded;
     if (data == _lastBookmark) return;
     _lastBookmark = data;
@@ -993,6 +1006,7 @@ class Workbench extends ChangeNotifier {
     try {
       if (resuming && io is SuspendableTransport) {
         await _closing;
+        mark(Stage.handoffDone);
       } else {
         await io.close();
       }
@@ -1286,6 +1300,9 @@ class Workbench extends ChangeNotifier {
     _opening = null;
     _expectedBinding = null;
     previewRows = const [];
+    _lastLiveKey = null;
+    _wasActive = false;
+    _unreadTail = false;
     _syncTimer?.cancel();
     syncIssue = _synced = '';
     previews.clear();
@@ -2156,6 +2173,23 @@ class Workbench extends ChangeNotifier {
           if (archiveAvailable && !suspended) previewStore = store;
         }
         _scheduleSync();
+        if (_journal != null && current() && view == fresh) {
+          final key = messages.lastOrNull?['key'] as String?;
+          final changedKey = _lastLiveKey != null && key != _lastLiveKey;
+          final finished = changedKey || _wasActive && !fresh.active;
+          if (location == null) {
+            _unreadTail = false;
+          } else if (changedKey || resumedLocal?.newTail == true) {
+            _unreadTail = true;
+          }
+          _lastLiveKey = key;
+          _wasActive = fresh.active;
+          if (finished) {
+            saveScreen();
+          } else {
+            scheduleScreen();
+          }
+        }
       }
       if (error.startsWith('更新失败') || error.startsWith('读取对话失败')) error = '';
     } on ReadingRevoked catch (failure) {
@@ -2934,6 +2968,7 @@ class Workbench extends ChangeNotifier {
 
   @override
   void dispose() {
+    _passiveSave?.cancel();
     _disposed = true;
     quota.dispose();
     releases.dispose();

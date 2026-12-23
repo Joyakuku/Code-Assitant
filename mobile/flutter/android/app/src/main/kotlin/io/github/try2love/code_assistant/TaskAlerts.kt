@@ -70,10 +70,10 @@ class TaskAlerts(
 
     fun clear(host: String) = routes.clear(host)
 
-    fun post(route: JSONObject, title: String, body: String): Boolean {
-        if (!available()) return false
-        routes.post(route) { token -> publish(token, title, body) }
-        return true
+    fun post(route: JSONObject, title: String, body: String): String {
+        if (!available()) return "refused"
+        val delivered = routes.post(route) { token -> publish(token, title, body) }
+        return if (delivered) "posted" else "receipt"
     }
 
     private fun publish(token: String, title: String, body: String) {

@@ -16,7 +16,7 @@
 
 [版本更新与签名授权](docs/private-releases.md) · [电脑网关迁移与回滚](docs/gateway-upgrade.md) · [下载电脑网关](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Gateway.zip)
 
-[Linux x86_64 网关](https://github.com/Joyakuku/Code-Assitant/releases/tag/linux-v0.13.1) · [Android 与鸿蒙联合版](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.2) · macOS 仍在开发，尚未发布。
+[Linux x86_64 网关](https://github.com/Joyakuku/Code-Assitant/releases/tag/linux-v0.13.1) · [Android 与鸿蒙联合版](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.3) · macOS 仍在开发，尚未发布。
 
 **Windows x64** 可下载[便携正式版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2)，完整解压后双击 `Code-Assitant.exe`。本机可单独接入 ChatGPT 或 DSH。手机访问需要系统 Tailscale。启动、登记和授权步骤见[Windows 使用说明](docs/windows-app.md)。
 

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'gateway.dart';
 import 'transport.dart';
+import 'timing.dart';
 
 abstract interface class AlertPort {
   Future<bool> available({bool request = false});
@@ -9,6 +10,14 @@ abstract interface class AlertPort {
   Future<void> clear(String host);
   Future<Json?> take();
   void listen(void Function()? callback);
+}
+
+enum AlertDelivery {
+  posted,
+  receipt,
+  refused;
+
+  bool get accepted => this != refused;
 }
 
 class AndroidAlerts implements AlertPort {
@@ -21,12 +30,18 @@ class AndroidAlerts implements AlertPort {
       true;
   @override
   Future<bool> post(Json route, String title, String body) async =>
-      await channel.invokeMethod<bool>('postAlert', {
+      (await delivery(route, title, body)).accepted;
+
+  Future<AlertDelivery> delivery(Json route, String title, String body) async =>
+      switch (await channel.invokeMethod<String>('postAlert', {
         'route': jsonEncode(route),
         'title': title,
         'body': body,
-      }) ==
-      true;
+      })) {
+        'posted' => AlertDelivery.posted,
+        'receipt' => AlertDelivery.receipt,
+        _ => AlertDelivery.refused,
+      };
   @override
   Future<void> clear(String host) =>
       channel.invokeMethod<void>('clearAlerts', {'host': host});
@@ -76,12 +91,14 @@ class AlertFeed {
     this.visible,
     this.report, {
     this.backgroundGeneration,
+    this.timing,
     this.discover,
     this.reject,
   });
   final Future<void> Function()? discover;
   final void Function()? reject;
   final int? backgroundGeneration;
+  final TimingLog? timing;
   final Gateway api;
   // A foreground feed and its passive successor use the same durable cursor.
   // Serialize the read/post/commit transaction across ownership changes.
@@ -211,13 +228,22 @@ class AlertFeed {
           throw const FormatException();
         }
         last = n;
-        if (event['unread'] == true &&
-            const {
-              'completion',
-              'request',
-              'attention',
-            }.contains(event['kind'])) {
+        if (event['unread'] != true) continue;
+        if (event['kind'] == 'attention' &&
+            const bool.fromEnvironment(
+              'ANDROID_TASK_ONLY_ALERTS',
+              defaultValue: true,
+            )) {
+          timing?.alert(event, '应用内异常');
+          continue;
+        }
+        if (const {
+          'completion',
+          'request',
+          'attention',
+        }.contains(event['kind'])) {
           events.add(event as Json);
+          timing?.alert(event, '收到');
         }
       }
     }
@@ -269,13 +295,26 @@ class AlertFeed {
       };
       final title = str(event['title']), body = str(event['body']);
       if (_closed) return;
-      if (!await port.post(
-        route,
-        title.isEmpty ? '任务提醒' : title,
-        body.isEmpty ? '电脑任务有新进展' : body,
-      )) {
-        throw StateError('通知不可用');
+      final heading = title.isEmpty ? '任务提醒' : title;
+      final detail = body.isEmpty ? '电脑任务有新进展' : body;
+      final platform = port;
+      final AlertDelivery outcome;
+      try {
+        outcome = platform is AndroidAlerts
+            ? await platform.delivery(route, heading, detail)
+            : await platform.post(route, heading, detail)
+            ? AlertDelivery.posted
+            : AlertDelivery.refused;
+      } catch (_) {
+        timing?.alert(event, '投递未确认');
+        rethrow;
       }
+      timing?.alert(event, switch (outcome) {
+        AlertDelivery.posted => '已提交系统',
+        AlertDelivery.receipt => '已有回执，未重复提醒',
+        AlertDelivery.refused => '系统未接受',
+      });
+      if (!outcome.accepted) throw StateError('通知不可用');
       if (_closed) return;
       await save(event['sequence']);
       if (_closed) return;

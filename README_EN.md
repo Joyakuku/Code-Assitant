@@ -18,7 +18,7 @@ This branch uses private API v2. When moving from v0.12.3 and its mobile clients
 
 Use **Settings → Computer and connection → Test current network** on a connected mobile device to check round-trip time, delay variation and successful probes to the selected gateway. The desktop tray test separately measures relay latency and UDP availability.
 
-[Linux x86_64 gateway](https://github.com/Joyakuku/Code-Assitant/releases/tag/linux-v0.13.1) · [Android and HarmonyOS](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.2) · macOS is still under development.
+[Linux x86_64 gateway](https://github.com/Joyakuku/Code-Assitant/releases/tag/linux-v0.13.1) · [Android and HarmonyOS](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.3) · macOS is still under development.
 
 **Windows x64** users can download the [portable release](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2). Extract the entire ZIP and open `Code-Assitant.exe`. The app can manage ChatGPT or DSH locally. Mobile access requires system Tailscale. The gateway window has separate controls for installing verified gateway updates and authorizing local signing for mobile updates. See the [Windows guide](docs/windows-app.md) for details.
 

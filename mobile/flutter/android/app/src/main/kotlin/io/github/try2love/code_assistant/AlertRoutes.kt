@@ -48,7 +48,7 @@ internal class AlertRoutes(
         return route.toString()
     }
 
-    fun post(route: JSONObject, publish: (String) -> Unit) {
+    fun post(route: JSONObject, publish: (String) -> Unit): Boolean {
         val records = routes()
         route.remove("backgroundGeneration")
         route.remove("posted")
@@ -74,7 +74,7 @@ internal class AlertRoutes(
             records.put(token, route.toString())
             save(records.toString())
         } else if (JSONObject(records.getString(token)).optBoolean("posted")) {
-            return
+            return false
         }
         // Retrying an interrupted notify replaces the same notification. Never
         // mark an event delivered before the platform accepts the operation.
@@ -83,5 +83,6 @@ internal class AlertRoutes(
             records.put(token, route.put("posted", true).toString())
             save(records.toString())
         }
+        return true
     }
 }

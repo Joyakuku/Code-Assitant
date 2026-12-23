@@ -1,0 +1,11 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.try2love.code_assistant.continuitystorage" android:versionCode="2">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36"/>
+    <application android:allowBackup="false" android:label="CA Storage Lab" android:testOnly="true">
+        <activity android:name="io.github.try2love.code_assistant.ProbeActivity"
+            android:exported="false" android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Material.Light.Dialog.NoActionBar"/>
+    </application>
+    <instrumentation android:name="io.github.try2love.code_assistant.StorageProbe"
+        android:targetPackage="io.github.try2love.code_assistant.continuitystorage"/>
+</manifest>

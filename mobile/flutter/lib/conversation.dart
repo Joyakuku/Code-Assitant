@@ -115,6 +115,7 @@ class _ConversationState extends State<Conversation>
   }
 
   Object? _projectionKey;
+  bool _newTail = false;
   late TurnLayout _layout;
   @override
   void initState() {
@@ -255,8 +256,12 @@ class _ConversationState extends State<Conversation>
     }
     final handingOff =
         s != null && (localFrame || searchTicket != w.generation);
-    if (local != null && !localFrame) {
-      captureLayout();
+    final returning =
+        local != null &&
+        w.resumeTiming != null &&
+        !identical(resumeMark, w.resumeTiming);
+    if (local != null && (!localFrame || returning)) {
+      if (!localFrame) captureLayout();
       interruptMotion();
       resumeMark = w.resumeTiming ?? w.timing.start(Stage.localFrame);
       final frame = local;
@@ -301,7 +306,7 @@ class _ConversationState extends State<Conversation>
             !w.error.startsWith('更新失败'),
       );
     }
-    final key = (s, local, w.messages, w.answers);
+    final key = (s, local, local?.revision, w.messages, w.answers);
     final changed = _projectionKey != key;
     if (changed && local != null) {
       _layout = TurnLayout.local(local.mountedRows ?? local.rows);
@@ -340,6 +345,13 @@ class _ConversationState extends State<Conversation>
       });
     }
     final arrival = s != null && tail.update(s, w.messages, w.generation);
+    final localArrival = local?.newTail == true;
+    if (following) {
+      _newTail = false;
+      if (local != null) local.newTail = false;
+    } else if (arrival || local?.newTail == true) {
+      _newTail = true;
+    }
     final presentTail =
         s != null &&
         tail.canAnimate &&
@@ -351,7 +363,9 @@ class _ConversationState extends State<Conversation>
         !w.error.startsWith('更新失败');
     final items = projected;
     final c = Theme.of(context).colorScheme;
-    if (following && changed && local?.mountedRows == null) followTail();
+    if (following && changed && (local?.mountedRows == null || localArrival)) {
+      followTail();
+    }
     if (pivot == null &&
         following &&
         (items.length > 24 || local != null && items.length == 10)) {
@@ -368,7 +382,10 @@ class _ConversationState extends State<Conversation>
     const center = ValueKey('recent');
     Widget row(int i) {
       final rowKey = str(items[i]['key']);
-      final height = local?.mountedRows == null ? null : measured[rowKey];
+      final height =
+          local?.mountedRows == null || local!.resized.contains(rowKey)
+          ? null
+          : measured[rowKey];
       final cell = layout.decorate(
         items[i],
         local != null
@@ -636,9 +653,12 @@ class _ConversationState extends State<Conversation>
                       bottom: 10,
                       right: 18,
                       child: IconButton.filledTonal(
-                        tooltip: '回到底部',
+                        tooltip: _newTail ? '有新消息，回到底部' : '回到底部',
                         onPressed: jump,
-                        icon: const Icon(Icons.arrow_downward_rounded),
+                        icon: Badge(
+                          isLabelVisible: local?.newTail == true || _newTail,
+                          child: const Icon(Icons.arrow_downward_rounded),
+                        ),
                       ),
                     )
                   else if (presentTail)
@@ -1673,6 +1693,8 @@ class LocalMessage extends StatelessWidget {
                     ),
               layout,
             ),
+          if (row['partial'] == true)
+            Text('正文尚未接收完整', style: Theme.of(context).textTheme.labelSmall),
           Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
