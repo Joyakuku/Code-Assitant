@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const page = name => readFileSync('mobile/harmony/entry/src/main/ets/pages/' + name + '.ets', 'utf8');
-const index = page('Index');
+const index = page('Index').replaceAll('\r\n', '\n');
 const offline = page('AssistantWelcome');
 
 test('Harmony text actions grow with labels and keep a minimum touch target', () => {

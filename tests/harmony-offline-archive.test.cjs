@@ -2224,6 +2224,25 @@ test('A08 a completed live proposal retains composer controls and follows only t
  }finally{f.close();}
 });
 
+test('local CLI permission controls require the live CLI grant and disappear on withdrawal',async()=>{
+ const f=await fixture();try{
+  const {reader,auth,wire,target}=snapshotFixture(f);
+  auth.draftIdentity='d'.repeat(64);
+  const access={runtime:'cli',canSend:true,canChangePermissions:true};
+  Object.assign(wire.meta,{status:'idle',liveActivity:null,connected:true,draftAccountIdentity:'c'.repeat(64),
+    access,requests:[],permissionMode:'auto-review',cliPermissionChecks:true});
+  const original={...wire.meta};
+  const live=await reader.recent(target());
+  assert.equal(live.permissionRuntime,'cli');assert.equal(live.permissionMode,'auto-review');
+  for(const change of [{cliPermissionChecks:false},{access:{...access,runtime:'desktop'}},
+      {access:{...access,canChangePermissions:false}},{status:'active'},{requests:[{id:'pending'}]}]){
+    wire.meta={...original,...change};
+    const fresh=await reader.recent(target());
+    assert.equal(fresh.permissionRuntime,'');assert.equal(fresh.permissionMode,'');
+  }
+ }finally{f.close();}
+});
+
 test('A08 plan feedback cannot be implemented by mistake, skip retains only unchanged sibling questions',async()=>{
  const f=await fixture();try{
   const {reader,auth,wire,target}=snapshotFixture(f);

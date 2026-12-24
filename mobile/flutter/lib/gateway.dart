@@ -325,6 +325,7 @@ class Snapshot {
     meta['collaborationMode'],
     meta['composerVersion'],
     meta['linuxPermissionChecks'],
+    meta['cliPermissionChecks'],
     meta['goalRuntimeAvailable'],
     obj(meta['goal'])['status'],
     obj(meta['goal'])['objective'],

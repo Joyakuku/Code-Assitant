@@ -5,7 +5,7 @@ const { stripTypeScriptTypes } = require('node:module');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = file => fs.readFileSync('mobile/harmony/entry/src/main/ets/' + file + '.ets', 'utf8');
-const message = source('pages/ReadingMessage');
+const message = source('pages/ReadingMessage').replaceAll('\r\n', '\n');
 const reader = source('services/ArchiveReader').replace(/^import .*;$/gm, '').replaceAll('export ', '');
 const component = message.slice(message.indexOf('export struct ReadingMessage'), message.indexOf('  @Builder')) +
   message.slice(message.indexOf('  item: ReadingRow'), message.indexOf('  @Builder\n  private executionText')) + '}';

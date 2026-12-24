@@ -392,6 +392,27 @@ test('A08 current desktop plan initializes only a blank editor, preserving subse
   assert.equal(draft.fields.text,'pending'); assert.equal(f.calls.length,0);
 });
 
+test('DSH permissions bind confirmation to the same enabled label and scope', async t=>{
+  const f=await fixture(t), session=JSON.stringify(['deepseek','local',f.root]);
+  Object.assign(f.proof,{verifiedSession:session,page:{session},webVersion:'7'.repeat(24),
+    permissionRuntime:'dsh',permissionMode:'ask'});
+  f.live={...f.proof};
+  const option={value:'audit',label:'仅审阅',description:'只读'};
+  let current=option;
+  f.respond=({body})=>body ? {status:'accepted',id:body.id,mode:body.mode} :
+    {mode:'ask',modes:['ask','audit'],options:[current]};
+  const commands=f.commands(), catalog=await commands.permissions(f.proof);
+  for(const override of [{disabled:true},{available:false},{label:'已改变'},{description:'新范围'}]){
+    current={...option,...override};
+    assert.equal(await commands.permission(f.proof,'audit',true,catalog),'blocked');
+  }
+  current=option;
+  assert.equal(await commands.permission(f.proof,'audit',false,catalog),'blocked');
+  assert.equal(f.posts().length,0);
+  assert.equal(await commands.permission(f.proof,'audit',true,catalog),'applied');
+  assert.equal(f.posts().length,1);
+});
+
 test('A08 conversation permissions read the actual options and require a second full-access confirmation',async t=>{
   const f = await permissionFixture(t), {draft,transfer} = await f.open();
   const catalog = await draft.readPermissions();

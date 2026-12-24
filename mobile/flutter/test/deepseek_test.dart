@@ -209,6 +209,17 @@ void main() {
       'label': catalog.label('audit'),
       'confirmed': true,
     };
+    for (final flag in <Json>[
+      {'disabled': true},
+      {'available': false},
+      {'available': 'unknown'},
+      {'disabled': 0},
+    ]) {
+      io.accessFlags = flag;
+      expect(await w.act(w.view!, 'permissions', args), isFalse);
+    }
+    expect(io.writes, isEmpty);
+    io.accessFlags = {};
     io.accessLabel = '变化';
     expect(await w.act(w.view!, 'permissions', args), isFalse);
     io.accessLabel = '仅供审阅';

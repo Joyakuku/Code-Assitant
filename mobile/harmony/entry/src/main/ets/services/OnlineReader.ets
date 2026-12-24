@@ -3062,7 +3062,8 @@ export class OnlineReader {
         if (snapshot.canCompose && Array.isArray(meta['requests']) && (meta['requests'] as Object[]).length === (proposal ? 1 : 0)) {
           const runtime = access ? value(access, 'runtime') : '';
           if (target.provider === 'codex' && target.host === 'local' && !meta['attachedParent'] && !meta['temporary'] &&
-              meta['status'] === 'idle' && access?.['canChangePermissions'] === true && meta['linuxPermissionChecks'] === true &&
+              meta['status'] === 'idle' && access?.['canChangePermissions'] === true &&
+              (meta['linuxPermissionChecks'] === true || (runtime === 'cli' && meta['cliPermissionChecks'] === true)) &&
               ['desktop', 'cli'].includes(runtime) && ['ask', 'auto-review', 'full-access', 'custom'].includes(value(meta, 'permissionMode'))) {
             snapshot.permissionMode = value(meta, 'permissionMode'); snapshot.permissionRuntime = runtime;
           }

@@ -235,7 +235,7 @@ export class DraftTransfer {
     if (!proof || !this.commands || !this.editor || this.editor.pending().length || !this.active() || this.submitting ||
         catalog !== this.visiblePermissions || !catalog.allows(preset) || proof.permissionMode !== catalog.mode) { return 'blocked'; }
     this.submitting = true; this.visiblePermissions = null;
-    try { return await this.commands.permission(proof, preset, confirmed); }
+    try { return await this.commands.permission(proof, preset, confirmed, catalog); }
     finally { this.submitting = false; }
   }
   async applyModel(catalog: ModelCatalog, model: string, effort: string): Promise<string> {

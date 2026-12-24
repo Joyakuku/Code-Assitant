@@ -26,6 +26,7 @@ class ControlFixture extends FileFixture {
     },
   ];
   bool taskAccess = false;
+  bool linuxChecks = true, cliChecks = false;
   String toolOutput = 'lib/projects.dart · refreshList()';
   Completer<void>? taskBarrier;
   bool cached = false,
@@ -275,7 +276,8 @@ class ControlFixture extends FileFixture {
       ).addAll(<String, bool>{'plan': true, 'skills': true, 'compact': true});
       meta.addAll({
         'collaborationMode': mode,
-        'linuxPermissionChecks': true,
+        if (linuxChecks) 'linuxPermissionChecks': true,
+        if (cliChecks) 'cliPermissionChecks': true,
         'permissionMode': permission,
         'composerVersion': commandVersion,
         'goalRuntimeAvailable': true,

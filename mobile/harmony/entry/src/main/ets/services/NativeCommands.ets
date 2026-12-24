@@ -339,13 +339,13 @@ export class NativeCommands {
         cookie !== DeviceBinding.cookies(this.base)) { throw new Error('请重新核对权限'); }
     return new PermissionCatalog(result, fresh.permissionMode, !!fresh.webVersion);
   }
-  async permission(proof: ReaderSnapshot, preset: string, confirmed: boolean): Promise<string> {
+  async permission(proof: ReaderSnapshot, preset: string, confirmed: boolean, shown?: PermissionCatalog): Promise<string> {
     return this.once(proof, async (): Promise<string> => {
       if (preset === 'full-access' && !confirmed) { return 'blocked'; }
       const catalog = await this.permissions(proof);
       if (!catalog.allows(preset)) { return 'blocked'; }
       if (proof.webVersion) {
-        if (!confirmed) { return 'blocked'; }
+        if (!confirmed || !shown || !catalog.sameChoice(shown, preset)) { return 'blocked'; }
         return this.dispatchWeb(proof, 'access', { 'mode': preset }, 'applied');
       }
       return this.dispatch(proof, this.permissionPath(proof),

@@ -494,7 +494,7 @@ test('launcher ignores unsigned entries and untrusted icon sources, preferences 
 });
 
 test('each stream option reads current selection for text, background and accessibility without reopening',()=>{
-  const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8');
+  const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/WindowPanel.ets','utf8').replaceAll('\r\n','\n');
   const panel=src.split('struct WindowPanel ')[1].split('  @Builder')[0].replaceAll('@State ','');
   const option=src.slice(src.indexOf('  private optionIndex('),src.indexOf('  @Builder\n  private choices('));
   const Panel=runInNewContext(stripTypeScriptTypes('class Panel '+panel+option+'}')+'\nPanel',{setInterval:()=>1,clearInterval:()=>{},XComponentController:class{}});

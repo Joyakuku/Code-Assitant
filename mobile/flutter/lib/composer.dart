@@ -53,7 +53,9 @@ extension ComposerAccess on Snapshot {
             chat.entry.host == 'local' &&
             canSend &&
             access['canChangePermissions'] == true &&
-            meta['linuxPermissionChecks'] == true &&
+            (meta['linuxPermissionChecks'] == true ||
+                access['runtime'] == 'cli' &&
+                    meta['cliPermissionChecks'] == true) &&
             ['desktop', 'cli'].contains(access['runtime']) &&
             permissionNames.containsKey(meta['permissionMode']);
   bool get canCommand =>
@@ -246,9 +248,10 @@ class PermissionCatalog {
           throw StateError('原生权限目录已变化');
         }
         labels[key] = permissionLabel(row);
-        options[key] = row['disabled'] == true || row['available'] == false
-            ? '当前环境不可用'
-            : '';
+        final enabled =
+            (!row.containsKey('disabled') || row['disabled'] == false) &&
+            (!row.containsKey('available') || row['available'] == true);
+        options[key] = enabled ? '' : '当前环境不可用';
         continue;
       }
       final key = str(row['preset']);

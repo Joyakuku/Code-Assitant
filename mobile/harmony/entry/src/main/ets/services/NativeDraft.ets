@@ -56,11 +56,17 @@ export class PermissionOption {
       if (typeof this.preset !== 'string' || !this.preset || typeof this.label !== 'string' || !this.label) {
         throw new Error('DSH 权限选项无效');
       }
-      this.available = true; this.reason = (row['description'] || '') as string; return;
+      this.available = (row['disabled'] === undefined || row['disabled'] === false) &&
+        (row['available'] === undefined || row['available'] === true);
+      this.reason = typeof row['description'] === 'string' ? row['description'] as string : '';
+      return;
     }
     this.preset = row['preset'] as string;
     if (!['ask', 'auto-review', 'full-access'].includes(this.preset) || typeof row['available'] !== 'boolean') {
       throw new Error('权限选项无效');
+    }
+    if (row['reason'] !== undefined && row['reason'] !== null && typeof row['reason'] !== 'string') {
+      throw new Error('权限限制说明无效');
     }
     this.available = row['available'] === true;
     this.reason = typeof row['reason'] === 'string' ? (row['reason'] as string).slice(0, 256) : '';
@@ -84,6 +90,12 @@ export class PermissionCatalog {
   }
   allows(mode: string): boolean {
     return this.mode !== mode && this.options.some((row: PermissionOption) => row.preset === mode && row.available);
+  }
+  sameChoice(shown: PermissionCatalog, preset: string): boolean {
+    const before = shown.options.find((row: PermissionOption) => row.preset === preset);
+    const fresh = this.options.find((row: PermissionOption) => row.preset === preset);
+    return this.mode === shown.mode && !!before && !!fresh && before.available && fresh.available &&
+      before.label === fresh.label && before.reason === fresh.reason;
   }
 }
 

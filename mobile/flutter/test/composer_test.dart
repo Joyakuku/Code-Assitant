@@ -128,6 +128,44 @@ void main() {
       expect(io.writes, hasLength(1));
     },
   );
+  test(
+    'verified local CLI permissions track policy, runtime and withdrawal',
+    () async {
+      io.linuxChecks = false;
+      io.cliChecks = true;
+      await w.refresh();
+      expect(w.view!.canPermissions, isFalse);
+      io.runtime = 'cli';
+      await w.open(w.chats.first);
+      final original = w.view!;
+      expect(original.canPermissions, isTrue);
+      io.denied = true;
+      await w.act(original, 'permissions', {'preset': 'auto-review'});
+      await w.act(original, 'permissions', {'preset': 'full-access'});
+      expect(io.writes, isEmpty);
+      io.cliChecks = false;
+      await w.act(original, 'permissions', {
+        'preset': 'full-access',
+        'confirmed': true,
+      });
+      expect(io.writes, isEmpty);
+      await w.refresh();
+      expect(w.view!.canPermissions, isFalse);
+      io.cliChecks = true;
+      await w.refresh();
+      final live = w.view!;
+      expect(live.canPermissions, isTrue);
+      await w.act(live, 'permissions', {
+        'preset': 'full-access',
+        'confirmed': true,
+      });
+      expect(io.bodies.single, {
+        'preset': 'full-access',
+        'confirmed': true,
+        'expectedRuntime': 'cli',
+      });
+    },
+  );
   test('permission unconfirmed receipt retains lock across restart', () async {
     io.wrong = true;
     await w.act(w.view!, 'permissions', {'preset': 'auto-review'});

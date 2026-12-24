@@ -10,6 +10,7 @@ class DeepFixture extends ReplyFixture {
   static final imageId = 'c' * 64;
   bool attachments = true, disabled = false, changeSkill = false;
   String accessLabel = '仅供审阅';
+  Json accessFlags = {};
   int goalRevision = 3;
   String jobTitle = '编译调试包';
   bool runningJob = true;
@@ -108,6 +109,7 @@ class DeepFixture extends ReplyFixture {
           {
             'value': 'audit',
             'label': {'zh-CN': accessLabel},
+            ...accessFlags,
           },
         ],
       };
