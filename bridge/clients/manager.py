@@ -3402,6 +3402,8 @@ class DesktopSessions:
                 any(not isinstance(row, dict) or row.get('status') not in ('idle', 'stopped', 'completed') or
                     row.get('runtimeKnown') is not True for row in sessions)):
             raise TaskStateUnavailable(unknown)
+        if provider == 'deepseek':
+            return status
 
     def _stop_client(self, provider, descriptor, state, *, native_confirmation=False, force=False, acknowledge_unavailable=False,
                      task_unavailable=None, before_stop=None):
@@ -3524,6 +3526,20 @@ class DesktopSessions:
             prepare_deepseek_profile(self.instance.profile, row)
         if state['running'] and not state.get('mainPids'):
             raise ValueError('检测到残留 Harness 后台实例且无法核对任务状态，请在电脑端退出 Harness 后重试')
+        if sys.platform == 'win32' and state.get('unknown'):
+            if (restart or self.instance is not None or len(state.get('mainPids', [])) != 2
+                    or len(state.get('runtimePids', [])) != 1):
+                raise ValueError('检测到多个或无法识别的 Harness 实例，请在电脑端检查后重试')
+            # An existing Host can run a same-executable plugin. This path can
+            # only reuse a verified, idle connector, never launch or replace one.
+            from bridge.clients.deepseek.recovery import verify_plugin_attachment
+            status = verify_plugin_attachment(row, adapter, self._assert_idle)
+            if (status.get('connected') is not True or status.get('configured') is not True or
+                    status.get('updateRequired') or status.get('bridgeRevision') != BRIDGE_REVISION):
+                raise ValueError('请在电脑上核对 Harness 接入版本和账号配置')
+            self._deepseek_connection('connected', '已连接现有 Harness 桌面应用', setupStatus='ready',
+                                      reason='接入配置已就绪', clear=('requiredBridgeRevision', 'pendingFirstLaunch'))
+            return
         if not (adapter.home/'profiles/desktop/cordis.patch.yml').is_file():
             self._begin_deepseek_connection()
             result = launch_deepseek(row)

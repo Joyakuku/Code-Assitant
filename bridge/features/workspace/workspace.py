@@ -623,10 +623,11 @@ class GitWorkspace:
         for key in keys.decode('utf-8', 'replace').splitlines():
             self.command += ['-c', key + ('=false' if key.endswith('.required') else '=')]
 
-    def run(self, args, limit=2 * 1024 * 1024, write=False, message=None):
-        source = tempfile.TemporaryFile(dir=self.gitdir) if message is not None else None
-        if source: source.write(message.encode('utf-8')); source.seek(0)
+    def run(self, args, limit=2 * 1024 * 1024, write=False, message=None, contents=None):
+        payload = message.encode('utf-8') if message is not None else contents
+        source = tempfile.TemporaryFile(dir=self.gitdir if write else None) if payload is not None else None
         try:
+            if source: source.write(payload); source.seek(0)
             process = subprocess.Popen((self.write_command if write else self.command) + args, cwd=self.workspace.root, env=self.environment,
                                        stdin=source if source else subprocess.DEVNULL, stdout=subprocess.DEVNULL if write else subprocess.PIPE, stderr=subprocess.DEVNULL)
         except FileNotFoundError:
@@ -803,6 +804,18 @@ class GitWorkspace:
                 data = stream.read(MAX_PREVIEW + 1)
                 return data if len(data) <= MAX_PREVIEW else None
 
+    def working_text(self, path, data):
+        if not data or b'\r\n' not in data or b'\0' in data: return data
+        # Ask Git about the exact bytes already read through the workspace
+        # boundary. No -w, no second path open, and the usual filters stay off.
+        code, oid, truncated = self.run(['hash-object', '--stdin', '--path=' + path], limit=128, contents=data)
+        oid = oid.strip()
+        if code or truncated or len(oid) not in (40, 64): return data
+        normalized = data.replace(b'\r\n', b'\n')
+        blob = b'blob %d\0' % len(normalized) + normalized
+        digest = hashlib.new('sha1' if len(oid) == 40 else 'sha256', blob, usedforsecurity=False)
+        return normalized if digest.hexdigest().encode('ascii') == oid else data
+
     def diff(self, path, section):
         self.workspace.parts(path)
         if section not in ('staged', 'unstaged', 'untracked', 'conflict'): raise ValueError('Git 差异类型无效')
@@ -823,6 +836,7 @@ class GitWorkspace:
         else:
             before = b'' if entry['worktree'] == 'A' else self.blob(':' + self.prefix + path)
             after = b'' if entry['worktree'] == 'D' else self.working(path)
+            if before: after = self.working_text(path, after)
         return self.text_diff(before, after, result)
 
     @staticmethod
@@ -921,7 +935,9 @@ class GitWorkspace:
         with (self.gitdir / 'codex-mobile-workbench.lock').open('a+b') as lock:
             if os.name == 'nt':
                 import msvcrt
-                lock.seek(0); lock.write(b'0'); lock.flush(); lock.seek(0)
+                # Windows can lock a byte past EOF. Appending a sentinel on
+                # every attempt would grow this file even on lock contention.
+                lock.seek(0)
                 try: msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                 except OSError: raise ValueError('另一个 Git 操作正在执行，请稍后刷新') from None
             else:
@@ -941,10 +957,12 @@ class GitWorkspace:
             raise ValueError('Git 列表分页参数无效')
         allowed = ('stage', 'unstage', 'stage-all', 'unstage-all', 'commit', 'create-branch', 'switch-branch', 'merge', 'abort-merge')
         if action not in allowed: raise ValueError('不支持此 Git 操作')
-        self.require_repository()
+        context = self.repository_context(read_head=False)
+        if not context['available']: raise ValueError(context['message'])
+        locked_dir = self.gitdir
         with self.mutation_lock():
             state = self.require_repository()
-            if not isinstance(version, str) or version != state['version']:
+            if self.gitdir != locked_dir or not isinstance(version, str) or version != state['version']:
                 raise ValueError('仓库已发生变化，请刷新并核对后重新操作')
             if state['operation'] == 'other': raise ValueError('仓库正在变基或拣选，请先在电脑上完成该操作')
             if action in ('commit', 'create-branch', 'switch-branch', 'merge', 'abort-merge') and state['scope'] != '.':
@@ -997,10 +1015,15 @@ class GitWorkspace:
                     command = ['switch', '--no-guess', branch] if action == 'switch-branch' else [
                         'merge', '--no-edit', '--no-stat', '--no-autostash', branch_revision or 'refs/heads/' + branch]
             code, _, truncated = self.run(command, write=True, message=message if action == 'commit' else None)
-            result = self.status(limit=limit, collapse_untracked=limit is not None)
+            try:
+                result = self.status(limit=limit, collapse_untracked=limit is not None)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                result = None
+            if not result or not result.get('available') or self.gitdir != locked_dir:
+                raise ValueError('Git 操作结果未确认，请刷新状态和历史后再决定是否重试')
             if code or truncated:
                 if action == 'merge' and result.get('operation') == 'merge':
-                    return {'outcome': 'conflict' if any(e['conflict'] for e in result['entries']) else 'merge-pending',
+                    return {'outcome': 'conflict' if result['counts']['conflict'] else 'merge-pending',
                             'message': '合并尚未完成，请检查变更；可解决冲突后提交，或中止本次合并。', 'state': result}
                 raise ValueError('Git 操作未完成或结果未确认。请刷新状态和历史；如无变化，请在电脑上检查 Git 身份、签名、hooks 或仓库锁后重试。')
             labels = {'stage': '已暂存文件', 'unstage': '已取消暂存', 'stage-all': '已暂存项目变更', 'unstage-all': '已取消项目暂存',
