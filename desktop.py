@@ -22,6 +22,10 @@ def _serve(directory, *, auto_serve=False):
     from bridge.app.desktop import Desktop
     from bridge.platforms.host import verify
     verify(run.ROOT)
+    if sys.platform == 'win32':
+        # Desktop otherwise creates the root with mkdir(0700) before run can
+        # establish the protected, user-only DACL required by the gateway.
+        run.prepare_windows_root(directory)
     controller = Desktop(directory)
     # The portable app can manage other clients before Codex has a profile.
     if not auto_serve:
@@ -71,7 +75,9 @@ def main(argv):
         if _platform_module() is None:
             raise ValueError('缺少网关网络适配器')
         if sys.platform == 'win32':
+            from bridge.platforms.windows.creation_owner import ensure_user_owner
             from bridge.platforms.windows.terminal import api
+            ensure_user_owner()
             api(conpty=True)
         if (run.ROOT / 'gateway-host.json').exists():
             from bridge.platforms.host import verify

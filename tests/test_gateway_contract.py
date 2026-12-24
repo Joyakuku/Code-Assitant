@@ -1,9 +1,74 @@
+import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from bridge.features.workspace.uploads import Uploads
+
+
+@unittest.skipUnless(sys.platform == 'win32', 'Windows process token')
+class WindowsCreationOwner(unittest.TestCase):
+    def test_group_default_is_changed_to_user_and_checked_again(self):
+        import ctypes
+        from bridge.platforms.windows import creation_owner as owner
+        for checks in ([True], [False, True], [False, False]):
+            with self.subTest(checks=checks):
+                api, kernel = Mock(), Mock()
+                api.EqualSid.side_effect = checks
+                user, group = ctypes.c_void_p(1234), ctypes.c_void_p(5678)
+                def set_owner(handle, kind, value, size):
+                    self.assertEqual(kind, 4)
+                    self.assertEqual(size, ctypes.sizeof(user))
+                    self.assertEqual(ctypes.cast(value, ctypes.POINTER(ctypes.c_void_p))[0], user.value)
+                    return True
+                api.SetTokenInformation.side_effect = set_owner
+                with patch.object(owner, '_sid_buffer', side_effect=[user, group, user]):
+                    if checks[-1]:
+                        owner._ensure_owner(api, kernel)
+                    else:
+                        with self.assertRaises(ValueError):
+                            owner._ensure_owner(api, kernel)
+                self.assertEqual(api.SetTokenInformation.call_count, len(checks)-1)
+                self.assertEqual([c.args[1] for c in api.OpenProcessToken.call_args_list], [8, 128][:len(checks)])
+                self.assertEqual(kernel.CloseHandle.call_count, len(checks))
+
+    def test_preparation_failure_precedes_setup_and_upgrade(self):
+        import desktop
+        import manage
+        import run
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder)/'fresh'/'.local'
+            with patch('bridge.platforms.windows.creation_owner.ensure_user_owner', side_effect=ValueError('owner')):
+                for start in (lambda: desktop._serve(target, auto_serve=True),
+                              lambda: run.prepare_windows_root(target),
+                              lambda: manage.run(['--config', str(target/'config.json'), 'install'])):
+                    with self.assertRaisesRegex(ValueError, 'owner'):
+                        start()
+                    self.assertFalse(target.parent.exists())
+
+    def test_native_first_start_and_retry_preserve_records(self):
+        import subprocess
+        code = """
+import run, sys
+from pathlib import Path
+from bridge.platforms.windows.local_service import directory
+root = Path(sys.argv[1])
+run.prepare_windows_root(root)
+directory(root)
+data = root/'desktop-sessions'
+data.mkdir(mode=0o700, exist_ok=True)
+record = data/'existing'
+if sys.argv[2] == 'first':
+    record.write_bytes(b'preserve')
+elif record.read_bytes() != b'preserve':
+    raise ValueError('record changed')
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            for step in ('first', 'login'):
+                subprocess.run([sys.executable, '-B', '-c', code, str(Path(folder)/'.local'), step],
+                               check=True, timeout=30)
 
 
 class GatewayContract(unittest.TestCase):

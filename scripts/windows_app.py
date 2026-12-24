@@ -10,6 +10,7 @@ import threading
 from bridge.app.upgrade import Coordinator
 from bridge.app import tray
 from bridge.platforms.windows.local_service import directory
+from bridge.platforms.windows.creation_owner import ensure_user_owner
 from bridge.app.lifecycle import read_record, request_pairing
 from bridge.app import portable_update
 from bridge.platforms.windows.login_start import login_start
@@ -259,6 +260,7 @@ class DesktopTray(tray.Tray):
 
 
 def main():
+    ensure_user_owner()
     if sys.argv[1:] == ['--self-check']:
         import base64
         import tempfile

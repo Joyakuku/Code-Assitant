@@ -46,6 +46,9 @@ def run(argv=None):
     action = args.action
     if args.native and action not in ('check', 'download', 'install'):
         parser.error('--native 仅用于托管版检查、下载或安装')
+    if sys.platform == 'win32' and action != 'status':
+        from bridge.platforms.windows.creation_owner import ensure_user_owner
+        ensure_user_owner()
     manager = Coordinator(args.config)
     directory = manager.directory
     if args.from_stopped and action not in ('preflight', 'migrate'):

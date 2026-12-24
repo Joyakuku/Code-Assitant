@@ -88,6 +88,14 @@ def _portable_port(port):
     return port
 
 
+def prepare_windows_root(directory):
+    from bridge.platforms.windows.creation_owner import ensure_user_owner
+    from bridge.platforms.windows.local_service import directory as private_directory
+    ensure_user_owner()
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    private_directory(directory, create=True)
+
+
 def start_gateway(args, parser, listener):
     portable = sys.platform == 'win32' and getattr(args, 'auto_serve', False)
     try:
@@ -103,9 +111,7 @@ def start_gateway(args, parser, listener):
     if sys.platform != 'win32' and len(os.fsencode(directory / 'serve.sock')) >= (104 if sys.platform == 'darwin' else 108):
         parser.error('Unix 套接字路径过长，请将仓库移到较短路径或用 --config 指定较短的私有目录下的 config.json')
     if sys.platform == 'win32':
-        from bridge.platforms.windows.local_service import directory as private_directory
-        directory.parent.mkdir(parents=True, exist_ok=True)
-        private_directory(directory, create=True)
+        prepare_windows_root(directory)
     else:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     config = {'auth': {'mode': 'tailscale'}, 'origins': [origin] if origin else []}
