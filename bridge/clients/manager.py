@@ -3548,12 +3548,15 @@ class DesktopSessions:
         installed = adapter.ensure_installed()
         if installed.get('reused'):
             self.config['deepseekAdapterDirectory'] = str(adapter.directory)
+        probe_failed = False
         try:
             status = adapter.call('status')
         except BridgeUnavailable:
             status = {}
+            probe_failed = True
         needs_update = bool(installed.get('updateRequired') or previous.get('requiredBridgeRevision') and
-                            status.get('bridgeRevision') != BRIDGE_REVISION or status.get('updateRequired'))
+                            status.get('bridgeRevision') != BRIDGE_REVISION or status.get('updateRequired') or
+                            installed.get('sourceOutdated') and probe_failed)
         needs_reload = needs_update or previous.get('setupStatus') == 'restart-required' and not status.get('connected')
         if state['running'] and needs_reload and not restart:
             self._deepseek_connection('idle', UPDATE_REASON, setupStatus='restart-required',
@@ -3909,7 +3912,19 @@ class DesktopSessions:
                                 invalid = catalog.get('models') == []
                             reason = (status.get('reason') if status.get('consoleCleanupPending') else '桌面连接与模型配置可用') if ready else '请在桌面登录并配置模型、创建一个项目会话'
                 except (ValueError, OSError, BridgeUnavailable):
-                    reason = setup.get('reason') or '客户端连接不可用，请在电脑端检查'
+                    adapter = self.adapters.get(provider)
+                    if (provider == 'deepseek' and getattr(adapter, 'reused', False) and
+                            getattr(adapter, 'source_outdated', False)):
+                        # The receipt can be current while the already-running
+                        # connector still runs an older, now-incompatible Host.
+                        # Keep it untouched and offer the same confirmed restart
+                        # as a known legacy connector.
+                        self._deepseek_connection('idle', UPDATE_REASON, setupStatus='restart-required',
+                                                  reason=UPDATE_REASON, requiredBridgeRevision=BRIDGE_REVISION)
+                        setup = self.config.get('setup', {}).get(provider, {})
+                        setup_status, reason = 'restart-required', UPDATE_REASON
+                    else:
+                        reason = setup.get('reason') or '客户端连接不可用，请在电脑端检查'
                 pending_restart = provider == 'deepseek' and self._deepseek_restart_pending(
                     setup, self._deepseek_endpoint(adapter) if connected else None, connected, status.get('bridgeRevision'))
                 if provider == 'deepseek' and (status.get('updateRequired') or setup.get('requiredBridgeRevision') and pending_restart):

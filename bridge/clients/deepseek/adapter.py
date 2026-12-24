@@ -55,6 +55,7 @@ class DeepSeek:
         self.home = Path(home or os.environ.get('DSH_HOME', '').strip() or Path.home()/'.dsh').expanduser().resolve()
         self.reused = False
         self.legacy_protocol = False
+        self.source_outdated = False
         self.receipts_path = None
 
     def install(self):
@@ -104,10 +105,15 @@ class DeepSeek:
             raise ValueError('已有 Harness 接入无法验证，尚未修改配置')
         self.directory, self.legacy_protocol = verified
         self.reused = True
+        source = Path(__file__).with_name('host.mjs').read_bytes()
+        installed = (self.directory/'mobile-host.mjs').read_bytes()
+        self.source_outdated = (provenance.source_digest(installed) !=
+                                provenance.source_digest(source))
         self.receipts_path = self.directory.parent/'requests.sqlite'
         return {'installed': True, 'changed': False, 'restartRequired': self.legacy_protocol,
                 'updateRequired': self.legacy_protocol, 'reused': True,
-                'sourceDirectory': str(self.directory), 'protocolReady': True, 'legacyProtocol': self.legacy_protocol}
+                'sourceDirectory': str(self.directory), 'protocolReady': True,
+                'legacyProtocol': self.legacy_protocol, 'sourceOutdated': self.source_outdated}
 
     def checkpoint_installation(self):
         self.use_existing()
@@ -148,6 +154,7 @@ class DeepSeek:
             temp.replace(target)
         self._record_installation(content, previous=previous, pending_endpoint=pending)
         self.legacy_protocol = False
+        self.source_outdated = False
         return {'installed': True, 'changed': changed, 'restartRequired': True,
                 'reused': True, 'sourceDirectory': str(self.directory)}
 
