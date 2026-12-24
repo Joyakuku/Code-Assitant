@@ -29,6 +29,39 @@ function fixture() {
   return { calls, rules, context, PrivateNetwork: context.PrivateNetwork };
 }
 const host = 'https://pc.example.ts.net';
+test('private identity errors stay local, distinguish key and file failures and never retry', async () => {
+  for (const [failure, expected] of [
+    ['storage:query:24000005', '系统无法读取私网密钥（24000005）'],
+    ['storage:add:24000003', '系统无法保存私网密钥（24000003）'],
+    ['storage:missing', '私网身份文件还在，系统未找到原密钥（K1）'],
+    ['storage:invalid', '系统返回的私网密钥无效（K2）'],
+    ['storage:random', '无法生成私网密钥（K3）'],
+    ['storage:file:13', '无法访问私网身份文件（13）'],
+    ['storage:format', '私网身份文件为空或类型异常（F1）'],
+    ['storage', '无法打开或校验私网身份文件（F2）'],
+    ['storage:query:/private/path', '无法读取私网身份（S1）'],
+    ['storage:add:12345678901', '无法读取私网身份（S1）']
+  ]) {
+    const {PrivateNetwork: P, context, calls, rules} = fixture();
+    const session = new P();
+    await session.init({});
+    let started = false;
+    context.native.privateNet = value => {
+      calls.push(value);
+      if (value.startsWith('/')) { started = true; return failure === 'storage' ? 'starting' : failure; }
+      return started && value === 'status' ? failure : 'closed';
+    };
+    await assert.rejects(session.open({filesDir:'/app'}, host, ()=>true, ()=>{}, Date.now()+5000,
+      ()=>assert.fail('retry')), {message:expected});
+    await P.chain;
+    assert.equal(calls.filter(s=>s.startsWith('/')).length, 1);
+    assert.equal(calls.at(-1), 'stop');
+    assert.equal(calls.some(s=>s.startsWith('forget|') || s==='login'), false);
+    assert.throws(()=>P.endpoint(host));
+    assert.deepEqual(rules,['http://127.0.0.1:1']);
+  }
+});
+
 test('Harmony private entry rejects pairing fragments and rejects other destinations', () => {
   const {PrivateNetwork: P} = fixture();
   assert.throws(() => P.address(host + '/#pair=' + 'x'.repeat(43)));

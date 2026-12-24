@@ -14,6 +14,12 @@ Status: implemented
 
 沿用[鸿蒙原生云边界](https://github.com/Joyakuku/codex-mobile-bridge/blob/4419d1ad3a3d73db5b8526401a8e4d57dabb3ca6/.agents/notes/implemented/architecture/2026-12-06-harmony-cloud-native-boundary.md)的网页隔离原则，独立管理私网身份。只允许所选私网节点的 443 端口，验证目的节点和 HTTPS 证书，禁止公网回退、任意代理与跨源重定向。原生网络请求和下载都必须走该通道。打包脚本通过 prepare-harmony.py 编译 tsnet 并校验 HAP 内存在两个原生库。
 
+## 2026-12-24 区分系统密钥与本机身份文件故障
+
+真机在解锁后仍提示解锁。旧版将系统密钥查询失败、创建失败、目录异常和 Go 加载加密文件失败都映射成同一句话，误导用户重复解锁。现在先检查文件状态。已有加密身份却查不到密钥时停止启动，避免生成无法配对的新密钥。只有文件和密钥都不存在时才创建新密钥。系统错误只显示阶段和数字，禁止透传路径、身份内容或原生异常。
+
+保留现有 Go 接口。诊断版真机复现 F2，说明原生层已取得符合长度的密钥，Go 在目录准备或打开身份存储时失败，尚未访问网关。F2 无法独立证明密钥发生了更换，也无法区分读取、认证或格式错误。禁止据此自动删除旧身份、授权新节点或重试业务请求。回归见 [私网状态测试](../../../../tests/harmony-private-network.test.cjs)。
+
 ## 编译实验
 
 本机 Go 1.27.5 的目标列表没有 ohos。用 GOOS=linux、GOARCH=arm64、CGO_ENABLED=1 和鸿蒙 Native SDK 26.0.1.130 的 Clang 15，指定 --target=aarch64-linux-ohos 和 SDK sysroot。固定 tailscale.com v1.106.5，用 go build -trimpath -buildmode=c-shared -ldflags='-s -w' 编译引用 Start、Dial、Close 的导出函数。独立 C 适配层通过 -Wl,-z,defs 链接 Go 库和 libace_napi.z.so，注册时只调用离线探针。

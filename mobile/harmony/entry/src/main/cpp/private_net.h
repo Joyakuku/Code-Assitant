@@ -49,8 +49,8 @@ static napi_value PrivateNet(napi_env env, napi_callback_info info) {
                 if (forget(command.c_str() + 7)) { reply = "forgotten"; }
             } else if (!command.empty() && command.front() == '/') {
                 std::array<uint8_t, 32> key {};
-                if (!VaultKey(key, "bridge-tsnet-key-v1")) { reply = "storage"; }
-                else if (start(command.c_str(), key.data())) { reply = "starting"; }
+                reply = VaultKey(key, command.substr(0, command.find('|')));
+                if (reply.empty()) { reply = start(command.c_str(), key.data()) ? "starting" : "failed"; }
                 volatile uint8_t *secret = key.data();
                 for (size_t i = 0; i < key.size(); ++i) { secret[i] = 0; }
             }
