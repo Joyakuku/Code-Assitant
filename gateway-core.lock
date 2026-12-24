@@ -2,7 +2,7 @@
   "contract": 1,
   "host": "windows",
   "arch": "x86_64",
-  "core": "a82d697236ccd856f603a3296ebbd0986e7e277a",
+  "core": "9d078f0598d4de2a56d4b67e08ba2988914a35ad",
   "version": "v0.13.3",
   "dataSchema": 1,
   "minProtocol": 1,
@@ -12,5 +12,5 @@
     "pyinstaller": "6.17.0"
   },
   "resources": "efd13600c3304b5d32281e5e7b78d47864c6b79d483768c2289aa6ed9158378b",
-  "tree": "6af768f41706c4678c038ab5f8b7211ad8d9a42f6006bad0a4de12b0cd1ded6f"
+  "tree": "69b9dffe032f0bf55617c6fd694618cda6d8dc693a767780fd0e095c43152e25"
 }
