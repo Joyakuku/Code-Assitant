@@ -273,7 +273,7 @@ interface ReadingParent {
 export struct NativeReadingPage {
   @Prop resumeAction: string = '';
   resumeTap: () => void = () => {};
-  @Prop readingOnly: boolean = false;
+  @Prop @Watch('readingAccessChanged') readingOnly: boolean = false;
   @Prop auxiliary: boolean = false;
   @Prop connectionNote: string = '';
   @Prop connectionAction: string = '';
@@ -506,21 +506,33 @@ export struct NativeReadingPage {
   }
   private postponed: Set<string> = new Set();
   private showQuestion(card: Approval): void {
-    if (this.readingOnly || !card.questions.length || this.turnDiff || this.composing || !this.presented || this.interrupted || this.responding || this.stopping || this.queueOpen || this.imageName ||
+    if (this.readingOnly || !card.questions.length || this.turnDiff || !this.presented || this.interrupted || this.responding || this.stopping || this.queueOpen || this.imageName ||
         this.previewBlock || this.finding || this.historyOpen || !this.canPrepend ||
         !this.approvals.some((entry: Approval) => entry.version === card.version && entry.id === card.id)) { return; }
     this.pendingReview = false;
     this.questionVersion = card.version;
+    // Only an explicit tap can reach this point while editing.
+    if (this.composing) {
+      try { this.getUIContext().getFocusController().clearFocus(); } catch { /* Editor already detached. */ }
+    }
   }
   private deferQuestion(): void {
     if (this.responding) { return; }
     this.postponed.add(this.questionVersion); this.questionVersion = '';
   }
+  private readingAccessChanged(): void {
+    if (!this.attached || this.readingOnly || this.interrupted || this.streamPaused) { return; }
+    this.syncQuestion();
+    if (this.presented && this.questionCount > this.questionCards().length && !this.liveBusy) {
+      this.hint(true, 'control');
+    }
+  }
   private syncQuestion(): void {
     if (this.questionVersion && !this.approvals.some((item: Approval) => item.version === this.questionVersion)) {
       this.questionVersion = '';
     }
-    if (this.questionVersion || !this.following() || this.loading || this.paging || this.checking) { return; }
+    if (this.composing || !this.presented || this.questionVersion || !this.following() ||
+        this.loading || this.paging || this.checking) { return; }
     const question = this.approvals.find((item: Approval) => item.questions.length > 0 && !this.postponed.has(item.version));
     if (question) { this.showQuestion(question); }
   }
@@ -724,9 +736,13 @@ export struct NativeReadingPage {
     if ((ready || sideReady) && proof) {
       const scope = JSON.stringify([proof.verifiedSession, proof.directory, proof.draftGateway, proof.draftAccount,
         proof.sideParent, proof.parentAccount, proof.temporary]);
-      if (this.returning && scope === this.formScope && !!proof.binding && this.formBinding === proof.binding &&
-          new SessionTarget(proof.verifiedSession).provider === 'codex') {
-        returningForms = this.pendingForms;
+      if (this.returning && !!proof.binding && new SessionTarget(proof.verifiedSession).provider === 'codex') {
+        if (scope === this.formScope && this.formBinding === proof.binding) {
+          returningForms = this.pendingForms;
+        } else if (this.previewHandoff && !this.formScope && !this.formBinding && !this.pendingForms.length) {
+          // Local text cannot establish that a verified question was seen or deferred.
+          returningForms = [];
+        }
       }
       if (scope !== this.formScope || this.formBinding !== proof.binding) {
         this.formBinding = proof.binding;
@@ -761,17 +777,20 @@ export struct NativeReadingPage {
       this.approvals = next;
     }
     if (proof) {
-      for (const key of this.postponed) {
-        if (!next.some((item: Approval) => item.version === key)) { this.postponed.delete(key); }
+      // A pending count without all the grants cannot prove that a deferred question is gone.
+      if (this.questionCount <= this.questionCards().length) {
+        for (const key of this.postponed) {
+          if (!next.some((item: Approval) => item.version === key)) { this.postponed.delete(key); }
+        }
       }
     }
     const answered = proof?.approvals.filter((card: Approval) =>
       card.questions.length > 0 && this.submitted.has(card.version)).length || 0;
     this.questionCount = Math.max(this.questionCount - answered, this.questionCards().length);
     if (proof && this.returning) {
-      this.returning = false;
-      // A verified warm return can offer new questions once the reader is
-      // idle at the end. Old forms, cold starts and approvals stay manual.
+      this.returning = false; this.previewHandoff = false;
+      // Offer newly verified questions only when idle at the end.
+      // Previously shown forms and approvals stay manual.
       for (const card of next) {
         if (!returningForms || !card.questions.length ||
             returningForms.some((prior: Approval) => prior.version === card.version && prior.id === card.id)) {
@@ -814,16 +833,17 @@ export struct NativeReadingPage {
   private liveGeneration: number = 0;
   @State interrupted: boolean = false;
   private returning: boolean = false;
+  private previewHandoff: boolean = false;
   private motion: ReadingMotion = new ReadingMotion();
   @State private paragraphPending: boolean = false;
   private listHeight: number = 0;
   @State pendingReview: boolean = false;
   private reviewReturned(): void {
     if (this.interrupted || this.readingOnly || !this.pendingReview || !this.presented) { return; }
-    this.pendingReview = false;
-    const question = this.questionCards()[0];
+    const cards = this.questionCards();
+    const question = cards.find((item: Approval) => !this.postponed.has(item.version)) || cards[0];
     if (question) { this.showQuestion(question); }
-    else if (this.approvals.length) { this.followBottom(); }
+    else if (this.approvals.length) { this.pendingReview = false; this.followBottom(); }
   }
   // Only a separated reading window has a second segment. It is a
   // conditional-read base, never a source of control or file permissions.
@@ -1139,6 +1159,7 @@ export struct NativeReadingPage {
     if (!this.presented || this.checking || this.paging || this.finding || this.scrolling) { return; }
     if (this.historyOpen || this.notice) { this.refreshRecent('latest'); return; }
     this.endRoute = this.route; this.awayFromEnd = false;
+    this.syncQuestion();
     const last = this.source.totalCount() - 1;
     if (last < 0 || this.approvals.length || reducedMotion()) { this.followBottom(); return; }
     // ArkUI cancels the native scroll animation on touch. No timed second
@@ -1273,7 +1294,7 @@ export struct NativeReadingPage {
     clearTimeout(this.restoreTimer); clearTimeout(this.settleEndTimer);
     const pinned = !this.movement || this.endRoute === this.route || (this.towardEnd && this.scroll.isAtEnd());
     if (!pinned) { this.remember(); }
-    this.returning = true;
+    this.returning = true; this.previewHandoff = true;
     this.initialPage = null; this.online = online; this.initialProof = proof;
     this.initialAttempt = this.verifiedAttempt();
     this.bindReading(true, pinned);
@@ -2615,7 +2636,7 @@ export struct NativeReadingPage {
         TurnDiffPanel({ revision: this.turnRevision, current: () => this.proof, online: this.online,
           presented: this.presented, close: () => { this.turnDiff = false; this.syncQuestion(); } })
       }
-      if (!this.readingOnly && !this.composing && this.questionVersion && this.presented && this.canPrepend && !this.finding && !this.historyOpen) {
+      if (!this.readingOnly && this.questionVersion && this.presented && this.canPrepend && !this.finding && !this.historyOpen) {
         Stack({ alignContent: Alignment.Bottom }) {
           Column().width('100%').height('100%').backgroundColor($r('app.color.scrim'))
             .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])

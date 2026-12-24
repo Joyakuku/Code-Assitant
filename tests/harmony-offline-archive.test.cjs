@@ -5662,6 +5662,75 @@ test('A08 verified questions open once at the end, survive defer, revoke on repl
  }finally{f.close();}
 });
 
+test('A08 a question sent before private login opens from the first verified preview handoff, only when idle',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,auth,wire,target}=snapshotFixture(f);auth.draftIdentity='d'.repeat(64);
+  const previous=await reader.recent(target()),setup=nativeLivePage(f,reader,previous);
+  setup.aboutToDisappear();
+  const id='async:turn:ask',version='1'.repeat(24);
+  Object.assign(wire.meta,{connected:true,draftAccountIdentity:'c'.repeat(64),access:{canSend:true,canApprove:true},
+    requests:[{id,method:'bridge/requestUserInputAsync',supported:true,params:{questions:[{
+      id:JSON.stringify(['request_user_input_async','ask',0]),question:'选哪个？',options:[{label:'甲'},{label:'乙'}]}]}}],
+    approvalVersions:[{id,version,scope:'d'.repeat(24)}]});
+  for(const mode of ['idle','covered','writing','history','hidden','expired','unverified','revoked']){
+    const proof=await reader.recent(target());
+    if(mode==='expired')proof.liveObservedAt=Date.now()-20000;
+    if(mode==='revoked')proof.denied=true;
+    page=new f.context.LivePage();page.getUIContext=setup.getUIContext;page.initialPage=previous.page;
+    page.verifiedProof=()=>proof;page.verifiedOnline=()=>reader;page.editable=()=>mode!=='unverified';
+    page.readingOnly=mode==='covered';page.composing=mode==='writing';page.presented=mode!=='hidden';
+    page.aboutToAppear();page.listReady();assert.equal(page.questionVersion,'');
+    if(mode==='history'){page.movement=1;page.endRoute=null;}
+    page.verified=true;page.acceptVerified();
+    if(mode!=='idle')assert.equal(page.questionVersion,'',mode);
+    if(mode==='covered'){page.readingOnly=false;page.readingAccessChanged();}
+    if(mode==='writing'){page.composing=false;page.composerChanged();}
+    if(mode==='hidden'){page.presented=true;page.presentationChanged();}
+    if(['idle','covered','writing','hidden'].includes(mode)){
+      assert.equal(page.questionVersion,version,mode);
+      assert(!page.pendingReview);page.approvals[0].questions[0].toggle('乙');
+      page.deferQuestion();page.setComposer(await reader.recent(target()));page.syncQuestion();
+      assert.equal(page.questionVersion,'');assert.equal(page.approvals[0].questions[0].answer()[0],'乙');
+    }
+    if(mode==='history'){assert(page.pendingReview);page.reviewReturned();assert.equal(page.questionVersion,version);}
+    page.aboutToDisappear();page=null;
+  }
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('A08 manual question review survives blocked taps, favors a new question and never sends on open',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,auth,wire,target}=snapshotFixture(f);auth.draftIdentity='d'.repeat(64);
+  const old='a'.repeat(24),fresh='b'.repeat(24);
+  Object.assign(wire.meta,{connected:true,draftAccountIdentity:'c'.repeat(64),access:{canSend:true,canApprove:true},
+    requests:[{id:7,method:'item/tool/requestUserInput',supported:true,
+      params:{questions:[{id:'opt',question:'选哪个？',options:[{label:'甲'},{label:'乙'}]}]}}],
+    approvalVersions:[{id:'7',version:old}]});
+  const proof=await reader.recent(target());
+  page=nativeLivePage(f,reader,proof);page.editable=()=>true;page.setComposer(proof);page.listReady();
+  page.deferQuestion();wire.meta.approvalVersions=[];
+  page.setComposer(await reader.recent(target()));assert(!page.approvals.length && page.questionCount===1);
+  wire.meta.approvalVersions=[{id:'7',version:old}];
+  page.setComposer(await reader.recent(target()));assert.equal(page.questionVersion,'');
+  page.signal(false);page.interrupted=false;page.composing=true;
+  wire.meta.requests.push({...wire.meta.requests[0],id:8});
+  wire.meta.approvalVersions.push({id:'8',version:fresh});
+  page.setComposer(await reader.recent(target()));assert.equal(page.questionVersion,'');assert(page.pendingReview);
+  const context=page.getUIContext();let blurs=0,sends=0;
+  page.getUIContext=()=>({...context,getFocusController:()=>({clearFocus(){blurs++;}})});
+  page.respond=async()=>{sends++;return 'requested';};
+  page.stopping=true;page.reviewReturned();assert(page.pendingReview);assert.equal(blurs,0);
+  page.stopping=false;page.reviewReturned();assert.equal(page.questionVersion,fresh);
+  assert.equal(blurs,1);assert(!page.pendingReview);assert.equal(sends,0);
+  page.composing=false;page.deferQuestion();page.syncQuestion();assert.equal(page.questionVersion,'');
+  page.endRoute=null;wire.meta.approvalVersions[1].version='e'.repeat(24);
+  page.setComposer(await reader.recent(target()));assert.equal(page.questionVersion,'');
+  page.returnToEnd();assert.equal(page.questionVersion,'e'.repeat(24));assert.equal(sends,0);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
 test('A08 warm return opens only new Codex questions when idle, with deferred choices preserved',async()=>{
  const f=await fixture();let page;
  try{
