@@ -81,6 +81,14 @@ from bridge.features.workspace.uploads import MAX_FILE, Uploads, image_type
 from bridge.clients.codex.remote import upload_file
 
 
+class AttachmentConflict(ValueError):
+    """A rejected connection check cannot have submitted a user message."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
 class SubmissionRejected(ValueError):
     """The request was rejected before any submission was recorded or sent."""
 
@@ -94,6 +102,7 @@ class LiveSession:
         self.origin_verified = False
         self.runtime = "desktop"
         self.saved_cwd = None
+        self.desktop_cwd_alias = None
         self.saved_provider = None
         self.attached_parent = None
         self.desktop_owner_probe = None
@@ -128,6 +137,7 @@ class LiveSession:
         self.sequence = 0
         self.connected = False
         self.connecting = False
+        self.attaching_history = False
         self.owner_probe_inflight = False
         self.owner_probe_sequence = 0
         self.owner_probe_epoch = None
@@ -273,6 +283,10 @@ class LiveSession:
             result = normalize_state(source, self.connected,
                                      image_cache=self.tool_image_cache, item_limit=item_limit, process_bodies=process_bodies,
                                      question_answers=self.question_answers())
+            if (self.connected and self.desktop_cwd_alias and self.runtime == 'desktop' and
+                    result.get('cwd') == self.desktop_cwd_alias):
+                # Keep one presentation identity without changing the native request path.
+                result['cwd'] = self.saved_cwd
             if result['title'] == '未命名聊天' and self.saved_title:
                 result['title'] = self.saved_title
             if self.question_skips:
@@ -3961,7 +3975,8 @@ class Bridge:
 
     def _refresh_async(self, session, force=False):
         with session.condition:
-            if (session.connected and not session.activity_only) or session.connecting or self.closed.is_set() or not self.observation_enabled():
+            if ((session.connected and not session.activity_only) or session.connecting or session.attaching_history
+                    or self.closed.is_set() or not self.observation_enabled()):
                 return
             if not force and time.monotonic() < session.retry_at and not session.activity_only:
                 return
@@ -4204,32 +4219,65 @@ class Bridge:
         if self.host != 'local' or not isinstance(epoch, str) or not re.fullmatch('[0-9a-f]{64}', epoch):
             raise ValueError('原会话连接请求无效')
 
+        current = self.session(thread_id, attach=False, background=True)
+        with current.condition:
+            if current.attaching_history:
+                raise AttachmentConflict('in_progress', '正在连接原会话，请稍后核对')
+            current.attaching_history = True
+        try:
+            return self._attach_verified_history(current, epoch)
+        finally:
+            with current.condition:
+                current.attaching_history = False
+                current.condition.notify_all()
+
+    def _attach_verified_history(self, current, epoch):
+        thread_id = current.id
+
         def check():
             row = self.store.get(thread_id)
             view = self.view(thread_id, attach=False, background=True)
             if (row.get('origin') != 'desktop' or row.get('archived') or row.get('temporary') or
-                    row.get('cwd') != view.get('cwd') or view.get('id') != thread_id or
+                    view.get('id') != thread_id or row.get('cwd') != view.get('cwd') or
                     row.get('model_provider') and row['model_provider'] != view.get('provider')):
-                raise ValueError('会话归属已变化，请重新核验')
+                raise AttachmentConflict('identity', '会话归属已变化，请重新核验')
             return view
 
+        # A watch can start after the phone's final read. Join that read, including
+        # its history worker, before checking the original generation again.
+        with current.condition:
+            joining = current.connecting or current.owner_probe_inflight
+            if joining and not current.condition.wait_for(
+                    lambda: not current.connecting and not current.owner_probe_inflight, timeout=8):
+                raise AttachmentConflict('probe_busy', '桌面状态仍在核对，请稍后再试')
         before = check()
         allowed = before.get('actions') or {}
-        if not allowed.get('attach') or allowed['epoch'] != epoch or self.ipc.endpoint_changed():
-            raise ValueError('会话状态已变化，请重新核验')
-        current = self.session(thread_id, attach=False, background=True)
+        if allowed.get('epoch') != epoch:
+            raise AttachmentConflict('generation', '会话状态已变化，请重新核验')
+        if self.ipc.endpoint_changed():
+            raise AttachmentConflict('endpoint', '桌面连接已变化，请重新核验')
+        if not allowed.get('attach'):
+            if joining and allowed.get('send'):
+                with current.condition:
+                    if (current.connected and current.owner and current.runtime == 'desktop' and
+                            actions.describe(before, current.control_scope, current.connection_epoch)['epoch'] == epoch):
+                        return current
+            raise AttachmentConflict('already_live' if before.get('connected') else 'not_available',
+                                     '会话状态已变化，请重新核验')
         with current.condition:
-            state = current.state or {}
             if (current.connected or current.pending_requests() or current.activating or current.connecting or
                     current.origin != 'desktop' or current.attached_parent or
-                    any(t.get('status') == 'inProgress' for t in ordered_turns(state)) or
+                    any(t.get('status') == 'inProgress' for t in ordered_turns(current.state or {})) or
                     actions.describe(before, current.control_scope, current.connection_epoch)['epoch'] != epoch):
-                raise ValueError('原会话尚未空闲')
+                raise AttachmentConflict('busy', '原会话尚未空闲')
         live = self.activate(thread_id, _history_session=current)
         after = check()
         if (live is not current or not live.connected or not live.owner or live.runtime != 'desktop' or
-                actions.identity(before) != actions.identity(after) or not (after.get('actions') or {}).get('send')):
-            raise ValueError('原会话连接结果待核对，请刷新')
+                actions.identity(before) != actions.identity(after) or
+                (after.get('actions') or {}).get('epoch') != epoch):
+            raise AttachmentConflict('owner_changed', '桌面会话归属已变化，请重新核验')
+        if not (after.get('actions') or {}).get('send'):
+            raise AttachmentConflict('not_writable', '原会话暂不允许发送，请检查任务或待回答的问题')
         return live
 
     def reconnect_session(self, thread_id, *, rebuild=False):
@@ -4581,6 +4629,13 @@ class Bridge:
                     reason = 'owner_identity_mismatch'
                     raise ValueError("CLI owner identity mismatch")
                 newly_connected = not session.connected or session.runtime != 'desktop'
+                if newly_connected or previous_cwd != state.get('cwd'):
+                    session.desktop_cwd_alias = None
+                    cwd = state.get('cwd')
+                    if (self.local and sys.platform == 'win32' and session.origin == 'desktop' and
+                            isinstance(cwd, str) and re.match(r'^[a-zA-Z]:\\', cwd) and
+                            session.saved_cwd == '\\\\?\\' + cwd and same_cwd(session.saved_cwd, cwd, True)):
+                        session.desktop_cwd_alias = cwd
                 session.state = state
                 session.revision = change["revision"]
                 session.runtime = 'desktop'

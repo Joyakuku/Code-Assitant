@@ -899,6 +899,54 @@ class IntegrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bridge.attach_history(THREAD, flags['epoch'])
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows extended path')
+    def test_windows_desktop_read_keeps_verified_saved_drive_spelling(self):
+        cwd = str(self.root.resolve())
+        saved = '\\\\?\\' + cwd
+        with closing(sqlite3.connect(self.root / 'state_5.sqlite')) as db:
+            db.execute('UPDATE threads SET cwd=? WHERE id=?', (saved, THREAD))
+            db.commit()
+        self.fixture.loaded = False
+        self.bridge.store.history = lambda tid, **kw: dict(state(), cwd=saved)
+        self.bridge._draft_account_identity = lambda view: 'a'*64
+        flags = self.bridge.timeline_read(THREAD, 'sync', sync_mode='recent', limit=20)['meta']['actions']
+        self.opened_desktop.side_effect = lambda *args: setattr(self.fixture, 'loaded', True)
+        self.fixture.state['cwd'] = cwd
+        live = self.bridge.attach_history(THREAD, flags['epoch'])
+        self.assertEqual(live.view()['cwd'], saved)
+        self.assertEqual(live.state['cwd'], cwd)
+
+    def test_history_attach_joins_watch_probe_without_restarting_it(self):
+        self.fixture.loaded = False
+        self.bridge.store.history = lambda tid, **kw: state()
+        self.bridge._draft_account_identity = lambda view: 'a'*64
+        session = self.bridge.session(THREAD, attach=False)
+        page = self.bridge.timeline_read(THREAD, 'sync', sync_mode='recent', limit=20)
+        flags = page['meta']['actions']
+        self.assertTrue(flags['attach'])
+        self.opened_desktop.side_effect = lambda *args: setattr(self.fixture, 'loaded', True)
+        started, release = threading.Event(), threading.Event()
+        attach = self.bridge._attach
+
+        def observe(target, *args, **kwargs):
+            if not started.is_set():
+                started.set()
+                release.wait(3)
+            return attach(target, *args, **kwargs)
+
+        with patch.object(self.bridge, '_attach', side_effect=observe):
+            self.bridge._refresh_async(session, force=True)
+            self.assertTrue(started.wait(2))
+            timer = threading.Timer(.1, release.set)
+            timer.start()
+            try:
+                self.assertTrue(self.bridge.attach_history(THREAD, flags['epoch']).connected)
+            finally:
+                release.set()
+                timer.join()
+        self.opened_desktop.assert_called_once()
+        self.assertFalse(any(r['method'].startswith('thread-follower-') for r in self.fixture.requests))
+
     def test_explicit_activation_recovers_cold_chat_without_a_model_request(self):
         self.fixture.loaded = False
         self.bridge.store.history = lambda tid, **kwargs: state()

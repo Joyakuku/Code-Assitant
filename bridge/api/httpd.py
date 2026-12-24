@@ -29,7 +29,7 @@ from socketserver import TCPServer
 from urllib.parse import parse_qs, parse_qsl, urlsplit, quote
 
 from bridge.clients.manager import DesktopSessions, READS, WRITES
-from bridge.app.service import SubmissionRejected
+from bridge.app.service import AttachmentConflict, SubmissionRejected
 from bridge.clients.uploads import DesktopUploads
 from bridge.clients.deepseek.legacy_gateway import Harness
 from bridge.api import tailnet, app_stream, session_resume
@@ -2048,6 +2048,10 @@ class Handler(BaseHTTPRequestHandler):
         except DeliveryBlocked as exc:
             self.close_connection = True
             self.output(409, {"error": str(exc), "code": exc.code})
+        except AttachmentConflict as exc:
+            self.close_connection = True
+            LOG.warning("Desktop attachment rejected reason=%s", exc.reason)
+            self.output(409, {"error": str(exc), "code": "attachment_conflict", "reason": exc.reason})
         except SubmissionRejected as exc:
             self.close_connection = True
             self.output(400, {"error": str(exc), "code": "send_not_submitted"})
@@ -2071,6 +2075,8 @@ class Handler(BaseHTTPRequestHandler):
             self.output(413 if image_preview else 400, {"error": str(exc)})
         except ValueError as exc:
             self.close_connection = True
+            if getattr(self, '_reconnect_mode', None) == 'activate':
+                LOG.warning("Desktop attachment rejected reason=invalid_request")
             self.output(400, {"error": str(exc)})
         except ArchiveRejected as exc:
             self.close_connection = True
