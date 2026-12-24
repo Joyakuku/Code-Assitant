@@ -62,6 +62,58 @@ test('private identity errors stay local, distinguish key and file failures and 
   }
 });
 
+test('only the failed private node can be retained and a failed backup never claims success', async () => {
+  for (const reply of ['retained','exists','failed']) {
+    const {PrivateNetwork:P,context,calls} = fixture();
+    const session = new P();
+    await session.init({});
+    let started = false;
+    context.native.waitPhase = async()=>{};
+    context.native.privateNet = value => {
+      calls.push(value);
+      if (value === 'revision') return started ? '7' : '5';
+      if (value.startsWith('/')) { started=true;return 'starting'; }
+      if (value === 'backup|7') return reply;
+      return value === 'status' && started ? 'storage' : 'closed';
+    };
+    assert.throws(()=>session.retainIdentity(host));
+    await assert.rejects(session.open({filesDir:'/app'}, host, ()=>true, ()=>{}),/F2/);
+    assert.equal(session.canRecover(host),true);
+    assert.throws(()=>session.retainIdentity('https://other.example.ts.net'));
+    if (reply === 'retained') {
+      session.retainIdentity(host);
+      assert.throws(()=>session.retainIdentity(host));
+    } else {
+      assert.throws(()=>session.retainIdentity(host),reply==='exists' ? /已有/ : /未能/);
+    }
+    assert.deepEqual(calls.filter(x=>x.startsWith('backup') || x.startsWith('forget')),['backup|7']);
+  }
+});
+
+test('retention requires fresh explicit confirmation before reconnecting the same computer', async () => {
+  const src = readFileSync(__dirname+'/../mobile/harmony/entry/src/main/ets/pages/Index.ets','utf8');
+  const body = src.slice(src.indexOf('  private recoveringIdentity:'),src.indexOf('  private async privateConnect('));
+  const App = vm.runInNewContext(stripTypeScriptTypes('(class {'+body+'})'),{$r:()=>0});
+  for (const mode of ['cancel','target','generation','background','failed','ok']) {
+    const app = new App(), calls=[];
+    let active=true, release;
+    Object.assign(app,{target:host,foreground:()=>active,ready:true,failure:'F2',
+      runtime:{owns:()=>true,generation:4},
+      privateNet:{canRecover:()=>true,retainIdentity:base=>{calls.push(base);if(mode==='failed')throw Error('busy');}},
+      connect:async(...args)=>calls.push(args),
+      getUIContext:()=>({getPromptAction:()=>({showDialog:()=>new Promise(done=>{release=done;})})})});
+    const run = app.recoverPrivate();
+    await app.recoverPrivate();
+    if(mode==='target')app.target='https://other.example.ts.net';
+    if(mode==='generation')app.runtime.generation++;
+    if(mode==='background')active=false;
+    release({index:mode==='cancel'?0:1});
+    await run;
+    assert.deepEqual(calls, mode==='ok' ? [host,[host,'','local',true]] : mode==='failed' ? [host] : [], mode);
+    assert.equal(app.recoveringIdentity,false);
+  }
+});
+
 test('Harmony private entry rejects pairing fragments and rejects other destinations', () => {
   const {PrivateNetwork: P} = fixture();
   assert.throws(() => P.address(host + '/#pair=' + 'x'.repeat(43)));

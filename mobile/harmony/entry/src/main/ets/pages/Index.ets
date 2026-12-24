@@ -453,6 +453,30 @@ struct Index {
       if (reconnect && this.target) { await this.connect(this.target, '', 'local', true); }
     } catch { this.failure = '无法清除身份，请等待私网断开后重试'; }
   }
+  private recoveringIdentity: boolean = false;
+  private async recoverPrivate(): Promise<void> {
+    const base = this.target;
+    const generation = this.runtime.generation;
+    const valid = (): boolean => this.foreground() && this.runtime.owns(this.windowTicket) &&
+      generation === this.runtime.generation && this.ready && !!this.failure &&
+      !this.opening && !this.reconnecting && !this.connected && !this.controlBusy &&
+      !this.creationEntry && !this.privatePage && !this.choosingComputer && !this.diagnostics &&
+      this.target === base && this.privateNet.canRecover(base);
+    if (this.recoveringIdentity || !valid()) { return; }
+    this.recoveringIdentity = true;
+    try {
+      const confirmed = await this.getUIContext().getPromptAction().showDialog({
+        title: '保留旧身份并重新授权？',
+        message: '会在本机保留旧的加密身份文件，再打开 Tailscale 授权。电脑地址、离线记录和草稿会保留。新设备可能需要批准。',
+        buttons: [{ text: '取消', color: $r('app.color.subtle') }, { text: '继续', color: $r('app.color.accent') }]
+      }).then(result => result.index === 1).catch(() => false);
+      if (!confirmed || !valid()) { return; }
+      try { this.privateNet.retainIdentity(base); }
+      catch (e) { this.failure = (e as Error).message; return; }
+      this.failure = '已保留旧身份，请继续授权';
+      await this.connect(base, '', 'local', true);
+    } finally { this.recoveringIdentity = false; }
+  }
   private async privateConnect(raw: string): Promise<void> {
     try {
       PrivateNetwork.address(raw);
@@ -1237,6 +1261,8 @@ struct Index {
       if (!this.connected && !this.diagnostics && !this.choosingComputer && !this.startingChat) {
         AssistantWelcome({ ready: this.ready, name: this.target ? this.store.label(this.target) : '', error: this.failure,
           connect: () => { this.privatePage = true; }, retry: () => { this.retry(); },
+          canRecover: !!this.failure && this.privateNet.canRecover(this.target),
+          recover: () => { this.recoverPrivate(); },
           choose: () => { this.choosingComputer = true; },
           diagnostics: () => { this.diagnostics = this.metrics.report(); },
           records: () => { this.records().catch(() => { this.toast('无法读取离线记录'); }); } })

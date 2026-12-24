@@ -4,6 +4,7 @@
 #include <array>
 #include <cstring>
 #include <cerrno>
+#include <fcntl.h>
 #include <fstream>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -17,9 +18,7 @@ static Asset_Attr Number(uint32_t tag, uint32_t value) {
 }
 // Only a genuinely new node can create a key. Never replace a missing key
 // while the encrypted identity is present or its existence is uncertain.
-static std::string VaultKey(std::array<uint8_t, 32> &key, const std::string &root) {
-    const std::string path = root + "/private-net/identity.bin";
-    struct stat info {};
+static std::string VaultKey(std::array<uint8_t, 32> &key, const std::string &path, struct stat &info) {
     const bool exists = lstat(path.c_str(), &info) == 0;
     if (!exists && errno != ENOENT) { return "storage:file:" + std::to_string(errno); }
     if (exists) {

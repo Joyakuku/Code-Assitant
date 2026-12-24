@@ -8,6 +8,8 @@ export struct AssistantWelcome {
   @Prop ready: boolean;
   @Prop name: string;
   @Prop error: string;
+  @Prop canRecover: boolean = false;
+  recover: () => void = () => {};
   connect: () => void = () => {};
   retry: () => void = () => {};
   choose: () => void = () => {};
@@ -35,6 +37,9 @@ export struct AssistantWelcome {
                 ActionButton({ label: '切换电脑', secondary: true, action: this.choose })
               }
             }.width('100%')
+            if (this.canRecover && this.ready) {
+              ActionButton({ label: '保留旧身份并重新授权', secondary: true, action: this.recover })
+            }
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Center,
               space: { main: LengthMetrics.vp(PageMetrics.pair), cross: LengthMetrics.vp(PageMetrics.pair) } }) {
               if (this.ready) {

@@ -116,6 +116,19 @@ export class PrivateNetwork {
     try { await context.startAbility({ action: 'ohos.want.action.viewData', uri: url }); }
     catch { this.granting = false; throw new Error('无法打开 Tailscale 授权页'); }
   }
+  private failedBase: string = '';
+  private failedRevision: number = -1;
+  canRecover(base: string): boolean {
+    return !this.running && !!base && base === this.failedBase && this.failedRevision >= 0;
+  }
+  retainIdentity(base: string): void {
+    if (!this.canRecover(base)) { throw new Error('连接状态已变化，请重试'); }
+    const result = native.privateNet('backup|' + this.failedRevision);
+    if (result === 'exists') { throw new Error('已有私网身份备份，已保留现有文件'); }
+    if (result !== 'retained') { throw new Error('未能备份私网身份，请重试连接'); }
+    this.failedBase = '';
+    this.failedRevision = -1;
+  }
   private storageError(status: string): Error {
     // The Go library can report a storage failure after the key query succeeds.
     // Do not show raw native errors or paths.
@@ -160,6 +173,8 @@ export class PrivateNetwork {
     message: (value: string) => void, deadline: number = Date.now() + 300000,
     retryCold?: () => boolean, rebuilt: boolean = false): Promise<boolean> {
     if (!visible()) { return false; }
+    this.failedBase = '';
+    this.failedRevision = -1;
     if (this.connected(base) && this.routeCurrent()) { return true; }
     let reuse = false;
     if (this.parked && this.selected === base) {
@@ -243,7 +258,13 @@ export class PrivateNetwork {
         }
         else if (status === 'offline') { throw new Error('无法连接电脑，请检查 Tailscale 在线状态和 Serve 设置'); }
         else if (status === 'missing') { throw new Error('私网中找不到该电脑，请核对账号、域名与访问权限'); }
-        else if (status === 'storage' || status.startsWith('storage:')) { throw this.storageError(status); }
+        else if (status === 'storage' || status.startsWith('storage:')) {
+          if (status === 'storage' && visible()) {
+            this.failedBase = base;
+            this.failedRevision = this.revision();
+          }
+          throw this.storageError(status);
+        }
         else if (status === 'unavailable') { throw new Error('此安装包缺少 Tailscale 组件'); }
         else if (!status.startsWith('ready:') && status !== 'starting' && !(status === 'parked' && this.granting)) { throw new Error('私网连接失败，请检查网络后重试'); }
         // Observe only local state. Connecting to the selected host and
