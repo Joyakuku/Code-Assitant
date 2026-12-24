@@ -137,6 +137,19 @@ def select_page(timeline, mode, limit=20, before=None, start=None, end=None, tur
                 if remaining == 0:
                     first = i
                     break
+    # A quota split is not a contiguous turn. On completion send the
+    # verified prefix with the tail when it fits the reader's bounded page.
+    # Active turns, explicit turn windows and old small-page readers keep
+    # their original cursors. The regular byte budget still applies below.
+    if mode == 'recent' and turnLimit is None and first and limit > default_count:
+        tail = source[stop - 1]
+        initial = timeline.initial_positions.get(tail['turnId'])
+        if (initial is not None and initial < first and stop - initial <= min(limit, 100)
+                and not (timeline.meta.get('syncPartialHead') and source[0]['turnId'] == tail['turnId'])
+                and tail['turnId'] not in ('', 'history', None)
+                and all(row['turnId'] == tail['turnId'] and row.get('turnStatus') == 'completed'
+                        and row.get('turnCompletionKnown') is not False for row in source[initial:stop])):
+            first = initial
     if not before and first:
         first_turn = source[first]['turnId']
         initial = timeline.initial_positions.get(first_turn)
@@ -387,7 +400,8 @@ def background_tail(timeline):
 
 def watch(timeline, *, ifVersion=None):
     control = timeline.meta.get('syncControl', {key: timeline.meta.get(key) for key in
-        ('status', 'connected', 'connecting', 'requests', 'goal', 'access', 'permissionMode', *CONTEXT_FIELDS)})
+        ('status', 'connected', 'connecting', 'activating', 'loadingHistory', 'requests', 'goal', 'access',
+         'permissionMode', *CONTEXT_FIELDS)})
     version = digest([timeline.meta.get('syncSourceRevision'), control,
                       [(row['key'], row['version'], row.get('turnStatus'), row.get('status'), row.get('timestamp'), row.get('model'), row.get('effort'))
                        for row in timeline.rows[-20:]]])

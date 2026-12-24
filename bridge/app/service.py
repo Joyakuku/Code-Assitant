@@ -4225,7 +4225,7 @@ class Bridge:
                     any(t.get('status') == 'inProgress' for t in ordered_turns(state)) or
                     actions.describe(before, current.control_scope, current.connection_epoch)['epoch'] != epoch):
                 raise ValueError('原会话尚未空闲')
-        live = self.activate(thread_id)
+        live = self.activate(thread_id, _history_session=current)
         after = check()
         if (live is not current or not live.connected or not live.owner or live.runtime != 'desktop' or
                 actions.identity(before) != actions.identity(after) or not (after.get('actions') or {}).get('send')):
@@ -4343,6 +4343,7 @@ class Bridge:
 
     @operation
     def activate(self, thread_id, *, allow_ide_resume=True, _transport_rebuilt=False, _cli_recovery=None, _expected_cli=None,
+                 _history_session=None,
                  _defer_cli_account=False):
         """Explicit phone operation only; reads and notification watches never navigate."""
         from bridge.clients.codex.daemon_network import CliProviderMismatch
@@ -4352,7 +4353,12 @@ class Bridge:
             if (plan and plan['before']['id'] == thread_id and record.get('phase') == 'complete'
                     and record.get('providerPhase') == 'authorized'):
                 return self._activate_cli_recovery(thread_id, plan)
-        session = self.session(thread_id, background=True)
+        # Explicit history attachment has already read the owner. Starting
+        # a second asynchronous probe here races the receipt: connecting can
+        # still be true after the live snapshot and hide the send grant.
+        session = self.session(thread_id, background=True, attach=_history_session is None)
+        if _history_session is not None and session is not _history_session:
+            raise ValueError('原会话实例已变化，请重新核验')
         with session.condition:
             if session.desktop_stream_error and not session.connected:
                 raise IPCError(session.desktop_stream_error)

@@ -267,6 +267,30 @@ class TimelineSyncTests(unittest.TestCase):
         self.assertEqual(updated_process['rows'], [])
         self.assertEqual(updated_process['index'][0]['timestamp'], 1700000001000)
 
+    def test_completed_recent_includes_contiguous_turn_within_reader_budget(self):
+        turn = {'id': 'final', 'status': 'completed', 'messages': [
+            {'id': 'q', 'kind': 'userMessage', 'role': 'user', 'text': 'start'},
+            *({'id': str(i), 'kind': 'agentMessage', 'phase': 'commentary', 'role': 'assistant',
+               'text': str(i)} for i in range(25)),
+            {'id': 'a', 'kind': 'agentMessage', 'role': 'assistant', 'phase': 'final_answer', 'text': 'done'},
+        ]}
+        timeline = projection([example_turns()[0], turn])
+        page = sync.read(timeline, 'recent', limit=40, prose=True)
+        self.assertEqual([r['text'] for r in page['rows']], [m['text'] for m in turn['messages']])
+        self.assertEqual(page['before'], page['rows'][0]['key'])
+        self.assertTrue(page['rows'][0]['originalQuestion'])
+        earlier = sync.read(timeline, 'older', before=page['before'], prose=True)
+        self.assertEqual({r['turnId'] for r in earlier['rows']}, {'turn-0'})
+        for changes, limit in [({}, 22), ({'status': 'inProgress'}, 40), ({'completionKnown': False}, 40)]:
+            partial = sync.read(projection([{**turn, **changes}]), 'recent', limit=limit, prose=True)
+            self.assertNotEqual(partial['before'], partial['rows'][0]['key'])
+
+    def test_watch_changes_when_desktop_controls_finish_verifying(self):
+        ready = dict(connected=True, connecting=False, activating=False, loadingHistory=False)
+        current = sync.watch(projection([], **ready))['version']
+        for key in ('activating', 'loadingHistory'):
+            self.assertNotEqual(current, sync.watch(projection([], **{**ready, key: True}))['version'])
+
     def test_recent_counts_primary_and_adds_initial_input_through_long_process(self):
         turn = {'id': 'long', 'status': 'inProgress', 'messages': [
             {'id': 'initial', 'kind': 'userMessage', 'role': 'user', 'text': 'initial'},

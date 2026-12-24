@@ -892,7 +892,8 @@ class IntegrationTests(unittest.TestCase):
             self.bridge.attach_history(THREAD, 'b'*64)
         self.opened_desktop.assert_not_called()
         self.opened_desktop.side_effect = lambda *args: setattr(self.fixture, 'loaded', True)
-        self.assertTrue(self.bridge.attach_history(THREAD, flags['epoch']).connected)
+        with patch.object(self.bridge, '_refresh_async', side_effect=AssertionError('duplicate owner probe')):
+            self.assertTrue(self.bridge.attach_history(THREAD, flags['epoch']).connected)
         self.opened_desktop.assert_called_once_with(THREAD, 'local')
         self.assertFalse(any(r['method'].startswith('thread-follower-') for r in self.fixture.requests))
         with self.assertRaises(ValueError):
