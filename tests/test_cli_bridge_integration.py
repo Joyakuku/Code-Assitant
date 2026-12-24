@@ -879,6 +879,37 @@ class CliBridgeTests(CliBridgeFixture):
         self.bridge.ipc.owner.assert_not_called()
         self.bridge.ipc.follow.assert_not_called()
 
+    def test_local_cli_permission_capability_follows_connected_owner_across_reads(self):
+        session = self.bridge.activate(self.thread_id)
+        self.bridge._cli_state(self.thread_id, {**self.native_state, 'currentPermissions': {
+            'approvalPolicy': 'on-request', 'approvalsReviewer': 'guardian_subagent',
+            'activePermissionProfile': {'id': ':workspace'}}})
+        with patch('bridge.features.sessions.linux_permissions.enabled', return_value=False):
+            page = self.bridge.timeline_read(self.thread_id, 'sync', sync_mode='recent', limit=20)
+            for meta in (self.bridge.view(self.thread_id, attach=False), page['meta']):
+                self.assertIs(meta.get('cliPermissionChecks'), True)
+                self.assertNotIn('linuxPermissionChecks', meta)
+                self.assertEqual(meta['permissionMode'], 'auto-review')
+            with session.condition:
+                session.desktop_stream_error = 'permission unavailable'
+                session.changed()
+            self.assertNotIn('cliPermissionChecks', self.bridge.view(self.thread_id, attach=False))
+        self.cli.permission_options.assert_not_called()
+        self.cli.call.assert_not_called()
+
+    def test_permission_lookup_must_not_retarget_a_reconnected_cli(self):
+        session = self.bridge.activate(self.thread_id)
+        def reconnect(_):
+            with session.condition:
+                session.connection_epoch += 1
+                session.changed()
+            return {'requirements': {}}, {'options': [{'preset': 'ask', 'available': True}]}
+        self.cli.permission_options.side_effect = reconnect
+        with patch.object(session.condition, 'wait_for', return_value=False):
+            with self.assertRaises(ValueError):
+                self.bridge.permissions(self.thread_id, 'ask', expected_runtime='cli')
+        self.cli.call.assert_not_called()
+
     def test_native_permissions_use_daemon_policy_and_effective_state(self):
         session = self.bridge.activate(self.thread_id)
         facts = {'requirements': {}, 'config': {'guardian': True},

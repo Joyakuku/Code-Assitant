@@ -107,6 +107,36 @@ class AuthTests(unittest.TestCase):
         self.assertIsNone(self.auth().get(first))
         self.assertIsNone(self.auth().get(second))
 
+    def test_mobile_grants_stay_device_bound_and_revoke_independently(self):
+        auth = self.auth()
+        first = {'source': 'tailscale', 'ip': '192.0.2.7', 'peer': '127.0.0.1'}
+        other = {**first, 'ip': '192.0.2.8'}
+        android, one = auth.new_session(first['ip'], 'BridgeMobile/1-Android', first)
+        harmony, two = auth.new_session(other['ip'], 'BridgeMobile/1-HarmonyOS', other)
+        self.assertTrue(one['trustedDevice'] and two['trustedDevice'])
+        self.assertNotEqual(one['csrf'], two['csrf'])
+        for token, own, different in ((android, first, other), (harmony, other, first)):
+            with self.subTest(agent=own['ip']):
+                self.assertIsNone(auth.get(token, different, require_binding=True))
+                self.assertIsNone(auth.get(token, {**own, 'source': 'direct'}, require_binding=True))
+                self.assertIsNotNone(auth.get(token, own, require_binding=True))
+        auth.manage({'action': 'revoke', 'id': auth.key(android)})
+        restarted = self.auth()
+        self.assertIsNone(restarted.get(android, first, require_binding=True))
+        self.assertIsNotNone(restarted.get(harmony, other, require_binding=True))
+
+    def test_unblocking_a_device_does_not_reinstate_a_revoked_grant(self):
+        auth = self.auth()
+        token, _ = auth.new_session('192.0.2.7', 'BridgeMobile/1-HarmonyOS')
+        auth.manage({'action': 'block', 'id': auth.key(token)})
+        auth.manage({'action': 'unblock', 'ip': '192.0.2.7'})
+        auth = self.auth()
+        self.assertTrue(auth.permitted('192.0.2.7'))
+        self.assertIsNone(auth.get(token))
+        fresh, _ = auth.new_session('192.0.2.7', 'BridgeMobile/1-HarmonyOS')
+        self.assertIsNotNone(auth.get(fresh))
+        self.assertIsNone(auth.get(token))
+
     def test_auth_setting_changes_invalidate_logins_but_keep_ip_rules(self):
         for field, value in [('username', 'changed'), ('hash', 'changed'), ('mode', 'password')]:
             self.config = {'mode': 'none', 'sessionHours': 0}

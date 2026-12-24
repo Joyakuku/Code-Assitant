@@ -40,7 +40,8 @@ from bridge.clients.codex.transport import ipc_endpoint
 from bridge.clients.codex.native_queue import read_native_queue
 from bridge.features.sessions.model import apply_patches, attachment_prompt, computer_use_approval, context_usage, items_array, normalize_state, normalize_request, ordered_turns, pending_requests, async_requests, async_question_answers, request_id, resumable_turn, user_display_text, merge_saved_message_times, prepend_saved_process
 from bridge.features.sessions.store import SessionStore, StoreUnavailable, persisted_submission_ids
-from bridge.features.sessions.model import RollingReadAnchor, condensed_completion, proposal_text, restore_indexed_process
+from bridge.features.sessions.model import (RollingReadAnchor, condensed_completion, permission_mode, permission_profile,
+                                             proposal_text, restore_indexed_process)
 from bridge.features.workspace.files import artifact_descriptors, artifact_paths, message_file_items, referenced_model_images, host_file_links, visualization_files, visualization_paths
 from bridge.features.workspace.visualize import identifier as visualization_id, read_source as read_visualization
 from bridge.features.workspace.visualize_payload import read_request as visualization_read_request
@@ -1357,9 +1358,14 @@ class Bridge:
         if 'serviceTier' in latest:
             result['serviceTier'] = latest['serviceTier']
         permissions = state.get('currentPermissions') or {}
-        profile = latest.get('activePermissionProfile', permissions.get('activePermissionProfile'))
-        if profile and profile.get('id'):
-            result['permissions'] = profile['id']
+        profile, sandbox = permission_profile(latest, permissions)
+        if profile:
+            result['permissions'] = profile
+        elif sandbox:
+            modes = {'readOnly': 'read-only', 'workspaceWrite': 'workspace-write', 'dangerFullAccess': 'danger-full-access'}
+            if not isinstance(sandbox, str) or sandbox not in modes:
+                raise ValueError('当前沙箱设置暂不支持分支')
+            result['sandbox'] = modes[sandbox]
         for key in ('approvalPolicy', 'approvalsReviewer', 'runtimeWorkspaceRoots'):
             if key in latest or key in permissions:
                 result[key] = latest[key] if key in latest else permissions[key]
@@ -3679,8 +3685,12 @@ class Bridge:
                 not access.get('canUseSideChat') or access.get('readOnly') or not view.get('cwd') or
                 not session.state or not session.state.get('latestModel') or not session.state.get('modelProvider')):
             return None
+        try:
+            settings = self._fork_settings(session.state)
+        except ValueError:
+            return None
         return history_sync.digest(['side', session.control_scope, self.host, session.id, session.owner,
-                                    session.connection_epoch, view['cwd'], self._fork_settings(session.state),
+                                    session.connection_epoch, view['cwd'], settings,
                                     session.state.get('currentPermissions')])
 
     def _side_snapshot(self, thread_id, body):
@@ -3756,13 +3766,6 @@ class Bridge:
             if action == 'create-temporary':
                 result = self.side_chats.operate(thread_id, 'create', body, snapshot, settings, self.catalog_reader)
                 return {'id': result['id'], 'host': self.host, 'parentId': thread_id, 'temporary': True}
-            permissions = snapshot.get('currentPermissions') or {}
-            policy = permissions.get('sandboxPolicy') or {}
-            if not settings.get('permissions') and policy.get('type'):
-                modes = {'readOnly': 'read-only', 'workspaceWrite': 'workspace-write', 'dangerFullAccess': 'danger-full-access'}
-                if policy['type'] not in modes:
-                    raise ValueError('当前权限配置暂不支持原生侧边聊天')
-                settings['sandbox'] = modes[policy['type']]
             identifier = body.get('creationId')
             if not isinstance(identifier, str):
                 raise ValueError('创建请求标识无效')
@@ -4921,11 +4924,7 @@ class Bridge:
         with session.condition:
             session.access = self._access(session.origin, session)
         view = session.view()
-        if linux_permissions.enabled(self.native_host):
-            view["linuxPermissionChecks"] = True
-            with session.condition:
-                if session.connected:
-                    view["permissionMode"] = linux_permissions.current_mode(session.state)
+        self._permission_metadata(session, view)
         view["host"] = self.host
         view['draftAccountIdentity'] = self._draft_account_identity(view)
         view["hostLabel"] = self.host_label
@@ -5694,10 +5693,7 @@ class Bridge:
                     result['meta'] = dict(result['meta'], host=self.host,
                                           hostLabel=self.host_label,
                                           goalRuntimeAvailable=goal_available)
-                    if linux_permissions.enabled(self.native_host):
-                        result['meta']['linuxPermissionChecks'] = True
-                        if session.connected:
-                            result['meta']['permissionMode'] = linux_permissions.current_mode(session.state)
+                    self._permission_metadata(session, result['meta'])
                 file_rows = history_sync.reference_rows(projection, result) if sync_mode else result['rows']
                 file_items = message_file_items(file_rows)
             cwd = authoritative_view.get('cwd')
@@ -6063,6 +6059,22 @@ class Bridge:
                 thread_id, change, lambda: execute(None), execute)
         return {**result, 'host': self.host}
 
+    def _permission_metadata(self, session, meta):
+        # Native CLI policy comes from the joined daemon, independently of
+        # whether the desktop compatibility picker is supported on this host.
+        with session.condition:
+            linux = linux_permissions.enabled(self.native_host)
+            cli = (self.host == 'local' and session.connected and session.runtime == 'cli' and
+                   session.owner and not session.attached_parent and not session.desktop_stream_error and
+                   (meta.get('access') or {}).get('runtime') == 'cli' and
+                   (meta.get('access') or {}).get('canChangePermissions') is True)
+            if linux:
+                meta['linuxPermissionChecks'] = True
+            if cli:
+                meta['cliPermissionChecks'] = True
+            if session.connected and (linux or cli):
+                meta['permissionMode'] = linux_permissions.current_mode(session.state)
+
     def _linux_permission_options(self, session):
         with session.condition:
             cwd = (session.state or {}).get('cwd') or str(self.codex_home)
@@ -6094,43 +6106,56 @@ class Bridge:
         if preset == 'full-access' and confirmed is not True:
             raise ValueError('请确认完全访问权限')
         session = self._target(thread_id)
-        if not self._access(session.origin, session)['canChangePermissions']:
-            raise ValueError('此会话暂不能修改权限')
-        with session.action_lock:
-            if expected_runtime is not None and (not session.connected or session.runtime != expected_runtime):
-                raise ValueError('会话运行时已变化，请重新打开权限面板')
-            if session.runtime == 'cli':
-                facts, options = self.cli_sessions.permission_options(thread_id)
-                linux_permissions.require_permission(options, preset)
-                settings = linux_permissions.permission_settings(preset, facts)
-                with session.condition:
-                    before = session.sequence
-                self._call(session, 'thread-follower-update-thread-settings', {'threadSettings': settings})
-                with session.condition:
-                    applied = session.condition.wait_for(lambda:
-                        session.sequence > before and
-                        linux_permissions.current_mode(session.state) == preset, timeout=5)
-                return {'applied': True, 'confirmed': applied, 'permissionMode':
-                        linux_permissions.current_mode(session.state)}
-            profile = ':danger-full-access' if preset == 'full-access' else ':workspace'
-            settings = {'approvalPolicy': 'never' if preset == 'full-access' else 'on-request',
-                        'approvalsReviewer': 'auto_review' if preset == 'auto-review' else 'user',
-                        'permissions': profile, 'activePermissionProfile': {'id': profile, 'extends': None}}
-            if linux_permissions.enabled(self.native_host):
-                facts, options = self._linux_permission_options(session)
-                linux_permissions.require_permission(options, preset)
-                settings = linux_permissions.permission_settings(preset, facts)
-                settings['activePermissionProfile'] = {'id': settings['permissions'], 'extends': None}
-            # Desktop owner validates feature/policy support. Never silently fall back.
-            result = self._call(session, 'thread-follower-update-thread-settings', {'threadSettings': settings})
-            if not result.get('applied'):
-                raise IPCError('桌面未应用权限设置，请刷新后重试')
         with session.condition:
-            confirmed = session.condition.wait_for(lambda: (linux_permissions.current_mode(session.state)
-                if linux_permissions.enabled(self.native_host) else session.view().get('permissionMode')) == preset, timeout=5)
-        return {'applied': True, 'confirmed': confirmed, 'permissionMode':
-                linux_permissions.current_mode(session.state) if linux_permissions.enabled(self.native_host)
-                else session.view().get('permissionMode')}
+            owner = (session.owner, session.runtime, session.connection_epoch)
+            origin = session.origin
+
+        def current():
+            return (session.connected and session.owner and not session.desktop_stream_error and
+                    session.origin == origin and owner == (session.owner, session.runtime, session.connection_epoch))
+
+        def check_target():
+            if not current() or expected_runtime is not None and owner[1] != expected_runtime:
+                raise ValueError('会话运行时已变化，请重新打开权限面板')
+            if self._access(origin, session).get('canChangePermissions') is not True:
+                raise ValueError('此会话暂不能修改权限')
+
+        cli = owner[1] == 'cli'
+        native_checks = cli or linux_permissions.enabled(self.native_host)
+        with session.action_lock:
+            with session.condition:
+                check_target()
+            if native_checks:
+                facts, options = (self.cli_sessions.permission_options(thread_id) if cli else
+                                  self._linux_permission_options(session))
+                linux_permissions.require_permission(options, preset)
+                settings = linux_permissions.permission_settings(preset, facts)
+            else:
+                # Other desktop owners validate feature and policy support.
+                settings = linux_permissions.permission_settings(preset, {})
+            if not cli:
+                settings['activePermissionProfile'] = {'id': settings['permissions'], 'extends': None}
+            with session.condition:
+                check_target()
+                before = session.sequence
+            result = self._call(session, 'thread-follower-update-thread-settings', {'threadSettings': settings},
+                                expected_owner=owner)
+            if not isinstance(result, dict) or result.get('applied') is not True:
+                raise IPCError('原会话未应用权限设置，请刷新后核对')
+
+            def mode():
+                return permission_mode(session.state or {}, legacy_reviewer=native_checks)
+
+            # The native acknowledgement alone is not effective state. A new
+            # owner can independently have the requested mode after reconnect.
+            with session.condition:
+                session.condition.wait_for(lambda: not current() or
+                    (session.sequence > before and mode() == preset), timeout=5)
+                if not current() or self._access(origin, session).get('canChangePermissions') is not True:
+                    return {'applied': True, 'confirmed': False, 'permissionMode': 'custom'}
+                actual = mode()
+                return {'applied': True, 'confirmed': session.sequence > before and actual == preset,
+                        'permissionMode': actual}
 
     def _model_version(self, session, view):
         # Never resolve a new owner or probe a catalog while projecting history.

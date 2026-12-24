@@ -495,18 +495,46 @@ def normalize_item(item, *, image_cache=None, include_body=True, retain_transfer
     return row
 
 
+def permission_profile(*sources):
+    """Select a single native profile, keeping aliases at the same revision."""
+    for source in sources:
+        if not isinstance(source, dict):
+            raise ValueError('会话权限信息无效')
+        profile = source.get('activePermissionProfile')
+        policy = source.get('sandboxPolicy')
+        if ((profile is not None and not isinstance(profile, dict)) or
+                (policy is not None and not isinstance(policy, dict))):
+            raise ValueError('会话权限配置无效')
+        direct, named = source.get('permissions'), (profile or {}).get('id')
+        if any(v is not None and (not isinstance(v, str) or not v) for v in (direct, named)):
+            raise ValueError('会话权限配置无效')
+        if direct and named and direct != named:
+            raise ValueError('会话权限配置不一致')
+        identifier = direct or named
+        kind = (policy or {}).get('type')
+        expected = {':danger-full-access': 'dangerFullAccess', ':workspace': 'workspaceWrite'}.get(identifier)
+        if expected and kind is not None and kind != expected:
+            raise ValueError('会话沙箱与权限配置不一致')
+        if identifier or kind:
+            return identifier, kind
+    return None, None
+
+
 def permission_mode(state, *, legacy_reviewer=False):
     turns = ordered_turns(state)
     latest = state.get('latestThreadSettings') or {}
     params = (turns[-1].get('params') or {}) if turns else {}
     current = state.get('currentPermissions') or {}
+    if not all(isinstance(source, dict) for source in (current, params, latest)):
+        return 'custom'
+    try:
+        profile_id, kind = permission_profile(latest, params, current)
+    except ValueError:
+        return 'custom'
     values = {**current, **params, **latest}
-    profile = values.get('activePermissionProfile') or {}
-    profile_id = values.get('permissions') or profile.get('id')
-    policy = values.get('sandboxPolicy') or {}
-    if profile_id == ':danger-full-access' or (not profile_id and policy.get('type') == 'dangerFullAccess'):
+    if profile_id == ':danger-full-access' or (not profile_id and kind == 'dangerFullAccess'):
         return 'full-access' if values.get('approvalPolicy') == 'never' else 'custom'
-    if profile_id == ':workspace' or (not profile_id and policy.get('type') == 'workspaceWrite'):
+    if profile_id == ':workspace' or (not profile_id and kind == 'workspaceWrite'):
         if values.get('approvalPolicy') == 'on-request':
             reviewer = values.get('approvalsReviewer')
             return 'auto-review' if reviewer == 'auto_review' or (legacy_reviewer and reviewer == 'guardian_subagent') else 'ask'

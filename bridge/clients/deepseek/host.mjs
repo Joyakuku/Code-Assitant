@@ -561,9 +561,17 @@ export async function apply(ctx,config){
     }
     if(action==='access'){
       const presets=ctx.permissionPresets.catalog(),options=presets.options;
-      if(body.mode){
-        if(!options.some(o=>o.value===body.mode))throw Error('权限选项无效');
-        if(!web)await ctx.sessionController.create({sessionId:sid,cwd:row.cwd});
+      const selectable=o=>(o.disabled===undefined||o.disabled===false)&&(o.available===undefined||o.available===true);
+      const requireChoice=rows=>{
+        const matches=rows.filter(o=>o.value===body.mode);
+        if(typeof body.mode!=='string'||!body.mode||matches.length!==1||!selectable(matches[0]))throw Error('权限选项无效');
+      };
+      if(Object.hasOwn(body,'mode')){
+        requireChoice(options);
+        if(!web){
+          await ctx.sessionController.create({sessionId:sid,cwd:row.cwd});
+          requireChoice(ctx.permissionPresets.catalog().options);
+        }
         const agent=ctx.agents.get(sid);
         if(!agent)throw Error('当前会话没有活动智能体');
         await ctx.permissionPresets.set(agent.session,body.mode);
@@ -571,7 +579,8 @@ export async function apply(ctx,config){
       }
       return {status:'accepted',mode:body.mode||values(row).permissions?.currentValue||presets.defaultPreset,
         modes:options.map(o=>o.value),options:web?options.map(o=>({value:o.value,
-          label:localized(o.label||o.name)||o.value,description:localized(o.description)})):options};
+          label:localized(o.label||o.name)||o.value,description:localized(o.description),
+          ...(!selectable(o)?{disabled:true}:{})})):options};
     }
     if(action==='settings'){const c=body.manualModel===true?{models:[],currentModel:'',currentEffort:''}:await catalog(sid,'models'),selected=body.model||c.currentModel,m=c.models.find(m=>m.id===selected);if(typeof selected!=='string'||!/^([^\s/\x00-\x1f\x7f]{1,128})\/([^\s\x00-\x1f\x7f]{1,256})$/.test(selected))throw Error('请输入 provider/model 格式的模型名称');const effort=body.effort??(selected===c.currentModel?c.currentEffort:m?.defaultEffort);if(effort&&(typeof effort!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(effort)))throw Error('请输入有效的思考强度');if(effort&&body.manualEffort!==true&&m&&!m.efforts.includes(effort))throw Error('该模型不支持所选思考强度');const slash=selected.indexOf('/'),result=await ctx.sessionController.selectModel({sessionId:sid,provider:selected.slice(0,slash),model:selected.slice(slash+1),reasoningEffort:effort||undefined}),actual=result.selected;if(!actual||actual.provider+'/'+actual.model!==selected||(body.effort&&actual.reasoningEffort!==body.effort))throw Error('Harness 未确认模型或思考强度设置，请刷新检查');return {status:'accepted',model:actual.provider+'/'+actual.model,effort:actual.reasoningEffort||''};}
     if(action==='stop'){

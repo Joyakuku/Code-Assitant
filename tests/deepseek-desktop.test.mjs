@@ -79,6 +79,20 @@ try{
   const manual=await(await request('settings',{model:'deepseek/manual',effort:'high',manualModel:true,manualEffort:true})).json();assert.equal(manual.status,'accepted');assert.equal(manual.model,'deepseek/manual');ctx.sessionController.modelCatalog=nativeCatalog;
   const beforeAccess=calls.length;const permissions=await(await request('access')).json();assert.equal(permissions.options.length,2);assert.equal(calls.length,beforeAccess);
   assert.equal((await request('access',{mode:'invalid'})).status,400);assert.equal(calls.length,beforeAccess);
+  const originalPresets=ctx.permissionPresets.catalog, originalCreate=ctx.sessionController.create;
+  for(const extra of [{disabled:true},{available:false},{available:'unknown'},{disabled:1}]){
+    ctx.permissionPresets.catalog=()=>({options:[{value:'full-access',...extra}]});
+    assert.equal((await request('access',{mode:'full-access'})).status,400);
+    assert.equal(calls.length,beforeAccess);
+  }
+  ctx.permissionPresets.catalog=()=>({options:[{value:'full-access'},{value:'full-access',disabled:true}]});
+  assert.equal((await request('access',{mode:'full-access'})).status,400);
+  assert.equal(calls.length,beforeAccess);
+  ctx.permissionPresets.catalog=originalPresets;
+  ctx.sessionController.create=async()=>{ctx.permissionPresets.catalog=()=>({options:[{value:'full-access',disabled:true}]});};
+  assert.equal((await request('access',{mode:'full-access'})).status,400);
+  assert.equal(calls.length,beforeAccess);
+  ctx.permissionPresets.catalog=originalPresets;ctx.sessionController.create=originalCreate;
   assert.equal((await request('access',{mode:'full-access'})).status,200);assert.deepEqual(calls.at(-1),{permissionSession:{id:'native-session'},mode:'full-access'});
   // The gateway's validated upload may exceed the previous 5 MiB host JSON limit.
   const pixels=Buffer.alloc(4*1024*1024,1).toString('base64');

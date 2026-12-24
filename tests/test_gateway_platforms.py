@@ -145,10 +145,17 @@ with socket.socket(socket.AF_UNIX) as client:
             listener.bind((LOOPBACK, 0))
             listener.listen()
             listener.settimeout(5)
-            script = "import socket, sys; socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5).recv(1)"
-            with subprocess.Popen([sys.executable, '-B', '-c', script, str(listener.getsockname()[1])]) as child:
+            # A Windows venv launcher may start a second interpreter. Require
+            # the kernel to identify the process that actually opened the socket.
+            script = ("import os, socket, sys; print(os.getpid(), os.getppid(), flush=True); "
+                      "socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=5).recv(1)")
+            with subprocess.Popen([sys.executable, '-B', '-c', script, str(listener.getsockname()[1])],
+                                  stdout=subprocess.PIPE) as child:
                 with listener.accept()[0] as peer:
-                    self.assertEqual(win._owner(win._tcp_table(), peer.getpeername(), peer.getsockname()), child.pid)
+                    pid, parent = map(int, child.stdout.readline().split())
+                    self.assertIn(child.pid, (pid, parent))
+                    self.assertNotEqual(pid, os.getpid())
+                    self.assertEqual(win._owner(win._tcp_table(), peer.getpeername(), peer.getsockname()), pid)
                     with patch.object(win, '_control', return_value=nullcontext(None)), \
                             patch.object(win, '_service_pid', return_value=os.getpid()), self.assertRaises(PermissionError):
                         win.verify_proxy(peer)

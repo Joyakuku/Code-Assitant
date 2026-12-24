@@ -61,17 +61,25 @@ def read_permission_facts(request, cwd):
                     raise ValueError('Invalid capability page')
                 rows.extend(page)
                 cursor = result.get('nextCursor')
-                if not cursor:
+                if cursor is None or cursor == '':
                     break
+                if not isinstance(cursor, str):
+                    raise ValueError('Invalid capability cursor')
             else:
                 raise ValueError('Incomplete capability list')
             if key == 'profiles':
                 if any(not isinstance(row.get('id'), str) or not isinstance(row.get('allowed'), bool) for row in rows):
                     raise ValueError('Invalid permission profile')
-                facts[key] = {row['id']: row['allowed'] for row in rows}
+                # A catalog can change during pagination. Never use the last
+                # occurrence of a duplicated profile as an independent grant.
+                profiles = {}
+                for row in rows:
+                    name = row['id']
+                    profiles[name] = row['allowed'] if name not in profiles else False
+                facts[key] = profiles
             else:
-                facts['guardianEnabled'] = any(row.get('name') == 'guardian_approval' and
-                                               row.get('enabled') is True for row in rows)
+                guardian = [row for row in rows if row.get('name') == 'guardian_approval']
+                facts['guardianEnabled'] = len(guardian) == 1 and guardian[0].get('enabled') is True
         except Exception:
             pass
     return facts
@@ -146,9 +154,12 @@ def permission_options(facts, preferences, current, *, native=True):
 
 
 def require_permission(options, preset):
-    option = next(row for row in options['options'] if row['preset'] == preset)
-    if not option['available']:
-        raise ValueError(option['reason'])
+    matches = [row for row in options['options'] if row.get('preset') == preset]
+    if len(matches) != 1:
+        raise ValueError(UNKNOWN)
+    option = matches[0]
+    if option.get('available') is not True or option.get('reason'):
+        raise ValueError(option.get('reason') or UNKNOWN)
 
 
 def current_mode(state):

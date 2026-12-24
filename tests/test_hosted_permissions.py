@@ -59,7 +59,7 @@ class HostedPermissionTests(unittest.TestCase):
         self.bridge = SimpleNamespace(native_host='local',
             _target=lambda thread_id: self.live,
             _access=lambda *args: {'canChangePermissions': True},
-            _call=lambda session, method, params: self.sessions.call(session.id, method, params, timeout=.02))
+            _call=lambda session, method, params, *, expected_owner: self.sessions.call(session.id, method, params, timeout=.02))
         platform = patch('bridge.features.sessions.linux_permissions.enabled', return_value=False)
         platform.start(); self.addCleanup(platform.stop)
         wait = patch.object(self.live.condition, 'wait_for', side_effect=lambda predicate, timeout: predicate())
@@ -109,8 +109,35 @@ class HostedPermissionTests(unittest.TestCase):
                         'activePermissionProfile': profile}})
         self.assertEqual(self.native_settings, [])
 
+    def test_owner_change_does_not_confirm_a_late_permission_event(self):
+        def change(session, method, params, **kwargs):
+            with session.condition:
+                session.owner = 'next-owner'
+                session.state['latestThreadSettings'] = dict(params['threadSettings'])
+                session.changed()
+            return {'applied': True}
+        self.bridge._call = Mock(side_effect=change)
+        result = Bridge.permissions(self.bridge, 't', 'full-access', confirmed=True)
+        self.assertFalse(result['confirmed'])
+        self.bridge._call.assert_called_once()
+
+    def test_unchanged_snapshot_does_not_confirm_settings_from_an_empty_ack(self):
+        self.effect = False
+        result = Bridge.permissions(self.bridge, 't', 'ask')
+        self.assertFalse(result['confirmed'])
+        self.assertEqual(len(self.native_settings), 1)
+
+    def test_full_access_accepts_only_explicit_true_and_a_live_writer(self):
+        for confirmation in (None, False, 1, 'true', [], {}):
+            with self.subTest(confirmation=confirmation), self.assertRaises(ValueError):
+                Bridge.permissions(self.bridge, 't', 'full-access', confirmed=confirmation)
+        self.bridge._access = lambda *args: {'canChangePermissions': False}
+        with self.assertRaises(ValueError):
+            Bridge.permissions(self.bridge, 't', 'full-access', confirmed=True)
+        self.assertEqual(self.native_settings, [])
+
     def test_legacy_desktop_receives_original_profile_field(self):
-        def call(session, method, params):
+        def call(session, method, params, *, expected_owner):
             settings = params['threadSettings']
             self.assertEqual(settings['activePermissionProfile'], {'id': settings['permissions'], 'extends': None})
             with session.condition:
