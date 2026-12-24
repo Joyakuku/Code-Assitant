@@ -2762,6 +2762,17 @@ class DesktopSessions:
             raise ValueError('此应用已关闭，请在应用管理中开启')
 
     @staticmethod
+    def _deepseek_runtime_outdated(adapter):
+        """Check the loaded bridge when an updated connector cannot answer status."""
+        try:
+            lifecycle = adapter.call('lifecycle')
+        except (ValueError, OSError, BridgeUnavailable):
+            return False
+        revision = lifecycle.get('bridgeRevision') if isinstance(lifecycle, dict) else None
+        return (lifecycle.get('connected') is True and type(revision) is int
+                and revision < BRIDGE_REVISION)
+
+    @staticmethod
     def _deepseek_endpoint(adapter):
         # An unchanged live endpoint may still be running the previous connector
         # source. Keep its restart action until a different host generation runs.
@@ -3914,9 +3925,12 @@ class DesktopSessions:
                 except (ValueError, OSError, BridgeUnavailable):
                     adapter = self.adapters.get(provider)
                     if (provider == 'deepseek' and getattr(adapter, 'reused', False) and
-                            getattr(adapter, 'source_outdated', False)):
+                            (getattr(adapter, 'source_outdated', False) or
+                             self._deepseek_runtime_outdated(adapter))):
                         # The receipt can be current while the already-running
                         # connector still runs an older, now-incompatible Host.
+                        # The updated source may already be on disk while the
+                        # previous process keeps its old in-memory module.
                         # Keep it untouched and offer the same confirmed restart
                         # as a known legacy connector.
                         self._deepseek_connection('idle', UPDATE_REASON, setupStatus='restart-required',
