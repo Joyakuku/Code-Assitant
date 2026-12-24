@@ -435,6 +435,45 @@ test('A03 A06 a delayed A → B → A read or a cleanup during online verificati
  }finally{f.close();}
 });
 
+test('A07 warm return folds a cut completed turn without scrolling and rejects changed prefix evidence', async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,wire,respond,target}=snapshotFixture(f);
+  const version='a'.repeat(24),stamp='b'.repeat(24),key=i=>i.toString(16).padStart(24,'0')+'-0';
+  const row=(i,phase)=>({key:key(i),version,order:i,turnId:'t',turnStatus:'completed',
+    role:i?'assistant':'user',kind:i?'agentMessage':'userMessage',originalQuestion:!i,
+    ...(phase?{phase}:{}),text:'text '+i});
+  const records=[row(0),...Array.from({length:42},(_,i)=>row(i+1,'commentary')),row(43,'final_answer')];
+  const frame=(rows,more)=>({rows,index:structuredClone(rows),version,sourceVersion:stamp,
+    meta:{...wire.meta,status:'idle',requests:[],connected:true,liveActivity:null},
+    hasMore:more,before:more?rows[0].key:null});
+  const proof=await reader.recent(target());
+  page=nativeLivePage(f,reader,proof);page.liveRead=reader;page.following=()=>true;
+  const calls=[];let changed=true;
+  reader.http.json=async(...args)=>{
+    if(!args[1].includes('/sync?'))return respond(...args);
+    assertPlainRead(args);const q=new URL(args[1],'https://fixture.invalid').searchParams;
+    calls.push(q.get('mode'));
+    if(q.get('mode')==='watch')return {version:changed?'c'.repeat(24):stamp};
+    if(q.get('mode')==='older'){assert.equal(q.get('before'),key(4));return frame(records.slice(0,4),false);}
+    const fresh=frame(records.slice(4),true),known=new Set(q.getAll('known'));
+    fresh.unchanged=fresh.index.filter(r=>known.has(r.key+':'+r.version)).map(r=>r.key);
+    fresh.rows=fresh.rows.filter(r=>!fresh.unchanged.includes(r.key));
+    return fresh;
+  };
+  for(const stale of [true,false]){
+    changed=stale;calls.length=0;page.signal(false);
+    await page.refreshRecent('tail');
+    assert.deepEqual(calls,['recent','older','watch']);
+    assert.equal(page.source.totalCount(),stale?40:3);
+    if(!stale){
+      assert.equal(page.source.getData(1).role,'turnSummary');assert.equal(page.source.getData(2).text,'text 43');
+      assert(!page.historyOpen);assert.equal(page.proof.page.rows.length,40);
+    }
+  }
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
 test('A07 A10 a native online window overlaps neither the extra initial question nor its process summaries',async()=>{
  const f=await fixture();
  try{
@@ -1103,7 +1142,7 @@ with tempfile.TemporaryDirectory(dir='.tmp') as folder:
  path.write_text('second\n',encoding='utf-8')
  git('add','example.txt');git('commit','-qm','second')
  path.write_text('staged\n',encoding='utf-8');git('add','example.txt')
- path.write_text('unstaged\n',encoding='utf-8')
+ path.write_bytes(b'unstaged\n')
  view=Workspace(root); repo=GitWorkspace(view); history=repo.history(); oid=history['commits'][0]['id']
  print(json.dumps(dict(files=view.listing(),preview=view.read('example.txt'),status=repo.status(limit=200),
    history=history,detail=repo.commit_detail(oid),historical=repo.historical_diff(oid,'example.txt'),
@@ -4168,7 +4207,7 @@ test('A07 rotation keeps a verified bottom in either reader until the user or a 
 test('A07 A15 A16 command disclosure is scoped, survives lazy eviction, and never changes the source for copy',async()=>{
  const f=await fixture();try{
   nativeReader(f);
-  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingMessage.ets','utf8');
+  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingMessage.ets','utf8').replaceAll('\r\n','\n');
   const code=src.slice(src.indexOf('export struct ReadingMessage'),src.indexOf('  @Builder'))+
     src.slice(src.indexOf('  item: ReadingRow'),src.indexOf('  @Builder\n  private executionText'))+'}';
   const Msg=vm.runInContext(stripTypeScriptTypes(code.replace('export struct ReadingMessage','class Msg').replace(/@(State|Prop) /g,''))+'\nMsg',f.context);
@@ -5549,6 +5588,29 @@ test('A08 verified questions open once at the end, survive defer, revoke on repl
    page.signal(false);assert.equal(page.questionVersion,'');assert(!page.approvals.length);
   }finally{page.aboutToDisappear();}
  }finally{f.close();}
+});
+
+test('A08 warm return opens only new Codex questions when idle, with deferred choices preserved',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,auth,wire,target}=snapshotFixture(f);auth.draftIdentity='d'.repeat(64);
+  Object.assign(wire.meta,{connected:true,draftAccountIdentity:'c'.repeat(64),access:{canSend:true,canApprove:true},
+   requests:[{id:7,method:'item/tool/requestUserInput',supported:true,
+    params:{questions:[{id:'item',question:'选择',options:[{label:'甲'},{label:'乙'}]}]}}],
+   approvalVersions:[{id:'7',version:'a'.repeat(24)}]});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+  page.editable=()=>true;page.setComposer(proof);page.listReady();assert.equal(page.questionVersion,'a'.repeat(24));
+  page.approvals[0].questions[0].toggle('甲');page.back();page.signal(false);
+  wire.meta.requests.push({...wire.meta.requests[0],id:8});
+  wire.meta.approvalVersions.push({id:'8',version:'b'.repeat(24)});
+  page.interrupted=false;page.composing=true;page.setComposer(await reader.recent(target()));
+  assert.equal(page.questionVersion,'');assert(page.pendingReview);
+  page.composing=false;page.endRoute=null;page.syncQuestion();assert.equal(page.questionVersion,'');
+  page.endRoute=page.route;page.syncQuestion();assert.equal(page.questionVersion,'b'.repeat(24));assert(!page.pendingReview);
+  assert.equal(page.approvals[0].questions[0].answer()[0],'甲');
+  page.back();page.signal(false);page.interrupted=false;page.setComposer(await reader.recent(target()));
+  assert.equal(page.questionVersion,'');assert(page.pendingReview);
+ }finally{page?.aboutToDisappear();f.close();}
 });
 
 test('A07 A12 padded comparison references retain gateway identity and conflicting aliases remain unavailable',async()=>{
@@ -7283,7 +7345,7 @@ test('launch editor keeps preview text separate from pending sends and conflicti
  }
 });
 
-test('interrupted reader preserves the same rows, defers new questions and revokes live controls synchronously',async()=>{
+test('interrupted reader preserves the same rows, holds approvals and revokes live controls synchronously',async()=>{
  const f=await fixture();let page;
  try{
   const {reader,target}=snapshotFixture(f),proof=await reader.recent(target());
@@ -7292,7 +7354,7 @@ test('interrupted reader preserves the same rows, defers new questions and revok
   page.stopVersion='old';page.signal(false);
   assert.equal(page.currentInput(),null);assert.equal(page.stopVersion,'');assert.equal(page.source.getData(0),old);
   assert.equal(page.source.getData(0).renderId,renderId);assert(page.interrupted);
-  proof.approvals=[{version:'approval',id:'question',questions:[{}]}];proof.questionCount=1;
+  proof.approvals=[{version:'approval',id:'permission',questions:[]}];
   page.interrupted=false;page.setComposer(proof,true);assert(page.pendingReview);
   assert.equal(page.questionVersion,'');assert(page.postponed.has('approval'));
   assert.equal(page.source.getData(0),old);assert.equal(page.currentInput(),proof);
@@ -7872,6 +7934,32 @@ test('P2 Harmony one explicit desktop tap survives an equivalent live proof but 
   assert.equal(posts,1);assert.equal(checks,1);assert(!page.composeReady);
   const changed=await reader.recent(target());changed.draftAccount='c'.repeat(64);swap=changed;
   await page.recoverInput();assert.equal(posts,1);assert(!page.composeReady);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('P2 local history reconnect accepts only the same desktop owner and preserves mounted rows',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,wire,auth,target,catalog}=snapshotFixture(f);
+  auth.draftIdentity='a'.repeat(64);catalog.sessions[0].cwd='/work';
+  Object.assign(wire.meta,{cwd:'/work',provider:'local',owner:'original',auth:{kind:'local'},status:'notLoaded',
+    requests:[],connected:false,draftAccountIdentity:'b'.repeat(64),
+    access:{source:'desktop',runtime:null,canSend:true,canReconnect:true,readOnly:false},
+    actions:{read:true,send:false,attach:true,epoch:'1'.repeat(64)}});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+  page.editable=()=>true;page.setComposer(proof);page.liveRead=reader;page.following=()=>true;
+  assert(page.connectAvailable);assert(!page.currentInput());
+  const id=page.source.getData(1).renderId;
+  wire.meta.connected=true;wire.meta.status='idle';wire.meta.access.runtime='desktop';
+  wire.meta.actions={read:true,send:true};
+  assert(proof.acceptsDesktop(await reader.recent(target())));
+  await page.refreshRecent('control');
+  assert(page.currentInput());assert.equal(page.source.getData(1).renderId,id);
+  for(const key of ['owner','provider','auth']){
+    const prior=wire.meta[key];wire.meta[key]='different';
+    assert(!proof.acceptsDesktop(await reader.recent(target())));wire.meta[key]=prior;
+  }
+  wire.meta.access.source='cli';assert(!proof.acceptsDesktop(await reader.recent(target())));
  }finally{page?.aboutToDisappear();f.close();}
 });
 

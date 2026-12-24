@@ -1011,7 +1011,8 @@ extension ReadingRecovery on Workbench {
         if (old != null &&
             old['version'] == row['version'] &&
             old['text'] == text &&
-            old['partial'] == row['partial']) {
+            old['partial'] == row['partial'] &&
+            old['summary'] == row['summary']) {
           return old;
         }
         if (text.trim().isEmpty) return null;
@@ -1021,6 +1022,7 @@ extension ReadingRecovery on Workbench {
           'text': text,
           'version': str(row['version']),
           if (row['partial'] == true) 'partial': true,
+          if (row['summary'] is String) 'summary': row['summary'],
           'parsePaths': true,
         };
       });
@@ -1119,7 +1121,12 @@ extension ReadingRecovery on Workbench {
       return;
     }
     if (local is WarmReading) {
-      _resume = (scope: local.scope, chat: local.chat, binding: local.binding);
+      _resume = (
+        scope: local.scope,
+        chat: local.chat,
+        binding: local.binding,
+        questions: null,
+      );
       await connect(
         'https://$host',
         resuming: true,

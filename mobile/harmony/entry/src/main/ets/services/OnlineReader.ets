@@ -350,6 +350,19 @@ export class ReaderSnapshot {
   // created from this workspace. It never enters a URL or the archive.
   binding: Object | null = null;
   writerScope: string = '';
+  // Comparison only. It cannot replace the live writer identity or grant actions.
+  desktopComparison: string = '';
+  liveDesktop: boolean = false;
+  acceptsDesktop(other: ReaderSnapshot): boolean {
+    return !this.canCompose && !this.denied && !other.denied && other.canCompose && other.liveDesktop &&
+      !!this.desktopComparison && this.desktopComparison === other.writerScope &&
+      !!this.binding && this.binding === other.binding && !this.sideParent && !other.sideParent &&
+      !this.temporary && !other.temporary && !!this.directory && this.directory === other.directory &&
+      !!this.draftAccount && this.draftAccount === other.draftAccount &&
+      !!this.draftGateway && this.draftGateway === other.draftGateway &&
+      !!this.verifiedSession && this.verifiedSession === other.verifiedSession &&
+      this.page?.session === this.verifiedSession && other.page?.session === this.verifiedSession;
+  }
   sourceVersion: string = '';
   listOffset: number = 0;
   verifiedSession: string = '';
@@ -1575,7 +1588,7 @@ export class OnlineReader {
     if (!visible() || !fresh?.page || fresh.denied || fresh.binding !== proof.binding || fresh.verifiedSession !== session ||
         fresh.draftGateway !== proof.draftGateway || fresh.draftAccount !== proof.draftAccount ||
         fresh.directory !== proof.directory || fresh.sideParent || fresh.temporary) { return false; }
-    if (fresh.canCompose) { return true; }
+    if (fresh.canCompose) { return fresh.writerScope === proof.writerScope || proof.acceptsDesktop(fresh); }
     if (!proof.sameAttachment(fresh)) { return false; }
     const ticket = this.generation, cookie = DeviceBinding.cookies(this.base), identity = new ReaderSnapshot();
     const current = (): boolean => visible() && this.selected() && ticket === this.generation &&
@@ -2989,6 +3002,19 @@ export class OnlineReader {
             (Array.isArray(meta[name]) && !(meta[name] as Object[]).length)) &&
           access?.['source'] === 'desktop' && access['canReconnect'] === true && !access['readOnly'] &&
           (actions ? actions['attach'] === true && !!snapshot.attachEpoch : access['canSend'] === true);
+        snapshot.liveDesktop = !this.side && target.entry === 'codex' && target.host === 'local' &&
+          access?.['source'] === 'desktop' && access['runtime'] === 'desktop' && actions?.['read'] === true &&
+          !meta['archived'] && !meta['temporary'] && !meta['sideChat'] && !meta['attachedParent'] &&
+          !meta['parentId'] && !meta['attachedParentId'] && !meta['connecting'];
+        if (!this.side && target.entry === 'codex' && target.host === 'local' && access?.['source'] === 'desktop' &&
+            access['runtime'] === null && meta['connected'] === false && actions?.['read'] === true &&
+            actions['send'] === false && actions['approve'] !== true && actions['stop'] !== true &&
+            !meta['archived'] && !meta['temporary'] && !meta['sideChat'] && !meta['attachedParent'] &&
+            !meta['parentId'] && !meta['attachedParentId'] && !meta['preview'] && !meta['loadingHistory'] &&
+            queueDigest.test(snapshot.draftAccount) && snapshot.draftGateway && snapshot.directory) {
+          snapshot.desktopComparison = await this.writerIdentity(snapshot.directory, meta, true);
+          if (!current()) { return null; }
+        }
         if (snapshot.canCompose && target.provider === 'codex') {
           const usage = meta['contextUsage'] as ArchiveObject | null;
           const used = usage?.['usedTokens'], limit = usage?.['contextWindow'];

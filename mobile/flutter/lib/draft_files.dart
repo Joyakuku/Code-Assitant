@@ -47,6 +47,7 @@ extension DraftFiles on Workbench {
     Snapshot expected,
     int ticket, {
     bool writable = true,
+    bool allowAttachedDesktop = false,
     bool Function()? active,
     void Function(Set<String>)? updateSupport,
   }) async {
@@ -76,7 +77,12 @@ extension DraftFiles on Workbench {
           member.row['cwd'] == chat.row['cwd'],
     );
     final fresh = await api.recent(member!);
-    verify(fresh.binding == expected.binding && (!writable || fresh.writable));
+    verify(
+      fresh.binding == expected.binding && (!writable || fresh.writable) ||
+          allowAttachedDesktop &&
+              !writable &&
+              fresh.attachedDesktopOf(expected),
+    );
     return fresh;
   }
 

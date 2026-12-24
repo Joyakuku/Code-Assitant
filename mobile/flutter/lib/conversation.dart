@@ -815,9 +815,15 @@ class _ConversationState extends State<Conversation>
                             }
                           },
                     icon: const Icon(Icons.link_rounded),
-                    label: Text(s.chat.entry.wsl ? '恢复 WSL 会话' : '连接原桌面会话'),
+                    label: Text(
+                      w.attachingSession
+                          ? '正在连接…'
+                          : s.chat.entry.wsl
+                          ? '恢复 WSL 会话'
+                          : '连接原桌面会话',
+                    ),
                   ),
-                if (s.cards.isNotEmpty && !s.cards.any(w.questionForms.manual))
+                if (s.cards.isNotEmpty && !w.questionForms.compact(s.cards))
                   QuestionButton(
                     w.questionForms,
                     s.cards,
@@ -955,7 +961,7 @@ class _ConversationState extends State<Conversation>
                       ),
                       Row(
                         children: [
-                          if (s.cards.any(w.questionForms.manual))
+                          if (w.questionForms.compact(s.cards))
                             QuestionButton(
                               w.questionForms,
                               s.cards,

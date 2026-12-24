@@ -625,7 +625,7 @@ final class _PassiveRun {
       final anchor = reader == null
           ? (local.moved ? local.currentMark : local.mark)?.key
           : reader.session.protectedKey;
-      final next = _displayPage(
+      var next = _displayPage(
         old,
         data,
         reader?.pausedRows,
@@ -635,6 +635,9 @@ final class _PassiveRun {
       );
       if (next == null) return false;
       if (reader == null) {
+        if (full && wire['noPendingRequests'] == true && next.gaps.isEmpty) {
+          next = _foldCompleted(page, data, next, local, anchor);
+        }
         if (!page.canListSides && side != null) _removeSide();
         local.retained = RecentDelta.retain(page, LaunchReading.publicRow);
         final changed =
@@ -728,6 +731,39 @@ final class _PassiveRun {
     reader.pausedRows.clear();
     reader.messages = const [];
     side = null;
+  }
+
+  // Use the verified page for the same turn rules as the foreground. Only
+  // remove rows from the sanitized display and save its disclosure label.
+  TimelineWindow _foldCompleted(
+    Snapshot page,
+    List<Json> data,
+    TimelineWindow display,
+    WarmReading local,
+    String? anchor,
+  ) {
+    final choices = TurnChoices()..restore(page.binding, local.open);
+    final layout = choices.project(page, data, collectAnswers(data));
+    final last = data.last['turnId'];
+    final entry = layout.headers.entries
+        .where((e) => e.key['turnId'] == last)
+        .singleOrNull;
+    if (entry == null || entry.value.open || entry.value.count == 0) {
+      return display;
+    }
+    final key = entry.key['key'];
+    bool hidden(String? id) => identical(layout.hiddenBy[id], entry.key);
+    if (hidden(anchor) ||
+        !display.items.any((r) => r['key'] == key && r['slot'] != true)) {
+      return display;
+    }
+    return TimelineWindow([
+      for (final row in display.items)
+        if (row['key'] == key)
+          {...row, 'summary': entry.value.summary}
+        else if (!hidden(str(row['key'])))
+          row,
+    ]);
   }
 
   // Filter before merging. Keep the last mounted copy of a partial body and

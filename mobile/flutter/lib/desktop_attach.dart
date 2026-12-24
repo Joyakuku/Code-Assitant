@@ -77,6 +77,16 @@ extension AttachmentIdentity on Snapshot {
     return jsonEncode(other) == prior;
   }
 
+  bool attachedDesktopOf(Snapshot prior) =>
+      !chat.entry.wsl &&
+      prior.canAttachSession &&
+      attachmentIdentity == prior.attachmentIdentity &&
+      _desktopReadingTransition(prior.binding) &&
+      access['runtime'] == 'desktop' &&
+      meta['connecting'] != true &&
+      actionAllowed('read') &&
+      writable;
+
   String get attachEpoch => str(obj(meta['actions'])['epoch']);
   String get desktopReadHint {
     if (chat.entry.id != 'codex' ||
@@ -161,6 +171,8 @@ extension AttachmentIdentity on Snapshot {
 }
 
 extension SessionAttach on Workbench {
+  bool get attachingSession => _attaching == generation;
+
   String _attachKey(Snapshot s) =>
       '${s.chat.entry.wsl ? 'wsl' : 'desktop'}-attach:${jsonEncode([scope, s.attachmentIdentity])}';
 
@@ -185,9 +197,7 @@ extension SessionAttach on Workbench {
       if (!ok || !current()) throw StateError('原会话或权限已变化，请刷新后再试');
     }
 
-    check(
-      original.canAttachSession && refreshing != ticket && !reading && !picking,
-    );
+    check(original.canAttachSession && !reading && !picking);
     _attaching = ticket;
     final key = _attachKey(original), marker = 'attach:${uuid.v4()}';
     final originalDraft =
@@ -198,31 +208,50 @@ extension SessionAttach on Workbench {
     bool sent = false;
     bool marked = false;
     try {
+      // Let an already running passive read finish. It cannot supply the
+      // confirmation or the activation proof, both are rechecked below.
+      if (refreshing == ticket) {
+        final epoch = _displayEpoch;
+        _attachAfterRefresh = Completer<void>();
+        await _attachAfterRefresh!.future;
+        check(epoch == _displayEpoch && !reading && !picking);
+      }
       check(await io.read(key) == null);
       check(await io.read('pending:$draftKey') == null);
-      final fresh = await verifyTarget(original, ticket, writable: false);
-      check(
-        fresh.canAttachSession &&
-            fresh.attachEpoch == original.attachEpoch &&
-            fresh.attachmentIdentity == originalBinding,
-      );
-      await io.save(key, marker);
-      marked = true;
-      check(await io.read(key) == marker);
-      final finalView = await verifyTarget(original, ticket, writable: false);
-      check(
-        finalView.canAttachSession &&
-            finalView.attachEpoch == original.attachEpoch &&
-            finalView.attachmentIdentity == originalBinding,
-      );
-      check((await api.authenticate()).contains(original.chat.entry.id));
-      sent = true;
-      final receipt = await io.request(original.chat.route('reconnect'), {
-        'activate': true,
-        if (!original.chat.entry.wsl && original.attachEpoch.isNotEmpty)
-          'epoch': original.attachEpoch,
-      });
-      check(receipt['ok'] == true && receipt['connected'] == true);
+      Future<bool> needsActivation() async {
+        final fresh = await verifyTarget(
+          original,
+          ticket,
+          writable: false,
+          allowAttachedDesktop: true,
+        );
+        check(true);
+        // The original owner can publish while the confirmation is open.
+        // In that case finish the ordinary membership and editor checks below.
+        if (fresh.attachedDesktopOf(original)) return false;
+        check(
+          fresh.canAttachSession &&
+              fresh.attachEpoch == original.attachEpoch &&
+              fresh.attachmentIdentity == originalBinding,
+        );
+        return true;
+      }
+
+      if (await needsActivation()) {
+        await io.save(key, marker);
+        marked = true;
+        check(await io.read(key) == marker);
+        if (await needsActivation()) {
+          check((await api.authenticate()).contains(original.chat.entry.id));
+          sent = true;
+          final receipt = await io.request(original.chat.route('reconnect'), {
+            'activate': true,
+            if (!original.chat.entry.wsl && original.attachEpoch.isNotEmpty)
+              'epoch': original.attachEpoch,
+          });
+          check(receipt['ok'] == true && receipt['connected'] == true);
+        }
+      }
       check((await api.authenticate()).contains(original.chat.entry.id));
       final member = await api.member(
         original.chat.entry,
@@ -244,10 +273,13 @@ extension SessionAttach on Workbench {
                     member.row['connected'] == true &&
                     obj(member.row['access'])['canSend'] == true),
       );
-      check(await io.read(key) == marker);
-      await io.save(key, null);
-      marked = false;
-      check(true);
+      if (!sent) check(next.attachedDesktopOf(original));
+      check(await io.read(key) == (marked ? marker : null));
+      if (marked) {
+        await io.save(key, null);
+        marked = false;
+        check(true);
+      }
       // Invalidate all detached reader scopes before loading the live binding.
       // Never merge pending actions, options or attachments across runtimes.
       _attaching = null;

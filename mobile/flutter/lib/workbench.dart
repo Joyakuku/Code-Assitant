@@ -304,7 +304,8 @@ class Workbench extends ChangeNotifier {
   DisplayPreferences preferences = const DisplayPreferences();
   bool preferencesInvalid = false, savingPreferences = false;
   String? _rawPreferences;
-  ({String scope, String? chat, String? binding})? _resume;
+  ({String scope, String? chat, String? binding, Set<String>? questions})?
+  _resume;
   // A failed transport can leave only a target when previews are disabled.
   // Never use this to restore content or to grant online capabilities.
   bool get awaitingResume =>
@@ -734,7 +735,7 @@ class Workbench extends ChangeNotifier {
     _rootFeed?.close();
     _rootFeed = null;
     _displayEpoch++;
-    refreshing = null;
+    _finishRefresh();
     dirty = false;
   }
 
@@ -795,6 +796,14 @@ class Workbench extends ChangeNotifier {
   }
 
   int? refreshing, _attaching;
+  Completer<void>? _attachAfterRefresh;
+
+  void _finishRefresh() {
+    refreshing = null;
+    _attachAfterRefresh?.complete();
+    _attachAfterRefresh = null;
+  }
+
   bool dirty = false, _directoryDirty = false;
   final _rails = <Object>{};
   bool _targeted = false;
@@ -1337,7 +1346,7 @@ class Workbench extends ChangeNotifier {
     // Explicit reconnect rereads the selected chat under its current binding.
     // This also exposes an unresolved desktop attachment after runtime changes.
     final restore = connected
-        ? (scope: scope, chat: selected?.key, binding: null)
+        ? (scope: scope, chat: selected?.key, binding: null, questions: null)
         : null;
     await disconnect();
     if (!suspended && !connected && phase.isEmpty) {
@@ -1409,6 +1418,9 @@ class Workbench extends ChangeNotifier {
         scope: scope,
         chat: selected?.key,
         binding: view?.binding ?? _expectedBinding,
+        questions: view?.deep == false && view?.meta['requests'] is List
+            ? QuestionForms.versions(view?.cards)
+            : null,
       );
     }
     connection++;
@@ -1865,6 +1877,13 @@ class Workbench extends ChangeNotifier {
           throw ReadingRevoked();
         }
         final expected = _expectedBinding;
+        final priorQuestions =
+            resumingScreen &&
+                _resume?.scope == scope &&
+                _resume?.binding == fresh.binding &&
+                _resume?.chat == fresh.chat.key
+            ? _resume?.questions
+            : null;
         if (view != null && view!.binding != fresh.binding) {
           checkReading(fresh, view);
         }
@@ -2019,7 +2038,7 @@ class Workbench extends ChangeNotifier {
               messages = List.of(merged);
               before = cursor;
               questionForms.sync(fresh, fresh.cards);
-              questionForms.hold(fresh.cards);
+              questionForms.hold(fresh.cards, previous: priorQuestions);
               _persistLocalEditor(local);
               if (canSubmit) resumeTiming?.call(Stage.sendReady);
               watch();
@@ -2110,7 +2129,7 @@ class Workbench extends ChangeNotifier {
         questionForms.sync(fresh, fresh.cards);
         if (first &&
             (resumingScreen || restoringComputer || resumedLocal != null)) {
-          questionForms.hold(fresh.cards);
+          questionForms.hold(fresh.cards, previous: priorQuestions);
         }
         _persistLocalEditor(resumedLocal);
         _expectedBinding = null;
@@ -2254,7 +2273,7 @@ class Workbench extends ChangeNotifier {
         error = '更新失败，请检查连接后刷新';
       }
     } finally {
-      if (current()) refreshing = null;
+      if (current()) _finishRefresh();
       if (current()) {
         _rootFeed?.syncInterval();
         if (beforePublish !=

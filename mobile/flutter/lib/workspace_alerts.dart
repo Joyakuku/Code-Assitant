@@ -157,7 +157,12 @@ extension WorkspaceAlerts on Workbench {
     }
     if (!connected) {
       suspended = false;
-      _resume = (scope: destination, chat: null, binding: null);
+      _resume = (
+        scope: destination,
+        chat: null,
+        binding: null,
+        questions: null,
+      );
       await connect('https://$target', resuming: true);
     }
     final ticket = generation, session = connection;

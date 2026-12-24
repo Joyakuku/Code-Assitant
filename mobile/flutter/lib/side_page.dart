@@ -1,6 +1,7 @@
 import 'chat_timeline.dart';
 import 'timeline_gap.dart';
 import 'question_button.dart';
+import 'question_forms.dart';
 import 'search_controls.dart';
 import 'search_mark.dart';
 import 'message_paths.dart';
@@ -704,7 +705,10 @@ class _SideConversationState extends State<SideConversation>
       }
       pausedBodies = null;
       pausedRows.clear();
-      candidate.questionForms.hold(candidate.view!.cards);
+      candidate.questionForms.hold(
+        candidate.view!.cards,
+        previous: QuestionForms.versions(r.view?.cards),
+      );
       final changed = r.view != null && candidate.resumeEditor(r, pending);
       r.closed = true;
       r = candidate;
@@ -1693,7 +1697,7 @@ class _SideConversationState extends State<SideConversation>
                       await _ack(context, r.space, r.key, marker!);
                     }),
             ),
-          if (v.cards.isNotEmpty && !v.cards.any(r.questionForms.manual))
+          if (v.cards.isNotEmpty && !r.questionForms.compact(v.cards))
             QuestionButton(
               r.questionForms,
               v.cards,
@@ -1781,7 +1785,7 @@ class _SideConversationState extends State<SideConversation>
                   ),
                   Row(
                     children: [
-                      if (v.cards.any(r.questionForms.manual))
+                      if (r.questionForms.compact(v.cards))
                         QuestionButton(
                           r.questionForms,
                           v.cards,

@@ -36,7 +36,7 @@ class BackgroundFixture extends ArchivedSideResumeFixture {
   int running = 2, waiting = 1, taskRev = 1, checks = 0;
   bool complete = true, supported = true, restart = false, race = false;
   int? status, childStatus;
-  bool pendingFinal = false;
+  bool pendingFinal = false, confirmedEmpty = false;
   bool longAnswer = false;
   Completer<void>? delayed;
   final readsInBackground = <String>[];
@@ -97,6 +97,12 @@ class BackgroundFixture extends ArchivedSideResumeFixture {
       data['updateTopics'] = [...data['updateTopics'], 'tasks'];
     }
     if (q['background'] == '1') {
+      if (confirmedEmpty) data['noPendingRequests'] = true;
+      data['readOnly'] = true;
+      data['meta']
+        ..remove('requests')
+        ..['status'] = 'idle'
+        ..['connected'] = true;
       if (pendingFinal) {
         data['pendingFinal'] = true;
       } else {
@@ -341,6 +347,52 @@ void main() {
       await finish(t);
     },
   );
+  for (final (confirmed, expanded) in [
+    (true, false),
+    (false, false),
+    (true, true),
+  ]) {
+    testWidgets(
+      'background completion requires verified idle and respects manual expansion, confirmed=$confirmed expanded=$expanded',
+      (t) async {
+        await start(t);
+        await hide(t);
+        io.running = io.waiting = 0;
+        io.confirmedEmpty = confirmed;
+        if (expanded) w.launchReading!.open.add(('end', 'q'));
+        io.taskRev++;
+        for (final (key, role, phase) in [
+          ('q', 'user', null),
+          ('step', 'assistant', 'commentary'),
+          ('final', 'assistant', 'final_answer'),
+        ]) {
+          io.messages.add({
+            'key': key,
+            'role': role,
+            'version': 'a' * 24,
+            'turnId': 'end',
+            'turnStatus': 'completed',
+            'kind': role == 'user' ? 'userMessage' : 'agentMessage',
+            'phase': ?phase,
+            if (role == 'user') 'originalQuestion': true,
+            'text': key,
+          });
+        }
+        io.signals.add(null);
+        await t.pump();
+        final display = w.launchReading!.mountedRows!;
+        expect(display.last['key'], 'final', reason: w.backgroundStatus);
+        final folded = confirmed && !expanded;
+        expect(display.any((row) => row['key'] == 'step'), !folded);
+        expect(
+          display.singleWhere((row) => row['key'] == 'q')['summary'],
+          folded ? '思考与执行' : null,
+        );
+        expect(io.writes, isEmpty);
+        await finish(t);
+      },
+    );
+  }
   testWidgets('gateway restart and unobserved providers cannot certify idle', (
     t,
   ) async {

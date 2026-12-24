@@ -170,6 +170,66 @@ void main() {
       expect(io.calls[io.calls.indexOf(io.writes.single) - 1], '/api/auth');
     },
   );
+  for (final duringMarker in [false, true]) {
+    test(
+      'verified desktop already online during confirmation, marker=$duringMarker',
+      () async {
+        if (duringMarker) {
+          io.onMarker = () => io.attached = true;
+        } else {
+          io.attached = true;
+        }
+        await attach();
+        expect(io.writes, isEmpty);
+        expect(w.canSubmit, isTrue);
+        expect(w.draft, '离线时写下的问题');
+        expect(w.view!.canAttachSession, isFalse);
+        expect(
+          io.vault.keys.where((key) => key.startsWith('desktop-attach:')),
+          isEmpty,
+        );
+      },
+    );
+  }
+  for (final changed in [false, true]) {
+    test(
+      'connection waits for a passive refresh then checks the epoch, changed=$changed',
+      () async {
+        final hold = io.hold = Completer<void>();
+        final refresh = w.refresh(directory: false);
+        final connecting = attach();
+        expect(w.attachingSession, isTrue);
+        expect(io.writes, isEmpty);
+        if (changed) {
+          io.changes['actions'] = {
+            'read': true,
+            'attach': true,
+            'epoch': 'changed',
+          };
+        }
+        hold.complete();
+        if (changed) {
+          await expectLater(connecting, throwsStateError);
+          expect(io.writes, isEmpty);
+        } else {
+          await connecting;
+          expect(io.writes, hasLength(1));
+          expect(w.canSubmit, isTrue);
+        }
+        await refresh;
+        expect(w.attachingSession, isFalse);
+        expect(w.draft, '离线时写下的问题');
+      },
+    );
+  }
+  test('a newly connected different owner cannot inherit a draft', () async {
+    io.attached = true;
+    io.after['owner'] = 'someone-else';
+    await expectLater(attach(), throwsStateError);
+    expect(io.writes, isEmpty);
+    expect(w.canSubmit, isFalse);
+    expect(w.draft, '离线时写下的问题');
+  });
   test('a saved desktop draft and its receipt are never overwritten', () async {
     final binding = jsonDecode(w.view!.binding) as List;
     binding.last = 'desktop';

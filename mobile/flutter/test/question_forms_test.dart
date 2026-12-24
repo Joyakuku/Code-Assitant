@@ -51,6 +51,69 @@ void main() {
       await t.pumpAndSettle();
     }
 
+    testWidgets('a held request cannot suppress a later live question', (
+      t,
+    ) async {
+      await start(t);
+      io.asyncQuestions = io.skipped = true;
+      await w.refresh();
+      w.questionForms.hold(w.view!.cards);
+      await t.pumpAndSettle();
+      expect(find.text('稍后回答'), findsNothing);
+      io.alter = (p) {
+        final meta = p['meta'];
+        meta['requests'].add(<String, dynamic>{
+          ...meta['requests'].last as Map,
+          'id': 'later',
+          'params': {
+            'questions': [
+              {
+                'id': 'next',
+                'question': '这次要验证哪一端？',
+                'options': [
+                  {'label': '手机'},
+                ],
+              },
+            ],
+          },
+        });
+        meta['approvalVersions'].add({
+          'id': 'later',
+          'version': 'c' * 24,
+          'scope': 'd' * 24,
+        });
+      };
+      await w.refresh();
+      await t.pumpAndSettle();
+      expect(w.view!.cards, hasLength(2));
+      expect(find.text('这次要验证哪一端？'), findsOneWidget);
+      expect(find.text('稍后回答'), findsOneWidget);
+      await tap(t, '稍后回答');
+      expect(io.bodies, isEmpty);
+    });
+    for (final deferred in [true, false]) {
+      testWidgets(
+        'warm resume at the end offers only new questions, deferred=$deferred',
+        (t) async {
+          await start(t);
+          if (deferred) {
+            await ask(t);
+            await tap(t, '稍后回答');
+          }
+          await w.disconnect(pause: true);
+          await t.pump();
+          io.asyncQuestions = io.skipped = true;
+          await w.resumeSession();
+          await t.pumpAndSettle();
+          expect(w.view?.cards, isNotEmpty, reason: w.error);
+          expect(find.text('稍后回答'), deferred ? findsNothing : findsOneWidget);
+          if (!deferred) await tap(t, '稍后回答');
+          expect(io.bodies, isEmpty);
+          await w.disconnect();
+          await t.pump();
+        },
+      );
+    }
     testWidgets('typing is uninterrupted, blur offers pending question', (
       t,
     ) async {

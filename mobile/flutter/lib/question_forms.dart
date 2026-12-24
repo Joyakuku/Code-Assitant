@@ -30,8 +30,24 @@ class QuestionForms {
   final _submitted = <String>{};
   bool presenting = false;
   final _manual = <String>{};
-  void hold(List<Json> cards) => _manual.addAll(cards.map(_key));
+  // A warm handoff retains only the prior version tags, never the form,
+  // answers or grants. A cold start has no baseline and stays manual.
+  static Set<String>? versions(List<Json>? cards) =>
+      cards == null ? null : {for (final card in cards) str(card['version'])};
+  void hold(List<Json> cards, {Set<String>? previous}) {
+    for (final card in cards) {
+      final version = str(card['version']);
+      if (previous == null ||
+          version.isEmpty ||
+          previous.contains(version) ||
+          rows(card['questions']).isEmpty) {
+        _manual.add(_key(card));
+      }
+    }
+  }
+
   bool manual(Json card) => _manual.contains(_key(card));
+  bool compact(List<Json> cards) => cards.any(manual) && !cards.any(waiting);
 
   String _key(Json card) => jsonEncode([
     card['id'],

@@ -310,44 +310,76 @@ void main() {
       expect(w.saveScreen(), isNull);
     });
   });
-  testWidgets(
-    'a passive final answer survives a cold read without another request',
-    (t) async {
-      final io = PassiveFixture(), host = Host();
-      final w = Workbench(io, backgroundHost: host);
-      await w.connect(machine);
-      await t.pump();
-      final owner = DraftUsage.owner(w.scope);
-      io.vault['last:${w.scope}'] = w.view!.chat.key;
-      await w.edit('独立草稿');
-      io.messages.add(row(80));
-      w.hideWindow();
-      await t.pump();
-      expect(w.suspended, isTrue);
-      expect(w.canSubmit, isFalse);
-      expect(w.launchReading!.revision, greaterThan(0));
-      expect(w.launchReading!.mountedRows!.last['key'], 'row-80');
-      io.running = 0;
-      io.taskRev++;
-      io.signals.add(null);
-      await t.pump();
-      await w.screenSaved;
-      final before = io.calls.length;
-      final page = await LaunchReading.read(
-        io,
-        w.host,
-        owner,
-        journal: ReadingJournal(io),
-      );
-      expect(page!.rows.last['key'], 'row-80');
-      expect(jsonEncode(page.rows), isNot(contains('独立草稿')));
-      expect(io.calls.length, before);
-      expect(w.draft, '独立草稿');
-      expect(io.writes, isEmpty);
-      w.dispose();
-      await t.pump();
-      await io.signals.close();
-      await io.shutdown();
-    },
-  );
+  for (final idle in [true, false]) {
+    testWidgets(
+      'a passive final answer survives a cold read without another request, idle=$idle',
+      (t) async {
+        final io = PassiveFixture(), host = Host();
+        final w = Workbench(io, backgroundHost: host);
+        await w.connect(machine);
+        await t.pump();
+        final owner = DraftUsage.owner(w.scope);
+        io.vault['last:${w.scope}'] = w.view!.chat.key;
+        await w.edit('独立草稿');
+        io.messages.addAll([
+          {
+            ...row(78, '原问题'),
+            'role': 'user',
+            'kind': 'userMessage',
+            'turnId': 'closing',
+            'turnStatus': 'completed',
+            'originalQuestion': true,
+          },
+          {
+            ...row(79, '工具详情'),
+            'role': 'activity',
+            'kind': 'processPage',
+            'turnId': 'closing',
+            'turnStatus': 'completed',
+          },
+          {
+            ...row(80),
+            'kind': 'agentMessage',
+            'phase': 'final_answer',
+            'turnId': 'closing',
+            'turnStatus': 'completed',
+          },
+        ]);
+        w.hideWindow();
+        await t.pump();
+        expect(w.suspended, isTrue);
+        expect(w.canSubmit, isFalse);
+        expect(w.launchReading!.revision, greaterThan(0));
+        expect(w.launchReading!.mountedRows!.last['key'], 'row-80');
+        io.confirmedEmpty = idle;
+        io.running = 0;
+        if (idle) io.waiting = 0;
+        io.taskRev++;
+        io.signals.add(null);
+        await t.pump();
+        await w.screenSaved;
+        final before = io.calls.length;
+        final page = await LaunchReading.read(
+          io,
+          w.host,
+          owner,
+          journal: ReadingJournal(io),
+        );
+        expect(page!.rows.last['key'], 'row-80');
+        expect(
+          page.rows.singleWhere((r) => r['key'] == 'row-78')['summary'],
+          idle ? '思考与执行' : null,
+        );
+        expect(jsonEncode(page.rows), isNot(contains('工具详情')));
+        expect(jsonEncode(page.rows), isNot(contains('独立草稿')));
+        expect(io.calls.length, before);
+        expect(w.draft, '独立草稿');
+        expect(io.writes, isEmpty);
+        w.dispose();
+        await t.pump();
+        await io.signals.close();
+        await io.shutdown();
+      },
+    );
+  }
 }

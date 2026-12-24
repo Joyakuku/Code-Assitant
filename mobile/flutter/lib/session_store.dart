@@ -90,10 +90,7 @@ final class SessionStore {
   void record(TurnLayout value) {
     layout = value;
     headers = {
-      for (final e in value.headers.entries)
-        str(e.key['key']): e.value.count == 0
-            ? e.value.label
-            : '思考与执行${e.value.label.isEmpty ? "" : " · ${e.value.label}"}',
+      for (final e in value.headers.entries) str(e.key['key']): e.value.summary,
     };
     expanded = [
       for (final h in value.headers.values.where((h) => h.open).take(10))

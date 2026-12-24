@@ -504,6 +504,7 @@ export struct NativeReadingPage {
     if (this.readingOnly || !card.questions.length || this.turnDiff || this.composing || !this.presented || this.interrupted || this.responding || this.stopping || this.queueOpen || this.imageName ||
         this.previewBlock || this.finding || this.historyOpen || !this.canPrepend ||
         !this.approvals.some((entry: Approval) => entry.version === card.version && entry.id === card.id)) { return; }
+    this.pendingReview = false;
     this.questionVersion = card.version;
   }
   private deferQuestion(): void {
@@ -681,7 +682,7 @@ export struct NativeReadingPage {
   @State queueAvailable: boolean = false;
   private queueOwner: ReaderSnapshot | null = null;
   private queueBack: () => void = () => {};
-  private closeQueue(): void { this.queueOpen = false; this.queueOwner = null; }
+  private closeQueue(): void { this.queueOpen = false; this.queueOwner = null; this.syncQuestion(); }
   private ownsQueue(): boolean {
     const owner = this.queueOwner;
     return !this.readingOnly && !this.interrupted && !!owner && this.queueOpen && this.attached && this.queueAvailable &&
@@ -714,9 +715,14 @@ export struct NativeReadingPage {
       proof.page?.session === this.route.session && !!proof.sideParent === this.side ? proof.questionCount || 0 : 0;
     if (!proof) { this.turnDiff = false; }
     const next: Approval[] = [];
+    let returningForms: Approval[] | null = null;
     if ((ready || sideReady) && proof) {
       const scope = JSON.stringify([proof.verifiedSession, proof.directory, proof.draftGateway, proof.draftAccount,
         proof.sideParent, proof.parentAccount, proof.temporary]);
+      if (this.returning && scope === this.formScope && !!proof.binding && this.formBinding === proof.binding &&
+          new SessionTarget(proof.verifiedSession).provider === 'codex') {
+        returningForms = this.pendingForms;
+      }
       if (scope !== this.formScope || this.formBinding !== proof.binding) {
         this.formBinding = proof.binding;
         this.postponed.clear(); this.questionVersion = '';
@@ -759,7 +765,14 @@ export struct NativeReadingPage {
     this.questionCount = Math.max(this.questionCount - answered, this.questionCards().length);
     if (proof && this.returning) {
       this.returning = false;
-      for (const card of next) { this.postponed.add(card.version); }
+      // A verified warm return can offer new questions once the reader is
+      // idle at the end. Old forms, cold starts and approvals stay manual.
+      for (const card of next) {
+        if (!returningForms || !card.questions.length ||
+            returningForms.some((prior: Approval) => prior.version === card.version && prior.id === card.id)) {
+          this.postponed.add(card.version);
+        }
+      }
       this.pendingReview = next.length > 0 && !this.questionVersion;
     } else if (proof && !next.length) { this.pendingReview = false; }
     this.syncQuestion();
@@ -1580,7 +1593,8 @@ export struct NativeReadingPage {
         proof.binding === result.binding && proof.directory === result.directory && proof.sideParent === result.sideParent &&
         proof.parentAccount === result.parentAccount && proof.temporary === result.temporary &&
         proof.verifiedSession === result.verifiedSession && proof.page?.session === page.session;
-      if (!sameReader || (proof.writerScope && result.writerScope && proof.writerScope !== result.writerScope)) {
+      if (!sameReader || (proof.writerScope && result.writerScope && proof.writerScope !== result.writerScope &&
+          !proof.acceptsDesktop(result))) {
         this.metrics?.probe?.event(30, sameReader ? 4 : 7, this.source.totalCount(), Number(this.following()), Number(explicit));
         this.rejectReading(false); return;
       }
@@ -1608,8 +1622,39 @@ export struct NativeReadingPage {
         }
       }
       const continuous = !this.historyOpen;
-      const timeline = new ReadingWindow(page, route);
-      if (continuous && !explicit && this.timeline) {
+      let timeline = new ReadingWindow(page, route);
+      // A long completed turn can still exceed the recent window. Use at
+      // most the two ordinary older pages that fit in the reading window.
+      // Never install a partial prefix or treat a carried question as proof.
+      const end = page.rows[page.rows.length - 1];
+      let joinedTurn = false;
+      if (continuous && this.following() && this.presented && !this.readingOnly && !this.composing &&
+          (resumed || proof.sourceVersion !== result.sourceVersion) &&
+          !result.liveLabel && !result.questionCount && !result.approvals.length &&
+          /^[a-f0-9]{24}$/.test(result.sourceVersion) && new SessionTarget(page.session).provider === 'codex' &&
+          page.next && !page.gaps && end?.turn && end.turn !== 'history' &&
+          page.rows.every((row: ReadingRow) => row.turn === end.turn && row.turnStatus === 'completed' &&
+            row.completionKnown && !row.originalQuestion) &&
+          page.rows.some((row: ReadingRow) => row.completed && row.phase === 'final_answer' && !row.truncated)) {
+        const candidate = new ReadingWindow(page, route);
+        for (let i = 0; i < 2 && candidate.olderCursor(); i++) {
+          const request = new ReadingRoute('recent', page.session, '', '', candidate.olderCursor());
+          const older = await this.liveRead.read(request, result);
+          if (generation !== this.liveGeneration || !this.attached || this.proof !== proof || this.timeline !== held) { return; }
+          if (older?.denied) { this.rejectReading(older.identityRejected); return; }
+          if (movement !== this.movement || !this.following() || !this.presented || this.paging || this.checking ||
+              this.composing || this.readingOnly) { this.dirty = true; return; }
+          const prefix = older?.page;
+          if (!prefix || prefix.gaps || older?.sourceVersion !== result.sourceVersion ||
+              !prefix.rows.length || prefix.rows[prefix.rows.length - 1].turn !== end.turn) { break; }
+          try { candidate.extend(prefix, true); } catch { break; }
+          if (prefix.rows.some((row: ReadingRow) => row.turn === end.turn && row.originalQuestion)) {
+            timeline = candidate; joinedTurn = true; break;
+          }
+          if (prefix.rows[0].turn !== end.turn) { break; }
+        }
+      }
+      if (!joinedTurn && continuous && !explicit && this.timeline) {
         const joined = timeline.retainBefore(this.timeline);
         if (this.metrics?.probe && page.partialTurn && (joined || page.rows[0]?.turn !== page.partialTurn ||
             proof.page?.partialTurn !== page.partialTurn)) {
@@ -1716,7 +1761,7 @@ export struct NativeReadingPage {
       this.observeActivity(result);
       // The gateway version describes the upstream turn. A missing local
       // chunk can finish under that same version, even after a manual retry.
-      if (!this.side && !result.liveLabel && (proof.sourceVersion !== result.sourceVersion ||
+      if (!this.side && !result.liveLabel && (joinedTurn || proof.sourceVersion !== result.sourceVersion ||
           (sameReader && proof.page?.rows.some((old: ReadingRow) => old.truncated &&
             (old.originalQuestion || (old.role === 'assistant' && old.phase === 'final_answer')) &&
             page.rows.some((fresh: ReadingRow) => !fresh.truncated && fresh.key === old.key &&
@@ -1971,10 +2016,10 @@ export struct NativeReadingPage {
   private back(): void {
     if (this.turnDiff) { this.turnDiff = false; this.syncQuestion(); return; }
     if (this.questionVersion) { this.deferQuestion(); return; }
-    if (this.previewRow) { this.closeBlock(); return; }
+    if (this.previewRow) { this.closeBlock(); this.syncQuestion(); return; }
     if (this.queueOpen) { this.queueBack(); return; }
     if (this.copying) { this.cancelCopy(); return; }
-    if (this.imageName) { if (!this.documentBack()) { this.closePicture(); } return; }
+    if (this.imageName) { if (!this.documentBack()) { this.closePicture(); this.syncQuestion(); } return; }
     if (this.finding) { this.endFind(false); return; }
     if (this.inputBack()) { return; }
     if (this.snapshot) {
@@ -2597,7 +2642,7 @@ export struct NativeReadingPage {
       if (this.previewBlock) {
         ReadingPreview({ block: this.previewBlock, bodySize: this.bodySize,
           current: () => this.presented && !!this.previewRow && this.source.contains(this.previewRow),
-          close: () => this.closeBlock() })
+          close: () => { this.closeBlock(); this.syncQuestion(); } })
       }
       if (this.queueOpen && this.queueOwner && this.online) {
         QueuePanel({ presented: this.presented, connected: this.queueAvailable, registerBack: (back: () => void) => { this.queueBack = back; }, watchQueue: this.watchQueue, journal: this.journal, reader: this.online, proof: this.queueOwner, current: () => this.presented && this.ownsQueue(),
@@ -2606,7 +2651,7 @@ export struct NativeReadingPage {
       if (this.imageName) {
         Column({ space: PageMetrics.pair }) {
           Row({ space: PageMetrics.pair }) {
-            ActionButton({ label: '返回', quiet: true, action: () => { if (!this.documentBack()) { this.closePicture(); } } })
+            ActionButton({ label: '返回', quiet: true, action: () => { if (!this.documentBack()) { this.closePicture(); this.syncQuestion(); } } })
             Scroll() {
               Text(this.imageName).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
                 .width('100%').fontColor($r('app.color.ink')).wordBreak(WordBreak.BREAK_WORD)

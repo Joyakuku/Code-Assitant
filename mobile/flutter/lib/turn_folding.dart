@@ -56,6 +56,8 @@ class TurnHeader {
   final String label;
   final bool open;
   final int count;
+  String get summary =>
+      count == 0 ? label : '思考与执行${label.isEmpty ? "" : " · $label"}';
 }
 
 // Measure before the slivers change. The first surviving row can start below
@@ -264,9 +266,17 @@ class TurnChoices {
       return layout;
     }
     final last = messages.lastOrNull?['turnId'];
+    final requests = source.meta['requests'];
+    final passiveIdle =
+        requests == null &&
+        source.wire['readOnly'] == true &&
+        source.wire['noPendingRequests'] == true &&
+        source.wire['pendingFinal'] != true &&
+        str(source.wire['sourceVersion']).isNotEmpty &&
+        source.meta['status'] == 'idle' &&
+        source.meta['connected'] == true;
     final pending =
-        source.meta['requests'] is! List ||
-        (source.meta['requests'] as List).isNotEmpty ||
+        (requests is List ? requests.isNotEmpty : !passiveIdle) ||
         source.meta['connectionState'] == 'awaiting' ||
         source.active;
     final binding = source.binding;
