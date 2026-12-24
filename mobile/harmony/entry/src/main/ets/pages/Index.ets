@@ -1045,10 +1045,25 @@ struct Index {
   }
   private async openComposer(proof: ReaderSnapshot): Promise<DraftTransfer | null> {
     const account = this.reading, selected = this.workspaceCurrent, listener = this.targets().root;
-    if (!listener || !account || !this.workspaceOpen || !this.onlineReader || !selected() ||
-        this.editableSession !== proof.verifiedSession || !proof.canCompose || !proof.page) { return null; }
+    if (!listener || !account || !this.workspaceOpen || !this.onlineReader || !selected() || !proof.page) { return null; }
+    const reader = this.onlineReader, base = this.activeOrigin;
+    const draftCurrent = (): boolean => {
+      const initial = this.editorProof, visible = this.targets().rootView?.();
+      return proof.prepareDesktop && !!initial && !!visible && !visible.denied &&
+        visible.attachEpoch === proof.attachEpoch &&
+        (visible.writerScope === proof.writerScope || proof.acceptsDesktop(visible)) &&
+        initial.binding === proof.binding &&
+        initial.verifiedSession === proof.verifiedSession && this.targets().selected === proof.verifiedSession &&
+        (!initial.draftGateway || proof.draftGateway === initial.draftGateway) &&
+        (!initial.draftAccount || proof.draftAccount === initial.draftAccount) &&
+        (!initial.directory || proof.directory === initial.directory) &&
+        reader.allowsEditor() && (!this.migrationHold || reader.isolatedDrafts);
+    };
+    if (!(proof.canCompose && this.editableSession === proof.verifiedSession) && !draftCurrent()) { return null; }
     const current = (): boolean => this.workspaceCurrent === selected && selected() && listener === this.targets().root &&
-      this.editableSession === proof.verifiedSession && this.workspaceOpen && this.reading === account;
+      (proof.prepareDesktop ? draftCurrent() && this.onlineReader === reader && this.activeOrigin === base &&
+        this.foreground() && !this.cover && !this.runtime.blocked : this.editableSession === proof.verifiedSession) &&
+      this.workspaceOpen && this.reading === account;
     const session = new DraftTransfer(this.activeOrigin, this.onlineReader, current);
     const model = await session.open(this.archive, account, proof, true);
     if (current()) {

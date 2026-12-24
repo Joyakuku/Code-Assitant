@@ -32,24 +32,28 @@ export class DraftTransfer {
   }
   private active(): boolean { return !this.stopped && this.current(); }
   async open(archive: OfflineArchive, account: ArchiveAccount, proof: ReaderSnapshot, passive: boolean = false): Promise<NativeDraft> {
-    if (this.requested || !this.active() || !proof.canCompose || !proof.page || proof.denied || proof.sideParent ||
+    if (this.requested || !this.active() || (!proof.canCompose && !proof.prepareDesktop) || !proof.page || proof.denied || proof.sideParent ||
         proof.page.session !== proof.verifiedSession) { throw new Error('无法确认编辑目标'); }
     const lease = JSON.stringify([this.base, proof.verifiedSession]);
     if (DraftTransfer.leases.has(lease)) { throw new Error('草稿正在使用'); }
     this.requested = true; this.lease = lease; DraftTransfer.leases.add(lease);
     try {
       const fresh = passive ? proof : await this.reader.recent(proof.verifiedSession, proof.listOffset);
-      if (!this.active() || !fresh?.page || !sameWriter(proof, fresh)) { throw new Error('会话权限已变化'); }
+      if (!this.active() || !fresh?.page || (!sameWriter(proof, fresh) &&
+          !(passive && proof.prepareDesktop && proof.sameAttachment(fresh)))) { throw new Error('会话权限已变化'); }
       const model = new NativeDraft(archive, account, proof.verifiedSession, fresh.page.title, this.reader.isolatedDrafts);
       await model.open();
       if (!this.active()) { throw new Error('页面已切换'); }
       model.requireOwner(async (): Promise<boolean> => !this.stopped && DraftTransfer.leases.has(lease));
-      await model.bindOnline(fresh.draftGateway, fresh.draftAccount, passive, fresh.writerScope);
+      // Compare the encrypted draft against its expected desktop owner. The
+      // detached proof itself remains read-only, with its original writerScope.
+      await model.bindOnline(fresh.draftGateway, fresh.draftAccount, passive,
+        fresh.prepareDesktop ? fresh.desktopComparison : fresh.writerScope, fresh.prepareDesktop);
       if (!this.active()) { throw new Error('页面已切换'); }
       this.commands = new NativeCommands(this.base, this.reader, () => this.active(), archive, account);
       this.opened = fresh;
       model.webReady = !!fresh.webVersion;
-      if (fresh.directory) { model.configureFiles(); }
+      if (fresh.directory && !fresh.prepareDesktop) { model.configureFiles(); }
       model.configure(fresh.canPlan, fresh.canSelectSkills ?
         async (query: string, offset: number, ids: string[]): Promise<ArchiveObject> => {
           if (!this.active() || this.submitting) { throw new Error('编辑器已关闭'); }
@@ -75,8 +79,17 @@ export class DraftTransfer {
   // Adopt only the action set the reader has actually displayed. Never switch
   // the target or reinterpret an in-flight gesture for a different turn.
   refresh(fresh: ReaderSnapshot): boolean {
-    if (!this.editor || !this.opened || !this.active() || !sameWriter(this.opened, fresh)) { return false; }
-    if (!this.submitting) { this.update(fresh, this.editor); }
+    if (!this.editor || !this.opened || !this.active()) { return false; }
+    const detached = this.opened.prepareDesktop;
+    if (!sameWriter(this.opened, fresh) && !(detached && (this.opened.sameAttachment(fresh) ||
+        this.opened.acceptsDesktop(fresh)))) { return false; }
+    if (!this.submitting) {
+      if (detached && fresh.canCompose) {
+        this.editor.desktopReady(fresh.writerScope);
+        if (fresh.directory) { this.editor.configureFiles(); }
+      }
+      this.update(fresh, this.editor);
+    }
     return true;
   }
   private update(fresh: ReaderSnapshot, model: NativeDraft): void {
@@ -105,7 +118,7 @@ export class DraftTransfer {
         return catalog;
       };
     }
-    model.modes = fresh.modes.slice();
+    model.modes = fresh.prepareDesktop ? ['send'] : fresh.modes.slice();
     model.canUpload = model.canAttach && !!fresh.uploadVersion;
     model.currentModel = fresh.model; model.currentEffort = fresh.effort;
     model.readModels = null;
@@ -127,7 +140,7 @@ export class DraftTransfer {
   // observational and never releases the editor or invokes a submission.
   async initialSendReady(): Promise<boolean> {
     const editor = this.editor, proof = this.opened;
-    if (!editor || !proof || proof.activeTurn || editor.fields.text !== this.initialText || !this.active() ||
+    if (!editor || !proof || !proof.canCompose || proof.activeTurn || editor.fields.text !== this.initialText || !this.active() ||
         this.submitting || !editor.allows('send') ||
         editor.files.length || editor.skillIds.length || editor.plan || editor.fields.quotes.length) { return false; }
     const revision = editor.revision(), text = editor.fields.text;
@@ -281,7 +294,8 @@ export class DraftTransfer {
   }
   async submit(mode: string, claimed?: (preview: string, count: number) => void,
     operation?: GatewayOperation): Promise<string> {
-    const model = this.editor, proof = this.opened;
+    const model = this.editor;
+    let proof = this.opened;
     const commands = this.commands, queued = mode === 'pending' || mode === 'check';
     if (!commands || !model || !proof || !this.active() || this.submitting || (!queued && !model.allows(mode))) {
       return 'blocked';
@@ -290,6 +304,24 @@ export class DraftTransfer {
     const revision = model.revision(), fields = JSON.stringify(model.fields.value());
     let attempted = false;
     try {
+      if (proof.prepareDesktop) {
+        const original = proof;
+        const unchanged = (): boolean => this.active() && this.opened === original &&
+          model.revision() === revision && JSON.stringify(model.fields.value()) === fields &&
+          !model.pending().length && !model.files.length && !model.plan && !model.skillIds.length;
+        if (mode !== 'send' || !unchanged() || !await model.unchanged() || !unchanged()) { return 'blocked'; }
+        // One user gesture, one activation at most. No message, receipt or
+        // attachment goes to the activation endpoint.
+        try {
+          if (!await this.reader.connectDesktop(original, unchanged) || !unchanged()) { return 'connection'; }
+        } catch {
+          return 'connection';
+        }
+        const live = await this.reader.recent(original.verifiedSession, original.listOffset);
+        if (!unchanged() || !live || !original.acceptsDesktop(live) || live.attachEpoch !== original.attachEpoch ||
+            !live.modes.includes('send') || !await model.unchanged() || !unchanged()) { return 'connection'; }
+        proof = live;
+      }
       if (queued) {
         const item = model.pending()[0], id = item?.['id'] as string, body = item?.['body'] as ArchiveObject;
         if (!body || item['state'] !== (mode === 'check' ? 'checking' : 'pending') ||
@@ -336,9 +368,11 @@ export class DraftTransfer {
       }
       const payload = JSON.parse(JSON.stringify(body)) as ArchiveObject;
       payload['id'] = id;
+      const verifiedScope = proof.writerScope;
       const result = await commands.send(proof, payload, async (): Promise<boolean> => {
         if (!this.active() || !model.allows(mode) || model.files !== files || model.plan !== plan ||
             JSON.stringify(model.skillIds) !== JSON.stringify(ids) || JSON.stringify(model.fields.value()) !== fields) { return false; }
+        if (this.opened?.prepareDesktop) { model.desktopReady(verifiedScope); }
         attempted = await model.claim(id, body, revision, false);
         if (attempted) {
           try { claimed?.((body['text'] as string).slice(0, 160), files.length); }

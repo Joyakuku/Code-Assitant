@@ -110,7 +110,8 @@ export class WorkspaceCatalog {
       const id = JSON.stringify([data.entry, data.host, backend, project ? 'project' : 'cwd', project || path]);
       let group = groups.get(id);
       if (!group) {
-        const title = (project && label(row, 'projectName')) || path.split(/[\\/]/).pop() || path || '未分配';
+        const title = (project && label(row, 'projectName')) ||
+          (projectKey === data.host + '|unassigned' || label(row, 'projectName') === '未归类' ? '未归类' : '') || path.split(/[\\/]/).pop() || path || '未分配';
         const header = new DirectoryItem(id, title, true);
         header.path = path;
         group = new WorkspaceGroup(header, project, backend);
@@ -147,7 +148,7 @@ export class WorkspaceCatalog {
       b.header.time - a.header.time || a.header.key.localeCompare(b.header.key));
     for (const group of sorted) {
       const header = group.header;
-      if ((names.get(header.title) || 0) > 1) {
+      if ((group.project || header.title !== '未归类') && (names.get(header.title) || 0) > 1) {
         const same = (paths.get(JSON.stringify([header.title, header.path])) || 0) > 1;
         header.subtitle = [header.path, same ? group.project : '', same ? group.backend : ''].filter((part: string) => !!part).join(' · ');
       }

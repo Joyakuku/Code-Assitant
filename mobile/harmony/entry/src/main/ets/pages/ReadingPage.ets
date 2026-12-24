@@ -481,6 +481,11 @@ export struct NativeReadingPage {
   private updateInput: () => void = () => {};
   private quoteInput: (text: string, key: string) => void = () => {};
   private inputBack: () => boolean = () => false;
+  private draftInput(): ReaderSnapshot | null {
+    if (this.connectAvailable && this.attached && !this.interrupted && !this.historyOpen &&
+        this.proof?.prepareDesktop) { return this.proof; }
+    return this.currentInput();
+  }
   private currentInput(): ReaderSnapshot | null {
     return this.attached && (this.composeReady || this.sideReady) && !this.interrupted ? this.proof : null;
   }
@@ -2564,9 +2569,9 @@ export struct NativeReadingPage {
             resumeAction: this.initialPage ? this.connectionAction : this.resumeAction,
             resumeTap: () => { if (this.initialPage) { this.connectionTap(); } else { this.resumeTap(); } },
             pendingReview: this.pendingReview,
-            reviewReturned: () => { this.reviewReturned(); }, acceptFrame: this.acceptFrame, acceptPng: use => { this.addPicture = use; }, reader: () => this.online, current: () => this.currentInput(),
-            workspaceCurrent: () => !this.readingOnly && this.presented && !!this.currentInput() && this.canPrepend && !this.finding,
-            ready: this.composeReady || this.sideReady, connecting: this.connectingEditor,
+            reviewReturned: () => { this.reviewReturned(); }, acceptFrame: this.acceptFrame, acceptPng: use => { this.addPicture = use; }, reader: () => this.online, current: () => this.draftInput(),
+            workspaceCurrent: () => !this.readingOnly && this.presented && !!this.draftInput() && this.canPrepend && !this.finding,
+            ready: this.composeReady || this.sideReady || !!this.draftInput()?.prepareDesktop, connecting: this.connectingEditor,
             connectAvailable: this.connectAvailable && !this.historyOpen, recover: () => { this.recoverInput(); },
             openComposer: this.openComposer, openSide: this.openSide, metrics: this.metrics, newChat: this.canCreate() ? this.newChat : null,
             canManage: this.queueAvailable && !this.historyOpen, canStop: !!this.stopVersion && !this.historyOpen, reject: this.reject,

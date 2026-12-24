@@ -31,6 +31,21 @@ void main() {
     store.dispose();
     await io.events.close();
   });
+  test('unassigned groups never expose the directory in the subtitle', () {
+    final groups = catalog([
+      for (final cwd in ['/work/alpha', '/other/beta'])
+        Chat(w.entry!, {
+          'cwd': cwd,
+          'projectName': '未归类',
+          'projectKey': 'local|unassigned',
+        }),
+    ], (_) => Activity.none);
+    expect(groups, hasLength(2));
+    expect(
+      groups.every((group) => group.name == '未归类' && group.subtitle.isEmpty),
+      isTrue,
+    );
+  });
   test(
     'full paths, backend, explicit project, unassigned and pinned identities',
     () {

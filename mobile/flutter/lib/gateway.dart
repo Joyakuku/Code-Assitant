@@ -180,6 +180,7 @@ class Chat {
   String get title =>
       str(row['title']).trim().isEmpty ? '新对话' : str(row['title']);
   String get project {
+    if (row['projectKey'] == '${entry.host}|unassigned') return '未归类';
     final name = str(row['projectName']);
     if (name.isNotEmpty) return name;
     final path = str(

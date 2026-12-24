@@ -419,8 +419,14 @@ export class NativeDraft {
     } finally { this.busy = false; }
   }
   private writerScope: string = '';
+  // Local draft ownership only. No outbox claims before a verified live read.
+  private awaitingDesktop: boolean = false;
+  desktopReady(liveScope: string): void {
+    if (!liveScope || liveScope !== this.writerScope) { throw new Error('原桌面草稿归属已变化'); }
+    this.awaitingDesktop = false;
+  }
   afterEdit: (() => void) | null = null;
-  async bindOnline(gateway: string, account: string, passive: boolean = false, writerScope: string = ''): Promise<void> {
+  async bindOnline(gateway: string, account: string, passive: boolean = false, writerScope: string = '', awaitingDesktop: boolean = false): Promise<void> {
     if (!this.started || this.sealed || this.busy || !this.owner || !/^[a-f0-9]{64}$/.test(gateway) ||
         !/^[a-f0-9]{64}$/.test(account)) { throw new Error('请核对编辑权限'); }
     await this.checkOwner();
@@ -435,6 +441,7 @@ export class NativeDraft {
         throw new Error('本机草稿归属待确认');
       }
       this.writerScope = writerScope;
+      this.awaitingDesktop = awaitingDesktop;
       if (this.saved['canSend'] === true) { return row; }
       const next = cloneDraft(this.saved);
       next['account'] = account; next['gateway'] = gateway; next['canSend'] = true;
@@ -449,7 +456,7 @@ export class NativeDraft {
   // Persist an intent before starting network I/O. Only first-time delivery
   // may claim a pending entry. Neither an error nor a restart resets checking.
   async claim(id: string, body: ArchiveObject, revision: number, queued: boolean): Promise<boolean> {
-    if (!this.owner || !this.bound() || this.busy || revision !== this.stamp) { return false; }
+    if (this.awaitingDesktop || !this.owner || !this.bound() || this.busy || revision !== this.stamp) { return false; }
     this.busy = true;
     try {
       await this.checkOwner();
@@ -542,7 +549,7 @@ export class NativeDraft {
   }
   canQueue(): boolean {
     if (this.fields.text === '/' || (this.fields.text.startsWith('/') && !!commandName(this.fields.text))) { return false; }
-    return this.bound() && !this.plan && !this.files.length && !this.skillIds.length && !this.extras() &&
+    return !this.awaitingDesktop && this.bound() && !this.plan && !this.files.length && !this.skillIds.length && !this.extras() &&
       (!this.fields.quotes.length || this.quotable()) &&
       this.pending().every((item: ArchiveObject) => item['state'] === 'pending' &&
         typeof (item['body'] as ArchiveObject)['text'] === 'string' && !!item['createdAt']);

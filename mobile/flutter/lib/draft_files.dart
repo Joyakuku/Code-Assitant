@@ -8,7 +8,11 @@ extension DraftFiles on Workbench {
       !outbox.occupied &&
       !SlashInput(draft).reserved &&
       recovery.compose &&
-      view?.canSend == true &&
+      (view?.canSend == true ||
+          view?.connectOnSend == true &&
+              plainDesktopDraft &&
+              !reading &&
+              !picking) &&
       composition.available(view!) &&
       !projectBusy &&
       !busy &&

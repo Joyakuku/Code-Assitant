@@ -1906,6 +1906,7 @@ class Workbench extends ChangeNotifier {
         final old = view;
         if (old != null &&
             attached == null &&
+            !pending.startsWith('attach:') &&
             rows(fresh.wire["files"]).isEmpty &&
             samePayload(old.chat.row, fresh.chat.row) &&
             samePayload(old.wire, fresh.wire) &&
@@ -1989,7 +1990,12 @@ class Workbench extends ChangeNotifier {
           final savedQuotes = DraftQuotes.restore(await read('quotes:$key'));
           final savedMail = Outbox.restore(await read('outbox:$key'));
           final attempt = await read('pending:$key') ?? '';
-          final attach = attachKey == null ? '' : await read(attachKey) ?? '';
+          var attach = attachKey == null ? '' : await read(attachKey) ?? '';
+          if (attempt.isEmpty &&
+              attach.isNotEmpty &&
+              await _settleAttachment(fresh, attach, current)) {
+            attach = '';
+          }
           final options = Composition.restore(await read('composition:$key'));
           final attachments = DraftAttachment.restore(await read('files:$key'));
           if (!current()) return;
@@ -2076,6 +2082,17 @@ class Workbench extends ChangeNotifier {
           _visit?.restored();
           _visit?.content();
           _visit = null;
+        }
+        if (!first && pending.startsWith('attach:')) {
+          final marker = pending;
+          if (await _settleAttachment(
+            fresh,
+            marker,
+            () => current() && pending == marker,
+          )) {
+            pending = '';
+          }
+          if (!current()) return;
         }
         // Budget before publishing a new snapshot or surrendering the local view.
         final window = result.window.withContext(fresh.wire);
@@ -2446,6 +2463,11 @@ class Workbench extends ChangeNotifier {
       error = '草稿未保存';
       notifyListeners();
     }
+  }
+
+  void _reportComposerError(String message) {
+    error = message;
+    notifyListeners();
   }
 
   void _notifyQueue() => notifyListeners();

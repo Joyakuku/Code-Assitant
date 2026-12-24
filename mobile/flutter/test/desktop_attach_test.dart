@@ -96,10 +96,8 @@ void main() {
         ),
       );
       await t.pumpAndSettle();
-      await t.tap(find.text('连接原桌面会话'));
-      await t.pumpAndSettle();
-      expect(find.textContaining('应用管理'), findsOneWidget);
-      await t.tap(find.text('取消'));
+      expect(find.text('连接原桌面会话'), findsNothing);
+      expect(w.view!.desktopReadHint, contains('应用管理'));
       await t.pumpAndSettle();
       expect(io.writes, isEmpty);
       expect(w.draft, '离线时写下的问题');
@@ -107,6 +105,92 @@ void main() {
       await w.disconnect();
     },
   );
+
+  Future<void> prepareSend() async {
+    final epoch = 'a' * 64;
+    io.changes['actions'] = {
+      'read': true,
+      'attach': true,
+      'epoch': epoch,
+      'send': false,
+    };
+    io.after['actions'] = {
+      'read': true,
+      'attach': false,
+      'epoch': epoch,
+      'send': true,
+    };
+    await w.refresh();
+    expect(w.canSubmit, isTrue);
+    expect(io.writes, isEmpty);
+  }
+
+  test(
+    'send gesture connects once then submits exactly the typed text',
+    () async {
+      await prepareSend();
+      final key = w.draftKey;
+      final result = await w.sendFromComposer(w.view!);
+      expect(result, isTrue, reason: w.error);
+      expect(io.writes.map((s) => Uri.parse(s).pathSegments.last), [
+        'reconnect',
+        'delivery',
+      ]);
+      expect(io.bodies.first.containsKey('text'), isFalse);
+      expect(io.bodies.last['text'], '离线时写下的问题');
+      expect(io.vault['draft:$key'], isNull);
+    },
+  );
+
+  for (final code in [400, 409]) {
+    test(
+      'connection rejection $code leaves the draft and no receipt lock',
+      () async {
+        await prepareSend();
+        io.rejection = code;
+        expect(await w.sendFromComposer(w.view!), isFalse);
+        expect(w.pending, isEmpty);
+        expect(w.draft, '离线时写下的问题');
+        expect(io.writes, hasLength(1));
+        expect(w.canSubmit, isTrue);
+      },
+    );
+  }
+
+  test(
+    'fresh desktop proof resolves a lost attach without replaying it',
+    () async {
+      await prepareSend();
+      io.lose = true;
+      expect(await w.sendFromComposer(w.view!), isFalse);
+      expect(w.pending, startsWith('attach:'));
+      io.lose = false;
+      io.attached = false;
+      await w.refresh();
+      expect(w.pending, isEmpty);
+      expect(io.writes, hasLength(1));
+      expect(w.draft, '离线时写下的问题');
+    },
+  );
+
+  test('second tap during activation does not dispatch twice', () async {
+    await prepareSend();
+    io.receipt = Completer();
+    final firstTap = w.sendFromComposer(w.view!);
+    await io.posted.future;
+    expect(await w.sendFromComposer(w.view!), isFalse);
+    io.receipt!.complete();
+    expect(await firstTap, isTrue);
+    expect(io.writes, hasLength(2));
+  });
+
+  test('owner change during activation never sends the draft', () async {
+    await prepareSend();
+    io.after['owner'] = 'different';
+    expect(await w.sendFromComposer(w.view!), isFalse);
+    expect(io.writes, hasLength(1));
+    expect(w.draft, '离线时写下的问题');
+  });
 
   test('confirmed history posts the epoch without a message', () async {
     final epoch = 'a' * 64;
@@ -129,7 +213,8 @@ void main() {
       'canSend': true,
     };
     await w.refresh();
-    expect(w.canSubmit, isFalse);
+    expect(w.canSubmit, isTrue);
+    expect(w.view!.canSend, isFalse);
     await attach();
     expect(io.bodies.single, {'activate': true, 'epoch': epoch});
   });

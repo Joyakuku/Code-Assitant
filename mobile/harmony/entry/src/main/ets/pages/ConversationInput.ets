@@ -350,7 +350,7 @@ export struct ConversationInput {
     const operation = GatewayHttp.begin(mode === 'check' ? 'check' : 'main');
     this.openingDraft = true;
     this.submitStatus = mode === 'check' ? '正在核对回执' : mode === 'queue' ? '正在核对排队条件' :
-      mode === 'steer' ? '正在核对补充条件' : '正在核对发送条件';
+      mode === 'steer' ? '正在核对补充条件' : this.current()?.prepareDesktop ? '正在连接原桌面会话' : '正在核对发送条件';
     this.checkInput(this.editingDraft, mode);
     operation?.mark('feedback');
     try {
@@ -366,6 +366,10 @@ export struct ConversationInput {
       }, operation);
       operation?.mark(status);
       if (session !== this.transferDraft) { return; }
+      if (status === 'connection') {
+        this.toast('未连接到原桌面会话，消息未发送，输入已保留');
+        this.refresh(); return;
+      }
       if (status === 'blocked' || status === 'waiting') {
         this.toast(status === 'waiting' ? '会话暂时无法接收新消息。输入已保留，请稍后再发' :
           '未能核实发送条件，输入已保留');

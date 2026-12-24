@@ -353,6 +353,13 @@ export class ReaderSnapshot {
   // Comparison only. It cannot replace the live writer identity or grant actions.
   desktopComparison: string = '';
   liveDesktop: boolean = false;
+  // A versioned, detached local root may edit text. This is not a command grant.
+  get prepareDesktop(): boolean {
+    return this.canConnectDesktop && !this.canCompose && !this.denied && !this.sideParent && !this.temporary &&
+      !!this.binding && !!this.verifiedSession && this.page?.session === this.verifiedSession &&
+      !!this.directory && !!this.draftAccount && !!this.draftGateway && !!this.desktopComparison &&
+      /^[a-f0-9]{64}$/.test(this.attachEpoch);
+  }
   acceptsDesktop(other: ReaderSnapshot): boolean {
     return !this.canCompose && !this.denied && !other.denied && other.canCompose && other.liveDesktop &&
       !!this.desktopComparison && this.desktopComparison === other.writerScope &&

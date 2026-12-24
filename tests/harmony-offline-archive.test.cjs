@@ -870,6 +870,19 @@ test('A03 A07 directory consumes growing host prefixes and revalidates a session
  }finally{f.close();}
 });
 
+test('A03 unassigned headers hide paths but keep independent directory search',async()=>{
+ const f=await fixture();try{
+  const {reader,model,catalog,dsh}=directoryFixture(f);
+  catalog.sessions=['one','two'].map(id=>({id,cwd:'/work/'+id,title:id,source:'desktop',
+    projectKey:'local|unassigned',projectName:'未归类'}));
+  model.replace(await reader.directory(dsh));
+  const headers=model.rows('',false,'').filter(item=>item.group);
+  assert.equal(headers.length,2);
+  assert(headers.every(item=>item.title==='未归类'&&!item.subtitle));
+  assert.equal(model.rows('/work/one',false,'').filter(item=>!item.group).length,1);
+ }finally{f.close();}
+});
+
 test('A03 workspace retains collapse across searches, separates duplicate names and excludes non-root or foreign rows',async()=>{
  const f=await fixture();
  try{
@@ -1846,6 +1859,46 @@ async function transferFixture(f,directory=""){
  const open=owner=>owner.open(f.archive,f.account,proof);
  const take=()=>open(transfer);
  return {...draft,state,proof,transfer,take,create,acquire:open};
+}
+
+for(const variant of ['ok','rejected','switched','owner','edited','lost']){
+ test('A08 detached desktop first send '+variant,async()=>{
+  const f=await fixture();try{
+   const {snapshot,transfer,session,state,read}=await transferFixture(f,'/work');
+   const {wire,reader}=snapshot,epoch='e'.repeat(64);
+   Object.assign(wire.meta,{connected:false,status:'notLoaded',requests:[],
+    access:{source:'desktop',runtime:null,canSend:true,canReconnect:true,readOnly:false},
+    actions:{read:true,attach:true,send:false,epoch}});
+   const proof=await reader.recent(session,0);
+   assert(proof.prepareDesktop&&!proof.canCompose);
+   const editor=await transfer.open(f.archive,f.account,proof,true);
+   const send=f.context.GatewayHttp.prototype.json;
+   let connects=0;
+   f.context.GatewayHttp.prototype.json=async function(...args){
+    if(!args[1].includes('/reconnect?'))return send.apply(this,args);
+    connects++;assert.deepEqual(JSON.parse(args[3]),{activate:true,epoch});
+    if(variant==='rejected')throw Error('HTTP 409');
+    if(variant==='switched')state.active=false;
+    if(variant==='edited')editor.fields.text='B';
+    if(variant==='owner')wire.meta.owner='other';
+    Object.assign(wire.meta,{connected:true,status:'idle',actions:{read:true,attach:false,send:true,epoch}});
+    wire.meta.access.runtime='desktop';return {ok:true,connected:true};
+   };
+   assert(editor.allows('send'));assert(!editor.canQueue());assert.equal(connects,0);
+   state.lost=variant==='lost';
+   const results=await Promise.all([transfer.submit('send'),transfer.submit('send')]);
+   assert.equal(connects,1);assert.equal(results[1],'blocked');
+   if(variant==='ok'||variant==='lost'){
+    assert.equal(results[0],variant==='lost'?'unknown':'submitted');
+    assert.deepEqual(state.posts.map(item=>item.text),['A']);
+   }else{
+    assert.equal(state.posts.length,0);assert.equal((await read()).value.draft.text,'A');
+    if(variant==='rejected')assert.equal(results[0],'connection');
+    assert.equal((await read()).value.outbox.length,0);
+   }
+   await transfer.release();
+  }finally{f.close();}
+ });
 }
 
 test('A08 A14 native editing is exclusive and explicitly delivers A once without clearing B',async()=>{

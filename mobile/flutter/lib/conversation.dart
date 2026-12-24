@@ -758,7 +758,11 @@ class _ConversationState extends State<Conversation>
         }
         final controls = ComposerControls(w), input = SlashInput(w.draft);
         final tools = _toolDisplay = (
-          hint: s.writable
+          hint: s.connectOnSend
+              ? (s.desktopReadHint.isEmpty
+                    ? '发消息给 Codex，发送时连接原会话'
+                    : s.desktopReadHint)
+              : s.writable
               ? '发消息给 ${s.chat.entry.deep ? 'DeepSeek' : 'Codex'}'
               : s.desktopReadHint.isNotEmpty && !s.canAttachSession
               ? s.desktopReadHint
@@ -788,7 +792,7 @@ class _ConversationState extends State<Conversation>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (s.canAttachSession && w.pending.isEmpty)
+                if (s.canAttachSession && !s.connectOnSend && w.pending.isEmpty)
                   TextButton.icon(
                     onPressed: locked || w.reading || w.picking
                         ? null
@@ -1052,9 +1056,9 @@ class _ConversationState extends State<Conversation>
                             IconButton.filled(
                               tooltip: '发送',
                               onPressed: w.canSubmit && w.draft != "/"
-                                  ? () => w.act(s, 'send')
+                                  ? () => w.sendFromComposer(s)
                                   : null,
-                              icon: w.busy
+                              icon: w.busy || w.attachingSession
                                   ? const SizedBox.square(
                                       dimension: 20,
                                       child: CircularProgressIndicator(

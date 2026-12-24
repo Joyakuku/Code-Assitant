@@ -108,6 +108,15 @@ extension AttachmentIdentity on Snapshot {
     return '';
   }
 
+  // Only a current, versioned local Desktop grant supports the send gesture.
+  bool get connectOnSend =>
+      !chat.entry.wsl &&
+      canAttachSession &&
+      RegExp(r'^[a-f0-9]{64}$').hasMatch(attachEpoch) &&
+      actionAllowed('read') &&
+      access['runtime'] == null &&
+      !chat.readOnly;
+
   bool get canAttachSession =>
       attachmentIdentity != null &&
       meta['connected'] == false &&
@@ -173,13 +182,98 @@ extension AttachmentIdentity on Snapshot {
 extension SessionAttach on Workbench {
   bool get attachingSession => _attaching == generation;
 
+  bool get plainDesktopDraft =>
+      files.isEmpty &&
+      quotes.items.isEmpty &&
+      composition.encoded == null &&
+      !outbox.occupied &&
+      draft.trim().isNotEmpty &&
+      draft.length <= 100000;
+
+  Future<bool> sendFromComposer(Snapshot original) async {
+    if (!canSubmit || view?.proof != original.proof) return false;
+    if (!original.connectOnSend) return act(original, 'send');
+    final ticket = generation, text = draft, key = draftKey;
+    if (!plainDesktopDraft || picking || reading) return false;
+    final nextTicket = ticket + 1;
+    try {
+      await attachSession(original, ticket, forSend: true);
+    } on StateError catch (e) {
+      if (ticket == generation && view?.binding == original.binding) {
+        _reportComposerError(e.message);
+        if (pending.isEmpty) await refresh();
+      } else if (generation == nextTicket &&
+          view?.chat.key == original.chat.key) {
+        _reportComposerError(e.message);
+      }
+      return false;
+    }
+    final live = view;
+    if (generation != nextTicket ||
+        live == null ||
+        !live.attachedDesktopOf(original) ||
+        live.attachEpoch != original.attachEpoch ||
+        !live.canSend ||
+        !canSubmit ||
+        !plainDesktopDraft ||
+        draft != text) {
+      if (generation == nextTicket && live?.chat.key == original.chat.key) {
+        _reportComposerError('会话或草稿已变化，未发送，请核对当前输入');
+      }
+      return false;
+    }
+    final accepted = await act(live, 'send');
+    // The detached editor and live editor have different storage keys.
+    try {
+      if (accepted &&
+          generation == nextTicket &&
+          draftKey != key &&
+          await io.read('draft:$key') == text &&
+          generation == nextTicket) {
+        await io.save('draft:$key', null);
+      }
+    } catch (_) {
+      if (generation == nextTicket) {
+        _reportComposerError('消息已提交，旧草稿未能清理');
+      }
+    }
+    return accepted;
+  }
+
+  Future<bool> _settleAttachment(
+    Snapshot fresh,
+    String marker,
+    bool Function() current,
+  ) async {
+    // Only a verified, versioned read can settle a legacy activation marker.
+    // This key is separate from send, approval and queue receipts.
+    if (!marker.startsWith('attach:') ||
+        fresh.chat.entry.wsl ||
+        fresh.attachmentIdentity == null ||
+        !current() ||
+        !(fresh.connectOnSend ||
+            fresh.writable &&
+                fresh.access['runtime'] == 'desktop' &&
+                fresh.actionAllowed('read') &&
+                RegExp(r'^[a-f0-9]{64}$').hasMatch(fresh.attachEpoch))) {
+      return false;
+    }
+    final key = _attachKey(fresh);
+    if (await io.read(key) != marker || !current()) return false;
+    await io.save(key, null);
+    return current();
+  }
+
   String _attachKey(Snapshot s) =>
       '${s.chat.entry.wsl ? 'wsl' : 'desktop'}-attach:${jsonEncode([scope, s.attachmentIdentity])}';
 
   Future<void> attachSession(
     Snapshot original,
-    int ticket,
-  ) => projectMutation(() async {
+    int ticket, {
+    bool forSend = false,
+  }) => projectMutation(() async {
+    final initialText = draft;
+    bool adopted = false;
     bool current() =>
         connected &&
         !suspended &&
@@ -189,6 +283,7 @@ extension SessionAttach on Workbench {
         entry == original.chat.entry &&
         selected?.key == original.chat.key &&
         pending.isEmpty &&
+        (!forSend || draft == initialText && plainDesktopDraft) &&
         view?.binding == original.binding &&
         view?.canAttachSession == true &&
         view?.attachEpoch == original.attachEpoch &&
@@ -273,7 +368,10 @@ extension SessionAttach on Workbench {
                     member.row['connected'] == true &&
                     obj(member.row['access'])['canSend'] == true),
       );
-      if (!sent) check(next.attachedDesktopOf(original));
+      if (!sent || forSend) check(next.attachedDesktopOf(original));
+      if (forSend) {
+        check(next.canSend && next.attachEpoch == original.attachEpoch);
+      }
       check(await io.read(key) == (marked ? marker : null));
       if (marked) {
         await io.save(key, null);
@@ -301,17 +399,32 @@ extension SessionAttach on Workbench {
           pending.isEmpty &&
           files.isEmpty &&
           composition.skills.isEmpty &&
-          composition.mode == null) {
+          composition.mode == null &&
+          quotes.items.isEmpty &&
+          !outbox.occupied) {
         await edit(originalDraft);
+        adopted = true;
       }
-    } catch (_) {
-      if (marked && !sent) {
+      if (forSend && !adopted) {
+        throw StateError('已有桌面草稿，未发送，请核对当前输入');
+      }
+    } catch (failure) {
+      final rejected =
+          failure is GatewayHttpFailure &&
+          const {400, 401, 403, 404, 409}.contains(failure.status);
+      if (marked && (!sent || rejected && !original.chat.entry.wsl)) {
         try {
           if (await io.read(key) == marker) await io.save(key, null);
           marked = false;
         } catch (_) {}
       }
       if (marked && generation == ticket) pending = marker;
+      if (forSend && generation == ticket + 1 && failure is StateError) rethrow;
+      if (rejected) {
+        throw StateError(
+          failure.denied ? '未发送，请核对当前登录和访问权限' : '桌面会话状态已变化，消息未发送，可重新发送',
+        );
+      }
       throw StateError(sent ? '连接结果待核对，请在电脑上检查原会话' : '未连接，请刷新并核对原会话');
     } finally {
       if (_attaching == ticket) _attaching = null;
