@@ -2,16 +2,15 @@
 import argparse
 import datetime
 import json
-import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from bridge.features.releases import manifest as m
+from scripts import gateway_assembly
 
 
 def version():
@@ -29,22 +28,20 @@ def version():
 
 
 def archive(out):
-    files = subprocess.check_output(['git', 'ls-files', '-z', '--', 'bridge', 'desktop.py', 'run.py', 'manage.py', 'stop.py', 'requirements-optional.txt', 'requirements-tray.txt',
-                                     'gateway-version.json', 'LICENSE', 'NOTICE', 'scripts/gateway-resources.json'],
-                                    cwd=ROOT).decode().split('\0')[:-1]
+    # Read one immutable tree, independent of Windows executable flags and CRLF.
+    commit = gateway_assembly.git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
+    files = gateway_assembly.paths(commit)
+    files.pop('scripts/build-native-gateway.py', None)  # Native-only build tool.
     if not {'run.py', 'manage.py', 'desktop.py', 'gateway-version.json', 'bridge/app/lifecycle.py'} <= set(files):
         raise ValueError('Incomplete gateway archive')
     with zipfile.ZipFile(out / m.ASSETS['gateway', 'public'], 'w') as z:
         # v0.11.0 requires this filename during staging. It is never served.
         z.writestr(zipfile.ZipInfo('web/assets.json'), b'{}\n')
-        for name in sorted(files):
-            path = ROOT / name
-            if path.is_symlink() or not path.is_file():
-                raise ValueError('Unexpected source path')
+        for name, mode, data in gateway_assembly.blobs(dict(sorted(files.items()))):
             info = zipfile.ZipInfo(name)
             info.create_system = 3
-            info.external_attr = (0o100755 if os.access(path, os.X_OK) else 0o100644) << 16
-            z.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            info.external_attr = int(mode, 8) << 16
+            z.writestr(info, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
 
 def android_package():

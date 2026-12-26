@@ -111,20 +111,38 @@ class ResourceLayoutTests(unittest.TestCase):
             self.assertFalse(gateway_resources_ready(root))
 
     def test_v1_archive_retains_only_inert_installer_marker(self):
-        import runpy
+        import subprocess
         from unittest.mock import patch
         import zipfile
-        # Exercise the real archiver against a fixed Git inventory even in a
-        # partially staged checkout. The previous installer requires this name.
-        archive = runpy.run_path(str(ROOT / 'scripts/release.py'))['archive']
+        from scripts import gateway_assembly, release
+
         files = ['desktop.py', 'run.py', 'manage.py', 'gateway-version.json', 'bridge/app/lifecycle.py',
                  'bridge/api/httpd.py', 'bridge/features/releases/launcher.py', 'scripts/gateway-resources.json']
         with tempfile.TemporaryDirectory() as directory:
-            with patch('subprocess.check_output', return_value=('\0'.join(files) + '\0').encode()) as git:
-                archive(Path(directory))
-            self.assertNotIn('web', git.call_args.args[0])
+            root = Path(directory)
+
+            def git(*args):
+                subprocess.run(['git', '-c', 'core.autocrlf=false', *args], cwd=root,
+                               stdout=subprocess.PIPE, check=True)
+
+            git('init', '--quiet')
+            for name in [*files, 'scripts/build-native-gateway.py', 'web/private.html']:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(b'committed\n')
+            git('add', '.')
+            git('update-index', '--chmod=+x', 'run.py')
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org',
+                'commit', '--quiet', '--no-gpg-sign', '-m', 'fixture')
+            (root / 'run.py').write_bytes(b'uncommitted\r\n')
+            git('add', 'run.py')
+            with patch.object(gateway_assembly, 'ROOT', root):
+                release.archive(root)
             with zipfile.ZipFile(Path(directory) / 'Code-Assitant-Gateway.zip') as bundle:
                 self.assertEqual(set(bundle.namelist()), set(files) | {'web/assets.json'})
+                for name in files:
+                    self.assertEqual(bundle.read(name), b'committed\n')
+                    self.assertEqual(bundle.getinfo(name).external_attr >> 16,
+                                     0o100755 if name == 'run.py' else 0o100644)
                 self.assertEqual(json.loads(bundle.read('web/assets.json')), {})
                 self.assertEqual(bundle.getinfo('web/assets.json').external_attr >> 16 & 0o111, 0)
 

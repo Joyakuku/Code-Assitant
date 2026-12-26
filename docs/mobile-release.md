@@ -9,7 +9,7 @@
 以 [v0.13.3](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.3) 为例。移动端来源 `mobile-v0.13.3`，主线签名来源 `v0.13.3`。两者的 `mobile/` 内容相同，提交可以不同。Android 构建号从 8 变为 9，鸿蒙仍为 150。
 
 1. 在 mobile 更新 `pubspec.yaml` 和「关于」的版本回退值，验证后合入 main。核对 `gateway-version.json` 的主线标签，保留 `scripts/gateway-candidates.json` 已批准的原生记录。用 `git diff --exit-code mobile-v0.13.3 v0.13.3 -- mobile/` 复查本批来源。
-2. 从上次正式标签下载并核验两份签名清单，逐一对照 HAP、Linux 和 Windows 原生包的版本、大小和 SHA-256。将这三个原件复制到新附件目录。只构建 Android 双架构 APK，并由主线生成兼容源码包。切勿重签或替换未升级的其他产品。
+2. 从上次正式标签下载并核验两份签名清单，逐一对照 HAP、Linux 和 Windows 原生包的版本、大小和 SHA-256。将这三个原件复制到新附件目录。只构建 Android 双架构 APK，并由主线生成兼容源码包。脚本从当前 HEAD 读取提交内容和文件模式，先确认拟发布的版本已经提交。切勿重签或替换未升级的其他产品。
 3. 移动端草稿放正式 APK、未签名 APK 和原 HAP。主线草稿放四份兼容附件、`SHA256SUMS` 和两个获准原生网关。按下文签名并复下载后，将主线 `update.json` 及其签名原样附到移动端草稿。逐个比较同名文件的摘要。
 4. 先公开移动端页并明确指定 `--latest=false`，确认原 Latest 仍在，再公开主线并设为 Latest。用[旧版更新器复核路径](../tests/README.md#单端发行后的更新检查)，记录实际获取的版本。保留全部旧标签，避免改动上一批的产品页。
 

@@ -4,7 +4,11 @@
 
 2026-12-26。移动端来源为 mobile-v0.13.4，Windows 宿主来源为 windows-v0.13.4。Linux 原生包沿用 v0.13.3 已验签的 v0.13.1 原件。移动端与 Windows 发布结果按各自标签和签名清单核对。
 
-
+- 主线集成提交 193f41b 的 [GitHub 检查](https://github.com/Joyakuku/Code-Assitant/actions/runs/51939810489)覆盖 Ubuntu、Windows 和 macOS。Windows 本机 12 个用例无法创建符号链接，对应的两个 Ubuntu 套件共 304 项通过。macOS 只运行隔离验证。
+- 移动应用来源 c5c75ee，主线的 mobile 树、根包版本和锁文件逐项一致。合并后 Node 1071 项通过、4 项环境跳过。主线校验 2113 个文件、70 篇笔记。已确认的架构总方案与提案按原始字节核对。
+- Windows 候选 5203e85 锁定核心 193f41b。组装契约 64 项通过、4 项跳过。宿主目录 27 项通过、1 项跳过。Windows 相关回归 196 项通过、21 项平台跳过。实包核对自检、私网入口约束、独立程序与默认审批，解压的原生包与便携包中 535 个网关文件逐字节一致。三项发行摘要覆盖便携 ZIP、原生目录与完整文件索引。未操作现有系统服务或登录项。
+- 兼容源码包保留旧安装器所需空标记，另外 389 个成员的 Git 内容和权限均相符。移动端、原生网关、便携版与源码包共 7 个文件通过本机路径扫描。原始摘要见[下载表](docs/downloads.md)。
+- 不含新的 Linux 或 macOS 构建。设备签名、原系统升级及真实业务写入未在本轮重演。[图片传输问题 #6](https://github.com/Joyakuku/Code-Assitant/issues/6) 和 [Android 恢复观察 #8](https://github.com/Joyakuku/Code-Assitant/issues/8) 保留跟踪。
 
 ## v0.13.4 移动候选
 
