@@ -55,8 +55,9 @@ class _Synthetic extends PrivateTransport {
   @override
   Stream<Set<int>> observedUpdates(
     List<Json> specs,
-    void Function() observed,
-  ) => fixture.events.stream.map((_) => specs.asMap().keys.toSet());
+    void Function() observed, {
+    void Function(Set<int>)? unavailable,
+  }) => fixture.events.stream.map((_) => specs.asMap().keys.toSet());
 }
 
 Future<void> main() async {

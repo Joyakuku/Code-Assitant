@@ -3,13 +3,11 @@ import 'dart:async';
 import 'ui_timing.dart';
 import 'reading_position.dart';
 import 'app_theme.dart';
-import 'retained_page.dart';
+import 'computer_access.dart';
+export 'computer_access.dart' show ConnectPage, RecoveryPanel;
 export 'app_theme.dart' show theme;
 import 'workspace_drawer.dart';
-import 'timing_page.dart';
 import 'task_alerts.dart';
-import 'offline_page.dart';
-import 'settings_page.dart' show StartupSwitch;
 import 'message_search.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -247,7 +245,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       }
     });
     final w = ref.watch(workbenchProvider);
-    final local = w.displayReading;
+    final local = w.joiningWindow ? null : w.displayReading;
     if (w.view == null && local == null) {
       _conversation = null;
       _readingKey = null;
@@ -292,6 +290,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
     final sideKey = (
       w.connection,
       w.generation,
+      w.connected ? w.api.entries : null,
       w.entry,
       w.chats,
       w.preferences,
@@ -300,6 +299,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       w.moreChats,
       w.error,
       w.busy,
+      w.canOpenCreation,
       w.selected,
       w.pickerPaused,
       wide,
@@ -320,7 +320,10 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
         : null;
     return Scaffold(
       drawerEdgeDragWidth: 56,
-      onDrawerChanged: (open) => w.quota.drawer(open && local == null),
+      onDrawerChanged: (open) {
+        w.quota.drawer(open && local == null);
+        w.readerDrawer(open);
+      },
       endDrawer: target != null && target.current
           ? WorkspaceDrawer(target)
           : null,
@@ -347,30 +350,24 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
                     toolbarHeight: largeType ? 90 : 58,
                     leading: wide ? null : _drawerButton(w),
                     title: _heading(
+                      context,
                       retained?.title ?? local.title,
                       w.error.isNotEmpty
                           ? '暂时离线'
-                          : retained?.subtitle ?? '正在恢复连接',
+                          : w.showRecoveryNotice
+                          ? '正在恢复连接'
+                          : retained?.subtitle ?? '本机记录',
                       w.error.isNotEmpty ? StatusTone.warn : StatusTone.idle,
-                      w.error.isNotEmpty ? '暂时离线' : '正在恢复连接',
+                      w.error.isNotEmpty ? '暂时离线' : '正在核对连接',
                     ),
-                    actions: [
-                      if (retained?.files == true)
-                        const IconButton(
-                          onPressed: null,
-                          icon: Icon(Icons.folder_outlined, size: 22),
-                        ),
-                      if (retained?.create == true)
-                        const IconButton(
-                          onPressed: null,
-                          icon: Icon(Icons.edit_square, size: 21),
-                        ),
-                      if (retained != null) _searchButton(null),
-                    ],
+                    actions: [_searchButton(null)],
                   )
                 else
                   topBar(w, target!, wide, largeType),
-                if (w.error.isNotEmpty && local == null)
+                if (w.error.isNotEmpty &&
+                    local == null &&
+                    !w.inlineSyncError &&
+                    !w.inlineHistoryError)
                   ListTile(
                     leading: const Icon(Icons.info_outline),
                     title: Text(w.error),
@@ -424,11 +421,13 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       w.pickerPaused,
       w.picking,
       w.pending,
+      w.onlineActionsPaused,
       w.busy,
       w.projectBusy,
       w.reading,
       w.error,
       w.seeking,
+      w.historyPaused,
       w.before,
       w.composition,
       w.quotes,
@@ -459,20 +458,24 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
   Widget? _bar;
   // Keep only presentation values for the same mounted reader. Never reuse
   // a live menu, WorkspaceTarget or callback after the transport is parked.
-  ({String key, String title, String subtitle, bool files, bool create})?
-  _barDisplay;
+  ({String key, String title, String subtitle})? _barDisplay;
 
   Widget _heading(
+    BuildContext context,
     String name,
     String subtitle,
     StatusTone tone,
-    String status,
-  ) => Column(
+    String status, {
+    VoidCallback? retry,
+  }) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       Text(
         name,
-        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 17),
+        style: Theme.of(context).textTheme.titleMedium?.copyWith(
+          fontWeight: FontWeight.w600,
+          fontSize: 17,
+        ),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
@@ -484,14 +487,19 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(width: 6),
           Flexible(
-            child: Text(
-              subtitle,
-              style: TextStyle(
-                fontSize: 13,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+            child: InkWell(
+              onTap: retry,
+              child: Text(
+                subtitle,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  fontSize: 13,
+                  color: retry == null
+                      ? Theme.of(context).colorScheme.onSurfaceVariant
+                      : Theme.of(context).colorScheme.primary,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
             ),
           ),
         ],
@@ -512,7 +520,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
 
   Widget _searchButton(WorkspaceTarget? target) => IconButton(
     tooltip: '搜索对话内容',
-    icon: const Icon(Icons.search_rounded),
+    icon: const Icon(Icons.search_rounded, size: 22),
     onPressed: target == null || !target.current
         ? null
         : () {
@@ -534,8 +542,8 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
     bool largeType,
   ) {
     final chat = w.selected;
-    final files = target.allows(WorkspaceTool.files);
-    final create = w.recovery.compose && w.entry?.create == true;
+    final paused = w.onlineActionsPaused;
+    final recovering = paused && w.showRecoveryNotice;
     final key = w.view != null
         ? (
             target.ticket,
@@ -547,8 +555,9 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
             chat?.project,
             w.entry,
             w.busy,
-            files,
-            create,
+            paused,
+            recovering,
+            w.historyPrompt,
             w.error,
           )
         : null;
@@ -562,13 +571,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       if (chat != null) chat.project,
     ].join('  ·  ');
     _barDisplay = target.current
-        ? (
-            key: w.draftKey,
-            title: name,
-            subtitle: subtitle,
-            files: files,
-            create: create,
-          )
+        ? (key: w.draftKey, title: name, subtitle: subtitle)
         : null;
     return _bar = AppBar(
       automaticallyImplyLeading: false,
@@ -579,10 +582,46 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
       title: Builder(
         builder: (ctx) {
           final title = _heading(
+            ctx,
             name,
-            subtitle,
-            w.error.isEmpty ? StatusTone.ok : StatusTone.warn,
-            w.error.isEmpty ? '已连接' : '连接需要检查',
+            recovering
+                ? w.inlineSyncError
+                      ? '同步暂停，点按重试'
+                      : '正在恢复连接'
+                : w.historyPaused
+                ? w.historyPrompt
+                : subtitle,
+            recovering || w.error.isNotEmpty && !w.inlineSyncError
+                ? StatusTone.warn
+                : paused
+                ? StatusTone.idle
+                : StatusTone.ok,
+            paused
+                ? '正在核对连接'
+                : w.error.isEmpty
+                ? '已连接'
+                : '连接需要检查',
+            // A local read failure only owns the status text. The title
+            // remains the workspace route even while older rows are paused.
+            retry: !target.current
+                ? null
+                : recovering && w.inlineSyncError
+                ? () {
+                    if (target.current &&
+                        w.onlineActionsPaused &&
+                        w.inlineSyncError) {
+                      unawaited(w.refreshOnline());
+                    }
+                  }
+                : !recovering && w.historyPaused
+                ? () {
+                    if (target.current &&
+                        !w.onlineActionsPaused &&
+                        w.historyPaused) {
+                      unawaited(w.retryHistory());
+                    }
+                  }
+                : null,
           );
           if (!target.current) return title;
           return Tooltip(
@@ -603,21 +642,7 @@ class _HomeState extends ConsumerState<Home> with WidgetsBindingObserver {
           );
         },
       ),
-      actions: [
-        if (files)
-          IconButton(
-            tooltip: '项目工作台',
-            onPressed: () => target.launch(context, WorkspaceTool.files),
-            icon: const Icon(Icons.folder_outlined, size: 22),
-          ),
-        if (create)
-          IconButton(
-            tooltip: '新建对话',
-            onPressed: w.busy ? null : () => newChat(context, w),
-            icon: const Icon(Icons.edit_square, size: 21),
-          ),
-        _searchButton(target),
-      ],
+      actions: [_searchButton(target)],
     );
   }
 }
@@ -659,7 +684,7 @@ class _ReadingSidebar extends StatelessWidget {
           children: [
             ListTile(
               title: Text('对话列表', style: theme.textTheme.titleLarge),
-              subtitle: Text(offline ? '暂时离线' : '正在恢复连接'),
+              subtitle: Text(offline ? '暂时离线' : '仅显示当前对话'),
             ),
             ListTile(
               selected: true,
@@ -685,329 +710,6 @@ class _ReadingSidebar extends StatelessWidget {
           ],
         ),
       ),
-    );
-  }
-}
-
-class ConnectPage extends StatefulWidget {
-  const ConnectPage(this.w, {super.key, this.onInteract});
-  final VoidCallback? onInteract;
-  final Workbench w;
-  @override
-  State<ConnectPage> createState() => _ConnectPageState();
-}
-
-class _ConnectPageState extends State<ConnectPage> {
-  final address = TextEditingController();
-  @override
-  void dispose() {
-    address.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final w = widget.w, c = Theme.of(context).colorScheme;
-    final working = w.phase.isNotEmpty;
-    return Listener(
-      onPointerDown: (_) => widget.onInteract?.call(),
-      child: Scaffold(
-        body: SafeArea(
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(26),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 440),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: c.primary,
-                          borderRadius: BorderRadius.circular(17),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.all(13),
-                          child: Icon(
-                            Icons.terminal_rounded,
-                            size: 34,
-                            color: c.onPrimary,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                    const Text(
-                      'Code Assitant',
-                      style: TextStyle(
-                        fontSize: 30,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -1,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      '通过 Tailscale 私网继续电脑上的编程对话。',
-                      style: TextStyle(
-                        fontSize: 16,
-                        height: 1.55,
-                        color: c.onSurfaceVariant,
-                      ),
-                    ),
-                    const SizedBox(height: 32),
-                    if (w.removingComputer)
-                      const LinearProgressIndicator()
-                    else if (!working) ...[
-                      if (w.error.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 12),
-                          child: Semantics(
-                            liveRegion: true,
-                            child: Text(
-                              w.error,
-                              style: TextStyle(color: c.error),
-                            ),
-                          ),
-                        ),
-                      for (final name in w.computers) ...[
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: const Icon(Icons.computer_outlined),
-                          title: Text(
-                            w.alias(name).isEmpty ? name : w.alias(name),
-                          ),
-                          subtitle: w.alias(name).isEmpty ? null : Text(name),
-                          onTap: w.namingComputer
-                              ? null
-                              : () => w.connect('https://$name'),
-                          trailing: IconButton(
-                            tooltip: '移除电脑',
-                            icon: const Icon(Icons.remove_circle_outline),
-                            onPressed: () async {
-                              final ticket = w.connection;
-                              final retain = await removeComputerDialog(
-                                context,
-                                w,
-                                name,
-                              );
-                              if (retain != null &&
-                                  context.mounted &&
-                                  ticket == w.connection &&
-                                  WidgetsBindingState.foreground) {
-                                try {
-                                  await w.remove(name, retain: retain);
-                                } catch (_) {
-                                  if (context.mounted) {
-                                    ScaffoldMessenger.of(context).showSnackBar(
-                                      const SnackBar(
-                                        content: Text('移除未完成，请检查本机存储后重试'),
-                                      ),
-                                    );
-                                  }
-                                }
-                              }
-                            },
-                          ),
-                        ),
-                        Wrap(
-                          children: [
-                            TextButton.icon(
-                              onPressed: w.namingComputer
-                                  ? null
-                                  : () => renameComputer(context, w, name),
-                              icon: const Icon(Icons.edit_outlined),
-                              label: const Text('重命名电脑'),
-                            ),
-                            TextButton.icon(
-                              onPressed: w.namingComputer
-                                  ? null
-                                  : () async {
-                                      final ticket = w.connection;
-                                      if (!await confirm(
-                                            context,
-                                            '重置私网授权？',
-                                            '将清除 $name 在本机的私网身份和登录信息，保留电脑地址、备注、离线副本和草稿。下次连接时需要重新授权。旧节点需在 Tailscale 管理页撤销。',
-                                            '重置授权',
-                                          ) ||
-                                          !context.mounted ||
-                                          ticket != w.connection) {
-                                        return;
-                                      }
-                                      String message;
-                                      try {
-                                        await w.resetAuthorization(
-                                          name,
-                                          ticket,
-                                        );
-                                        message = '已重置，请点按电脑重新授权';
-                                      } catch (_) {
-                                        message = '授权重置未确认，请核对后重试';
-                                      }
-                                      if (context.mounted) {
-                                        ScaffoldMessenger.of(
-                                          context,
-                                        ).showSnackBar(
-                                          SnackBar(content: Text(message)),
-                                        );
-                                      }
-                                    },
-                              icon: const Icon(Icons.key_off_outlined),
-                              label: const Text('重置授权'),
-                            ),
-                            if (w.library.supported)
-                              Align(
-                                alignment: Alignment.centerLeft,
-                                child: TextButton.icon(
-                                  onPressed: () =>
-                                      offlinePage(context, w, name),
-                                  icon: const Icon(Icons.offline_pin_outlined),
-                                  label: Text(
-                                    '离线记录 · ${w.computerLabel(name)}',
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ],
-                      TextField(
-                        controller: address,
-                        onChanged: (_) => widget.onInteract?.call(),
-                        autocorrect: false,
-                        keyboardType: TextInputType.url,
-                        onSubmitted: w.connect,
-                        decoration: InputDecoration(
-                          labelText: '电脑的 Serve 地址',
-                          hintText: 'https://computer.example.ts.net',
-                          filled: true,
-                          fillColor: c.surfaceContainerLow,
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(16),
-                            borderSide: BorderSide.none,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 16),
-                      FilledButton.icon(
-                        onPressed: () => w.connect(address.text),
-                        icon: const Icon(Icons.arrow_forward_rounded),
-                        label: const Text('连接电脑'),
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(0, 52),
-                        ),
-                      ),
-                      const SizedBox(height: 14),
-                      Text(
-                        '首次连接时，请在浏览器中授权，然后返回应用。',
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: c.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      if (w.io is DeviceVerification && w.library.supported)
-                        TextButton.icon(
-                          onPressed: w.namingComputer
-                              ? null
-                              : () => Navigator.push(
-                                  context,
-                                  MaterialPageRoute<void>(
-                                    builder: (_) =>
-                                        RetainedPage(w, w.connection),
-                                  ),
-                                ),
-                          icon: const Icon(Icons.lock_outline),
-                          label: const Text('已移除电脑与旧账号的离线记录'),
-                        ),
-                      RecoveryPanel(w),
-                    ] else ...[
-                      const LinearProgressIndicator(),
-                      const SizedBox(height: 20),
-                      if (w.restoringComputer) ...[
-                        Text(
-                          '正在恢复上次连接',
-                          style: Theme.of(context).textTheme.titleMedium,
-                        ),
-                        const SizedBox(height: 8),
-                        Text(w.host),
-                        const SizedBox(height: 12),
-                      ],
-                      Text(w.phase),
-                      TextButton(
-                        onPressed: w.disconnect,
-                        child: const Text('取消连接'),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class RecoveryPanel extends StatelessWidget {
-  const RecoveryPanel(this.w, {super.key});
-  final Workbench w;
-  @override
-  Widget build(BuildContext context) {
-    final r = w.recovery;
-    final disabled = w.savingRecovery || w.recoveryError.isNotEmpty;
-    return ExpansionTile(
-      tilePadding: EdgeInsets.zero,
-      leading: const Icon(Icons.tune),
-      title: const Text('故障排查'),
-      subtitle: w.recoveryError.isEmpty ? null : Text(w.recoveryError),
-      children: [
-        StartupSwitch(w),
-        TimingTile(w.timing),
-        const Text('只影响本机，下次连接生效。已保存的历史、草稿和私网授权会保留。'),
-        if (w.savingRecovery) const LinearProgressIndicator(),
-        if (w.recoveryError.isNotEmpty)
-          Wrap(
-            children: [
-              TextButton(
-                onPressed: w.savingRecovery ? null : () => w.setRecovery(null),
-                child: const Text('重新读取'),
-              ),
-              TextButton(
-                onPressed: w.savingRecovery
-                    ? null
-                    : () => w.setRecovery(const RecoverySettings()),
-                child: const Text('恢复默认设置'),
-              ),
-            ],
-          ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('启动时预览本机记录'),
-          subtitle: const Text('打开上次对话时，核验身份和消息版本后先显示已保存的只读文字。'),
-          value: r.preview,
-          onChanged: disabled
-              ? null
-              : (v) => w.setRecovery(r.change(preview: v)),
-        ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('允许增量读取对话'),
-          subtitle: const Text('关闭后，每次刷新都读取完整的最近一页。'),
-          value: r.delta,
-          onChanged: disabled ? null : (v) => w.setRecovery(r.change(delta: v)),
-        ),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('在线聊天操作'),
-          subtitle: const Text('关闭后暂停主聊和侧聊的发送、审批、停止及项目终端，仍可使用项目文件和 Git。'),
-          value: r.compose,
-          onChanged: disabled
-              ? null
-              : (v) => w.setRecovery(r.change(compose: v)),
-        ),
-      ],
     );
   }
 }

@@ -11,6 +11,7 @@ class TaskPage extends StatefulWidget {
     this.reader, {
     super.key,
     this.row,
+    this.agentId,
     this.selection,
     this.canReturn = false,
   });
@@ -18,6 +19,7 @@ class TaskPage extends StatefulWidget {
   final bool canReturn;
   final TaskReader reader;
   final TaskRow? row;
+  final String? agentId;
   @override
   State<TaskPage> createState() => _TaskPageState();
 }
@@ -130,7 +132,7 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     final ticket = visibility;
     final oldList = list, oldDetail = detail;
     final reader = _reader;
-    final resume = first && widget.row == null
+    final resume = first && widget.row == null && widget.agentId == null
         ? reader.w.taskReturns.take(reader.w.scope, reader.snapshot)
         : null;
     final selected = first ? widget.selection : null;
@@ -180,6 +182,29 @@ class _TaskPageState extends State<TaskPage> with WidgetsBindingObserver {
     if (selected != null && detail != null && selected.matches(row!, detail!)) {
       expanded.addAll(selected.expanded);
       offset = selected.pixels;
+    }
+    // Resolve a notice against this verified list once. A lost or changed
+    // task falls back to the list, never an unscoped detail endpoint.
+    if (first &&
+        ticket == visibility &&
+        widget.agentId?.isNotEmpty == true &&
+        list != null &&
+        !_reader.snapshot.deep &&
+        resume == null) {
+      final requested = list!.items
+          .where(
+            (row) =>
+                row.expandable &&
+                row.id.toLowerCase() == widget.agentId!.toLowerCase(),
+          )
+          .singleOrNull;
+      if (requested == null) {
+        notice = '任务已变化，请从当前列表中选择';
+      } else {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (current && ticket == visibility) openDetail(requested);
+        });
+      }
     }
     if (resume != null && list != null) {
       offset = resume.offset(list!);

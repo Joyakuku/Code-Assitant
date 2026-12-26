@@ -7,6 +7,12 @@ final class _BackgroundSync {
     platform.listen((id, reason) {
       if (id != _candidate) return;
       _end(reason == 'user' ? '上次后台保持已手动停止' : '上次后台保持受系统或网络限制');
+      // A visible Activity can be paused long enough for an unclaimed
+      // service grant to expire. A user stop must remain final for this run.
+      _prepareOnFocus = reason == 'limited' && w.connected && !w.runtime.hidden;
+      if (reason == 'route' && w.connected && !w.runtime.hidden) {
+        w._readInterrupted(const PrivateRouteChanged());
+      }
     });
   }
   final Workbench w;
@@ -24,6 +30,7 @@ final class _BackgroundSync {
   String _mode = 'off';
   int _epoch = 0;
   bool handingOff = false;
+  bool _prepareOnFocus = false;
   StreamSubscription<void>? _subscription;
   Timer? _retry;
   _PassiveRun? _run;
@@ -41,6 +48,7 @@ final class _BackgroundSync {
   }
 
   void reset() {
+    _prepareOnFocus = false;
     _cancelWatch();
     _disarm();
     _mode = 'off';
@@ -54,6 +62,14 @@ final class _BackgroundSync {
     platform.listen(null);
   }
 
+  void focusReturned() {
+    if (_prepareOnFocus &&
+        WidgetsBindingState.foreground &&
+        !w.onlineActionsPaused) {
+      prepare();
+    }
+  }
+
   void prepare() {
     if (w.savingPreferences ||
         !w.connected ||
@@ -64,7 +80,7 @@ final class _BackgroundSync {
     final mode = w.preferencesInvalid || !w.api.supportsBackground
         ? 'off'
         : w.preferences.background;
-    if (_mode == mode) return;
+    if (_mode == mode && (mode != 'always' || _candidate != null)) return;
     reset();
     _mode = mode;
     if (mode == 'off') return;
@@ -78,6 +94,7 @@ final class _BackgroundSync {
           current() &&
           _candidate == id) {
         _candidate = null;
+        _prepareOnFocus = mode == 'always';
         status = '系统暂不允许后台保持';
       }
     }
@@ -529,7 +546,15 @@ final class _PassiveRun {
       if (verify && known != null && await watch() == known) return current;
       if (!current) return false;
       _verified.remove(child);
-      final wire = await api.page(chat, 'mode=recent&limit=50&$params');
+      final wire = await api.page(
+        chat,
+        'mode=recent&limit=50&$params',
+        current: () =>
+            current &&
+            w.launchReading == local &&
+            (reader == null ||
+                !reader.invalid && identical(w.openedSide, reader)),
+      );
       if (!current ||
           w.launchReading != local ||
           wire['pending'] == true ||
@@ -625,7 +650,7 @@ final class _PassiveRun {
       final anchor = reader == null
           ? (local.moved ? local.currentMark : local.mark)?.key
           : reader.session.protectedKey;
-      final next = _displayPage(
+      var next = _displayPage(
         old,
         data,
         reader?.pausedRows,
@@ -635,6 +660,9 @@ final class _PassiveRun {
       );
       if (next == null) return false;
       if (reader == null) {
+        if (full && wire['noPendingRequests'] == true && next.gaps.isEmpty) {
+          next = _foldCompleted(page, data, next, local, anchor);
+        }
         if (!page.canListSides && side != null) _removeSide();
         local.retained = RecentDelta.retain(page, LaunchReading.publicRow);
         final changed =
@@ -695,18 +723,21 @@ final class _PassiveRun {
       return false;
     } catch (failure) {
       if (!current) return false;
-      if (failure is GatewayHttpFailure && failure.status == 409) {
+      if (failure is GatewayHttpFailure &&
+          failure.status == 409 &&
+          !failure.denied) {
         _verified.remove(child);
         return false;
       }
       if (failure is ReadingRevoked ||
           failure is GatewayHttpFailure &&
               (failure.denied || const [404, 410].contains(failure.status))) {
-        if (reader != null &&
-            !(failure is GatewayHttpFailure && failure.status == 401)) {
-          _removeSide();
-        } else if (failure is GatewayHttpFailure && failure.status == 401) {
+        if (failure is GatewayHttpFailure &&
+            failure.denied &&
+            !failure.sessionDenied) {
           _reject();
+        } else if (reader != null) {
+          _removeSide();
         } else {
           _removeSide();
           w._forgetScreen(w.host);
@@ -728,6 +759,39 @@ final class _PassiveRun {
     reader.pausedRows.clear();
     reader.messages = const [];
     side = null;
+  }
+
+  // Use the verified page for the same turn rules as the foreground. Only
+  // remove rows from the sanitized display and save its disclosure label.
+  TimelineWindow _foldCompleted(
+    Snapshot page,
+    List<Json> data,
+    TimelineWindow display,
+    WarmReading local,
+    String? anchor,
+  ) {
+    final choices = TurnChoices()..restore(page.binding, local.open);
+    final layout = choices.project(page, data, collectAnswers(data));
+    final last = data.last['turnId'];
+    final entry = layout.headers.entries
+        .where((e) => e.key['turnId'] == last)
+        .singleOrNull;
+    if (entry == null || entry.value.open || entry.value.count == 0) {
+      return display;
+    }
+    final key = entry.key['key'];
+    bool hidden(String? id) => identical(layout.hiddenBy[id], entry.key);
+    if (hidden(anchor) ||
+        !display.items.any((r) => r['key'] == key && r['slot'] != true)) {
+      return display;
+    }
+    return TimelineWindow([
+      for (final row in display.items)
+        if (row['key'] == key)
+          {...row, 'summary': entry.value.summary}
+        else if (!hidden(str(row['key'])))
+          row,
+    ]);
   }
 
   // Filter before merging. Keep the last mounted copy of a partial body and
@@ -817,6 +881,76 @@ final class _PassiveRun {
       });
     }
     if (safe.isEmpty) return null;
+    // The background endpoint exposes a mixed index. Its process summaries
+    // cannot prove that an already visible public commentary was deleted.
+    // Keep only the mounted text beside its matching same-turn public anchor
+    // until a new foreground prose index establishes the authoritative order.
+    if (fresh.any(isProcess)) {
+      final visible = {for (final row in safe) row['key']: row};
+      // On the separate-prose page each public paragraph splits the tool
+      // group. A passive mixed cursor covers all those paragraphs and steps.
+      // Keep only already measured, inert slots at the same verified boundary.
+      final covered = <String, int>{};
+      if (slots == null) {
+        for (int i = 1; i < fresh.length; i++) {
+          final group = fresh[i], left = fresh[i - 1];
+          final key = str(left['key']), prior = previous[key];
+          if (isProcess(group) &&
+              group['processCursor'] == group['key'] &&
+              group['processCount'] is int &&
+              group['turnId'] == left['turnId'] &&
+              prior != null &&
+              identical(prior, visible[key]) &&
+              prior['slot'] != true &&
+              str(prior['version']).isNotEmpty &&
+              left['version'] == prior['version']) {
+            covered[key] = group['processCount'];
+          }
+        }
+      }
+      final after = <String, List<Json>>{};
+      Json? matched;
+      for (final prior in previous.values) {
+        final key = str(prior['key']);
+        if (old.gaps.contains(key)) matched = null;
+        if (visible.containsKey(key)) {
+          matched = visible[key];
+        } else if (matched != null &&
+            str(prior['turnId']).isNotEmpty &&
+            prior['turnId'] == matched['turnId']) {
+          final boundary = str(matched['key']);
+          final paragraph =
+              prior['phase'] == 'commentary' &&
+              prior['role'] == 'assistant' &&
+              prior['slot'] != true;
+          final slot =
+              covered.containsKey(boundary) &&
+              prior['slot'] == true &&
+              prior['processCount'] is int &&
+              prior['comments'] == null &&
+              prior['text'] == '' &&
+              str(prior['version']).isNotEmpty;
+          if (paragraph || slot) (after[boundary] ??= []).add(prior);
+        }
+      }
+      if (after.isNotEmpty) {
+        for (int i = safe.length - 1; i >= 0; i--) {
+          final key = safe[i]['key'];
+          final held = after[key];
+          if (held == null) continue;
+          // A shorter group may have lost steps. Fall back to public text.
+          if (covered[key] case final int count) {
+            var remaining = count;
+            for (final row in held) {
+              remaining -= row['slot'] == true ? row['processCount'] as int : 1;
+              if (remaining < 0) break;
+            }
+            if (remaining < 0) held.removeWhere((row) => row['slot'] == true);
+          }
+          safe.insertAll(i + 1, held);
+        }
+      }
+    }
     final base = slots == null
         ? old
         : TimelineWindow(previous.values.toList(), old.gaps);

@@ -154,34 +154,54 @@ class _BodyWindow {
     }
   }
 
+  Widget _pageText(InlineBody widget, _BodyBlock block, String text) {
+    final body = block.files.isNotEmpty
+        ? MessagePaths.online(
+            widget.source,
+            text,
+            widget.render(text),
+            pages: block.files,
+          )
+        : SelectableText(
+            text,
+            contextMenuBuilder: quoteToolbar,
+            style: TextStyle(
+              fontSize: widget.source.w.preferences.fontSize.toDouble(),
+              height: 1.6,
+            ),
+            onSelectionChanged: (selection, _) {
+              final context = block.key.currentContext;
+              if (context != null) ReadingSelection.changed(context, selection);
+            },
+          );
+    final quote = widget.quote;
+    if (quote == null || !block.trusted) return body;
+    final root = widget.source.root;
+    return ReadingQuote(
+      widget.source,
+      page: {
+        'key': root['key'],
+        'version': root['version'],
+        'offset': block.start,
+        'bodyLength': length,
+        'next': block.end < length ? block.end : null,
+        'text': text,
+      },
+      active: () =>
+          block.trusted &&
+          block.text == text &&
+          block.key.currentContext != null &&
+          quote.active?.call() != false,
+    ).wrap(body, text);
+  }
+
   Iterable<Widget> render(InlineBody widget) sync* {
     for (final block in _blocks) {
       final text = block.text;
       yield SizedBox(
         key: block.key,
         height: text == null ? block.height : null,
-        child: text == null
-            ? null
-            : block.files.isNotEmpty
-            ? MessagePaths.online(
-                widget.source,
-                text,
-                widget.render(text),
-                pages: block.files,
-              )
-            : SelectableText(
-                text,
-                style: TextStyle(
-                  fontSize: widget.source.w.preferences.fontSize.toDouble(),
-                  height: 1.6,
-                ),
-                onSelectionChanged: (selection, _) {
-                  final context = block.key.currentContext;
-                  if (context != null) {
-                    ReadingSelection.changed(context, selection);
-                  }
-                },
-              ),
+        child: text == null ? null : _pageText(widget, block, text),
       );
     }
   }

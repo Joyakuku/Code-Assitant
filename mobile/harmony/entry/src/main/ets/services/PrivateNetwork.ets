@@ -84,11 +84,6 @@ export class PrivateNetwork {
     native.privateNet('stop');
     this.configure(1).catch(() => {});
   }
-  forget(context: common.UIAbilityContext): void {
-    if (this.running || native.privateNet('forget|' + context.filesDir) !== 'forgotten') {
-      throw new Error('请等待私网断开后重试');
-    }
-  }
   suspend(): void {
     if (this.parked) { return; }
     if (!this.running || (!this.granting && !this.resuming && !this.connected(this.selected))) { this.stop(); return; }
@@ -115,6 +110,41 @@ export class PrivateNetwork {
     this.granting = true;
     try { await context.startAbility({ action: 'ohos.want.action.viewData', uri: url }); }
     catch { this.granting = false; throw new Error('无法打开 Tailscale 授权页'); }
+  }
+  private retryable: boolean = false;
+  get retryTransport(): boolean { return this.retryable; }
+  private interrupted(message: string): Error {
+    this.retryable = true;
+    return new Error(message);
+  }
+  private failedBase: string = '';
+  private failedRevision: number = -1;
+  canRecover(base: string): boolean {
+    return !this.running && !!base && base === this.failedBase && this.failedRevision >= 0;
+  }
+  retainIdentity(base: string): void {
+    if (!this.canRecover(base)) { throw new Error('连接状态已变化，请重试'); }
+    const result = native.privateNet('backup|' + this.failedRevision);
+    if (result === 'exists') { throw new Error('已有私网身份备份，已保留现有文件'); }
+    if (result !== 'retained') { throw new Error('未能备份私网身份，请重试连接'); }
+    this.failedBase = '';
+    this.failedRevision = -1;
+  }
+  private storageError(status: string): Error {
+    // The Go library can report a storage failure after the key query succeeds.
+    // Do not show raw native errors or paths.
+    if (status === 'storage') { return new Error('无法打开或校验私网身份文件（F2）'); }
+    if (status === 'storage:format') { return new Error('私网身份文件为空或类型异常（F1）'); }
+    if (status === 'storage:missing') { return new Error('私网身份文件还在，系统未找到原密钥（K1）'); }
+    if (status === 'storage:invalid') { return new Error('系统返回的私网密钥无效（K2）'); }
+    if (status === 'storage:random') { return new Error('无法生成私网密钥（K3）'); }
+    if (/^storage:(file|query|add):[0-9]{1,10}$/.test(status)) {
+      const fields = status.split(':');
+      const reason = fields[1] === 'file' ? '无法访问私网身份文件' :
+        fields[1] === 'query' ? '系统无法读取私网密钥' : '系统无法保存私网密钥';
+      return new Error(reason + '（' + fields[2] + '）');
+    }
+    return new Error('无法读取私网身份（S1）');
   }
   private snapshot(): string {
     const handle = connection.getDefaultNetSync();
@@ -143,7 +173,10 @@ export class PrivateNetwork {
   async open(context: common.UIAbilityContext, base: string, visible: () => boolean,
     message: (value: string) => void, deadline: number = Date.now() + 300000,
     retryCold?: () => boolean, rebuilt: boolean = false): Promise<boolean> {
+    this.retryable = false;
     if (!visible()) { return false; }
+    this.failedBase = '';
+    this.failedRevision = -1;
     if (this.connected(base) && this.routeCurrent()) { return true; }
     let reuse = false;
     if (this.parked && this.selected === base) {
@@ -166,7 +199,7 @@ export class PrivateNetwork {
         revision = this.revision();
       }
       if (!current() || !visible()) { return false; }
-      if (Date.now() >= deadline) { throw new Error('私网连接超时'); }
+      if (Date.now() >= deadline) { throw this.interrupted('私网连接超时'); }
       let status = '';
       let previous = '';
       let startingOnly = !reuse;
@@ -217,7 +250,7 @@ export class PrivateNetwork {
             this.stage?.('节点重新建立');
             return await this.open(context, base, visible, message, deadline, undefined, true);
           }
-          throw new Error('私网连接超时');
+          throw this.interrupted('私网连接超时');
         }
         if (status !== 'starting') { startingOnly = false; }
         if (status === 'resuming') { message('正在核对私网连接…'); }
@@ -225,9 +258,15 @@ export class PrivateNetwork {
         else if (status === 'dialing') {
           if (previous !== status) { this.stage?.('尝试连接电脑'); message('正在连接电脑的私网 HTTPS 服务…'); }
         }
-        else if (status === 'offline') { throw new Error('无法连接电脑，请检查 Tailscale 在线状态和 Serve 设置'); }
+        else if (status === 'offline') { throw this.interrupted('无法连接电脑，请检查 Tailscale 在线状态和 Serve 设置'); }
         else if (status === 'missing') { throw new Error('私网中找不到该电脑，请核对账号、域名与访问权限'); }
-        else if (status === 'storage') { throw new Error('无法读取私网身份，请解锁设备后重试'); }
+        else if (status === 'storage' || status.startsWith('storage:')) {
+          if (status === 'storage' && visible()) {
+            this.failedBase = base;
+            this.failedRevision = this.revision();
+          }
+          throw this.storageError(status);
+        }
         else if (status === 'unavailable') { throw new Error('此安装包缺少 Tailscale 组件'); }
         else if (!status.startsWith('ready:') && status !== 'starting' && !(status === 'parked' && this.granting)) { throw new Error('私网连接失败，请检查网络后重试'); }
         // Observe only local state. Connecting to the selected host and
@@ -244,7 +283,7 @@ export class PrivateNetwork {
         revision = this.revision();
         status = native.privateNet('status');
       }
-      if (current()) { throw new Error('私网连接超时'); }
+      if (current()) { throw this.interrupted('私网连接超时'); }
       return false;
     } finally {
       if (current() && !this.connected(base)) { this.stop(); }

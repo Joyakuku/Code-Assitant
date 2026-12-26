@@ -150,10 +150,7 @@ class _StreamingProseState extends State<StreamingProse>
   // as a String or Widget, and no stale file opener passes between frames.
   final starts = <int>[0];
   AnimationController? _fade;
-  AnimationController get fade => _fade ??= AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 160),
-  );
+  AnimationController get fade => _fade ??= AnimationController(vsync: this);
 
   String get visible =>
       widget.text.substring(0, cursor?.shown ?? widget.text.length);
@@ -203,7 +200,16 @@ class _StreamingProseState extends State<StreamingProse>
 
   void reserve(ParagraphCursor c, {bool resume = false}) {
     final ticket = ++reservation;
-    if (!resume) fade.value = 0;
+    if (!resume) {
+      fade.duration =
+          c.catchingUp(
+            widget.text,
+            complete: widget.row['turnStatus'] == 'completed',
+          )
+          ? const Duration(milliseconds: 90)
+          : const Duration(milliseconds: 160);
+      fade.value = 0;
+    }
     (double, double, Size?)? previous;
     void settled(Duration _) {
       if (!mounted || reservation != ticket) return;

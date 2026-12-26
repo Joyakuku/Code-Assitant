@@ -1,112 +1,15 @@
-# AGENTS.md
+# Apple Design Skill 维护
 
-本文件只指导本 Skill 的维护与评审。执行项目前先读[项目适配说明](../README.md)与 [SKILL.md](SKILL.md)。以下 Apple 平台必读项和输出示例按目标平台取用。鸿蒙遵守[前端维护规范](../../../docs/frontend-maintenance.md)，不把其他平台控件或尺寸当作实现要求。
+本目录是 [dickwu/apple-design-skill 的项目适配版](../README.md)。保留 [MIT 许可](LICENSE)、上游来源和双端适配。日常评审使用 [SKILL.md](SKILL.md) 与已有本地资料。上游[独立安装说明](README.md)仅供参考。
 
-## What this repository is
+## 参考资料
 
-Apple Design Skill: a design-review skill (`SKILL.md`) backed by 123 pages of Apple's Human
-Interface Guidelines pulled from developer.apple.com into `references/hig/`, one curated guide,
-a generated lookup table, and the script that regenerates all of it.
+[分类索引](references/hig-lookup.md)和 `references/hig/` 下的 Apple 原文由[同步脚本](scripts/pull-hig.mjs)生成。条目增删在脚本的平台筛选和 `OMITTED_PAGES` 中处理。新平台未提供元数据时检查 `DESIGNING_FOR_COVERAGE`。索引是唯一的页面清单。
 
-## Running a design review
+[材质指南](references/hig/liquid-glass.md)、[跨平台映射](references/cross-platform.md)、[源码审查](references/code-audit.md)与[历史原则](references/heritage.md)由人工维护。历史资料保留归纳和现行对照。手写页面放入 `references/hig/` 时先加入 `CURATED_FILES`，使用 `> Curated guide` 标识，避免被同步脚本清理。
 
-1. Read `SKILL.md` in full. It defines the reviewer's stance, Apple's eight design principles,
-   the five audit lenses, the report format, and the improvement process.
-2. Pick files from `SKILL.md`: the always-load set, the "Load by what is on screen" table, and
-   the index of every page by Apple's section. `references/hig-lookup.md` adds Apple's
-   one-line summary of each page and the list of pages left out; open it to check what a page
-   covers when its name is ambiguous.
-3. Apply the platform-specific reading rules in `SKILL.md`. For ArkUI, use the repository’s
-   native interface rules and review only the applicable HIG principles.
-4. Quote the guideline and cite it as `file.md › Heading`. Use the user's framework vocabulary
-   (ArkUI, Flutter, React Native, Tauri, Electron, SwiftUI, UIKit, AppKit).
-5. Write the report in the `SKILL.md` format: Summary, Critical, Improvements, Craft notes,
-   What works, Platform notes. Each finding has a What, a Why with a citation, and a Fix.
+## 显式升级上游时
 
-## File map
+在本目录运行 `node --check scripts/pull-hig.mjs`。首次比对可用 `node scripts/pull-hig.mjs --no-prune`，如需缓存原始响应，用 `--cache` 指向仓库的临时目录。缓存与本地状态不提交。
 
-| Path | Role | Edit by hand? |
-| --- | --- | --- |
-| `SKILL.md` | The skill: stance, principles, lenses, report format, improvement mode | Yes |
-| `AGENTS.md` | This file | Yes |
-| `README.md` | Installation and overview for people | Yes |
-| `.cursorrules` | Entry point for Cursor | Yes |
-| `GEMINI.md` | Entry point for Antigravity | Yes |
-| `.github/FUNDING.yml` | GitHub Sponsors button configuration | Yes |
-| `references/hig-lookup.md` | Generated table of every page with Apple's summary and change date, plus an omitted-pages list | No, re-run the script |
-| `references/hig/*.md` | 123 generated pages in Apple's wording | No, re-run the script |
-| `references/hig/liquid-glass.md` | Curated Liquid Glass guide; the script never touches it | Yes |
-| `references/cross-platform.md` | Apple's vocabulary and conventions for Flutter, React Native, Tauri, and Electron | Yes |
-| `references/code-audit.md` | Code patterns to search for (Apple Pay, Liquid Glass, iPhone Duo), with citations and replacements | Yes |
-| `references/heritage.md` | Classic principles from Apple's archived 1980 to 2014 guidelines, summarized in our own words, mapped to today's | Yes |
-| `scripts/pull-hig.mjs` | Pull script, Node 18 or newer, no dependencies | Yes |
-
-## Refreshing the references
-
-本节仅用于显式升级上游参考资料。日常评审和项目说明更新使用仓库已有副本。从本 Skill 目录运行下列维护命令。
-
-```bash
-node scripts/pull-hig.mjs                 # pull from developer.apple.com into references/
-node scripts/pull-hig.mjs --cache .cache  # also keep the raw JSON for fast re-runs
-```
-
-Options: `--out <dir>`, `--lookup <file>`, `--cache <dir>`, `--concurrency <n>`, `--no-prune`,
-`--force-prune`.
-
-What the script does:
-
-- Crawls Apple's six HIG sections and their sub-collections (158 pages as of October 2026).
-- Keeps every page that applies to iOS, iPadOS, or macOS, omits Apple-only hardware and services
-  listed in `OMITTED_PAGES`, and records every omission with a reason in `hig-lookup.md`.
-- Renders Apple's JSON to Markdown faithfully: headings, paragraphs, lists, tables, notes, and
-  tabbed content as sub-headings. Images and videos are dropped except for check-mark glyphs in
-  comparison tables.
-- Relabels platform headings by device class (`Phone (iOS)`, `Tablet (iPadOS)`,
-  `Mobile (iOS, iPadOS)`, `Desktop (macOS)`, and combinations), drops sections that apply only
-  to tvOS, visionOS, or watchOS (sentences that mention them stay), and rewrites cross-references
-  as local links whose anchors match the relabeled headings. Links to headings that were dropped
-  or that Apple no longer publishes point at the file instead.
-- Keeps each page's change log and turns Apple's "Related" links into a "Related guidelines"
-  list.
-- Prunes generated files for pages Apple removed. Curated files are never pruned, and a run
-  that would prune more than a tenth of the files stops and asks for `--force-prune`.
-
-After running it: review `git diff --stat`, spot-check a changed file, run the checks below,
-refresh `liquid-glass.md` if a page it links to changed, and, if pages were added or removed,
-update the page counts in `README.md`, `SKILL.md`, and this file, and add or remove the page in
-the "Every page, by Apple's section" table in `SKILL.md`. A new "Designing for" page has
-no platform metadata: if its `Platforms covered` line doesn't name a platform, add its slug to
-`DESIGNING_FOR_COVERAGE` in the script.
-
-## Checks for an authorized upstream reference refresh
-
-```bash
-node --check scripts/pull-hig.mjs
-node scripts/pull-hig.mjs --cache .cache && git status --short   # second run must change nothing
-grep -rl 'doc://' references/hig                                  # must print nothing
-npx skills add . --list                                           # must find the apple-design skill
-ls references/hig | while read -r f; do sed -n '/^### Every page/,/^## /p' SKILL.md | grep -q "\`$f\`" || echo "not in the page table: $f"; done   # must print nothing
-grep -o '`[a-z0-9-]*\.md`' SKILL.md | tr -d '`' | sort -u | while read -r f; do [ -f "references/hig/$f" ] || echo "no such page: $f"; done   # must print nothing
-```
-
-The last two keep `SKILL.md` and `references/hig/` in step in both directions: every page is
-in the skill's "Every page, by Apple's section" table, and every page the skill names exists.
-
-## Conventions
-
-- Keep `SKILL.md` under about 450 lines; Anthropic's skill guidance caps the body at 500. It loads
-  in full every time the skill triggers, and it names every guideline page so that no reference
-  sits more than one level away from it.
-- Apple's text in `references/hig/` is quoted, not paraphrased. Cross-platform translation lives
-  in `references/cross-platform.md`, `SKILL.md`, and `liquid-glass.md`, and code patterns in
-  `references/code-audit.md`, not in the pulled files.
-- `references/heritage.md` is the opposite: it summarizes the archived editions in our own words
-  and never reproduces them. Don't add the archived PDFs or long excerpts to the repository, and
-  keep its "Superseded advice" table in step when a current page replaces an old rule.
-- Don't add pages to `references/hig/` by hand. Change `OMITTED_PAGES` or the platform rule in
-  the script instead.
-- A hand-written file in `references/hig/` must be registered in `CURATED_FILES` and must not
-  start with the generated header (a `> Source: <...>` line followed by `> Section:`). Open it
-  with `> Curated guide` as `liquid-glass.md` does, so prune can never mistake it for output.
-- Commit generated changes separately from hand-written changes.
-- Do not commit `.cache/`, `.omc/`, or other local state.
+确认变更范围后，使用 `node scripts/pull-hig.mjs` 同步。若大量页面消失，先排查抓取是否完整，核实上游确实删除后再考虑 `--force-prune`。核对改动摘要，抽查平台和章节映射，排除残留的 `doc://` 链接。比较索引中的本地链接与实际页面集合，复核人工指南的引用。复跑应无额外变化，生成内容与手写调整分别审查。

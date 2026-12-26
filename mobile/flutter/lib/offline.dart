@@ -3,6 +3,10 @@ import 'dart:convert';
 import 'preferences.dart';
 import 'image_digest.dart';
 import 'draft_quotes.dart';
+import 'agent_notice.dart';
+import 'quote_selection.dart';
+import 'activity_copy.dart' show ActivityPart;
+import 'activity_fragments.dart';
 import 'draft_usage.dart';
 import 'draft_cursor.dart';
 import 'package:flutter/services.dart' show TextSelection, TextEditingValue;
@@ -41,6 +45,32 @@ class OfflineEntry {
   final int draftBits;
   final bool draftOnly;
   bool get hasMail => draftBits & 16 != 0;
+
+  // The title or application label alone cannot identify an online target.
+  ({String key, String binding})? onlineTarget(String currentScope) {
+    if (damaged || draftOnly || header.isEmpty) return null;
+    try {
+      final fields = jsonDecode(header) as Json;
+      final binding = fields['binding'];
+      if (currentScope.isEmpty ||
+          fields['scope'] != currentScope ||
+          binding is! String ||
+          _digest('session:$binding') != id) {
+        return null;
+      }
+      final parts = jsonDecode(binding);
+      if (parts is! List ||
+          parts.length != 7 ||
+          parts.first is! String ||
+          !_hash.hasMatch(str(parts[1]))) {
+        return null;
+      }
+      return (key: parts.first as String, binding: binding);
+    } catch (_) {
+      return null;
+    }
+  }
+
   String get draftLabel => hasMail
       ? draftBits == 16
             ? '本机待发'
@@ -767,7 +797,7 @@ class OfflineShelf {
     await _guard();
   });
 
-  static Json _record(Json message) {
+  static Json _record(Json message, {bool archived = false}) {
     return {
       for (final k in [
         'key',
@@ -780,6 +810,13 @@ class OfflineShelf {
         'version',
       ])
         if (message[k] is String) k: message[k],
+      // Derive the marker before stripping event metadata. Never copy an
+      // untrusted marker from a gateway or persist child identifiers.
+      if (message['kind'] == 'subAgentActivity' &&
+          (!archived || savedNoticeFlag(message) != null))
+        'agentNotice': archived
+            ? savedNoticeFlag(message)
+            : pureAgentNotice(message),
       if (message['truncated'] == true) 'truncated': true,
       if (rows(message['attachments']).isNotEmpty)
         'attachments': [
@@ -845,7 +882,8 @@ class OfflineShelf {
       // Older archives omitted the top-level phase. Compare their original
       // fields without inferring a result or rewriting the saved record.
       if (!left.containsKey('phase')) right.remove('phase');
-      _require(jsonEncode(_record(left)) == jsonEncode(right));
+      if (savedNoticeFlag(left) == null) right.remove('agentNotice');
+      _require(jsonEncode(_record(left, archived: true)) == jsonEncode(right));
     }
     if (tail == page.length - 1) return false;
     await _store(

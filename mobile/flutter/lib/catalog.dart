@@ -131,6 +131,13 @@ List<CatalogGroup> catalog(
   }
   for (final group in groups.values) {
     final name = group.name;
+    if (group.chats.every(
+      (chat) =>
+          chat.row['projectKey'] == '${chat.entry.host}|unassigned' ||
+          group.project.isEmpty && chat.row['projectName'] == '未归类',
+    )) {
+      continue;
+    }
     if (names[name]! > 1 || name == pinned.name && pinned.chats.isNotEmpty) {
       final same = paths[(name, group.path)]! > 1;
       group.subtitle = [

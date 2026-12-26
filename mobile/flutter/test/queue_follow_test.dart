@@ -99,8 +99,7 @@ void main() {
       await open(t, state: 'absent');
       final saved = Map.of(io.vault);
       if (source == 'cancel') {
-        await tap(t, find.byTooltip('消息操作 · 1').first);
-        await tap(t, find.text('撤回'));
+        await tap(t, find.text('撤回').first);
       } else if (source != 'foreground') {
         await detail(t);
       }
@@ -243,8 +242,7 @@ void main() {
         await tap(t, find.byTooltip('刷新队列'));
         await tap(t, find.text('查看全文'));
       } else if (action == 'withdraw') {
-        await tap(t, find.byTooltip('消息操作 · 1').first);
-        await tap(t, find.text('撤回'));
+        await tap(t, find.text('撤回').first);
       } else {
         await detail(t);
       }
@@ -278,8 +276,7 @@ void main() {
   });
   check('editor kept across covered queue without desktop', (t) async {
     await open(t, state: 'absent');
-    await tap(t, find.byTooltip('消息操作 · 1').first);
-    await tap(t, find.text('编辑'));
+    await tap(t, find.text('编辑').first);
     await t.enterText(find.byType(TextFormField), '独立的队列修改');
     await t.pumpAndSettle();
     final disk = io.journalReads, reads = io.reads;
@@ -369,8 +366,7 @@ void main() {
     final barrier = io.blocked = Completer<void>();
     io.desktop.first['text'] = '迟到的值';
     await advance(t);
-    await tap(t, find.byTooltip('消息操作 · 1').first);
-    await tap(t, find.text('编辑'));
+    await tap(t, find.text('编辑').first);
     await t.enterText(find.byType(TextFormField), '未提交修改');
     await t.pumpAndSettle();
     final reads = io.reads, disk = io.journalReads;
@@ -463,7 +459,7 @@ void main() {
       await advance(t);
       expect(find.text('说明2.md'), findsOneWidget);
       expect(find.text('等待发送 · 1'), findsOneWidget);
-      expect(find.byTooltip('消息操作 · 2'), findsNothing);
+      expect(find.byKey(const ValueKey(('queued', 1, 'edit'))), findsNothing);
     },
   );
   for (final temporary in [false, true]) {

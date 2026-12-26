@@ -1,0 +1,55 @@
+import { UIAbility } from '@kit.AbilityKit';
+import { KeyboardAvoidMode, window } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
+import { SessionRuntime } from '../services/SessionRuntime';
+
+// Keep the foreground and keyboard signals. There is no notification route,
+// account startup, background transport or secondary window in this bundle.
+export default class EntryAbility extends UIAbility {
+  private release: () => void = () => {};
+  onCreate(): void { webview.WebviewController.initializeWebEngine(); }
+  onForeground(): void {
+    SessionRuntime.shared.visibility(true);
+    this.context.eventHub.emit('bridge-foreground', true);
+  }
+  onBackground(): void {
+    SessionRuntime.shared.visibility(false);
+    this.context.eventHub.emit('bridge-foreground', false);
+  }
+  onWindowStageCreate(stage: window.WindowStage): void {
+    this.release();
+    let active = true;
+    let main: window.Window;
+    try { main = stage.getMainWindowSync(); }
+    catch {
+      stage.loadContent('pages/Index', () => {});
+      return;
+    }
+    const focused = (): boolean => {
+      try { return active && main.isFocused(); } catch { return false; }
+    };
+    const watch = (event: window.WindowEventType): void => {
+      if (active) { SessionRuntime.shared.windowFocus(event === window.WindowEventType.WINDOW_ACTIVE && focused()); }
+    };
+    const keyboard = (height: number): void => {
+      if (!active) { return; }
+      SessionRuntime.shared.windowFocus(focused());
+      SessionRuntime.shared.keyboardHeight(height);
+    };
+    this.release = (): void => {
+      active = false;
+      try { main.off('windowEvent', watch); } catch {}
+      try { main.off('keyboardHeightChange', keyboard); } catch {}
+    };
+    stage.loadContent('pages/Index', (error) => {
+      if (error.code || !active) { return; }
+      try {
+        main.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+        main.on('windowEvent', watch);
+        main.on('keyboardHeightChange', keyboard);
+        SessionRuntime.shared.windowFocus(focused());
+      } catch { this.release(); }
+    });
+  }
+  onWindowStageDestroy(): void { this.release(); SessionRuntime.shared.destroy(); }
+}

@@ -7,7 +7,7 @@ serial=${CODE_ASSISTANT_EMULATOR:?Use the isolated emulator}
 device() { adb -s "$serial" "$@"; }
 [[ "$(device shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
 [[ "$(device shell getprop ro.build.version.sdk | tr -d '\r')" == 30 ]]
-app=io.github.try2love.code_assistant
+app=io.github.try2love.code_assistant.preview
 capture() {
   if [[ -n "${ALERT_SHOTS:-}" ]]; then
     device exec-out screencap -p > "$ALERT_SHOTS/notify-$1.png"
@@ -39,7 +39,7 @@ for other in false true; do
   flutter build apk --no-pub --debug --target-platform android-x64 --dart-define="OTHER_COMPUTER=$other" -t test/alert_launch_preview.dart
   device install -r build/app/outputs/flutter-apk/app-debug.apk
   device shell am force-stop "$app"
-  device shell am start -W -n "$app/.MainActivity" >/dev/null
+  device shell am start -W -n "$app/io.github.try2love.code_assistant.MainActivity" >/dev/null
   wait_for ALERT_POSTED
   first=$pid
   if [[ "$other" == false ]]; then

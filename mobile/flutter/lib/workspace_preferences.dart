@@ -163,6 +163,7 @@ extension WorkspacePreferences on Workbench {
         connected &&
         !suspended &&
         connection == ticket &&
+        (previous == null || projectWriteCurrent) &&
         identical(api, gateway);
     if (!current()) throw StateError('连接已变化');
     final value = await gateway.deliverySettings(

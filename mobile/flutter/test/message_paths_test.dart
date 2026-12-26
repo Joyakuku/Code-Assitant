@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:code_assistant/reference_inline.dart';
 import 'package:code_assistant/conversation.dart';
 import 'package:code_assistant/message_paths.dart';
 import 'package:code_assistant/offline_capture.dart';
@@ -149,11 +150,12 @@ void main() {
       );
       await t.pumpAndSettle();
       await tap(t, find.text(title));
+      expect(find.textContaining('引用路径'), findsNothing);
+      final icons = find.byType(InlineDocumentIcon);
       final button = switch (action) {
-        'user' => find.text('查看引用路径'),
-        'link' => find.text('文档', findRichText: true),
+        'user' => icons.first,
         'image' => find.text('图片'),
-        _ => find.text('查看 2 条引用路径'),
+        _ => icons.last,
       };
       if (button.evaluate().isEmpty) {
         await t.scrollUntilVisible(
@@ -169,7 +171,8 @@ void main() {
         _ => '测试/原文件.md#L2',
       };
       expect(find.text(expected), findsOneWidget);
-      final copy = find.text('复制路径').first;
+      final copy = find.text('复制路径');
+      expect(copy, findsOneWidget);
       final handler = t
           .widget<TextButton>(
             find.ancestor(of: copy, matching: find.bySubtype<TextButton>()),
@@ -258,12 +261,25 @@ void main() {
           home: Scaffold(
             body: mode == 'main'
                 ? Message(w, r.root)
-                : MessagePaths.online(r, r.root['text'], const Text('正文')),
+                : MessagePaths.online(
+                    r,
+                    r.root['text'],
+                    ChatBody(
+                      row: r.root,
+                      text: r.root['text'],
+                      follow: false,
+                      arrival: false,
+                      fontSize: 16,
+                    ),
+                  ),
           ),
         ),
       );
       await t.pumpAndSettle();
-      await tap(t, find.text('查看引用路径'));
+      expect(find.text('查看引用路径'), findsNothing);
+      final links = find.byType(InlineDocumentIcon);
+      expect(links, findsNWidgets(mode == 'window' ? 2 : 1));
+      await tap(t, links.last);
       expect(find.text('/demo/Atlas/app.dart'), findsOneWidget);
       await tap(t, find.text('复制路径'));
       expect(copies, ['/demo/Atlas/app.dart']);

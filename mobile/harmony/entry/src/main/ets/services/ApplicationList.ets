@@ -6,9 +6,12 @@ function textField(row: ArchiveObject, field: string): string {
   return value;
 }
 
-function status(row: ArchiveObject, enabled: boolean): string {
-  if (!enabled) { return '未启用'; }
+function status(row: ArchiveObject, enabled: boolean, family: string): string {
   const setup = textField(row, 'setupStatus'), stage = textField(row, 'connectionState');
+  if (!enabled && family === 'deepseek' && (setup === 'failed' || stage === 'error' || stage === 'failed')) {
+    return '连接失败，尚未启用。请在电脑网关点「连接 DSH」，再刷新状态。';
+  }
+  if (!enabled) { return '未启用'; }
   if (setup === 'recovery-required') { return '需要恢复连接'; }
   if (setup === 'history-only') { return '仅可读取本机历史'; }
   if (row['connected'] === true || row['pipeReady'] === true || setup === 'session-access') { return '已连接'; }
@@ -35,7 +38,7 @@ export class ApplicationEntry {
     if (typeof enabled !== 'boolean') { throw new Error('接入状态无效'); }
     this.id = desktop ? 'codex' : raw;
     this.name = desktop ? 'App / CLI' : textField(row, 'name') || textField(row, 'label') || '未命名实例';
-    this.detail = status(row, enabled);
+    this.detail = status(row, enabled, family);
   }
 }
 

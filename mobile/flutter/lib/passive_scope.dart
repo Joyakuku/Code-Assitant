@@ -115,7 +115,8 @@ bool safeDetail(Snapshot s, Json wire) {
 }
 
 class WindowReader extends PassiveScope {
-  WindowReader(super.w, this.chat);
+  WindowReader(super.w, this.chat, {this.expectedBinding});
+  final String? expectedBinding;
   final Chat chat;
   final replyFiles = ReplyFiles(restrictToSession: true);
   Snapshot? snapshot;
@@ -130,14 +131,17 @@ class WindowReader extends PassiveScope {
     final mark = w.timing.start(earlier ? Stage.older : Stage.window);
     try {
       final fresh = await verify(chat);
+      check(expectedBinding == null || expectedBinding == fresh.binding);
       check(snapshot == null || snapshot!.binding == fresh.binding);
       var wire = fresh.wire;
       if (earlier) {
+        check(snapshot!.separateProse == fresh.separateProse);
         check(snapshot!.wire['sourceVersion'] == fresh.wire['sourceVersion']);
         final cursor = before;
         wire = await w.api.page(
           chat,
           'mode=older&limit=50&before=${encode(cursor)}',
+          prose: fresh.separateProse,
         );
         check(
           safePage(fresh, wire) &&

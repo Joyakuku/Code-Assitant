@@ -34,8 +34,16 @@ void main() {
     expect(reader.messages.single['text'], io.reply);
   }
 
-  Future<void> finish(WidgetTester t) async {
-    expect(w.draft, '原主聊');
+  Future<void> finish(WidgetTester t, {bool revoked = false}) async {
+    if (revoked) {
+      expect(w.connected, isFalse);
+      expect(w.displayReading, isNull);
+      expect(w.canSubmit, isFalse);
+      expect(w.draft, isEmpty);
+      expect(io.vault.values, contains('原主聊'));
+    } else {
+      expect(w.draft, '原主聊');
+    }
     expect(io.writes, isEmpty);
     await t.pumpWidget(const SizedBox());
     expect(io.feeds.any((s) => s.hasListener), false);
@@ -53,6 +61,39 @@ void main() {
   }
 
   for (final temporary in [true, false]) {
+    testWidgets(
+      'side interruption pauses immediately and keeps the same editor temporary=$temporary',
+      (t) async {
+        await open(t, temporary: temporary);
+        final field = find.byType(TextField).last;
+        await t.enterText(field, '侧聊原稿');
+        await t.pumpAndSettle();
+        final editor = t.widget<TextField>(field).controller;
+        final rect = t.getRect(field);
+        final gate = io.delay = Completer<void>();
+        await io.feeds.single.close();
+        await t.pump();
+        expect(reader.actionsPaused, isTrue);
+        await expectLater(reader.verify(reader.view!), throwsStateError);
+        await t.tap(find.byTooltip('发送到侧聊'));
+        await t.pump();
+        expect(find.text('正在恢复连接，可继续编辑草稿'), findsOneWidget);
+        await t.enterText(field, '侧聊新稿');
+        await t.pump(const Duration(milliseconds: 999));
+        expect(find.text('正在恢复连接'), findsNothing);
+        await t.pump(const Duration(milliseconds: 1));
+        expect(find.text('正在恢复连接'), findsOneWidget);
+        expect(t.getRect(field), rect);
+        expect(t.widget<TextField>(field).controller, same(editor));
+        gate.complete();
+        await t.pumpAndSettle();
+        expect(reader.actionsPaused, isFalse);
+        expect(reader.draft, '侧聊新稿');
+        expect(find.text('正在恢复连接'), findsNothing);
+        await finish(t);
+      },
+    );
+
     testWidgets('single verified stream and burst for temporary=$temporary', (
       t,
     ) async {
@@ -95,6 +136,37 @@ void main() {
       },
     );
   }
+  for (final temporary in [false, true]) {
+    testWidgets(
+      'a late keyboard callback cannot change the retained draft of an invalid side chat, temporary=$temporary',
+      (t) async {
+        await open(t, temporary: temporary);
+        final field = find.byType(TextField).last;
+        await t.enterText(field, '保留编辑');
+        await t.pumpAndSettle();
+        final change = t.widget<TextField>(field).onChanged!;
+        final key = reader.key;
+        expect(reader.draft, '保留编辑');
+        io.feeds.single.addError(
+          GatewayHttpFailure(403, code: 'session_denied'),
+        );
+        await t.pumpAndSettle();
+        expect(reader.invalid, isTrue);
+        expect(find.byType(TextField), findsNothing);
+        change('迟到的编辑');
+        await t.pumpAndSettle();
+        expect(reader.draft, '保留编辑');
+        await w.sideDraftWrites;
+        expect(
+          temporary ? w.temporaryDrafts[key] : io.vault['draft:$key'],
+          '保留编辑',
+        );
+        await expectLater(reader.edit('过期'), throwsStateError);
+        expect(t.takeException(), isNull);
+        await finish(t);
+      },
+    );
+  }
   testWidgets('unsupported gateway uses periodic refresh', (t) async {
     await open(t, supported: false);
     io.reply = '定时读取';
@@ -129,13 +201,17 @@ void main() {
     expect(reader.messages.single['text'], io.reply);
     await finish(t);
   });
-  for (final status in [401, 403]) {
-    testWidgets('stream denial $status overrides late read', (t) async {
+  for (final (status, code) in [
+    (401, null),
+    (403, null),
+    (403, 'session_denied'),
+  ]) {
+    testWidgets('stream denial $status $code overrides late read', (t) async {
       await open(t);
       final gate = io.delay = Completer<void>();
       io.reply = '拒绝后不展示';
       await fire(t);
-      io.feeds.single.addError(GatewayHttpFailure(status));
+      io.feeds.single.addError(GatewayHttpFailure(status, code: code));
       await t.pumpAndSettle();
       gate.complete();
       await t.pumpAndSettle();
@@ -145,7 +221,7 @@ void main() {
       await t.pump(const Duration(seconds: 30));
       expect(io.feeds, hasLength(1));
       expect(io.reads, 2);
-      await finish(t);
+      await finish(t, revoked: code == null);
     });
   }
   for (final status in [400, 401, 403, 404, 410]) {
@@ -156,12 +232,14 @@ void main() {
       expect(reader.invalid, true);
       expect(io.feeds.single.hasListener, false);
       expect(find.byType(TextField), findsNothing);
-      await finish(t);
+      await finish(t, revoked: status == 401 || status == 403);
     });
   }
   testWidgets('hide behind search and resume with verified child', (t) async {
     await open(t);
-    await t.tap(find.byTooltip('搜索侧聊内容'));
+    await t.tap(find.text('侧聊操作'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('搜索侧聊内容'));
     await t.pumpAndSettle();
     expect(io.feeds.single.hasListener, false);
     io.reply = '搜索期间更新';

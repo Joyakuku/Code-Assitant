@@ -57,8 +57,21 @@ class ParagraphCursor {
   bool backlog = false;
   final _blocks = _BlockScanner();
 
-  // Only the next renderable block is scanned while animating. A partial
-  // line resumes at its old end. Avoid repeated scans of the backlog.
+  // Called once per new fade, at a confirmed boundary. Look ahead by at
+  // most two nonblank blocks without advancing the presentation cursor.
+  bool catchingUp(String source, {required bool complete}) {
+    if (!backlog) return false;
+    final scan = _BlockScanner(shown);
+    var count = 0;
+    while (count < 2) {
+      final end = scan.next(source, complete);
+      if (end == null) return false;
+      if (source.substring(scan.start, end).trim().isNotEmpty) count++;
+    }
+    return true;
+  }
+
+  // A partial line resumes at its old end without rescanning the backlog.
   void advance(String source, {required bool complete, required bool animate}) {
     while (entering == null) {
       final end = _blocks.next(source, complete);
@@ -77,7 +90,11 @@ class ParagraphCursor {
 }
 
 class _BlockScanner {
-  int _line = 0, _scanned = 0, _next = 0, start = 0;
+  _BlockScanner([int offset = 0])
+    : _line = offset,
+      _scanned = offset,
+      _next = offset;
+  int _line, _scanned, _next, start = 0;
   String _fence = '', _math = '';
   bool _continued = false, _gap = false, _references = false;
 

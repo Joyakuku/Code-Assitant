@@ -53,7 +53,9 @@ extension ComposerAccess on Snapshot {
             chat.entry.host == 'local' &&
             canSend &&
             access['canChangePermissions'] == true &&
-            meta['linuxPermissionChecks'] == true &&
+            (meta['linuxPermissionChecks'] == true ||
+                access['runtime'] == 'cli' &&
+                    meta['cliPermissionChecks'] == true) &&
             ['desktop', 'cli'].contains(access['runtime']) &&
             permissionNames.containsKey(meta['permissionMode']);
   bool get canCommand =>
@@ -99,14 +101,30 @@ extension ComposerAccess on Snapshot {
     return result;
   }
 
-  String get contextSummary {
+  ContextUsage? get contextUsage {
     final usage = obj(meta['contextUsage']);
     final used = usage['usedTokens'], limit = usage['contextWindow'];
-    if (used is! int || used < 0) return '';
-    final prefix = usage['cached'] == true ? '上次记录 · ' : '';
-    if (limit is! int || limit < 1) return '$prefix$used tokens';
-    return '$prefix$used / $limit tokens（${(100 * used / limit).round()}%）';
+    if (used is! int || used < 0) return null;
+    return ContextUsage(
+      used,
+      limit is int && limit > 0 ? limit : null,
+      usage['cached'] == true,
+    );
   }
+
+  String get contextSummary => contextUsage?.summary ?? '';
+}
+
+class ContextUsage {
+  const ContextUsage(this.used, this.limit, this.cached);
+  final int used;
+  final int? limit;
+  final bool cached;
+
+  double? get fraction => limit == null ? null : used / limit!;
+  String get count => limit == null ? '$used tokens' : '$used / $limit tokens';
+  String get summary =>
+      '${cached ? '上次记录 · ' : ''}$count${fraction == null ? '' : '（${(fraction! * 100).round()}%）'}';
 }
 
 class Skill {
@@ -246,9 +264,10 @@ class PermissionCatalog {
           throw StateError('原生权限目录已变化');
         }
         labels[key] = permissionLabel(row);
-        options[key] = row['disabled'] == true || row['available'] == false
-            ? '当前环境不可用'
-            : '';
+        final enabled =
+            (!row.containsKey('disabled') || row['disabled'] == false) &&
+            (!row.containsKey('available') || row['available'] == true);
+        options[key] = enabled ? '' : '当前环境不可用';
         continue;
       }
       final key = str(row['preset']);

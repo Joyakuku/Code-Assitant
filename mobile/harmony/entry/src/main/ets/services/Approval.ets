@@ -86,6 +86,7 @@ export class Approval {
   decisions: string[] = [];
   plan: string = '';
   planTurn: string = '';
+  requestTurn: string = '';
   feedback: string = '';
   sketch: string = '';
   annotateLast: boolean = false;
@@ -111,10 +112,11 @@ export class Approval {
         !/^[0-9a-f]{24}$/.test(this.version) || !params || JSON.stringify(params).length > 100000) {
       throw new Error('审批需要重新核对');
     }
+    this.requestTurn = approvalField(params, 'turnId');
     if (method === 'item/plan/requestImplementation') {
       this.title = '计划已就绪';
       this.plan = approvalField(params, 'planContent');
-      this.planTurn = approvalField(params, 'turnId');
+      this.planTurn = this.requestTurn;
       if (!this.plan.trim()) { throw new Error('请在工作台核对计划'); }
       return;
     }

@@ -1,0 +1,12 @@
+// There is no credential provider in the synthetic bundle.
+export interface BindingValue { name: string; token: string; }
+export class DeviceBinding {
+  static get revision(): number { return 0; }
+  static cookies(base: string): string { return ''; }
+  static credential(cookie: string, name: string): BindingValue | null { return null; }
+  static issued(raw: string, name: string): BindingValue | null { return null; }
+  static async capture(base: string, cookie: string, name: string): Promise<void> { throw new Error('本地样例未登录'); }
+  static async clear(base: string): Promise<void> { throw new Error('本地样例未登录'); }
+  static async load(base: string): Promise<BindingValue | null> { return null; }
+  static async install(base: string, issued: BindingValue): Promise<void> { throw new Error('本地样例未登录'); }
+}

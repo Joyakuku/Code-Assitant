@@ -56,6 +56,28 @@ class WorkspaceGroup {
   }
 }
 
+// Local filters affect the projection only. The caller keeps the selection,
+// feed membership and fold choices for the full authorized directory.
+export class DirectoryFilter {
+  pinned: boolean = false;
+  unread: boolean = false;
+  phase: string = '';
+  source: string = '';
+  active(): boolean { return this.pinned || this.unread || !!this.phase || !!this.source; }
+  copy(): DirectoryFilter {
+    const next = new DirectoryFilter();
+    next.pinned = this.pinned; next.unread = this.unread;
+    next.phase = this.phase; next.source = this.source;
+    return next;
+  }
+  accepts(item: DirectoryItem, keys: Set<string>): boolean {
+    return (!this.pinned || item.pinned) && (!this.unread || keys.has(item.key)) &&
+      (!this.source || this.source === item.source) &&
+      (!this.phase || (this.phase === 'running' && item.running > 0) ||
+        (this.phase === 'awaiting' && item.awaiting > 0));
+  }
+}
+
 // Only a display projection. No mutations of native membership, startup order,
 // pin preferences, or working directories.
 export class WorkspaceCatalog {
@@ -110,7 +132,8 @@ export class WorkspaceCatalog {
       const id = JSON.stringify([data.entry, data.host, backend, project ? 'project' : 'cwd', project || path]);
       let group = groups.get(id);
       if (!group) {
-        const title = (project && label(row, 'projectName')) || path.split(/[\\/]/).pop() || path || '未分配';
+        const title = (project && label(row, 'projectName')) ||
+          (projectKey === data.host + '|unassigned' || label(row, 'projectName') === '未归类' ? '未归类' : '') || path.split(/[\\/]/).pop() || path || '未分配';
         const header = new DirectoryItem(id, title, true);
         header.path = path;
         group = new WorkspaceGroup(header, project, backend);
@@ -137,7 +160,8 @@ export class WorkspaceCatalog {
         item.archiveWeb = caps?.['archive'] === true;
       }
       item.path = cwd;
-      item.project = project ? label(row, 'projectName') || project : '';
+      // The display name must match the sidebar, not an opaque host/project id.
+      item.project = group.header.title === '未分配' ? '独立对话' : group.header.title;
       item.source = label(row, 'source') || backend;
       if (item.source) { sources.add(item.source); }
       sessions.set(session, item);
@@ -147,7 +171,7 @@ export class WorkspaceCatalog {
       b.header.time - a.header.time || a.header.key.localeCompare(b.header.key));
     for (const group of sorted) {
       const header = group.header;
-      if ((names.get(header.title) || 0) > 1) {
+      if ((group.project || header.title !== '未归类') && (names.get(header.title) || 0) > 1) {
         const same = (paths.get(JSON.stringify([header.title, header.path])) || 0) > 1;
         header.subtitle = [header.path, same ? group.project : '', same ? group.backend : ''].filter((part: string) => !!part).join(' · ');
       }
@@ -159,23 +183,27 @@ export class WorkspaceCatalog {
   toggle(key: string): void {
     if (this.closed.has(key)) { this.closed.delete(key); } else { this.closed.add(key); }
   }
-  rows(search: string, pinned: boolean, source: string): DirectoryItem[] {
+  // Only loaded sessions, regardless of presentation filters and folded projects.
+  offlineRows(): DirectoryItem[] { return Array.from(this.sessions.values()); }
+  rows(search: string, filters: DirectoryFilter = new DirectoryFilter(), unread: Set<string> = new Set()): DirectoryItem[] {
     const query = search.trim().toLowerCase(), result: DirectoryItem[] = [];
     for (const group of this.groups) {
       const header = group.header;
       const match = !query || header.title.toLowerCase().includes(query) || header.path.toLowerCase().includes(query);
-      const items = group.items.filter((item: DirectoryItem) => (!pinned || item.pinned) &&
-        (!source || item.source === source) && (match || item.title.toLowerCase().includes(query) ||
+      const items = group.items.filter((item: DirectoryItem) => filters.accepts(item, unread) &&
+        (match || item.title.toLowerCase().includes(query) ||
           item.path.toLowerCase().includes(query)));
       if (!items.length) { continue; }
       header.count = items.length;
-      header.expanded = !!query || pinned || !!source || !this.closed.has(header.key);
+      header.expanded = !!query || filters.active() || !this.closed.has(header.key);
       header.running = 0; header.awaiting = 0;
       if (!header.expanded) {
         for (const item of items) { header.running += item.running; header.awaiting += item.awaiting; }
       }
       result.push(header);
-      if (header.expanded) { result.push(...items); }
+      if (header.expanded) {
+        for (const item of items) { item.unread = unread.has(item.key); result.push(item); }
+      }
     }
     return result;
   }

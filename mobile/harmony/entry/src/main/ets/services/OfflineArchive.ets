@@ -17,7 +17,9 @@ export class OfflineArchive {
   // Bound online drafts use a private key. Its contents count toward storage,
   // but the key is neither a conversation ID nor a legacy delivery target.
   static readonly onlineDraftPrefix: string = 'native-draft-v1:';
+  static readonly copyDraftPrefix: string = 'offline-copy-v1:';
   db: ArchiveDatabase;
+  readonly captures: Set<number> = new Set<number>();
   private tail: Promise<void> = Promise.resolve();
   constructor(database: ArchiveDatabase) { this.db = database; }
 
@@ -61,8 +63,11 @@ export class OfflineArchive {
       'CREATE TABLE IF NOT EXISTS deleted(account INTEGER NOT NULL,session TEXT NOT NULL,key TEXT NOT NULL,synced INTEGER NOT NULL,PRIMARY KEY(account,session,key),FOREIGN KEY(account,session) REFERENCES sessions(account,id) ON DELETE CASCADE)',
       'CREATE TABLE IF NOT EXISTS clears(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,revision INTEGER NOT NULL,start INTEGER NOT NULL,end INTEGER NOT NULL,PRIMARY KEY(account,revision))',
       'CREATE TABLE IF NOT EXISTS transfer_tasks(account INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,content TEXT NOT NULL)',
+      'CREATE TABLE IF NOT EXISTS offline_scopes(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,session TEXT NOT NULL,owner TEXT NOT NULL,stamp INTEGER NOT NULL,PRIMARY KEY(account,session))',
+      'CREATE TABLE IF NOT EXISTS offline_jobs(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,session TEXT NOT NULL,owner TEXT NOT NULL,source TEXT NOT NULL,job TEXT NOT NULL,PRIMARY KEY(account,session))',
       'CREATE TABLE IF NOT EXISTS chunks(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,version TEXT NOT NULL,part INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(account,version,part))',
       'CREATE TABLE IF NOT EXISTS items(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,version TEXT NOT NULL,session TEXT NOT NULL,turn TEXT NOT NULL,asked INTEGER NOT NULL,content TEXT NOT NULL,PRIMARY KEY(account,version,session,turn))',
+      'CREATE TABLE IF NOT EXISTS offline_files(account INTEGER NOT NULL,version TEXT NOT NULL,session TEXT NOT NULL,turn TEXT NOT NULL,owner TEXT NOT NULL,PRIMARY KEY(account,version,session,turn),FOREIGN KEY(account,version,session,turn) REFERENCES items(account,version,session,turn) ON DELETE CASCADE)',
       'CREATE TABLE IF NOT EXISTS attachment_keys(account INTEGER NOT NULL,version TEXT NOT NULL,session TEXT NOT NULL,turn TEXT NOT NULL,key TEXT NOT NULL,PRIMARY KEY(account,session,turn,key),FOREIGN KEY(account,version,session,turn) REFERENCES items(account,version,session,turn) ON DELETE CASCADE)',
       'CREATE TABLE IF NOT EXISTS composer(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,session TEXT NOT NULL,revision INTEGER NOT NULL,content TEXT NOT NULL,pending INTEGER NOT NULL,active INTEGER NOT NULL,title TEXT NOT NULL,changed INTEGER NOT NULL,PRIMARY KEY(account,session))',
       'CREATE TABLE IF NOT EXISTS creation_receipts(account INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,entry TEXT NOT NULL,host TEXT NOT NULL,attempt TEXT NOT NULL,PRIMARY KEY(account,entry,host))',
@@ -185,11 +190,15 @@ export class OfflineArchive {
     const rows = await this.db.rows('SELECT * FROM accounts WHERE id=?', [id]); return rows.length ? this.accountRow(rows[0]) : null;
   }
   // A single statement snapshots the binding, display preference and
-  // bounded first screen. Callers still verify the live device token.
+  // bounded first screen. A row excluded by the owner join must remain
+  // distinguishable from a confirmed first visit to this address.
   async launch(address: string): Promise<ArchiveValue[] | null> {
     const rows = await this.db.rows('SELECT a.id,a.gateway,a.identity,a.name,a.status,a.epoch,a.revision,' +
       "l.synced,CASE WHEN typeof(l.content)='text' AND length(CAST(l.content AS BLOB))<=491520 THEN l.content ELSE NULL END," +
-      OfflineArchive.appearanceColumn + ' FROM routes r JOIN accounts a ON a.id=r.account ' +
+      OfflineArchive.appearanceColumn + ',' +
+      'EXISTS(SELECT 1 FROM launch_pages WHERE address=r.address) AS has_launch,' +
+      'EXISTS(SELECT 1 FROM startup_candidates WHERE address=r.address) AS has_candidate ' +
+      'FROM routes r JOIN accounts a ON a.id=r.account ' +
       'LEFT JOIN startup_preferences p ON p.address=r.address ' +
       'LEFT JOIN launch_pages l ON l.address=r.address AND l.account=a.id AND l.epoch=a.epoch AND l.revision=CAST(a.revision AS TEXT) ' +
       'LEFT JOIN appearance v ON v.account=a.id ' +
@@ -236,10 +245,6 @@ export class OfflineArchive {
         [address, active.id, active.epoch, mode]);
     }
     return mode;
-  }
-  // Callers hold serial(). The candidate carries no title, text or credentials.
-  async forgetCandidate(address: string): Promise<void> {
-    await this.db.run('DELETE FROM startup_candidates WHERE address=?', [address]);
   }
   private async startupAllowed(account: ArchiveAccount, address: string): Promise<boolean> {
     const active = await this.current(account);
@@ -388,17 +393,30 @@ export class OfflineArchive {
     const cached = session ? await this.db.rows('SELECT 1 FROM records WHERE account=? AND session=? LIMIT 1', [current.id, session]) : [];
     return { 'recordPages': 1, 'clearRevision': current.revision, 'tombstones': tombstones, 'hasCachedSession': cached.length > 0 };
   }
-  async merge(previous: ArchiveAccount, event: ArchiveObject): Promise<void> {
+  async copyOwner(account: ArchiveAccount, session: string): Promise<string> {
+    const active = await this.current(account, false);
+    if (!session || active.status !== account.status || active.revision !== account.revision) { throw new Error('离线记录已变化'); }
+    const rows = await this.db.rows('SELECT owner FROM offline_scopes WHERE account=? AND session=?', [active.id, session]);
+    if (!rows.length) { return ''; }
+    const owner = rows[0][0] as string;
+    if (!/^[a-f0-9]{64}$/.test(owner)) { throw new Error('无法核对本机副本'); }
+    return owner;
+  }
+  async merge(previous: ArchiveAccount, event: ArchiveObject, prepare?: () => Promise<void>,
+    active: () => boolean = () => true): Promise<void> {
     const account = await this.current(previous), session = event['sessionId'] as string;
     if (event['clearRevision'] !== account.revision || !session || session.length > 4096 || !Array.isArray(event['turns']) || !Number.isSafeInteger(event['syncedAt'])) {
       throw new Error('无效离线同步');
     }
     const synced = event['syncedAt'] as number, manual = event['source'] === 'manual';
     await this.transaction(async () => {
+      if (prepare) { await prepare(); }
+      if (!active()) { throw new Error('保存已停止'); }
       await this.db.run('INSERT OR IGNORE INTO sessions VALUES(?,?,?,?,?,?)', [account.id, session, event['title'] as string || '', synced, event['complete'] ? 1 : 0, account.epoch]);
       await this.db.run("UPDATE sessions SET title=CASE WHEN synced<=? AND ?<>'' THEN ? ELSE title END,synced=MAX(synced,?),complete=MAX(complete,?),epoch=? WHERE account=? AND id=?",
         [synced, event['title'] as string || '', event['title'] as string || '', synced, event['complete'] ? 1 : 0, account.epoch, account.id, session]);
       for (const turn of event['turns'] as ArchiveObject[]) {
+        if (!active()) { throw new Error('保存已停止'); }
         const id = turn['id'] as string, asked = turn['questionTime'] as number;
         if (!id || !Number.isSafeInteger(asked) || asked < 0) { throw new Error('无效离线回合'); }
         const prior = await this.db.rows('SELECT suppressed FROM turns WHERE account=? AND session=? AND id=?', [account.id, session, id]);
@@ -413,6 +431,7 @@ export class OfflineArchive {
         await this.db.run('DELETE FROM records WHERE account=? AND session=? AND key=?', [account.id, session, key]);
         await this.db.run('INSERT INTO deleted VALUES(?,?,?,?) ON CONFLICT(account,session,key) DO UPDATE SET synced=MAX(synced,excluded.synced)', [account.id, session, key, synced]);
       }
+      if (!active()) { throw new Error('保存已停止'); }
     });
   }
   private async storeRecord(account: ArchiveAccount, session: string, turn: string, asked: number, message: ArchiveObject, synced: number): Promise<void> {
@@ -477,22 +496,32 @@ export class OfflineArchive {
     await this.current(account, false);
     const sessions: ArchiveObject[] = [];
     for (const row of await this.db.rows('SELECT s.id,s.title,s.synced FROM sessions s WHERE account=? AND EXISTS(SELECT 1 FROM records r WHERE r.account=s.account AND r.session=s.id) ' +
-      'UNION ALL SELECT c.session,c.title,c.changed FROM composer c WHERE c.account=? AND c.active=1 AND c.session NOT LIKE ? ' +
-      'AND NOT EXISTS(SELECT 1 FROM records r WHERE r.account=c.account AND r.session=c.session) ORDER BY 3 DESC,1',
-      [account.id, account.id, OfflineArchive.onlineDraftPrefix + '%'])) {
+      'UNION ALL SELECT c.session,c.title,c.changed FROM composer c WHERE c.account=? AND c.active=1 AND c.session NOT LIKE ? AND c.session NOT LIKE ? ' +
+      'AND NOT EXISTS(SELECT 1 FROM records r WHERE r.account=c.account AND r.session=c.session) ' +
+      'AND NOT EXISTS(SELECT 1 FROM composer d WHERE d.account=c.account AND d.session=?||c.session AND d.active=1) ' +
+      'UNION ALL SELECT s.session,c.title,c.changed FROM offline_scopes s JOIN composer c ON c.account=s.account AND c.session=?||s.session ' +
+      'WHERE s.account=? AND c.active=1 AND s.session<>? AND NOT EXISTS(SELECT 1 FROM records r WHERE r.account=s.account AND r.session=s.session) ORDER BY 3 DESC,1',
+      [account.id, account.id, OfflineArchive.onlineDraftPrefix + '%', OfflineArchive.copyDraftPrefix + '%',
+        OfflineArchive.copyDraftPrefix, OfflineArchive.copyDraftPrefix, account.id, ''])) {
       sessions.push({ 'id': row[0] as string, 'title': row[1] as string, 'syncedAt': row[2] as number });
     }
     return { 'sessions': sessions, 'name': account.name, 'composerWritable': account.status === 'valid' };
   }
   async available(): Promise<ArchiveAccount[]> {
-    const rows = await this.db.rows('SELECT a.* FROM accounts a WHERE EXISTS(SELECT 1 FROM records r WHERE r.account=a.id) OR EXISTS(SELECT 1 FROM composer c WHERE c.account=a.id AND c.active=1 AND c.session NOT LIKE ?) ORDER BY a.name,a.id',
+    const rows = await this.db.rows('SELECT a.* FROM accounts a WHERE EXISTS(SELECT 1 FROM records r WHERE r.account=a.id) ' +
+      'OR EXISTS(SELECT 1 FROM preview_cache p WHERE p.account=a.id) OR EXISTS(SELECT 1 FROM offline_jobs j WHERE j.account=a.id) ' +
+      'OR EXISTS(SELECT 1 FROM offline_files f WHERE f.account=a.id) ' +
+      'OR EXISTS(SELECT 1 FROM composer c WHERE c.account=a.id AND c.active=1 AND c.session NOT LIKE ?) ORDER BY a.name,a.id',
       [OfflineArchive.onlineDraftPrefix + '%']);
     return rows.map(row => this.accountRow(row));
   }
   async page(account: ArchiveAccount, session: string, event: ArchiveObject): Promise<ArchiveObject | null> {
     const current = await this.current(account, false), mode = event['mode'] as string || 'recent';
     let saved = await this.db.rows('SELECT title,synced,complete FROM sessions WHERE account=? AND id=?', [current.id, session]);
-    if (!saved.length) { saved = await this.db.rows('SELECT title,changed,0 AS complete FROM composer WHERE account=? AND session=? AND active=1', [current.id, session]); }
+    if (!saved.length) {
+      const id = await this.copyOwner(account, session) ? OfflineArchive.copyDraftPrefix + session : session;
+      saved = await this.db.rows('SELECT title,changed,0 AS complete FROM composer WHERE account=? AND session=? AND active=1', [current.id, id]);
+    }
     if (!saved.length) { return null; }
     if (mode === 'body') { return this.body(current, session, event); }
     const values: ArchiveValue[] = [current.id, session]; let filter = ' AND visible=1', sort = 'asked DESC,turn DESC,position DESC,key DESC';
@@ -639,19 +668,34 @@ export class OfflineArchive {
     const rows = await this.db.rows('SELECT 1 FROM records r WHERE r.account=? AND r.session=? AND r.needs_parts=1 AND NOT EXISTS(SELECT 1 FROM finished_records f WHERE f.account=r.account AND f.session=r.session AND f.key=r.key AND f.version=r.version) LIMIT 1', [account.id, session]);
     return rows.length > 0;
   }
-  async clear(account: ArchiveAccount, start: number, end: number, eraseComposer: boolean = false): Promise<void> {
+  async clear(account: ArchiveAccount, start: number, end: number, eraseComposer: boolean = false,
+    allowed?: () => boolean): Promise<void> {
     await this.transaction(async () => {
       const current = await this.account(account.id);
       if (!current || current.epoch !== account.epoch) { throw new Error('离线身份已变化'); }
+      if (allowed) {
+        const protectedRows = await this.db.rows("SELECT 1 FROM composer WHERE account=? AND (pending<>0 OR active<>0 OR session LIKE ?) " +
+          "UNION ALL SELECT 1 FROM offline_jobs WHERE account=? AND job='' UNION ALL SELECT 1 FROM transfer_tasks WHERE account=? LIMIT 1",
+          [account.id, OfflineArchive.onlineDraftPrefix + '%', account.id, account.id]);
+        if (current.status !== account.status || current.gateway !== account.gateway || current.identity !== account.identity ||
+            current.revision !== account.revision || this.captures.has(account.id) || !allowed() || protectedRows.length) {
+          throw new Error('草稿、待核对内容或使用状态已变化');
+        }
+      }
       await this.db.run('DELETE FROM launch_pages WHERE account=?', [current.id]);
       await this.db.run('DELETE FROM startup_candidates WHERE account=?', [current.id]);
       await this.db.run('UPDATE accounts SET revision=revision+1 WHERE id=?', [current.id]);
       await this.db.run('INSERT INTO clears SELECT id,revision,?,? FROM accounts WHERE id=?', [start, end, current.id]);
       await this.db.run('DELETE FROM records WHERE account=? AND asked>=? AND asked<?', [current.id, start, end]);
-      if (eraseComposer) { await this.db.run('DELETE FROM composer WHERE account=?', [current.id]); }
+      if (eraseComposer) {
+        await this.db.run('DELETE FROM composer WHERE account=?', [current.id]);
+        await this.db.run('DELETE FROM offline_scopes WHERE account=?', [current.id]);
+        await this.db.run('DELETE FROM offline_jobs WHERE account=?', [current.id]);
+      }
       await this.db.run('UPDATE turns SET suppressed=1 WHERE account=? AND asked>=? AND asked<?', [current.id, start, end]);
       await this.db.run('DELETE FROM items WHERE account=? AND asked>=? AND asked<?', [current.id, start, end]);
       await this.db.run('DELETE FROM chunks WHERE account=? AND version NOT IN(SELECT version FROM items WHERE account=?)', [current.id, current.id]);
+      if (allowed && (!allowed() || this.captures.has(account.id))) { throw new Error('离线身份已变化'); }
     });
     await this.db.run('VACUUM');
   }

@@ -161,25 +161,21 @@ mixin ReadingViewport<T extends StatefulWidget> on State<T> {
     scroll.restoreOffset = null;
   }
 
-  Widget latestShortcut() => Positioned(
-    right: 16,
-    bottom: 8,
-    child: ValueListenableBuilder<bool>(
-      valueListenable: scroll.playback.backlog,
-      builder: (_, backlog, _) => !backlog
-          ? const SizedBox.shrink()
-          : IconButton.filledTonal(
-              tooltip: '直接看最新',
-              onPressed: () {
-                interruptMotion();
-                final ticket = motion;
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted && motion == ticket) followEnd(immediate: true);
-                });
-              },
-              icon: const Icon(Icons.keyboard_double_arrow_down),
-            ),
-    ),
+  Widget latestShortcut() => ValueListenableBuilder<bool>(
+    valueListenable: scroll.playback.backlog,
+    builder: (_, backlog, _) => !backlog
+        ? const SizedBox.shrink()
+        : IconButton.filledTonal(
+            tooltip: '直接看最新',
+            onPressed: () {
+              interruptMotion();
+              final ticket = motion;
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted && motion == ticket) followEnd(immediate: true);
+              });
+            },
+            icon: const Icon(Icons.keyboard_double_arrow_down),
+          ),
   );
 
   bool get canFollow => following && !touching && !selectionHold;

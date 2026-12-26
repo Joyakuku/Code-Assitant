@@ -19,6 +19,7 @@ class OfflineFilePage extends StatefulWidget {
     this.w,
     this.ticket, {
     this.fontSize,
+    this.prepare,
     super.key,
   });
   final OfflineShelf shelf;
@@ -26,6 +27,7 @@ class OfflineFilePage extends StatefulWidget {
   final Json file;
   final Workbench w;
   final int? fontSize;
+  final ValueChanged<BuildContext>? prepare;
   final int ticket;
   @override
   State<OfflineFilePage> createState() => _OfflineFileState();
@@ -144,7 +146,37 @@ class _OfflineFileState extends State<OfflineFilePage> {
                     : loading
                     ? const CircularProgressIndicator()
                     : !verified
-                    ? const Text('附件未通过校验，请重新保存副本')
+                    ? SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(horizontal: 18),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Text('离线附件校验失败'),
+                            const Text('附件未通过校验，请重新保存副本'),
+                            if (widget.prepare != null &&
+                                widget.w.connected &&
+                                !widget.w.recovering &&
+                                !widget.w.suspended &&
+                                widget.entry
+                                        .onlineTarget(widget.w.scope)
+                                        ?.binding ==
+                                    widget.w.view?.binding)
+                              FilledButton.tonal(
+                                onPressed: () => widget.prepare!(context),
+                                child: const Text('重新准备附件'),
+                              )
+                            else
+                              const Text('请连接原账号并打开原对话后重新准备附件。'),
+                            TextButton(
+                              onPressed: () {
+                                setState(() => loading = true);
+                                load();
+                              },
+                              child: const Text('重新读取'),
+                            ),
+                          ],
+                        ),
+                      )
                     : image != null
                     ? PictureViewer(
                         key: ObjectKey(image),

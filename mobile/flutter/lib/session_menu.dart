@@ -8,6 +8,8 @@ import 'session_action.dart';
 import 'transport.dart';
 import 'workbench.dart';
 
+part 'archive_directory.dart';
+
 // Ignore timestamps and progress updates while the menu is open. Changes
 // to the selected row, its disclosure fields or available actions end it.
 String sessionMenuIdentity(Chat chat) => jsonEncode([
@@ -54,9 +56,11 @@ Future<bool> sessionMenu(
   Workbench w,
   Chat chat, {
   SessionAction? direct,
+  Json? forkPoint,
   bool Function()? sourceValid,
   Future<void> Function()? onApplied,
 }) async {
+  if (forkPoint != null && direct != SessionAction.fork) return false;
   final generation = w.generation;
   final actions = SessionAction.values.where((a) => a.allowed(chat)).toList();
   bool current() =>
@@ -277,37 +281,56 @@ Future<bool> sessionMenu(
                 ...rows(data['projects']),
               ]
             : intent.points;
-        final selected = await showModalBottomSheet<Json>(
-          context: context,
-          showDragHandle: true,
-          builder: (ctx) => SafeArea(
-            child: ListView.builder(
-              shrinkWrap: true,
-              itemCount: items.length + 1,
-              itemBuilder: (_, i) {
-                if (i == 0) {
+        final Json? selected;
+        if (forkPoint != null) {
+          selected = items
+              .where(
+                (item) => const [
+                  'key',
+                  'turnId',
+                  'version',
+                  'forkMessageId',
+                  'text',
+                ].every((key) => item[key] == forkPoint[key]),
+              )
+              .singleOrNull;
+          if (selected == null) throw StateError('所选答复已变化，请重新打开');
+        } else {
+          selected = await showModalBottomSheet<Json>(
+            context: context,
+            showDragHandle: true,
+            builder: (ctx) => SafeArea(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: items.length + 1,
+                itemBuilder: (_, i) {
+                  if (i == 0) {
+                    return ListTile(
+                      title: Text(label),
+                      subtitle: Text(chat.title),
+                    );
+                  }
+                  final item = items[i - 1];
+                  final text = str(
+                    project ? item['name'] : item['text'],
+                  ).trim();
+                  final same =
+                      project && item['id'] == (data['projectId'] ?? '');
                   return ListTile(
-                    title: Text(label),
-                    subtitle: Text(chat.title),
+                    enabled: !same,
+                    title: Text(
+                      text.isEmpty ? '附件答复' : text,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: same ? const Icon(Icons.check) : null,
+                    onTap: () => Navigator.pop(ctx, item),
                   );
-                }
-                final item = items[i - 1];
-                final text = str(project ? item['name'] : item['text']).trim();
-                final same = project && item['id'] == (data['projectId'] ?? '');
-                return ListTile(
-                  enabled: !same,
-                  title: Text(
-                    text.isEmpty ? '附件答复' : text,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: same ? const Icon(Icons.check) : null,
-                  onTap: () => Navigator.pop(ctx, item),
-                );
-              },
+                },
+              ),
             ),
-          ),
-        );
+          );
+        }
         if (selected == null || !context.mounted || !current()) return false;
         if (project) {
           input = selected['id'];
@@ -462,86 +485,5 @@ class _RenameState extends State<_Rename> {
         child: const Text('保存'),
       ),
     ],
-  );
-}
-
-Future<void> showArchived(BuildContext context, Workbench w) async {
-  final entry = w.entry, ticket = w.generation;
-  if (entry == null || !entry.deep) return;
-  bool current() => w.connected && ticket == w.generation && w.entry == entry;
-  Future<List<Chat>> read() async {
-    if (!current()) return [];
-    final page = await w.api.directory(entry, archived: true);
-    return current() ? page.chats : [];
-  }
-
-  var listing = read();
-  await showModalBottomSheet<void>(
-    context: context,
-    showDragHandle: true,
-    useSafeArea: true,
-    isScrollControlled: true,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, update) => SafeArea(
-        child: ListenableBuilder(
-          listenable: w,
-          builder: (_, _) => FutureBuilder<List<Chat>>(
-            future: listing,
-            builder: (_, snap) {
-              final items = snap.data ?? [];
-              return ListView(
-                shrinkWrap: true,
-                children: [
-                  ListTile(
-                    title: const Text('已归档对话'),
-                    subtitle: Text(entry.name),
-                    trailing: IconButton(
-                      tooltip: '刷新归档',
-                      icon: const Icon(Icons.refresh),
-                      onPressed: current()
-                          ? () => update(() {
-                              listing = read();
-                            })
-                          : null,
-                    ),
-                  ),
-                  if (!current())
-                    const ListTile(title: Text('接入已变化，请重新打开'))
-                  else if (snap.connectionState != ConnectionState.done)
-                    const LinearProgressIndicator()
-                  else if (snap.hasError)
-                    const ListTile(title: Text('读取失败，请刷新归档'))
-                  else if (items.isEmpty)
-                    const ListTile(title: Text('暂无已归档对话'))
-                  else
-                    for (final chat in items)
-                      ListTile(
-                        title: Text(
-                          chat.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(chat.project),
-                        trailing: const Icon(Icons.unarchive_outlined),
-                        enabled:
-                            !w.projectBusy &&
-                            !w.busy &&
-                            SessionAction.archive.allowed(chat),
-                        onTap: () async {
-                          final changed = await sessionMenu(ctx, w, chat);
-                          if (changed && ctx.mounted && current()) {
-                            update(() {
-                              listing = read();
-                            });
-                          }
-                        },
-                      ),
-                ],
-              );
-            },
-          ),
-        ),
-      ),
-    ),
   );
 }

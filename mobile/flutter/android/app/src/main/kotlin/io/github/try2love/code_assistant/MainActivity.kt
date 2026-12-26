@@ -88,7 +88,10 @@ class MainActivity : FlutterActivity() {
     private fun startNode(host: String, restore: Boolean, result: MethodChannel.Result) {
         check(foreground && loaded && hostPattern.matches(host) && node.idle() && !starting)
         val route = snapshot()
-        check(route.isNotEmpty())
+        if (route.isEmpty()) {
+            result.error("route_offline", "网络尚未就绪", null)
+            return
+        }
         val ticket = ++startEpoch
         starting = true
         starts.execute {
@@ -123,12 +126,19 @@ class MainActivity : FlutterActivity() {
                 } else {
                     starting = false
                     if (accepted == false) result.success(false)
-                    else if (accepted != true || !foreground || !runCatching { snapshot() == route }.getOrDefault(false)) {
+                    else if (accepted != true || !foreground) {
                         if (ran) PrivateNetwork.stop()
                         result.error("private", "私网启动失败，请重试", null)
                     } else {
-                        node.started(host, route)
-                        result.success(true)
+                        val current = runCatching { snapshot() }.getOrNull()
+                        if (current == route) {
+                            node.started(host, route)
+                            result.success(true)
+                        } else {
+                            PrivateNetwork.stop()
+                            val code = if (current == null) "private" else "route_changed"
+                            result.error(code, "无法确认原网络，请重试", null)
+                        }
                     }
                 }
             }
@@ -262,6 +272,7 @@ class MainActivity : FlutterActivity() {
         override fun stop() { if (loaded) PrivateNetwork.stop() }
     }, ::snapshot, SystemClock::elapsedRealtime)
 
+    private var networkWake: ForegroundNetworkWake? = null
     private lateinit var syncChannel: MethodChannel
     private var syncDeadline: Runnable? = null
     private fun cancelSyncDeadline() {
@@ -290,7 +301,8 @@ class MainActivity : FlutterActivity() {
         }
 
         override fun stopped(generation: Long, reason: String) {
-            if (reason == "route" || (reason == "user" && !foreground)) node.close()
+            if (reason == "route") node.routeLost()
+            else if (reason == "user" && !foreground) node.close()
             if (!detached) syncChannel.invokeMethod("stopped", mapOf("generation" to generation, "reason" to reason))
         }
     })
@@ -331,6 +343,7 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         foreground = true
+        networkWake?.visible(true)
         sync.resumed()
         if (credentialAccepted) handler.post {
             if (credentialAccepted) finishCredential(foreground && !getSystemService(KeyguardManager::class.java).isDeviceLocked)
@@ -340,11 +353,13 @@ class MainActivity : FlutterActivity() {
         installVisit++
         installer.clear()
         foreground = false
+        networkWake?.visible(false)
         sync.paused()
         super.onPause()
     }
     override fun onStop() {
         foreground = false
+        networkWake?.visible(false)
         cancelStart()
         sync.hidden()
         super.onStop()
@@ -365,6 +380,8 @@ class MainActivity : FlutterActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         detached = true
+        networkWake?.detach()
+        networkWake = null
         if (::syncChannel.isInitialized) syncChannel.setMethodCallHandler(null)
         sync.detach()
         if (::channel.isInitialized) channel.setMethodCallHandler(null)
@@ -419,7 +436,13 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(engine: FlutterEngine) {
         super.configureFlutterEngine(engine)
         detached = false
-        engine.platformViewsController.registry.registerViewFactory("code_assistant/reading", ReadingFactory())
+        networkWake?.detach()
+        networkWake = ForegroundNetworkWake(
+            getSystemService(ConnectivityManager::class.java), handler, engine.dartExecutor.binaryMessenger
+        ).also { it.visible(foreground) }
+        engine.platformViewsController.registry.registerViewFactory(
+            "code_assistant/reading", ReadingFactory(engine.dartExecutor.binaryMessenger)
+        )
         alerts.receive(intent)
         syncChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "code_assistant/background")
         syncChannel.setMethodCallHandler(::handleSync)
@@ -487,6 +510,20 @@ class MainActivity : FlutterActivity() {
             try {
                 val host = call.argument<String>("host").orEmpty()
                 val value: Any? = when (call.method) {
+                    "openWebsite" -> {
+                        check(foreground && !detached)
+                        val raw = requireNotNull(call.argument<String>("url"))
+                        require(BrowserUrl.allowed(raw))
+                        val target = Uri.parse(raw)
+                        // Resolve a generic web handler, not a domain-specific deep link.
+                        val browser = Intent(Intent.ACTION_VIEW, Uri.parse("${target.scheme}://"))
+                            .addCategory(Intent.CATEGORY_BROWSABLE)
+                        startActivity(Intent(Intent.ACTION_VIEW, target).apply {
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                            selector = browser
+                        })
+                        true
+                    }
                     "openRelease" -> {
                         check(foreground && !detached)
                         installer.open(call.argument<String>("token").orEmpty())

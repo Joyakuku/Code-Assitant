@@ -26,16 +26,32 @@ function timeline(rows, gaps = false) {
     ({ key: 'row-' + i, order: i, turnId: 't', turnStatus: 'completed', ...entry })) });
   return new ReadingWindow(page, route).rows();
 }
+test('one activity summary spans reasoning, file edits and commands until a context marker', () => {
+  const step = (kind,key,extra={}) => new ReadingRow({key,role:'activity',kind,turnId:'t',text:key,status:'completed',...extra});
+  const rows = [step('commandExecution','cmd1'),step('reasoning','thought'),
+    step('fileChange','edit',{activityFiles:changes.fileSummary.files}),
+    step('fileChange','edit2',{activityFiles:changes.fileSummary.files}),
+    step('commandExecution','cmd2'),step('webSearch','lookup'),step('imageView','image'),
+    step('contextCompaction','compact'),step('commandExecution','cmd3')];
+  const owner = new ReadingRow({role:'process',key:'group',turnId:'t',processCount:rows.length});
+  assert(owner.splitProcess(rows));
+  assert.deepEqual(Array.from(owner.sections,part=>part.activityLabel || part.text),[
+    '已编辑 1 个文件，已运行 2 条命令，已搜索网页 1 次，已查看 1 张图像','compact','已运行 1 条命令']);
+  assert.deepEqual(Array.from(owner.sections[0].inlineSteps),rows.slice(0,7));
+  const folded=foldReadingTurns(timeline([q,{role:'activity',kind:'contextCompaction'},final('结论')]),new ProcessChoices(),'main',true);
+  assert.deepEqual(Array.from(folded,row=>row.role),['user','turnSummary','assistant']);
+});
+
 for (const session of ['main', 'side']) {
   test('A07 A15 ' + session + ' folds only preceding work, preserves final code, file totals and manual state', () => {
     const make = () => timeline([q, task, note, final('说明'), final('~~~js\n1 + 2\n~~~'), final('结论'), changes]);
     const rows = make(), choices = new ProcessChoices();
     const render = (source, key = session, online = true) => foldReadingTurns(source, choices, key, online);
     const closed = render(rows);
-    assert.deepEqual(Array.from(closed, row => row.role), ['user', 'turnSummary', 'assistant', 'assistant', 'assistant', 'event']);
+    assert.deepEqual(Array.from(closed, row => row.role), ['user', 'turnSummary', 'assistant', 'assistant', 'assistant', 'assistant', 'event']);
     const summary = closed[1];
-    assert.equal(summary.text, '用时 1m 1s');
-    assert.equal(closed[2], rows[3]); assert.equal(closed.at(-2).answer, '说明\n\n~~~js\n1 + 2\n~~~\n\n结论');
+    assert.equal(summary.text, '用时 1 分 1 秒');
+    assert.equal(closed[2], rows[2]); assert.equal(closed[3], rows[3]); assert.equal(closed.at(-2).answer, '说明\n\n~~~js\n1 + 2\n~~~\n\n结论');
     assert.equal(closed.filter(row => row.answer).length, 1);
     assert.equal(closed.at(-1).changes[0].path, 'src/中文 name.ts');
     choices.chooseTurn(session, true, summary, true);
@@ -62,6 +78,11 @@ for (const session of ['main', 'side']) {
     choices.chooseTurn(session, true, closed[1], true);
     const open = render();
     assert.equal(open[2].sections[0].inlineSteps[0].status, 'failed');
+    const panel = Object.assign(new api.ReadingProcess(), {item:open[2].sections[0],session});
+    panel.aboutToAppear();
+    assert.equal(panel.summary(),'已运行 1 条命令');
+    assert.equal(panel.status(panel.item.inlineSteps[0]), '执行失败');
+    panel.aboutToDisappear();
     assert.equal(open[2].sections[1].text, 'Processing');
     assert.equal(open[2].sections[2].inlineSteps[0].key, 'retry');
     assert.equal(open.filter(row => row.answer).length, 1);
@@ -73,9 +94,9 @@ for (const session of ['main', 'side']) {
     const rows = timeline([q, task, { ...q, originalQuestion:false, text:'补充说明' },
       { ...q, interaction:'response', text:'选择题\n已选' }, note, { ...final('结果'), phase:null, forkable:true }]);
     const closed = foldReadingTurns(rows, choices, session, true);
-    assert.deepEqual(Array.from(closed, row => row.text), ['Question','补充说明','用时 1m 1s','结果']);
+    assert.deepEqual(Array.from(closed, row => row.text), ['Question','用时 1 分 1 秒','补充说明','Processing','结果']);
     assert.equal(closed.at(-1).answer,'结果');
-    choices.chooseTurn(session, true, closed[2], true);
+    choices.chooseTurn(session, true, closed[1], true);
     const open = foldReadingTurns(rows, choices, session, true);
     assert.deepEqual(Array.from(open.slice(2), row => row.key), Array.from(rows.slice(1), row => row.key));
     assert.equal(open[4].responseAnswer,'已选');
@@ -93,13 +114,79 @@ for (const session of ['main', 'side']) {
       [timeline([q, task, { ...final('a'), truncated: true }])],
       [timeline([q, task, { ...final('a'), turnCompletionKnown: false }])],
       [timeline([q, task, final('a'), note, final('b')])],
-      [timeline([q, final('a'), final('b')])]
+      [timeline([q, final('a'), note, final('b')])],
+      [timeline([q, final('a'), final('b'), changes]), true],
+      [timeline([q, final('a'), final('b')], true)],
+      [timeline([q, final('a'), {...changes, turnCompletionKnown: false}])],
+      [timeline([q, final('a'), {...changes, status: 'interrupted'}])]
     ]) {
       assert.equal(foldReadingTurns(rows, new ProcessChoices(), session, true, pending)
         .some(row => row.role === 'turnSummary'), false);
     }
   });
+  test('A07 A15 ' + session + ' always times a complete contiguous answer without adding an empty disclosure', () => {
+    const choices = new ProcessChoices();
+    choices.turnExpanded = () => assert.fail('a timer has no expansion state');
+    for (const parts of [[final('A')], [final('A'), final('B')]]) {
+      for (const tail of [[], [changes]]) {
+        const rows = timeline([q, ...parts, ...tail]);
+        const rendered = foldReadingTurns(rows, choices, session, true);
+        assert.equal(rendered.length, rows.length + 1);
+        assert.equal(rendered[0], rows[0]); assert.equal(rendered[1].role, 'turnSummary');
+        assert.equal(rendered[1].text, '用时 1 分 1 秒');
+        assert.equal(rendered[1].timingOnly, true); assert.equal(rendered[1].turnOpen, false);
+        rows.slice(1).forEach((row,i) => assert.equal(rendered[i + 2], row));
+        assert.equal(rendered.at(-1-tail.length).answer, parts.map(part => part.text).join('\n\n'));
+        if (tail.length) { assert.equal(rendered.at(-1).changes[0].path, 'src/中文 name.ts'); }
+      }
+    }
+    const page = read('pages/ReadingPage');
+    assert.match(page, /if \(item\.timingOnly\)\s*\{\s*Text\(item\.text\)[^}]*\}/);
+    assert.match(page, /!this\.timeline \|\| item\.timingOnly \|\|/);
+  });
 }
+
+test('A07 A15 valid clocks normalize equivalent endpoints, preserve offsets and time sub-second answers', () => {
+  const check = (start, end, expected, extra = []) => {
+    const rows = timeline([{...q, turnStartedAt:start}, {...final('A'), turnCompletedAt:end}, ...extra]);
+    const shown = foldReadingTurns(rows, new ProcessChoices(), 'main', true);
+    assert.equal(shown[1].timingOnly, true); assert.equal(shown[1].text, expected);
+    assert.equal(shown[2], rows[1]);
+  };
+  check(1700000000000, 1700000000500, '用时不到 1 秒');
+  check(1234, 1234, '用时不到 1 秒');
+  check(1, 3661001.9, '用时 1 小时 1 分 1 秒');
+  check(1700000000.25, 1700000060250, '用时 1 分', [
+    {...changes,turnStartedAt:1700000000250,turnCompletedAt:'2023-11-14T22:14:20.250Z'}]);
+  check('2024-02-29T23:59:59.250+08:00', '2024-02-29T16:00Z', '用时不到 1 秒');
+  check('1970-01-01T00:00:01Z','1970-01-01T00:00:02Z', '用时 1 秒');
+  check(null, undefined, '用时 1 分 1 秒', [{...changes,turnStartedAt:q.turnStartedAt,turnCompletedAt:1700000061}]);
+});
+
+test('A07 A15 ambiguous, mixed or invalid clocks never fabricate a duration or hide the answer', () => {
+  const samples = [
+    [1,1700000000000], [1700000000,123], [1,'1970-01-01T00:00:02Z'],
+    ['2026-02-31T00:00:00Z','2026-03-05T00:00:00Z'],
+    ['2025-02-29T00:00:00Z','2025-03-02T00:00:00Z'],
+    ['2025-04-31T00:00:00Z','2025-05-02T00:00:00Z'],
+    [1700000000000,'2026-01-01T00:00:00'], [1700000000000,'2026-01-01T24:00Z'],
+    [1700000000000,'2026-01-01T00:00:00Z\n'], [1700000000000,'2026-01-01T00:00:00+24:00'],
+    [1700000000000,1700000001000,{turnStartedAt:1700000000001}],
+    [1700000000000,1700000001000,{turnCompletedAt:1700000001001}],
+    [1,1001,{turnStartedAt:1,turnCompletedAt:'1970-01-01T00:00:01.001Z'}],
+    [undefined,1], [1,null], [2000,1000], [1,253402300800000],
+    ...[0,-1,0.5,NaN,Infinity,'1',true,{},'broken'].map(value=>[1,1001,{turnStartedAt:value}])
+  ];
+  for (const [start,end,extra] of samples) {
+    const rows = timeline([{...q, turnStartedAt:start}, {...final('A'), turnCompletedAt:end}, {...changes, ...extra}]);
+    const visible = foldReadingTurns(rows, new ProcessChoices(), 'main', true);
+    assert.equal(visible.length, rows.length, String([start,end])); visible.forEach((row,i)=>assert.equal(row, rows[i]));
+  }
+  const rows = timeline([{...q, turnStartedAt:1}, task, final('A')]);
+  const folded = foldReadingTurns(rows, new ProcessChoices(), 'main', true);
+  assert.equal(folded[1].text, '思考与执行'); assert.equal(folded[1].timingOnly, false);
+  assert.equal(folded.at(-1), rows.at(-1));
+});
 
 test('A07 A10 adjacent lookups, commands, file edits and failures retain their original step identities', () => {
   const command = (id, type, extra = {}) => new ReadingRow({ key: id, role: 'activity', turnId: 't', kind: 'commandExecution',
@@ -142,7 +229,7 @@ test('A07 A15 a delegated opening folds an answered process and preserves the ex
   assert(rows[1].splitProcess([new ReadingRow({...note, key:'comment', turnId:'t'}), receipt]));
   const choices = new ProcessChoices();
   const closed = foldReadingTurns(rows, choices, 'main', true);
-  assert.deepEqual(Array.from(closed, x => x.text),['Question','用时 5m 51s','项目文档']);
+  assert.deepEqual(Array.from(closed, x => x.text),['Question','用时 5 分 51 秒','项目文档']);
   assert.equal(closed.at(-1).answer,'项目文档');
   choices.chooseTurn('main', true, closed[1], true);
   const expanded = foldReadingTurns(rows, choices, 'main', true);
@@ -151,7 +238,7 @@ test('A07 A15 a delegated opening folds an answered process and preserves the ex
   assert.equal(expanded.at(-1).answer, '项目文档');
   const endpoints = timeline([q, {...final('结论'),turnCompletedAt:1700000014000}]);
   assert.equal(foldReadingTurns(endpoints, choices, 'side', true)[1].timingOnly, true);
-  assert.equal(foldReadingTurns(endpoints, choices, 'side', true)[1].text, '用时 14秒');
+  assert.equal(foldReadingTurns(endpoints, choices, 'side', true)[1].text, '用时 14 秒');
   assert.equal(foldReadingTurns(endpoints, choices, 'side', true, true).length, 2);
   assert.equal(foldReadingTurns(timeline([q,{...final('结论'),turnCompletedAt:0}]),choices,'main',true).length,2);
 });
@@ -255,11 +342,11 @@ for (const session of ['main', 'side']) {
     assert(first.splitProcess([command, progress, new ReadingRow({...note,key:'p2',turnId:'t',text:'第二段'})]));
     const same = make('v1'); same.retainProcess(first); assert.equal(same.sections, first.sections);
     const next = make('v2',4); next.retainProcess(first);
-    assert.deepEqual(Array.from(next.pendingSections,r=>r.activityLabel || r.text), ['运行了命令','Processing','第二段']);
+    assert.deepEqual(Array.from(next.pendingSections,r=>r.activityLabel || r.text), ['已运行 1 条命令','Processing','第二段']);
     assert(!JSON.stringify(next.pendingSections).includes('secret output'));
     assert(next.pendingSections.every(r=>!r.files.length && !r.attachments.length && !r.answer && !r.completed));
     const newer = make('v3',5); newer.retainProcess(next);
-    assert.deepEqual(Array.from(newer.pendingSections,r=>r.activityLabel || r.text), ['运行了命令','Processing','第二段']);
+    assert.deepEqual(Array.from(newer.pendingSections,r=>r.activityLabel || r.text), ['已运行 1 条命令','Processing','第二段']);
     for (const other of [make('v3',2),make('v3',5,'other'),Object.assign(make('v3',5),{key:'other'})]) {
       other.retainProcess(first);assert(!other.pendingSections.length);
     }
@@ -276,7 +363,7 @@ for (const session of ['main', 'side']) {
       segment.aboutToAppear();await segment.load();return segment;
     };
     const seg=await bind(session);
-    assert.equal(seg.summary(),'运行了 2 条命令 · 思考摘要');
+    assert.equal(seg.summary(),'已运行 2 条命令');
     assert(!seg.revealed);seg.reveal();assert(seg.revealed);
     assert((await bind(session)).revealed);assert(!(await bind(session+'-other')).revealed);
     seg.reveal();assert(!(await bind(session)).revealed);
@@ -299,7 +386,7 @@ for (const session of ['main','side']) {
     const receipt=new ReadingRow({role:'user',turnId:'t',key:'reply',interaction:'response',text:'Pick one\nSecond'});
     const first=make(7),original=[command('a'),comment('one'),thought,receipt,command('b'),comment('two'),command('c')];
     assert(first.splitProcess(original));
-    const expected=['运行了命令','one','思考摘要','Pick one\nSecond','运行了命令','two','运行了命令'];
+    const expected=['已运行 1 条命令','one','思考摘要','Pick one\nSecond','已运行 1 条命令','two','已运行 1 条命令'];
     let old=first;
     for(let n=8;n<=11;n++){
       const item=make(n);item.retainProcess(old);
@@ -320,11 +407,11 @@ for (const session of ['main','side']) {
     const first=new ReadingRow({role:'process',key:'g',turnId:'t',version:'1',processCount:2});
     const rows=['a','b'].map(key=>new ReadingRow({turnId:'t',key,role:'activity',kind:'commandExecution',text:'private output'}));
     const segment=Object.assign(new api.ReadingProcess(),{item:first,session,visible:true,online:true,read:async()=>rows});
-    segment.aboutToAppear();await segment.load();assert.equal(segment.summary(),'运行了 2 条命令');segment.aboutToDisappear();
+    segment.aboutToAppear();await segment.load();assert.equal(segment.summary(),'已运行 2 条命令');segment.aboutToDisappear();
     const next=new ReadingRow({role:'process',key:'g',turnId:'t',version:'2',processCount:3});next.retainProcess(first);
     const panel=Object.assign(new api.ReadingProcess(),{item:next,session,visible:true,online:true,read:async()=>[...rows,rows[0]]});
-    panel.aboutToAppear();assert.equal(panel.summary(),'运行了 2 条命令');assert(!JSON.stringify(next).includes('private output'));
-    await panel.load();assert.equal(panel.summary(),'运行了 3 条命令');panel.aboutToDisappear();
+    panel.aboutToAppear();assert.equal(panel.summary(),'已运行 2 条命令');assert(!JSON.stringify(next).includes('private output'));
+    await panel.load();assert.equal(panel.summary(),'已运行 3 条命令');panel.aboutToDisappear();
   });
 }
 
@@ -394,7 +481,7 @@ test('A07 a truncated public paragraph cannot vanish while tools advance or deta
 test('A07 an option prompt remains readable when a completed turn folds its work',()=>{
   const rows=timeline([q,task,{role:'assistant',interaction:'question',phase:null,text:'选择题'},final('结束')]);
   const closed=foldReadingTurns(rows,new ProcessChoices(),'session',true);
-  assert.deepEqual(Array.from(closed,r=>r.text),['Question','选择题','用时 1m 1s','结束']);
+  assert.deepEqual(Array.from(closed,r=>r.text),['Question','用时 1 分 1 秒','选择题','结束']);
   assert.equal(closed.at(-1).answer,'结束');
 });
 
@@ -463,7 +550,7 @@ test('A07 rebinding pure operations or thinking cancels old reads, keeps disclos
   assert.equal(panel.steps[0].key,'new');assert.equal(panel.summary(),'思考摘要');
   panel.rebind(group('c'));assert.equal(panel.summary(),'执行过程');assert.equal(panel.header,'running');
   assert.equal(panel.steps.length,0);assert.equal(panel.groups.length,0);assert(panel.waiting);
-  panel.rebind(group('d',0,{processAlert:'failed'}));assert.equal(panel.summary(),'执行记录 · 有失败步骤');
+  panel.rebind(group('d',0,{processAlert:'failed'}));assert.equal(panel.summary(),'执行记录');
   jobs[2].resolve([step('stale2')]);jobs[3].resolve([step('active')]);await new Promise(setImmediate);
   assert.equal(panel.steps[0].key,'active');
   panel.reveal();assert(!panel.revealed);
@@ -492,7 +579,7 @@ test('A07 the mounted root switches between command, thinking and an empty summa
   source.registerDataChangeListener({onDataChange:i=>changes.push(i),onDataReloaded:()=>changes.push('all')});
   panel.aboutToAppear();assert.equal(panel.summary(),'执行了 1 项操作');
   for(const [item,label] of [[group(2,{reasoningCount:2}),'思考摘要'],[group(3),'执行过程'],
-    [group(4,{processAlert:'approval'}),'审批记录'],[group(5,{processAlert:'failed'}),'执行记录 · 有失败步骤']]){
+    [group(4,{processAlert:'approval'}),'审批记录'],[group(5,{processAlert:'failed'}),'执行记录']]){
     source.retainProcesses([item]);source.update([item],true,true);
     assert.equal(item.renderId,id);assert.equal(panel.item,item);assert.equal(panel.summary(),label);
     assert.equal(panel.steps.length,0);assert.equal(panel.groups.length,0);

@@ -111,6 +111,56 @@ void main() {
         expect(w.draft, '不要改动');
       },
     );
+    testWidgets(
+      'preview cycles without opening or overwriting the origin at 200 percent',
+      (t) async {
+        t.view.physicalSize = const Size(320, 760);
+        t.view.devicePixelRatio = 1;
+        t.platformDispatcher.textScaleFactorTestValue = 2;
+        addTearDown(t.view.reset);
+        addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+        await start(t, fromMiddle: true);
+        final before = w.location?.encoded;
+        expect(find.text('0 / 0'), findsOneWidget);
+        await t.enterText(input, '案例');
+        await t.pumpAndSettle();
+        expect(find.text('1 / 80'), findsOneWidget);
+        await t.tap(find.text('上一条'));
+        await t.pumpAndSettle();
+        expect(find.text('80 / 80'), findsOneWidget);
+        expect(preview('案例 0 结束').hitTestable(), findsOneWidget);
+        await t.tap(find.text('下一条'));
+        await t.pumpAndSettle();
+        expect(find.text('1 / 80'), findsOneWidget);
+        expect(preview('案例 79 结束').hitTestable(), findsOneWidget);
+        expect(w.location?.encoded, before);
+        await tap(t, find.text('清空'));
+        expect(find.text('0 / 0'), findsOneWidget);
+        await tap(t, find.text('返回查找前的位置'));
+        expect(w.location?.encoded, before);
+        expect(w.draft, '不要改动');
+        expect(t.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'stale result offers an explicit new search without auto-navigation',
+      (t) async {
+        await start(t);
+        await t.enterText(input, '案例 3 结束');
+        await t.pumpAndSettle();
+        w.messages[3]['version'] = '2';
+        await tap(t, result);
+        expect(find.text('搜索结果已变化'), findsOneWidget);
+        await tap(t, find.text('重新搜索'));
+        expect(w.location, isNull);
+        expect(result, findsOneWidget);
+        await tap(t, result);
+        expect(w.location?.key, 'm3');
+        expect(w.location?.version, '2');
+      },
+    );
+
     testWidgets('submitting on the keyboard searches immediately', (t) async {
       await start(t);
       await t.enterText(input, '案例 3 结束');
@@ -265,7 +315,12 @@ void main() {
           'offline' => '查找离线内容',
           _ => '搜索侧聊内容',
         };
-        await tap(t, find.byTooltip(title));
+        if (title == '搜索侧聊内容') {
+          await tap(t, find.text('侧聊操作'));
+          await tap(t, find.text(title));
+        } else {
+          await tap(t, find.byTooltip(title));
+        }
         await t.enterText(
           find.byType(TextField).last,
           mode == 'window' ? '案例 12' : '唯一结果',

@@ -5,6 +5,17 @@ import { ArchiveAccount, ArchiveObject, OfflineArchive } from './OfflineArchive'
 import { ReadingPage, ReadingRoute, ReadingStyle, ReadingRow } from './ArchiveReader';
 import { ReaderSnapshot, SessionTarget, StartupPreview } from './OnlineReader';
 
+// Only a verified archive snapshot can establish that no launch record
+// exists. A route without a chat carries no display or editor authority.
+class LaunchRecord {
+  owner: ArchiveAccount;
+  session: string;
+  chat: LocalChat | null;
+  constructor(owner: ArchiveAccount, session: string, chat: LocalChat | null = null) {
+    this.owner = owner; this.session = session; this.chat = chat;
+  }
+}
+
 // The encrypted first screen is a display-only projection, never an
 // OnlineReader parent or a source of write grants. The displayed key must be
 // confirmed in the live directory before resuming the same conversation.
@@ -16,9 +27,26 @@ export class LocalChat {
   owner: ArchiveAccount;
   page: ReadingPage;
   constructor(owner: ArchiveAccount, page: ReadingPage) { this.owner = owner; this.page = page; }
-  matches(account: ArchiveAccount): boolean {
-    return account.status === 'valid' && account.id === this.owner.id && account.epoch === this.owner.epoch &&
-      account.revision === this.owner.revision && account.identity === this.owner.identity && account.gateway === this.owner.gateway;
+  private static sameOwner(owner: ArchiveAccount, account: ArchiveAccount): boolean {
+    return owner.status === 'valid' && account.status === 'valid' && account.id === owner.id && account.epoch === owner.epoch &&
+      account.revision === owner.revision && account.identity === owner.identity && account.gateway === owner.gateway;
+  }
+  matches(account: ArchiveAccount): boolean { return LocalChat.sameOwner(this.owner, account); }
+  private static permitted(session: string, display: ArchiveObject): boolean {
+    const target = new SessionTarget(session);
+    const hidden = display['nativeHidden'];
+    return target.host === 'local' && ['codex', 'deepseek'].includes(target.entry) &&
+      (hidden === undefined || (Array.isArray(hidden) && !(hidden as string[]).includes(target.entry)));
+  }
+  private static validStamp(stamp: number): boolean {
+    return Number.isSafeInteger(stamp) && stamp > 0 && stamp <= Date.now();
+  }
+  private static activity(row: ReadingRow): boolean {
+    if (!row.key || row.truncated) { return false; }
+    if (row.role === 'process') { return true; }
+    if (row.role === 'assistant') { return !!row.text.trim() && (row.phase === 'commentary' || !row.completed); }
+    return ['activity', 'event', 'tool', 'reasoning', 'command'].includes(row.role) &&
+      (!!row.text.trim() || !!row.toolName || !!row.activityType || row.command || !!row.changes?.length);
   }
   // The session key alone cannot distinguish a replaced writer or runtime.
   // Persist only a comparison value, never the grant or its input fields.
@@ -32,8 +60,7 @@ export class LocalChat {
   }
   private static async allowed(archive: OfflineArchive, account: ArchiveAccount, base: string): Promise<boolean> {
     const owner = await archive.forAddress(base);
-    if (!owner || owner.status !== 'valid' || owner.id !== account.id || owner.epoch !== account.epoch ||
-        owner.gateway !== account.gateway || owner.identity !== account.identity || owner.revision !== account.revision) { return false; }
+    if (!owner || !LocalChat.sameOwner(owner, account)) { return false; }
     const rows = await archive.db.rows('SELECT account,epoch,mode,format FROM startup_preferences WHERE address=?', [base]);
     return !rows.length || (rows.length === 1 && rows[0][0] === account.id && rows[0][1] === account.epoch &&
       rows[0][2] === 'recent' && rows[0][3] === 1);
@@ -42,15 +69,18 @@ export class LocalChat {
     current: () => boolean, visible: ReadingRow[] = []): Promise<void> {
     const page = proof.page;
     if (!page || !current() || proof.denied || proof.temporary || proof.sideParent || page.session !== proof.verifiedSession ||
-        !page.session || page.cursor || page.gaps || !page.synced || account.status !== 'valid') { return; }
-    const target = new SessionTarget(page.session);
-    if (target.host !== 'local' || !['codex', 'deepseek'].includes(target.entry)) { return; }
+        !page.session || page.cursor || page.gaps || !LocalChat.validStamp(page.synced) || account.status !== 'valid' ||
+        !LocalChat.permitted(page.session, {})) { return; }
     const rows: ArchiveObject[] = [];
     let size = 0;
+    let sawBodyCandidate = false, activity = false;
     for (let i = page.rows.length - 1; i >= 0 && rows.length < 10; i--) {
       const row = page.rows[i];
-      if (row.response || row.questionMirror || row.turnError ||
-          !(row.originalQuestion || (row.role === 'assistant' && row.phase === 'final_answer' && row.completed))) { continue; }
+      if (row.response || row.questionMirror || row.turnError) { continue; }
+      if (!(row.originalQuestion || (row.role === 'assistant' && row.phase === 'final_answer' && row.completed))) {
+        activity = activity || LocalChat.activity(row); continue;
+      }
+      sawBodyCandidate = true;
       if (!row.key || !row.text.trim() || row.truncated || size + row.text.length > LocalChat.textLimit) { break; }
       size += row.text.length;
       const index = visible.findIndex((part: ReadingRow) => part === row || part.original === row);
@@ -60,59 +90,88 @@ export class LocalChat {
         'clock': row.role === 'user' ? row.messageTime : '', 'actions': index >= 0 && !!row.answer,
         'elapsed': summary?.text || '', 'disclosure': !!summary && !summary.timingOnly } as ArchiveObject);
     }
-    // Escapes in an older message must not evict a usable newer answer.
-    const snapshot: ArchiveObject = { 'id': page.session, 'rows': rows, 'title': page.title.slice(0, 100) };
-    const owner = await LocalChat.editorScope(proof).catch(() => '');
-    if (owner) { snapshot['editorScope'] = 'v2:' + owner; }
-    let content = JSON.stringify(snapshot);
-    while (rows.length && content.length > LocalChat.jsonLimit) {
-      rows.shift();
+    let content = '';
+    if (rows.length) {
+      const snapshot: ArchiveObject = { 'id': page.session, 'rows': rows, 'title': page.title.slice(0, 100) };
+      const owner = await LocalChat.editorScope(proof).catch(() => '');
+      if (owner) { snapshot['editorScope'] = 'v2:' + owner; }
       content = JSON.stringify(snapshot);
+      // Escapes in an older message must not evict a usable newer answer.
+      while (rows.length && content.length > LocalChat.jsonLimit) {
+        rows.shift();
+        content = rows.length ? JSON.stringify(snapshot) : '';
+      }
+    } else if (!sawBodyCandidate && activity) {
+      content = JSON.stringify({ 'routeV1': page.session } as ArchiveObject);
     }
     await archive.serial(async () => {
       if (!current() || !await LocalChat.allowed(archive, account, base) || !current()) { return false; }
-      if (!rows.length) {
-        await archive.db.run('DELETE FROM launch_pages WHERE address=?', [base]); return false;
-      }
       await archive.transaction(async () => {
-        // A watch update can change only the control surface. Keep the
-        // original body timestamp and avoid rewriting the encrypted page.
-        await archive.db.run('INSERT INTO launch_pages(address,account,epoch,revision,synced,content) VALUES(?,?,?,?,?,?) ' +
-          'ON CONFLICT(address) DO UPDATE SET account=excluded.account,epoch=excluded.epoch,revision=excluded.revision,' +
-          'synced=excluded.synced,content=excluded.content WHERE launch_pages.account<>excluded.account OR ' +
-          'launch_pages.epoch<>excluded.epoch OR launch_pages.revision<>excluded.revision OR launch_pages.content<>excluded.content',
-          [base, account.id, account.epoch, account.revision, page.synced, content]);
+        if (!current()) { throw new Error('启动选择已变化'); }
+        if (!content) {
+          await archive.db.run('DELETE FROM launch_pages WHERE address=?', [base]);
+        } else {
+          // Avoid rewriting an identical encrypted body or routing key.
+          await archive.db.run('INSERT INTO launch_pages(address,account,epoch,revision,synced,content) VALUES(?,?,?,?,?,?) ' +
+            'ON CONFLICT(address) DO UPDATE SET account=excluded.account,epoch=excluded.epoch,revision=excluded.revision,' +
+            'synced=excluded.synced,content=excluded.content WHERE launch_pages.account<>excluded.account OR ' +
+            'launch_pages.epoch<>excluded.epoch OR launch_pages.revision<>excluded.revision OR launch_pages.content<>excluded.content',
+            [base, account.id, account.epoch, account.revision, page.synced, content]);
+        }
         if (!current()) { throw new Error('启动选择已变化'); }
       });
       return true;
     });
   }
   static async load(archive: OfflineArchive, ready: Promise<boolean>, base: string, current: () => boolean): Promise<LocalChat | null> {
-    if (!current()) { return null; }
-    // The asset store does not depend on the archive. Neither result can
-    // publish a page by itself, even if the original cookie still exists.
-    const revision = DeviceBinding.revision;
-    const pending = DeviceBinding.load(base).catch(() => null);
-    if (!await ready || !current()) { return null; }
-    const binding = await pending;
-    const active = (): boolean => !!binding && current() && revision === DeviceBinding.revision &&
-      DeviceBinding.credential(DeviceBinding.cookies(base), binding.name)?.token === binding.token;
-    if (!active()) { return null; }
+    const record = await LocalChat.read(archive, ready, base, current);
+    return record?.chat || null;
+  }
+  // null blocks automatic selection. Only an owner-checked empty snapshot
+  // may return '' and let a single visible app keep its default behaviour.
+  static async locate(archive: OfflineArchive, ready: Promise<boolean>, base: string, current: () => boolean,
+    account: ArchiveAccount, reading: ArchiveAccount): Promise<string | null> {
+    if (!LocalChat.sameOwner(account, reading)) { return null; }
+    const record = await LocalChat.read(archive, ready, base, current);
+    return record && LocalChat.sameOwner(record.owner, account) && LocalChat.sameOwner(record.owner, reading) ?
+      record.session : null;
+  }
+  private static async read(archive: OfflineArchive, ready: Promise<boolean>, base: string,
+    current: () => boolean): Promise<LaunchRecord | null> {
     try {
-      return await archive.serial(async () => {
+      if (!current()) { return null; }
+      // The asset store does not depend on the archive. Neither result can
+      // publish a page by itself, even if the original cookie still exists.
+      const revision = DeviceBinding.revision;
+      const pending = DeviceBinding.load(base).catch(() => null);
+      if (!await ready || !current()) { return null; }
+      const binding = await pending;
+      const active = (): boolean => !!binding && current() && revision === DeviceBinding.revision &&
+        DeviceBinding.credential(DeviceBinding.cookies(base), binding.name)?.token === binding.token;
+      if (!active()) { return null; }
+      const record = await archive.serial(async () => {
+        if (!active()) { return null; }
         const launch = await archive.launch(base);
         if (!active() || !launch) { return null; }
         const account = archive.accountRow(launch);
+        if (account.status !== 'valid') { return null; }
         const display = OfflineArchive.decodeAppearance(launch[9]);
         let data: ArchiveObject | null = null;
         let layout: ArchiveObject[] = [];
         let editorScope = '';
-        if (launch[7] !== null) {
-          const stamp = Number(launch[7]);
-          if (!Number.isSafeInteger(stamp) || stamp <= 0 || stamp > Date.now()) { return null; }
+        const hasPage = launch[10], hasCandidate = launch[11];
+        if (hasPage === 1) {
+          const stamp = launch[7];
+          if (typeof stamp !== 'number' || !LocalChat.validStamp(stamp)) { return null; }
           const content = launch[8];
           if (typeof content !== 'string' || content.length > LocalChat.jsonLimit) { return null; }
           const raw = JSON.parse(content) as ArchiveObject;
+          const route = raw['routeV1'];
+          if (route !== undefined) {
+            if (typeof route !== 'string' || JSON.stringify({ 'routeV1': route } as ArchiveObject) !== content ||
+                !LocalChat.permitted(route, display)) { return null; }
+            return new LaunchRecord(account, route);
+          }
           const rows = raw['rows'] as ArchiveObject[];
           if (!Array.isArray(rows) || !rows.length || rows.length > 10 || typeof raw['id'] !== 'string' ||
               typeof raw['title'] !== 'string' || (raw['title'] as string).length > 100 || rows.some((row: ArchiveObject) => !row || typeof row['key'] !== 'string' ||
@@ -127,11 +186,14 @@ export class LocalChat {
           data = { 'id': raw['id'], 'title': raw['title'], 'syncedAt': stamp, 'turns': [], 'anchor': rows[rows.length - 1]['key'],
             'rows': rows.map((row: ArchiveObject, index: number) =>
               ({ 'key': row['key'], 'text': row['text'], 'role': row['role'], 'order': index } as ArchiveObject)) } as ArchiveObject;
-        } else { data = await archive.startupPage(account, base, active); }
+        } else {
+          if (hasPage !== 0 || launch[7] !== null || launch[8] !== null) { return null; }
+          if (hasCandidate === 0) { return new LaunchRecord(account, ''); }
+          if (hasCandidate !== 1) { return null; }
+          data = await archive.startupPage(account, base, active);
+        }
         if (!active() || !data) { return null; }
-        const source = new SessionTarget(data['id'] as string);
-        if (source.host !== 'local' || !['codex', 'deepseek'].includes(source.entry) ||
-            Array.isArray(display['nativeHidden']) && (display['nativeHidden'] as string[]).includes(source.entry)) { return null; }
+        if (!LocalChat.permitted(data['id'] as string, display)) { return null; }
         const page = new ReadingPage(new ReadingRoute('recent', data['id'] as string), data);
         for (let i = 0; i < page.rows.length; i++) {
           const item = page.rows[i], saved = layout[i];
@@ -150,8 +212,9 @@ export class LocalChat {
         if (!active()) { return null; }
         page.previewOwner = editorScope;
         page.display = ReadingStyle.archived(display); page.anchor = data['anchor'] as string;
-        return new LocalChat(account, page);
-      }) as LocalChat | null;
+        return new LaunchRecord(account, page.session, new LocalChat(account, page));
+      }) as LaunchRecord | null;
+      return record && active() ? record : null;
     } catch { return null; }
   }
 }

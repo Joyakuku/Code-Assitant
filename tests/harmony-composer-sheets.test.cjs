@@ -21,6 +21,26 @@ function editor(){
  panel.chooseProject=()=>calls.push('project');
  return {panel,calls};
 }
+test('Tapping a recovering composer explains the pause and never queues an action', () => {
+ const code = source('ComposerControls').split('export struct ComposerSend')[1].split('  build()')[0].replaceAll('@Prop ', '');
+ const button = vm.runInNewContext(stripTypeScriptTypes('new (class Send' + code + '})()'));
+ const calls = [];
+ button.getUIContext = () => ({ getPromptAction: () => ({ showToast: options => calls.push(options.message) }) });
+ button.action = () => calls.push('send');
+ button.available = false;
+ button.recovering = true;
+ button.activate();
+ button.available = true;
+ button.getUIContext = () => ({ getPromptAction: () => ({ showToast: () => { throw new Error('window closed'); } }) });
+ assert.doesNotThrow(() => button.activate());
+ button.available = false;
+ button.recovering = false;
+ button.activate();
+ assert.deepEqual(calls, ['正在恢复连接，可继续编辑草稿']);
+ button.available = true;
+ button.activate();
+ assert.deepEqual(calls, ['正在恢复连接，可继续编辑草稿', 'send']);
+});
 test('A08 composer sheets preserve input and selection, back dismisses only the current sheet',async()=>{
  const {panel,calls}=editor();
  for(const tool of ['model','effort','mode','tools']){
@@ -37,7 +57,11 @@ test('A08 mode selection is idempotent, attachments close tools before invoking 
  const {panel,calls}=editor();
  panel.openTool('mode');panel.setPlan(true);panel.setPlan(false);assert.equal(panel.plan,true);
  panel.openTool('mode');panel.setPlan(true);assert.equal(panel.modeOpen,false);
- for(const tool of ['upload','project']){panel.openTool('tools');panel.openTool(tool);assert.equal(panel.toolsOpen,false);}
+ panel.model.remainingBytes=()=>8;
+ panel.openTool('tools');panel.openTool('upload');assert(!panel.toolsOpen&&panel.attachmentOpen);
+ assert.deepEqual(calls,['change']);
+ panel.chooseAttachment(true);panel.chooseAttachment(false);assert.equal(panel.attachmentOpen,false);
+ panel.openTool('tools');panel.openTool('project');assert.equal(panel.toolsOpen,false);
  panel.sending=true;panel.openTool('upload');panel.openTool('mode');assert.equal(panel.modeOpen,false);
  assert.deepEqual(calls,['change','upload','project']);
 });
@@ -72,10 +96,17 @@ test('A08 effort shortcut resolves the current model, missing model falls back t
 test('A08 both editors put controls and text in the same native surface, outside the sheet content',()=>{
  for(const name of ['DraftPanel','SideComposer']){
   const code=source(name),body=code.slice(code.indexOf('  build() {'));
-  assert.match(body,/TextArea\([\s\S]*?backgroundColor\(Color.Transparent\)[\s\S]*?ComposerChoice\([\s\S]*?app.color.composer[\s\S]*?\.bindSheet\(/);
+  if(name==='DraftPanel'){
+    assert.match(body,/TextArea\([\s\S]*?backgroundColor\(Color.Transparent\)[\s\S]*?ComposerChoice\([\s\S]*?app.color.composer[\s\S]*?\.bindSheet\(/);
+    assert.match(body,/sys.symbol.plus/);
+  } else {
+    assert.match(body,/quickAction\('侧聊操作'[\s\S]*?TextArea\([\s\S]*?撰写侧聊消息[\s\S]*?this\.onlineActions\(\)[\s\S]*?\.bindSheet\(/);
+    assert.doesNotMatch(body,/ComposerChoice\(|添加附件与工具|sys\.symbol\.plus/);
+  }
   assert.doesNotMatch(body,/ModelPicker\(\{|this\.skillPicker\(\)/);
-  assert.match(body,/EnterKeyType.NEW_LINE/);assert.match(body,/sys.symbol.plus/);
-  assert.match(code,/mode === 'queue' \? '排队发送' : '补充当前任务'/);
+  assert.match(body,/EnterKeyType.NEW_LINE/);
+  if(name==='DraftPanel')assert.match(code,/引导当前任务[\s\S]*?加入消息队列[\s\S]*?this\.deliver\('local'\)/);
+  else assert.match(code,/mode === 'queue' \? '排队发送' : '补充当前任务'/);
  }
 });
 
@@ -98,7 +129,8 @@ test('A08 the bottom input retains selection and text when the live editor gains
  assert.equal(panel.modelLabel,'test');assert.equal(panel.effortLabel,'low');
  panel.openTool('model');assert(panel.modelOpen);
  panel.model.readModels=null;panel.model.onlineModes=()=>['queue','steer'];panel.refresh(false);
- assert(!panel.modelOpen);assert.equal(panel.modelLabel,'');assert.deepEqual(panel.modes,['queue','steer']);
+ assert(!panel.modelOpen);assert.equal(panel.modelLabel,'test');assert.equal(panel.effortLabel,'low');
+ assert.deepEqual(panel.modes,['queue','steer']);panel.openTool('model');assert.equal(panel.modelOpen,false);
  assert.equal(panel.text,'草稿');assert.equal(panel.model.fields.start,1);assert.equal(panel.model.fields.end,2);
  assert.deepEqual(calls,[]);panel.aboutToDisappear();
 });
@@ -213,6 +245,99 @@ test('Long model labels yield to the send button without changing model identity
  panel.aboutToDisappear();
  const controls=source('ComposerControls');
  assert.match(controls,/maxLines\(this.compactModel \? 1 : undefined\)/);
- assert.match(controls,/accessibilityText\(this.label \+ '，' \+ this.text\)/);
+ assert.match(controls,/accessibilityText\(this.label \+ '，' \+ this.title\(\)\)/);
  assert.match(source('DraftPanel'),/text: this.modelLabel, compactModel: true[\s\S]*?\}\.layoutWeight\(1\)\.enabled\(!this.paused\)\s+if \(this.paused\)[\s\S]*?else if \(this.showSend\(\)\) \{\s+ComposerSend\(/);
+});
+
+test('A08 both readers combine the model and effort, keep the active plan and permissions explicit, and stop without sending',()=>{
+ const code=source('ComposerControls').split('export struct ComposerChoice')[1].split('  build()')[0].replaceAll('@Prop ','');
+ const Choice=vm.runInNewContext(stripTypeScriptTypes('class Choice'+code+'}\nChoice'));
+ const choice=new Choice();
+ choice.text='provider/'+'model'.repeat(25);assert.equal(choice.title(),choice.text);
+ choice.effort='高';assert.equal(choice.title(),choice.text+' · 高');
+ const {panel,calls}=editor();
+ panel.openTool('tools');panel.openTool('mode');panel.setPlan(true);
+ assert.equal(panel.plan,true);assert.equal(panel.toolsOpen,false);
+ panel.openTool('model');assert.equal(panel.modelOpen,true);panel.closeSheet();
+ assert.deepEqual(panel.model.fields,{text:'草稿',start:1,end:2});assert.deepEqual(calls,['change']);
+ const draft=source('DraftPanel');
+ assert.match(draft,/this\.model\?\.canPlan && this\.plan\) \{\s+ComposerChoice\(\{ label: '工作模式', text: '计划'/);
+ assert.match(draft,/ComposerChoice\(\{ label: '对话权限', text: this\.permissionText/);
+ for(const ui of [draft,source('SideComposer')]){
+  const body=ui.slice(ui.indexOf('  build() {'));
+  if(ui===draft){
+    assert.equal(body.match(/effort: this\.effortLabel/g)?.length,1);
+    assert.match(body,/if \(!this\.paused && this\.canStop\) \{\s+ActionButton\(\{ label: '停止', [^\n]+action: this\.stop \}\)/);
+  } else {
+    assert.equal(ui.match(/title: '侧聊模型和思考强度'/g)?.length,1);
+    assert.match(ui,/detail: this\.modelLabel \+ \(this\.effortLabel/);
+    assert.match(ui,/if \(this\.canStop\) \{\s+SideChoice\(\{ title: '停止侧聊任务'[\s\S]*?this\.chooseAction\('stop'\)/);
+    assert.match(ui,/action === 'stop' && this\.canStop && !this\.checking\) \{ this\.stop\(\)/);
+  }
+  assert.doesNotMatch(body,/ComposerChoice\(\{ label: '思考强度'/);
+ }
+});
+
+test('A07 the sidebar groups search and creation while the reading title opens the workspace next to message search',()=>{
+ const page=source('ReadingPage'),workspace=source('WorkspacePage');
+ const bar=page.slice(page.indexOf("label: '对话列表'"),page.indexOf('this.matchPosition +'));
+ assert.match(bar,/reading-sessions[\s\S]*?reading-title[\s\S]*?openProject[\s\S]*?this\.searchAction\(\)/);
+ assert.doesNotMatch(bar,/reading-project|PageMetrics\.touch \* 2 \+ PageMetrics\.small/);
+ const index=source('WorkspaceIndex');
+ assert.match(index,/项目文件[\s\S]*Git 变更[\s\S]*项目终端[\s\S]*侧聊[\s\S]*后台任务[\s\S]*子智能体/);
+ assert.match(index,/保存离线记录[\s\S]*消息管理[\s\S]*本轮记录[\s\S]*会话操作[\s\S]*会话详情/);
+ assert.doesNotMatch(bar,/reading-new|新建对话|square_and_pencil/);
+ const capsule=workspace.slice(workspace.indexOf('private sessionSearch()'),workspace.indexOf('private navigation()'));
+ assert.match(capsule,/Search\(\{ value: this\.search, placeholder: '搜索对话'[\s\S]*?this\.filter\(\)[\s\S]*?Divider\(\)\.vertical\(true\)[\s\S]*?sys\.symbol\.square_and_pencil/);
+ assert.match(capsule,/id\('sessions-new'\)\.width\(48\)\.height\(48\)[\s\S]*?accessibilityText\('新建对话'\)/);
+ assert.match(capsule,/enabled\(this\.creationAvailable\(\)\)[\s\S]*?this\.openCreation\(\)/);
+ assert.match(workspace,/openCreation\(\): Promise<void> \{\s+if \(!this\.creationAvailable\(\)\) \{ return; \}/);
+ assert.match(workspace,/@State private paneBusy: boolean = false/);
+ assert.match(workspace,/registerLock: [^\n]*this\.registerPaneLock\(key, reader, locked\)/);
+ assert.match(capsule,/id\('sessions-search-capsule'\)[\s\S]*?borderRadius\(99\)/);
+ assert.match(workspace,/private navigationHead\(\)[\s\S]*?id\('sessions-filter'\)[\s\S]*?刷新列表/);
+ assert.match(workspace,/this\.navigationHead\(\)\s+this\.applications\(\)\s+if \(this\.catalog\.entry\) \{ this\.sessionSearch\(\)/);
+ assert.match(source('SessionFilters'),/仅置顶[\s\S]*仅未读[\s\S]*仅运行中[\s\S]*仅待回应[\s\S]*重置[\s\S]*应用筛选/);
+ assert.match(workspace,/openSessions: [\s\S]*?this\.showSessions\(\)[\s\S]*?openProject: [\s\S]*?this\.reveal\(\)/);
+ const tools=page.slice(page.indexOf('  private searchAction()'),page.indexOf('  private markPicture()'));
+ assert.match(tools,/label: '查找对话内容'[\s\S]*?this\.beginFind\(\)/);
+ assert.doesNotMatch(tools,/\.bindMenu\(/);
+ assert.doesNotMatch(page,/\.overlay\(this\.historyActions|arrow_counterclockwise_clock/);
+ assert.match(page,/Stack\(\{ alignContent: Alignment.BottomEnd \}\) \{\s*List\([\s\S]*?\.onScrollStop\([^\n]+\s+this\.historyActions\(\)/);
+ assert.match(page,/this\.atStart && this\.more && this\.canPrepend && \(this\.auxiliary \? this\.permitsPageRead\(\) : this\.toolbarReady\(\)\) && !this\.finding[\s\S]*?Text\(this\.pageIssue\)[\s\S]*?this\.pageIssue \? '重试' : this\.auxiliary \? '读取更早消息' : '加载更早消息'[\s\S]*?!this\.paging && !this\.checking[\s\S]*?this\.extend\(true\)[\s\S]*?List\(\{ scroller:/);
+ assert.match(workspace,/canCreate: this\.mayCreate\(\)[\s\S]*?directorySubtitle: this\.selectedItem/);
+ assert.match(page,/@Prop canCreate: boolean = false/);
+ assert.match(page,/newChat: this\.canCreate \? this\.newChat : null/);
+ assert.match(tools,/this\.readingActions\(\)[\s\S]*?label: '直接看最新'[\s\S]*?label: '回到底部'/);
+});
+
+test('the opening and verification card reserve the real two-line composer footprint',()=>{
+ const code=source('TypeScale').split('export class PageMetrics')[1];
+ const metrics=vm.runInNewContext(stripTypeScriptTypes('class PageMetrics'+code+'\nPageMetrics'));
+ assert.equal(metrics.composerRest(false),163);
+ assert.equal(metrics.composerRest(true),109);
+ assert.equal(metrics.shortReadingHeight,560);
+ for(const name of ['ConversationInput','VisualFrame']){
+  assert.match(source(name),/PageMetrics\.composerRest\(this\.shortViewport\)/);
+ }
+ assert.match(source('DraftPanel'),/shortViewport \? PageMetrics\.touch : PageMetrics\.editorRest/);
+ assert.match(source('OfflinePanel'),/accessibilityText\(this\.running \? '停止读取' : '返回'\)/);
+});
+
+test('an interrupted reader keeps only the verified scroll affordance, with no active action',()=>{
+ const page=source('ReadingPage');
+ const show=page.slice(page.indexOf('  private showEndAction()'),page.indexOf('  @Builder',page.indexOf('  private showEndAction()')));
+ const Reading=vm.runInNewContext(stripTypeScriptTypes('class Reader { '+show+' }\nReader'));
+ const reader=new Reading();
+ const proof={verifiedSession:'sample'};
+ Object.assign(reader,{awayFromEnd:true,interrupted:true,attached:true,proof,initialProof:proof,toolbarReady:()=>false});
+ assert.equal(reader.showEndAction(),true);
+ for(const delta of [{awayFromEnd:false},{notice:'pending'},{empty:true},{historyOpen:true},{loading:true},
+                      {attached:false},{failed:true},{initialPage:{}},{proof:null},{proof:{verifiedSession:'new'}},
+                      {initialProof:{...proof,denied:true}},{proof:{...proof,denied:true}},{interrupted:false}]){
+  const other=Object.assign(new Reading(),reader,delta);
+  assert.equal(other.showEndAction(),false,JSON.stringify(delta));
+ }
+ assert.match(page,/label: '回到底部'[\s\S]*?available: this\.toolbarReady\(\) && !this\.paging && !this\.checking,\s*action: \(\) => \{ if \(this\.toolbarReady\(\)\)/);
+ assert.match(page,/if \(this\.toolbarReady\(\) && this\.agentItems\.length\)/);
 });

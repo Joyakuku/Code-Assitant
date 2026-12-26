@@ -9,6 +9,7 @@ import 'package:code_assistant/reading.dart';
 import 'package:code_assistant/reading_position.dart';
 import 'package:code_assistant/side_chat.dart';
 import 'package:code_assistant/transport.dart';
+import 'package:code_assistant/reference_inline.dart';
 import 'package:code_assistant/workbench.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -162,7 +163,9 @@ print(json.dumps([p,*chunks],ensure_ascii=False))
   for (final err in [
     TimeoutException('timeout'),
     const SocketException('offline'),
-    const HttpException('网关请求失败 (503)'),
+    GatewayHttpFailure(503),
+    GatewayHttpFailure(500),
+    GatewayHttpFailure(409, code: 'desktop_unavailable'),
   ]) {
     test('resume kept Unicode prefix at exact offset after $err', () async {
       io.failure = err;
@@ -179,7 +182,17 @@ print(json.dumps([p,*chunks],ensure_ascii=False))
       ]);
     });
   }
-  for (final status in [400, 401, 403, 404, 409, 410, 500]) {
+  for (final code in [null, 'session_denied']) {
+    test('verified body denial $code withdraws the affected reader', () async {
+      io.failure = GatewayHttpFailure(403, code: code);
+      io.failures = 1;
+      await expectLater(load(), throwsA(isA<GatewayHttpFailure>()));
+      expect(w.connected, code != null);
+      expect(w.view, isNull);
+      expect(w.canSubmit, isFalse);
+    });
+  }
+  for (final status in [400, 401, 403, 404, 409, 410, 500, 503]) {
     test('no repeat for HTTP $status', () async {
       io.failure = HttpException('网关请求失败 ($status)');
       io.failures = 2;
@@ -407,7 +420,9 @@ print(json.dumps([p,*chunks],ensure_ascii=False))
         expect(io.offsets.last, io.chunks.take(i).join().runes.length);
       }
       expect(find.textContaining('跨页的最后一句', findRichText: true), findsWidgets);
-      expect(find.text('report.md'), findsOneWidget);
+      expect(find.byType(InlineDocumentIcon), findsOneWidget);
+      expect(find.textContaining('报告', findRichText: true), findsWidgets);
+      expect(find.text('report.md'), findsNothing);
       expect(saved(), isNull);
       controller.jumpTo(0);
       await t.pumpAndSettle();

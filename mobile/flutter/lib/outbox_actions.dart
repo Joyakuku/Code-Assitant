@@ -60,6 +60,51 @@ extension OutboxActions on Workbench {
         if (quotes == quoted) quotes = const DraftQuotes.empty();
       });
 
+  bool canMoveToDraft(LocalMessage item) =>
+      !outbox.damaged &&
+      outbox.items.contains(item) &&
+      item.state != MailState.checking &&
+      outbox.items.first.state != MailState.checking &&
+      draft.isEmpty &&
+      session.editor.next.text.isEmpty &&
+      quotes.items.isEmpty &&
+      files.isEmpty &&
+      composition.encoded == null &&
+      pending.isEmpty;
+
+  Future<void> moveToDraft(int ticket, Outbox shown, LocalMessage item) =>
+      projectMutation(() async {
+        void validate() {
+          _mailGuard(ticket, shown);
+          if (!canMoveToDraft(item)) throw StateError('草稿非空或待发记录已变化');
+        }
+
+        validate();
+        final key = draftKey;
+        final stored = await io.read('draft:$key');
+        validate();
+        final next = shown.amend(item, null);
+        // Move in the same encrypted compare-and-swap as "存入待发". An
+        // interrupted move cannot drop the draft or leave two send buttons.
+        await shown.replace(
+          io,
+          key,
+          next,
+          source: {
+            'draft': stored,
+            'quotes': null,
+            'files': null,
+            'composition': null,
+          },
+          toDraft: item,
+        );
+        _mailGuard(ticket, shown);
+        outbox = next;
+        draft = item.text;
+        cursor = null;
+        unawaited(cursors.write(key, item.text, null));
+      });
+
   Future<void> amendMail(
     int ticket,
     Outbox shown,
@@ -87,7 +132,9 @@ extension OutboxActions on Workbench {
       var box = shown;
       void guard() {
         _mailGuard(ticket, box);
-        if (!visible() || view!.proof != displayed.proof) {
+        if (!projectWriteCurrent ||
+            !visible() ||
+            view!.proof != displayed.proof) {
           throw StateError('会话或页面已变化');
         }
       }

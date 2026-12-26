@@ -27,29 +27,37 @@ export class DraftTransfer {
   private binary: GatewayHttp = new GatewayHttp();
   private visiblePermissions: PermissionCatalog | null = null;
   private visibleModels: ModelCatalog | null = null;
-  constructor(base: string, reader: OnlineReader, current: () => boolean) {
+  private renewEditor: (next: ReaderSnapshot) => boolean;
+  private editorGeneration: number = 0;
+  constructor(base: string, reader: OnlineReader, current: () => boolean,
+    renewEditor: (next: ReaderSnapshot) => boolean = () => false) {
     this.base = base; this.reader = reader.projectReader(); this.catalog = reader.projectReader(); this.current = current;
+    this.renewEditor = renewEditor;
   }
   private active(): boolean { return !this.stopped && this.current(); }
   async open(archive: OfflineArchive, account: ArchiveAccount, proof: ReaderSnapshot, passive: boolean = false): Promise<NativeDraft> {
-    if (this.requested || !this.active() || !proof.canCompose || !proof.page || proof.denied || proof.sideParent ||
+    if (this.requested || !this.active() || (!proof.canCompose && !proof.prepareDesktop) || !proof.page || proof.denied || proof.sideParent ||
         proof.page.session !== proof.verifiedSession) { throw new Error('无法确认编辑目标'); }
     const lease = JSON.stringify([this.base, proof.verifiedSession]);
     if (DraftTransfer.leases.has(lease)) { throw new Error('草稿正在使用'); }
     this.requested = true; this.lease = lease; DraftTransfer.leases.add(lease);
     try {
       const fresh = passive ? proof : await this.reader.recent(proof.verifiedSession, proof.listOffset);
-      if (!this.active() || !fresh?.page || !sameWriter(proof, fresh)) { throw new Error('会话权限已变化'); }
+      if (!this.active() || !fresh?.page || (!sameWriter(proof, fresh) &&
+          !(passive && proof.prepareDesktop && proof.sameAttachment(fresh)))) { throw new Error('会话权限已变化'); }
       const model = new NativeDraft(archive, account, proof.verifiedSession, fresh.page.title, this.reader.isolatedDrafts);
       await model.open();
       if (!this.active()) { throw new Error('页面已切换'); }
       model.requireOwner(async (): Promise<boolean> => !this.stopped && DraftTransfer.leases.has(lease));
-      await model.bindOnline(fresh.draftGateway, fresh.draftAccount, passive, fresh.writerScope);
+      // Compare the encrypted draft against its expected desktop owner. The
+      // detached proof itself remains read-only, with its original writerScope.
+      await model.bindOnline(fresh.draftGateway, fresh.draftAccount, passive,
+        fresh.prepareDesktop ? fresh.desktopComparison : fresh.writerScope, fresh.prepareDesktop);
       if (!this.active()) { throw new Error('页面已切换'); }
       this.commands = new NativeCommands(this.base, this.reader, () => this.active(), archive, account);
       this.opened = fresh;
       model.webReady = !!fresh.webVersion;
-      if (fresh.directory) { model.configureFiles(); }
+      if (fresh.directory && !fresh.prepareDesktop) { model.configureFiles(); }
       model.configure(fresh.canPlan, fresh.canSelectSkills ?
         async (query: string, offset: number, ids: string[]): Promise<ArchiveObject> => {
           if (!this.active() || this.submitting) { throw new Error('编辑器已关闭'); }
@@ -75,11 +83,41 @@ export class DraftTransfer {
   // Adopt only the action set the reader has actually displayed. Never switch
   // the target or reinterpret an in-flight gesture for a different turn.
   refresh(fresh: ReaderSnapshot): boolean {
-    if (!this.editor || !this.opened || !this.active() || !sameWriter(this.opened, fresh)) { return false; }
-    if (!this.submitting) { this.update(fresh, this.editor); }
+    if (!this.editor || !this.opened || this.stopped) { return false; }
+    if (this.opened.attachEpoch !== fresh.attachEpoch && this.opened.sameDetachedEditor(fresh)) {
+      if (!this.renewEditor(fresh) || !this.active()) { return false; }
+      // Revoke any gesture waiting on storage or preflight. A later gesture
+      // still verifies the new epoch through connectDesktop and the gateway.
+      this.editorGeneration++;
+      this.update(fresh, this.editor);
+      return true;
+    }
+    if (!this.active()) { return false; }
+    const detached = this.opened.prepareDesktop;
+    if (!sameWriter(this.opened, fresh) && !(detached && (this.opened.sameAttachment(fresh) ||
+        this.opened.acceptsDesktop(fresh)))) { return false; }
+    if (!this.submitting) {
+      if (detached && fresh.canCompose) {
+        this.editor.desktopReady(fresh.writerScope);
+        if (fresh.directory) { this.editor.configureFiles(); }
+      }
+      this.update(fresh, this.editor);
+    }
     return true;
   }
   private update(fresh: ReaderSnapshot, model: NativeDraft): void {
+    // A sparse refresh can retain a displayed label for the same live owner.
+    // Never carry a write grant, an explicit empty value, or a prior account.
+    const prior = this.opened;
+    const retain = !!prior && prior !== fresh && sameWriter(prior, fresh) &&
+      prior.attachEpoch === fresh.attachEpoch && !fresh.webVersion && !fresh.sideParent;
+    if (!retain && prior !== fresh) { model.rememberNames(null); }
+    if (!retain || fresh.modelDisplayProvided || fresh.model || fresh.modelVersion) {
+      model.currentModel = fresh.model; model.currentEffort = fresh.effort;
+    }
+    if (!retain || fresh.permissionDisplayProvided || fresh.displayedPermission || fresh.permissionMode || fresh.permissionTitle) {
+      model.displayedPermission = fresh.displayedPermission || '';
+    }
     if (this.opened?.modelVersion !== fresh.modelVersion) { this.visibleModels = null; }
     if (this.opened?.workMode !== fresh.workMode) { model.adoptMode(fresh.workMode); }
     if (this.opened?.permissionMode !== fresh.permissionMode || this.opened?.permissionRuntime !== fresh.permissionRuntime ||
@@ -105,20 +143,20 @@ export class DraftTransfer {
         return catalog;
       };
     }
-    model.modes = fresh.modes.slice();
+    model.modes = fresh.prepareDesktop ? ['send'] : fresh.modes.slice();
     model.canUpload = model.canAttach && !!fresh.uploadVersion;
-    model.currentModel = fresh.model; model.currentEffort = fresh.effort;
     model.readModels = null;
     if (fresh.modelVersion) {
       model.readModels = async (refresh: boolean): Promise<ModelCatalog> => {
         if (!this.active() || this.submitting || this.opened?.modelVersion !== fresh.modelVersion) { throw new Error('编辑器已关闭'); }
-        this.visibleModels = null;
+        this.visibleModels = null; model.rememberNames(null);
         const data = await this.catalog.models(fresh, refresh);
         if (!this.active() || this.submitting || this.opened?.modelVersion !== fresh.modelVersion || !await model.unchanged() || !this.active()) {
           throw new Error('编辑器已变化');
         }
         const result = new ModelCatalog(data, fresh.modelVersion, fresh.draftAccount, fresh.model, fresh.effort);
         this.visibleModels = result;
+        model.rememberNames(result);
         return result;
       };
     }
@@ -127,7 +165,7 @@ export class DraftTransfer {
   // observational and never releases the editor or invokes a submission.
   async initialSendReady(): Promise<boolean> {
     const editor = this.editor, proof = this.opened;
-    if (!editor || !proof || proof.activeTurn || editor.fields.text !== this.initialText || !this.active() ||
+    if (!editor || !proof || !proof.canCompose || proof.activeTurn || editor.fields.text !== this.initialText || !this.active() ||
         this.submitting || !editor.allows('send') ||
         editor.files.length || editor.skillIds.length || editor.plan || editor.fields.quotes.length) { return false; }
     const revision = editor.revision(), text = editor.fields.text;
@@ -146,16 +184,19 @@ export class DraftTransfer {
     if (!this.active() || !result?.data || result.denied) { throw new Error('无法核对项目文件'); }
     return DraftFile.reference(path, directory, result.data);
   }
-  async attachProject(path: string, directory: boolean): Promise<void> {
+  async attachProject(path: string, directory: boolean, current: () => boolean = () => true): Promise<void> {
     const editor = this.editor, proof = this.projectProof();
-    if (!editor || !proof || this.submitting) { throw new Error('编辑器已变化'); }
+    const epoch = this.reader.actionEpoch;
+    if (!editor || !proof || this.submitting || !current()) { throw new Error('编辑器已变化'); }
     this.submitting = true;
     try {
       const file = await this.reference(proof, path, directory);
+      if (epoch !== this.reader.actionEpoch || !current()) { throw new Error('编辑器已变化'); }
       const fresh = await this.reader.recent(proof.verifiedSession, proof.listOffset);
       if (!this.active() || !fresh?.canCompose || !fresh.page || fresh.denied || !sameWriter(proof, fresh) ||
           fresh.draftAccount !== proof.draftAccount || fresh.draftGateway !== proof.draftGateway ||
-          fresh.directory !== proof.directory || !await editor.unchanged() || !this.active()) {
+          fresh.directory !== proof.directory || !await editor.unchanged() || !this.active() ||
+          epoch !== this.reader.actionEpoch || !current()) {
         throw new Error('会话或项目已变化');
       }
       editor.attach(file);
@@ -164,6 +205,8 @@ export class DraftTransfer {
   // A POST requires freshly selected bytes. A recorded intent can only GET
   // the original immutable receipt, even across process restarts.
   async uploadFile(name: string, data: ArrayBuffer | null, id: string = ''): Promise<string> {
+    const epoch = this.reader.actionEpoch;
+    const current = (): boolean => epoch === this.reader.actionEpoch && this.active();
     const editor = this.editor, proof = this.projectProof();
     if (!editor?.canUpload || !proof?.uploadVersion || this.submitting || editor.pending().length ||
         (data ? !!id || data.byteLength < 1 || data.byteLength > Math.min(editor.remainingBytes(), 20971520) ||
@@ -196,12 +239,12 @@ export class DraftTransfer {
         await editor.store(); saved = true;
       }
       const csrf = await this.reader.uploadAccess(fresh, cookie);
-      if (!this.active() || !await editor.unchanged() || !this.active() || DeviceBinding.cookies(this.base) !== cookie ||
+      if (!current() || !await editor.unchanged() || !current() || DeviceBinding.cookies(this.base) !== cookie ||
           !editor.files.includes(intent)) { throw new Error('会话已变化'); }
       issued = true;
       const response = await this.binary.request(this.base, path, cookie, 8192, undefined, data ?? undefined,
         data ? { 'X-CSRF-Token': csrf } : {});
-      if (response.status !== 200 || !this.active() || DeviceBinding.cookies(this.base) !== cookie ||
+      if (response.status !== 200 || !current() || DeviceBinding.cookies(this.base) !== cookie ||
           !await editor.unchanged() || !this.active()) { return 'unknown'; }
       const receipt = JSON.parse(util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(response.data)) as ArchiveObject;
       editor.confirmFile(intent, receipt);
@@ -222,20 +265,24 @@ export class DraftTransfer {
     if (!proof || !this.commands || !this.editor || this.editor.pending().length || !this.active() || this.submitting ||
         catalog !== this.visiblePermissions || !catalog.allows(preset) || proof.permissionMode !== catalog.mode) { return 'blocked'; }
     this.submitting = true; this.visiblePermissions = null;
-    try { return await this.commands.permission(proof, preset, confirmed); }
+    try { return await this.commands.permission(proof, preset, confirmed, catalog); }
     finally { this.submitting = false; }
   }
   async applyModel(catalog: ModelCatalog, model: string, effort: string): Promise<string> {
+    const epoch = this.reader.actionEpoch;
+    const current = (): boolean => epoch === this.reader.actionEpoch && this.active();
     const editor = this.editor, proof = this.opened;
-    if (!editor || !proof?.modelVersion || !this.active() || this.submitting || this.visibleModels?.stamp !== catalog.stamp ||
+    if (!editor || !proof?.modelVersion || !current() || this.submitting || this.visibleModels?.stamp !== catalog.stamp ||
         !catalog.allows(model, effort) || !this.visibleModels.allows(model, effort) || editor.pending().length) { return 'blocked'; }
     this.submitting = true; this.catalog.cancel();
     try {
-      if (!this.commands || !await editor.unchanged() || !this.active()) { return 'blocked'; }
+      if (!this.commands || !await editor.unchanged() || !current()) { return 'blocked'; }
       return await this.commands.model(proof, catalog.stamp, model, effort);
     } finally { this.visibleModels = null; this.submitting = false; }
   }
   private async pendingValid(proof: ReaderSnapshot, body: ArchiveObject): Promise<boolean> {
+    if (!proof.webVersion && new SessionTarget(proof.verifiedSession).deepseek &&
+        Object.keys(body).some((key: string) => key !== 'text' && key !== 'mode')) { return false; }
     const keys = ['text', 'mode', 'workMode', 'skills', 'attachments', 'references', 'uiLocale', 'plugins'];
     if (Object.keys(body).some((name: string) => !keys.includes(name)) ||
         body['mode'] !== 'send' || !proof.modes.includes('send') || typeof body['text'] !== 'string' ||
@@ -268,33 +315,58 @@ export class DraftTransfer {
     return this.active();
   }
   async composerAction(version: string, action: string, objective: string): Promise<string> {
+    const epoch = this.reader.actionEpoch;
+    const current = (): boolean => epoch === this.reader.actionEpoch && this.active();
     const proof = this.opened, editor = this.editor, commands = this.commands;
-    if (!proof || !commands || !editor || !version || proof.composerVersion !== version || !this.active() ||
+    if (!proof || !commands || !editor || !version || proof.composerVersion !== version || !current() ||
         this.submitting || editor.needsReview() || editor.pending().length || editor.extras()) { return 'blocked'; }
     if ((action === 'create' || action === 'edit') &&
         (editor.files.length || editor.skillIds.length || editor.fields.quotes.length)) { return 'blocked'; }
     this.submitting = true;
     try {
-      if (!await editor.unchanged() || !this.active() || proof !== this.opened) { return 'blocked'; }
+      if (!await editor.unchanged() || !current() || proof !== this.opened) { return 'blocked'; }
       return await commands.composerAction(proof, action, objective);
     } finally { this.submitting = false; }
   }
   async submit(mode: string, claimed?: (preview: string, count: number) => void,
     operation?: GatewayOperation): Promise<string> {
-    const model = this.editor, proof = this.opened;
+    const epoch = this.reader.actionEpoch;
+    const editorGeneration = this.editorGeneration;
+    const current = (): boolean => epoch === this.reader.actionEpoch && this.active() &&
+      this.editorGeneration === editorGeneration;
+    const model = this.editor;
+    let proof = this.opened;
     const commands = this.commands, queued = mode === 'pending' || mode === 'check';
-    if (!commands || !model || !proof || !this.active() || this.submitting || (!queued && !model.allows(mode))) {
+    if (!commands || !model || !proof || !current() || this.submitting || (!queued && !model.allows(mode))) {
       return 'blocked';
     }
     this.submitting = true; this.catalog.cancel();
     const revision = model.revision(), fields = JSON.stringify(model.fields.value());
     let attempted = false;
     try {
+      if (proof.prepareDesktop) {
+        const original = proof;
+        const unchanged = (): boolean => current() && this.opened === original &&
+          model.revision() === revision && JSON.stringify(model.fields.value()) === fields &&
+          !model.pending().length && !model.files.length && !model.plan && !model.skillIds.length;
+        if (mode !== 'send' || !unchanged() || !await model.unchanged() || !unchanged()) { return 'blocked'; }
+        // One user gesture, one activation at most. No message, receipt or
+        // attachment goes to the activation endpoint.
+        try {
+          if (!await this.reader.connectDesktop(original, unchanged) || !unchanged()) { return 'connection'; }
+        } catch {
+          return 'connection';
+        }
+        const live = await this.reader.recent(original.verifiedSession, original.listOffset);
+        if (!unchanged() || !live || !original.acceptsDesktop(live) || live.attachEpoch !== original.attachEpoch ||
+            !live.modes.includes('send') || !await model.unchanged() || !unchanged()) { return 'connection'; }
+        proof = live;
+      }
       if (queued) {
         const item = model.pending()[0], id = item?.['id'] as string, body = item?.['body'] as ArchiveObject;
         if (!body || item['state'] !== (mode === 'check' ? 'checking' : 'pending') ||
             (mode === 'pending' && !await this.pendingValid(proof, body)) ||
-            !await model.unchanged() || !this.active()) { return 'blocked'; }
+            !await model.unchanged() || !current()) { return 'blocked'; }
         const payload = JSON.parse(JSON.stringify(body)) as ArchiveObject;
         payload['id'] = id;
         const result = await commands.send(proof, payload, async (): Promise<boolean> => {
@@ -315,9 +387,9 @@ export class DraftTransfer {
       }
       // NativeCommands verifies this exact writer and turn inside its per-session
       // guard. Keep the editor CAS checks here, without a second history read.
-      if (!this.active() || model.files !== files || model.plan !== plan ||
+      if (!current() || model.files !== files || model.plan !== plan ||
           JSON.stringify(ids) !== JSON.stringify(model.skillIds) || !await model.unchanged() ||
-          !this.active() || !model.allows(mode)) { return 'blocked'; }
+          !current() || !model.allows(mode)) { return 'blocked'; }
       const id = util.generateRandomUUID(), target = new SessionTarget(proof.verifiedSession);
       const body: ArchiveObject = { 'text': model.fields.serialized(), 'mode': mode };
       if (target.provider === 'codex') {
@@ -336,9 +408,11 @@ export class DraftTransfer {
       }
       const payload = JSON.parse(JSON.stringify(body)) as ArchiveObject;
       payload['id'] = id;
+      const verifiedScope = proof.writerScope;
       const result = await commands.send(proof, payload, async (): Promise<boolean> => {
-        if (!this.active() || !model.allows(mode) || model.files !== files || model.plan !== plan ||
+        if (!current() || !model.allows(mode) || model.files !== files || model.plan !== plan ||
             JSON.stringify(model.skillIds) !== JSON.stringify(ids) || JSON.stringify(model.fields.value()) !== fields) { return false; }
+        if (this.opened?.prepareDesktop) { model.desktopReady(verifiedScope); }
         attempted = await model.claim(id, body, revision, false);
         if (attempted) {
           try { claimed?.((body['text'] as string).slice(0, 160), files.length); }

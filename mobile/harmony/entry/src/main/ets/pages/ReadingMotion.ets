@@ -17,11 +17,15 @@ class ParagraphPlayback extends FrameCallback {
   private stable: number = 0;
   private stalled: number = 0;
   private elapsed: number = 0;
+  private duration: number = 165000000;
   private last: number = 0;
   active(): boolean { return this.done !== null; }
-  stage(context: UIContext, state: () => number, visible: () => void, done: (skip: boolean) => void): number {
+  stage(context: UIContext, state: () => number, visible: () => void, done: (skip: boolean) => void,
+    backlog: boolean = false): number {
     this.skip();
     this.ticket++;
+    // A block keeps its own duration even if the network catches up mid-fade.
+    this.duration = backlog ? 90000000 : 165000000;
     this.state = state; this.context = context; this.done = done; this.visible = visible;
     this.measured = false; this.stable = 0; this.elapsed = 0; this.last = 0; this.stalled = 0;
     return this.ticket;
@@ -71,7 +75,7 @@ class ParagraphPlayback extends FrameCallback {
       this.stalled = 0;
       if (this.last) { this.elapsed += Math.max(0, nanos - this.last); }
       this.last = nanos;
-      const t = Math.min(1, this.elapsed / 165000000);
+      const t = Math.min(1, this.elapsed / this.duration);
       if (t > 0 && this.visible) { this.visible(); this.visible = null; }
       if (t >= 1) { this.finish(false, true); return; }
       this.draw(1 - (1 - t) * (1 - t));

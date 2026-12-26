@@ -10,6 +10,9 @@ final class SessionEditor {
     revision++;
   }
 
+  // Kept only by this bound document, never in a launch excerpt or outbox.
+  // A receipt for the locked draft must not invalidate this selection.
+  NextDraft next = NextDraft();
   int revision = 0;
   TextSelection? selection;
   bool dirty = false;
@@ -18,6 +21,21 @@ final class SessionEditor {
     text = value;
     selection = DraftCursor.position(value, range);
     dirty = true;
+  }
+}
+
+final class NextDraft {
+  String text = '';
+  TextSelection? selection;
+
+  void change(String value, TextSelection range) {
+    text = value;
+    selection = DraftCursor.position(value, range);
+  }
+
+  void clear() {
+    text = '';
+    selection = null;
   }
 }
 
@@ -84,16 +102,18 @@ final class SessionStore {
       editor = SessionEditor()
         ..change(saved, selection)
         ..dirty = false;
+      // A receipt may have cleared the stored original just before pause.
+      // Retain only the independent text under the same verified binding.
+      if (held is WarmReading && held.editorKey == key) {
+        editor.next = held.editor.next;
+      }
     }
   }
 
   void record(TurnLayout value) {
     layout = value;
     headers = {
-      for (final e in value.headers.entries)
-        str(e.key['key']): e.value.count == 0
-            ? e.value.label
-            : '思考与执行${e.value.label.isEmpty ? "" : " · ${e.value.label}"}',
+      for (final e in value.headers.entries) str(e.key['key']): e.value.summary,
     };
     expanded = [
       for (final h in value.headers.values.where((h) => h.open).take(10))

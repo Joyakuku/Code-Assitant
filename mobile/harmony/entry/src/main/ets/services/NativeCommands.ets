@@ -21,7 +21,7 @@ export function sameWriter(prior: ReaderSnapshot, fresh: ReaderSnapshot): boolea
     prior.verifiedSession === fresh.verifiedSession && fresh.page?.session === prior.verifiedSession &&
     prior.page?.session === prior.verifiedSession && prior.directory === fresh.directory &&
     !!prior.draftGateway && prior.draftGateway === fresh.draftGateway && prior.draftAccount === fresh.draftAccount &&
-    prior.sideParent === fresh.sideParent && prior.temporary === fresh.temporary &&
+    prior.sideParent === fresh.sideParent && prior.temporary === fresh.temporary && !!prior.webVersion === !!fresh.webVersion &&
     (prior.sideParent ? prior.sideEditable && fresh.sideEditable && prior.parentAccount === fresh.parentAccount :
       prior.canCompose && fresh.canCompose && !prior.temporary);
 }
@@ -121,13 +121,15 @@ export class NativeCommands {
   private account: ArchiveAccount;
   private http: GatewayHttp = new GatewayHttp();
   private static busy: Set<string> = new Set();
+  private dispatchEpoch: string | null = null;
 
   constructor(base: string, reader: OnlineReader, current: () => boolean, archive: OfflineArchive, account: ArchiveAccount) {
     this.base = base; this.reader = reader.projectReader(); this.current = current;
     this.archive = archive; this.account = account;
   }
   private valid(proof: ReaderSnapshot): boolean {
-    return this.current() && !proof.denied && !!proof.binding && proof.page?.session === proof.verifiedSession &&
+    return (this.dispatchEpoch === null || this.dispatchEpoch === this.reader.actionEpoch) &&
+      this.current() && !proof.denied && !!proof.binding && proof.page?.session === proof.verifiedSession &&
       (proof.sideParent ? proof.sideEditable : proof.canCompose) && this.account.status === 'valid';
   }
   private async verify(proof: ReaderSnapshot, forSend: boolean = false, operation?: GatewayOperation,
@@ -147,11 +149,12 @@ export class NativeCommands {
   }
   private async once(proof: ReaderSnapshot, run: () => Promise<string>, checks?: GatewayReadBatch): Promise<string> {
     const key = JSON.stringify([this.base, proof.verifiedSession]);
-    if (NativeCommands.busy.has(key) || !this.valid(proof)) { return 'blocked'; }
+    if (this.dispatchEpoch !== null || NativeCommands.busy.has(key) || !this.valid(proof)) { return 'blocked'; }
+    this.dispatchEpoch = this.reader.actionEpoch;
     NativeCommands.busy.add(key);
     try { return await run(); }
     catch { return 'blocked'; }
-    finally { NativeCommands.busy.delete(key); checks?.finish?.(); }
+    finally { this.dispatchEpoch = null; NativeCommands.busy.delete(key); checks?.finish?.(); }
   }
   private async dispatch(proof: ReaderSnapshot, path: string, body: ArchiveObject,
     enter: () => Promise<boolean>, receipt: (wire: ArchiveObject) => Promise<string>, operation?: GatewayOperation,
@@ -189,7 +192,8 @@ export class NativeCommands {
       if (record[action] === version || record[key]) { return false; }
       record[key] = true;
       return true;
-    }), async (wire: ArchiveObject) => accept(wire) ? result : 'unknown');
+    }), async (wire: ArchiveObject) => accept(wire) ? result :
+      action === 'reply-request' && wire['status'] === 'submitted' ? 'mismatch' : 'unknown');
   }
   private async dispatchWeb(fresh: ReaderSnapshot, action: string, fields: ArchiveObject, success: string): Promise<string> {
     const target = new SessionTarget(fresh.verifiedSession);
@@ -339,13 +343,13 @@ export class NativeCommands {
         cookie !== DeviceBinding.cookies(this.base)) { throw new Error('请重新核对权限'); }
     return new PermissionCatalog(result, fresh.permissionMode, !!fresh.webVersion);
   }
-  async permission(proof: ReaderSnapshot, preset: string, confirmed: boolean): Promise<string> {
+  async permission(proof: ReaderSnapshot, preset: string, confirmed: boolean, shown?: PermissionCatalog): Promise<string> {
     return this.once(proof, async (): Promise<string> => {
       if (preset === 'full-access' && !confirmed) { return 'blocked'; }
       const catalog = await this.permissions(proof);
       if (!catalog.allows(preset)) { return 'blocked'; }
       if (proof.webVersion) {
-        if (!confirmed) { return 'blocked'; }
+        if (!confirmed || !shown || !catalog.sameChoice(shown, preset)) { return 'blocked'; }
         return this.dispatchWeb(proof, 'access', { 'mode': preset }, 'applied');
       }
       return this.dispatch(proof, this.permissionPath(proof),
@@ -465,6 +469,11 @@ export class NativeCommands {
       const fresh = await this.verify(proof, true, operation, checks, lookup), target = new SessionTarget(fresh.verifiedSession);
       operation?.mark('verified');
       const side = !!fresh.sideParent;
+      if (target.deepseek && !check) {
+        if (side || !proof.modes.includes(mode) || proof.webVersion !== fresh.webVersion) { return 'blocked'; }
+        if (!fresh.webVersion && (mode !== 'send' ||
+            Object.keys(payload).some((key: string) => !['id', 'mode', 'text'].includes(key)))) { return 'blocked'; }
+      }
       if (!check && (side ? fresh.sideTurn !== proof.sideTurn || !fresh.sideModes.includes(mode) :
           fresh.activeTurn !== proof.activeTurn || !fresh.modes.includes(mode) ||
           (payload['workMode'] === 'plan' && !fresh.canPlan) ||

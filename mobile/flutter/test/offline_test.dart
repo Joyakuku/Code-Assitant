@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:code_assistant/main.dart';
 import 'package:code_assistant/offline.dart';
 import 'package:code_assistant/offline_capture.dart';
+import 'package:code_assistant/offline_page.dart';
+import 'package:code_assistant/passive_scope.dart';
 import 'package:code_assistant/workbench.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -76,6 +78,90 @@ void main() {
       expect(io.writes, isEmpty);
     },
   );
+  test(
+    'online recent page requires verified archive identity and exact original binding',
+    () async {
+      await save(false);
+      final entry = (await shelf.list()).single, current = w.view!;
+      final target = entry.onlineTarget(w.scope)!;
+      expect(target.binding, current.binding);
+      expect(target.key, current.chat.key);
+      expect(entry.onlineTarget('another scope'), isNull);
+      final original = w.view;
+      final safe = WindowReader(
+        w,
+        current.chat,
+        expectedBinding: target.binding,
+      );
+      await safe.load();
+      expect(safe.snapshot?.binding, current.binding);
+      final stale = WindowReader(w, current.chat, expectedBinding: 'other');
+      await expectLater(stale.load(), throwsStateError);
+      expect(stale.snapshot, isNull);
+      expect(w.view, same(original));
+      expect(io.writes, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'embedded offline editor checkpoints before opening standalone and clears only on confirmation',
+    (t) async {
+      await save(false);
+      final host = w.host;
+      await w.disconnect();
+      io.offline = true;
+      io.calls.clear();
+      await t.pumpWidget(
+        MaterialApp(home: OfflinePage(w, host, null, w.connection)),
+      );
+      await t.pumpAndSettle();
+      Future<void> tap(Finder f) async {
+        await t.ensureVisible(f);
+        await t.pumpAndSettle();
+        await t.tap(f);
+        await t.pumpAndSettle();
+      }
+
+      await tap(find.text('修复分支切换时的闪烁'));
+      await t.scrollUntilVisible(
+        find.byType(TextField),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await t.pumpAndSettle();
+      await t.ensureVisible(find.byType(TextField));
+      await t.enterText(find.byType(TextField), '未发送的测试内容');
+      await tap(find.byTooltip('本机草稿'));
+      expect(
+        t.widget<TextField>(find.byType(TextField)).controller!.text,
+        '未发送的测试内容',
+      );
+      await tap(find.text('保存草稿'));
+      expect(find.text('草稿已保存到本机'), findsOneWidget);
+      await t.pump(const Duration(seconds: 5));
+      await t.pumpAndSettle();
+      expect(
+        t.widget<TextField>(find.byType(TextField)).controller!.text,
+        '未发送的测试内容',
+      );
+      await tap(find.text('清除正文'));
+      await tap(find.text('取消'));
+      expect(
+        t.widget<TextField>(find.byType(TextField)).controller!.text,
+        '未发送的测试内容',
+      );
+      await tap(find.text('清除正文'));
+      await tap(find.text('清除正文').last);
+      expect(
+        t.widget<TextField>(find.byType(TextField)).controller!.text,
+        isEmpty,
+      );
+      expect(io.calls, isEmpty);
+      expect(io.writes, isEmpty);
+      expect(t.takeException(), isNull);
+    },
+  );
+
   testWidgets(
     'offline search jumps into a long local transcript and preserves the online bookmark',
     (t) async {
@@ -111,6 +197,7 @@ void main() {
         await t.pumpAndSettle();
       }
 
+      await tap(find.byTooltip('电脑操作').first);
       await tap(find.text('离线记录 · studio'));
       await tap(find.text('修复分支切换时的闪烁'));
       await tap(find.byTooltip('查找离线内容'));
@@ -351,6 +438,7 @@ void main() {
       await tap(find.text('切换电脑'));
       io.calls.clear();
       io.offline = true;
+      await tap(find.byTooltip('电脑操作').first);
       await tap(find.text('离线记录 · studio'));
       t.platformDispatcher.textScaleFactorTestValue = 2;
       addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);

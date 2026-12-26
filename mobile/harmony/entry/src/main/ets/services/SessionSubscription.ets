@@ -76,12 +76,13 @@ export class SessionSubscription {
     const frames = new SessionFrames(1, (changed: number[], unavailable: number[]) => {
       if (!active()) { return; }
       watch(18000);
-      const recovered = !received && this.stale;
+      const recovered = this.stale;
       if (!received) { received = true; first = Date.now(); this.observed(); }
       else if (Date.now() - first >= 5000) { this.attempts = 0; }
       if (!active()) { return; }
-      // An invalidation can be lost during an outage. A first heartbeat
-      // prompts a verified refresh, never a write or a permission grant.
+      // An unavailable source can heal without replacing this connection.
+      // Only the next healthy event asks for a verified refresh. A heartbeat
+      // alone cannot restore permissions or change the mounted document.
       if (unavailable.length) { this.invalidate(); }
       else if (changed.length || recovered) { this.stale = false; this.hint(true); }
     });

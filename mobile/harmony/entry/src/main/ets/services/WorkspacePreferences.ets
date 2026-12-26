@@ -20,6 +20,7 @@ export class WorkspacePreferences {
     if (typeof value !== 'string') { return false; }
     if (key === 'background') { return ['off', 'smart', 'always'].includes(value); }
     if (key === 'startup') { return ['recent', 'empty'].includes(value); }
+    if (['connect', 'preview', 'wrapBlocks', 'expandActivities'].includes(key)) { return value === 'on' || value === 'off'; }
     if (key === 'theme') { return ['system', 'light', 'dark'].includes(value); }
     return key === 'fontSize' && ReadingStyle.validSize(value);
   }
@@ -69,7 +70,14 @@ export class WorkspacePreferences {
     const row = rows[0];
     values['startup'] = !row || row[1] === 1 && row[2] === this.owner.id && row[3] === this.owner.epoch &&
       row[0] === 'recent' ? 'recent' : 'empty';
-    if (this.native) { values['background'] = this.native.backgroundMode(); }
+    values['wrapBlocks'] = prior['wrapBlocks'] || 'off';
+    values['expandActivities'] = prior['expandActivities'] || 'off';
+    if (this.native) {
+      values['background'] = this.native.backgroundMode();
+      for (const name of ['connect', 'preview']) {
+        values[name] = this.native.recoveryUnconfirmed(name) ? '' : this.native.enabled(name) ? 'on' : 'off';
+      }
+    }
     if (!this.current()) { throw new Error('连接已变化'); }
     return values;
   }
@@ -93,6 +101,14 @@ export class WorkspacePreferences {
   }
   async change(key: string, expected: string, value: string): Promise<string> {
     if (!this.current() || !WorkspacePreferences.allowed(key, value)) { return 'blocked'; }
+    if (key === 'connect' || key === 'preview') {
+      const native = this.native;
+      if (!native || !['on', 'off'].includes(expected) || native.recoveryUnconfirmed(key)) { return 'blocked'; }
+      await this.bounded(async () => this.source());
+      if (!this.current() || native.recoveryUnconfirmed(key) || native.enabled(key) !== (expected === 'on')) { return 'blocked'; }
+      await native.setEnabled(key, expected === 'on', value === 'on');
+      return this.current() ? 'applied' : 'unknown';
+    }
     if (key === 'background') {
       // The authenticated workspace can edit this device option. Neither a
       // server display preference nor an imported archive can supply it.
@@ -119,6 +135,60 @@ export class WorkspacePreferences {
       }
       return this.current() ? 'applied' : 'unknown';
     }) as string;
+  }
+  // A launch preview is disposable. Clearing it never touches a conversation,
+  // its drafts or the display/notification preferences of any computer.
+  async clearLaunchPreview(): Promise<string> {
+    if (!this.current()) { return 'blocked'; }
+    return await this.bounded(async () => {
+      await this.archive.transaction(async () => {
+        await this.source();
+        const account = this.owner;
+        const parameters: (string | number)[] = [this.origin, account.id, account.epoch, account.revision];
+        await this.archive.db.run('DELETE FROM launch_pages WHERE address=? AND account=? AND epoch=? AND revision=?', parameters);
+        await this.archive.db.run('DELETE FROM startup_candidates WHERE address=? AND account=? AND epoch=? AND revision=?', parameters);
+        if (!this.current()) { throw new Error('电脑已切换'); }
+      });
+      return this.current() ? 'applied' : 'unknown';
+    }) as string;
+  }
+  async resetDisplay(expected: DisplayValues): Promise<string> {
+    const native = this.native;
+    if (!native || !this.current()) { return 'blocked'; }
+    const defaults: DisplayValues = { 'startup': 'recent', 'fontSize': '17', 'theme': 'system', 'wrapBlocks': 'off',
+      'expandActivities': 'off', 'background': 'smart', 'connect': 'on', 'preview': 'on' };
+    const result = await this.bounded(async () => {
+      let written = false;
+      await this.archive.transaction(async () => {
+        const raw = await this.source(), values = await this.project(raw);
+        const local = raw['nativeDisplay'] as ArchiveObject;
+        if (!this.current() || (local !== undefined && (!local || typeof local !== 'object' || Array.isArray(local))) ||
+            Object.keys(defaults).some((key: string) => !values[key] || values[key] !== expected[key])) { return; }
+        const display: ArchiveObject = local || {};
+        for (const key of ['fontSize', 'theme', 'wrapBlocks', 'expandActivities']) { display[key] = defaults[key]; }
+        raw['nativeDisplay'] = display;
+        await this.save(raw);
+        if (values['startup'] !== defaults['startup']) {
+          await this.archive.startupMode(this.owner, this.origin, defaults['startup'], true);
+        }
+        if (!this.current()) { throw new Error('电脑已切换'); }
+        written = true;
+      });
+      return written;
+    });
+    if (!result) { return 'blocked'; }
+    // Device preferences have their own compare-and-set stores. Stop at the
+    // first changed or unconfirmed field. No compensating or replayed writes.
+    try {
+      for (const key of ['background', 'preview', 'connect']) {
+        if (!this.current()) { return 'partial'; }
+        if (defaults[key] !== expected[key] && await this.change(key, expected[key], defaults[key]) !== 'applied') {
+          return 'partial';
+        }
+      }
+      const actual = await this.read();
+      return Object.keys(defaults).every((key: string) => actual[key] === defaults[key]) ? 'applied' : 'partial';
+    } catch { return 'partial'; }
   }
   // Manual unread is local to the authenticated computer and account.
   async unread(key: string = '', marked: boolean = false): Promise<string[]> {

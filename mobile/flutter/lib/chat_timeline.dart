@@ -1,3 +1,4 @@
+import 'agent_notice.dart';
 import 'turn_review.dart' show planSource, planSteps;
 import 'package:flutter/material.dart';
 import 'gateway.dart';
@@ -9,6 +10,7 @@ enum TimelineKind {
   question,
   commentary,
   activities,
+  compaction,
   response,
   plan,
   changes,
@@ -17,6 +19,7 @@ enum TimelineKind {
 }
 
 TimelineKind classify(Json row) {
+  if (isContextCompaction(row)) return TimelineKind.compaction;
   if (isReasoning(row)) return TimelineKind.activities;
   if (row['role'] == 'user') {
     return row['interaction'] == 'response'
@@ -48,6 +51,8 @@ class TimelineSegment {
   static List<TimelineSegment> split(List<Json> entries) {
     final parts = <TimelineSegment>[];
     for (final row in entries) {
+      // Keep the collected group intact for fingerprint and cursor checks.
+      if (pureAgentNotice(row)) continue;
       final kind = classify(row);
       final previous = parts.lastOrNull;
       if (kind == TimelineKind.activities &&
@@ -61,51 +66,67 @@ class TimelineSegment {
     return parts;
   }
 
+  static bool _image(Json row) =>
+      const ['imageView', 'ImageView'].contains(row['kind']);
+
+  // Group by the surrounding public messages. Reasoning is still available
+  // in order when expanded, but never interrupts a run of operations.
   String get summary {
-    final counts = <String, int>{};
-    void add(String key) => counts.update(key, (n) => n + 1, ifAbsent: () => 1);
+    final paths = <String>{};
+    int commands = 0, searches = 0, pages = 0, images = 0, thoughts = 0;
+    bool running = false, fileEvent = false;
     for (final row in items) {
-      final actions = rows(row['commandActions']);
+      final kind = row['kind'], type = str(row['activityType']);
       if (isReasoning(row)) {
-        add('思考摘要');
-      } else if (row['activityType'] == 'web-read') {
-        add('浏览网页');
-      } else if (row['activityType'] == 'web-search' ||
-          row['kind'] == 'webSearch') {
-        add('搜索');
-      } else if (row['kind'] == 'commandExecution') {
-        if (actions.isNotEmpty &&
-            actions.every(
-              (a) => [
-                'read',
-                'search',
-                'listFiles',
-                'list_files',
-              ].contains(a['type']),
-            )) {
-          for (final action in actions) {
-            add(switch (action['type']) {
-              'read' => '读取文件',
-              'search' => '搜索',
-              _ => '浏览目录',
-            });
-          }
+        thoughts++;
+      } else if (type == 'web-read') {
+        pages++;
+      } else if (type == 'web-search' || kind == 'webSearch') {
+        searches++;
+      } else if (_image(row)) {
+        images++;
+      } else if (kind == 'commandExecution') {
+        if (['inProgress', 'running', 'started'].contains(row['status'])) {
+          running = true;
         } else {
-          add('命令');
+          commands++;
         }
-      } else {
-        add('工具调用');
+      } else if (kind == 'fileChange' ||
+          kind == 'FileChange' ||
+          type.startsWith('file-')) {
+        fileEvent = true;
+        if ([
+          'failed',
+          'error',
+          'errored',
+          'declined',
+          'pendingApproval',
+          'waitingForApproval',
+          'inProgress',
+          'running',
+          'started',
+          'cancelled',
+          'interrupted',
+        ].contains(row['status'])) {
+          continue;
+        }
+        for (final file in rows(row['activityFiles'])) {
+          final path = str(file['path']);
+          if (path.trim().isNotEmpty) paths.add(path);
+        }
       }
     }
-    return counts.entries
-        .map(
-          (e) => switch (e.key) {
-            '命令' => '执行 ${e.value} 条命令',
-            '思考摘要' => '${e.value} 条思考摘要',
-            _ => '${e.key} ${e.value} 次',
-          },
-        )
-        .join(' · ');
+    final labels = _activityLabels(
+      paths.length,
+      fileEvent,
+      commands,
+      running,
+      searches,
+      pages,
+      images,
+    );
+    if (labels.isNotEmpty) return labels.join('，');
+    return thoughts == items.length ? '$thoughts 条思考摘要' : '工具活动';
   }
 }
 
@@ -287,4 +308,49 @@ class Arrival extends StatelessWidget {
       child: child,
     );
   }
+}
+
+List<String> _activityLabels(
+  int files,
+  bool fileEvent,
+  int commands,
+  bool running,
+  int searches,
+  int pages,
+  int images,
+) => [
+  if (files > 0) '已编辑 $files 个文件' else if (fileEvent) '文件变更',
+  if (commands > 0) '已运行 $commands 条命令',
+  if (running) '正在运行命令',
+  if (searches > 0) '已搜索网页 $searches 次',
+  if (pages > 0) '已浏览网页 $pages 次',
+  if (images > 0) '已查看 $images 张图像',
+];
+
+// Separate prose pages advertise aggregate counts without disclosing bodies.
+// Ignore inconsistent counts. Never derive a permission from this summary.
+String publicProcessLabel(Json row) {
+  final stats = obj(row['processStats']);
+  final total = row['processCount'];
+  if (total is! int || total < 1 || stats.isEmpty) return '';
+  int count(String key) {
+    final n = stats[key];
+    return n is int && n > 0 && n <= (key == 'files' ? 100000 : total) ? n : 0;
+  }
+
+  final commands = count('commands'),
+      running = count('running'),
+      searches = count('searches'),
+      pages = count('pages'),
+      images = count('images');
+  if (commands + running + searches + pages + images > total) return '';
+  return _activityLabels(
+    count('files'),
+    false,
+    commands,
+    running > 0,
+    searches,
+    pages,
+    images,
+  ).join('，');
 }

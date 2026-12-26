@@ -1,3 +1,4 @@
+import 'agent_notice.dart';
 import 'dart:convert';
 import 'transport.dart';
 
@@ -96,6 +97,7 @@ class ProcessGroup {
 List<ProcessGroup> groupSteps(List<Json> items) {
   final groups = <ProcessGroup>[];
   for (final row in items) {
+    if (pureAgentNotice(row)) continue;
     final category = _category(row);
     final prior = groups.lastOrNull;
     if (prior != null &&

@@ -81,6 +81,54 @@ void main() {
     w.dispose();
     await io.events.close();
   });
+  testWidgets(
+    'theme changes repaint a cached chat heading without a new snapshot',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(360, 780);
+      addTearDown(t.view.reset);
+      addTearDown(t.platformDispatcher.clearPlatformBrightnessTestValue);
+      final store = ProviderContainer(
+        overrides: [transportProvider.overrideWithValue(io)],
+      );
+      addTearDown(store.dispose);
+      final current = store.read(workbenchProvider);
+      await current.connect(machine);
+      await t.pumpWidget(
+        UncontrolledProviderScope(
+          container: store,
+          child: const AssistantApp(),
+        ),
+      );
+      await t.pumpAndSettle();
+      final heading = find.descendant(
+        of: find.byType(AppBar),
+        matching: find.text(current.selected!.title),
+      );
+      final rect = t.getRect(heading);
+      final labels = find.descendant(
+        of: find.byType(AppBar),
+        matching: find.byType(Text),
+      );
+      for (final brightness in [Brightness.dark, Brightness.light]) {
+        t.platformDispatcher.platformBrightnessTestValue = brightness;
+        await t.pumpAndSettle();
+        expect(t.getRect(heading), rect);
+        final paper =
+            theme(brightness).colorScheme.surface.computeLuminance() + .05;
+        expect(labels, findsNWidgets(2));
+        for (final line in t.widgetList<Text>(labels)) {
+          final ink = line.style!.color!.computeLuminance() + .05;
+          expect(
+            ink > paper ? ink / paper : paper / ink,
+            greaterThanOrEqualTo(4.5),
+          );
+        }
+      }
+      await t.pumpWidget(const SizedBox.shrink());
+      await current.disconnect();
+    },
+  );
   test(
     'launch projection is bounded and contains only public display rows',
     () async {
@@ -558,7 +606,9 @@ void main() {
         final header = find.byType(TurnDisclosure);
         expect(header, findsOneWidget);
         if (expanded) {
-          await t.tap(header);
+          await t.tap(
+            find.byKey(const ValueKey('展开思考与执行')),
+          );
           await t.pump();
         }
         final field = find.byType(TextField).last;
@@ -566,10 +616,10 @@ void main() {
         final arrow = find.descendant(
           of: header,
           matching: find.byIcon(
-            expanded ? Icons.expand_less : Icons.expand_more,
+            expanded ? Icons.expand_more : Icons.chevron_right,
           ),
         );
-        final title = find.textContaining(expanded ? '收起思考与执行' : '展开思考与执行');
+        final title = find.text('用时 1 分 18 秒');
         final frame = [t.getRect(arrow), t.getRect(title), t.getRect(field)];
         void check() {
           expect([t.getRect(arrow), t.getRect(title), t.getRect(field)], frame);

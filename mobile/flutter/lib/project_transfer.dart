@@ -109,6 +109,7 @@ class ProjectTransfer {
     final uri =
         "${chat.route('workspace/upload')}&path=${encode(path)}&uploadId=${stage['id']}"
         "&uploadAction=cancel&total=${stage['size']}&offset=0&digest=${'0' * 64}";
+    _require(reader.w.projectWriteCurrent);
     final result = await binary.upload(uri, Uint8List(0));
     check();
     _require(result['cancelled'] == true && await staged(path) == marker);
@@ -168,8 +169,10 @@ class ProjectTransfer {
       Uint8List data,
     ) async {
       check();
+      _require(reader.w.projectWriteCurrent);
       final result = await binary.upload(route(action, offset, digest), data);
       check();
+      _require(reader.w.projectWriteCurrent);
       _require(
         result['name'] == name &&
             result['path'] == path &&
@@ -251,15 +254,18 @@ class ProjectTransfer {
       });
       await io.save(pendingKey, marker);
       _require(await io.read(pendingKey) == marker, '未能保存发布核对记录');
-      if (!reader.current || cancelled) {
-        await io.save(pendingKey, null);
-        check();
+      bool publishable() =>
+          reader.current && !cancelled && reader.w.projectWriteCurrent;
+      Future<Never> abortUnsent() async {
+        if (await io.read(pendingKey) == marker) {
+          await io.save(pendingKey, null);
+        }
+        throw StateError('上传已中断');
       }
+
+      if (!publishable()) return abortUnsent();
       await io.save(stageKey, null);
-      if (!reader.current || cancelled) {
-        await io.save(pendingKey, null);
-        check();
-      }
+      if (!publishable()) return abortUnsent();
       publishing = true;
       final result = await send(
         'finish',
@@ -289,7 +295,7 @@ class ProjectTransfer {
         if (error is StateError && keepStage) rethrow;
         throw StateError('上传已暂停。重新选择原文件并确认后可继续');
       }
-      if (reader.current) {
+      if (reader.current && reader.w.projectWriteCurrent) {
         try {
           await binary
               .upload(route('cancel', 0, zero), empty)

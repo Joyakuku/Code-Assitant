@@ -28,9 +28,10 @@ Map<String, String> copyChoices(Chat chat) {
 Future<void> showSessionWindow(
   BuildContext context,
   Workbench w,
-  Chat chat,
-) async {
-  final reader = WindowReader(w, chat);
+  Chat chat, {
+  String? expectedBinding,
+}) async {
+  final reader = WindowReader(w, chat, expectedBinding: expectedBinding);
   final navigator = Navigator.of(context);
   final inner = GlobalKey<NavigatorState>();
   late final DialogRoute<void> route;
@@ -153,7 +154,7 @@ class _SessionWindowState extends State<SessionWindow> {
     return true;
   }
 
-  Future<void> search() async {
+  Future<void> search([String term = '']) async {
     final initial = reader.snapshot;
     final point = pivot;
     final pixels = scroll.hasClients ? scroll.offset : 0.0;
@@ -162,7 +163,7 @@ class _SessionWindowState extends State<SessionWindow> {
       MaterialPageRoute(
         builder: (_) => MessageSearch.window(reader, () {
           if (mounted && reader.current) setState(() {});
-        }),
+        }, initialQuery: term),
       ),
     );
     if (!mounted || !reader.current || reader.snapshot != initial) return;
@@ -170,10 +171,12 @@ class _SessionWindowState extends State<SessionWindow> {
       setState(() {});
       return;
     }
-    origin = point == null
-        ? null
-        : ReadingPosition(point.key, point.version, point.offset);
-    originPixels = pixels;
+    if (term.isEmpty) {
+      origin = point == null
+          ? null
+          : ReadingPosition(point.key, point.version, point.offset);
+      originPixels = pixels;
+    }
     locate(found);
   }
 
@@ -356,6 +359,7 @@ class _SessionWindowState extends State<SessionWindow> {
               messages: () =>
                   reader.current && !reader.busy ? reader.messages : null,
               onMove: locate,
+              onSearch: search,
               onReturn: returnFromSearch,
               onClose: () {
                 final old = pivot;

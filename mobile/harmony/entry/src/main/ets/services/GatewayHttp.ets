@@ -17,15 +17,20 @@ export interface GatewayReadBatch {
   owner?: GatewayHttp;
   finish?: () => void;
   auth?: GatewayAuthGroup;
+  member?: GatewayAuthGroup;
+  memberScope?: string;
 }
 
 // Created by one verified workspace and passed only to passive reads. No
 // global result cache, no sharing with initial login or action checks.
 export interface GatewayAuthGroup {
-  active?: PendingAuth;
+  active?: PendingRead;
 }
 
-interface PendingAuth {
+interface PendingRead {
+  gzip: boolean;
+  path: string;
+  scope: string;
   base: string;
   proxy: string;
   route: number;
@@ -39,6 +44,8 @@ interface PendingAuth {
 
 interface IdleRead {
   batch: GatewayReadBatch;
+  route: number;
+  revision: number;
   base: string;
   proxy: string;
   cookie: string;
@@ -49,13 +56,54 @@ export interface GatewayResponse {
   status: number;
   headers: rcp.ResponseHeaders;
   data: Uint8Array;
+  reason?: string;
 }
 
 interface AuthError { code?: string; authStatus?: string; }
 
+// Keep machine-readable decisions out of the visible message. Do not retain
+// the response object, URL, cookie or arbitrary text from an unsuccessful read.
+class GatewayFailure extends Error {
+  readonly reason: string;
+  constructor(status: number, reason: string) {
+    super('网关请求失败 ' + status);
+    this.reason = reason;
+  }
+}
+
 /** Private native requests never inherit redirects, a page's fetch, or its JS auth claims. */
 export class GatewayHttp {
   static readonly UPGRADE: string = '请升级电脑网关后重新连接';
+  static failure(response: GatewayResponse): Error {
+    return new GatewayFailure(response.status, response.reason || '');
+  }
+  static reason(error: Error): string { return error instanceof GatewayFailure ? error.reason : ''; }
+  private static errorReason(status: number, headers: rcp.ResponseHeaders, data: Uint8Array): string {
+    if (!data.length || data.length > 4096) { return ''; }
+    try {
+      // Accept only the complete, small JSON error. A prefix can look like a
+      // valid object, and a compressed length is not a decoded byte count.
+      const sizes = Object.keys(headers).filter((key: string) => key.toLowerCase() === 'content-length');
+      if (sizes.length > 1 || (sizes.length && String(headers[sizes[0]]) !== String(data.length))) { return ''; }
+      const payload = JSON.parse(util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(data)) as AuthError;
+      if (payload?.authStatus === 'revoked') { return 'revoked'; }
+      if (!payload || payload.authStatus !== undefined) { return ''; }
+      if (status === 403 && payload.code === 'session_denied') { return 'session_denied'; }
+      if (status === 409 && (payload.code === 'desktop_unavailable' || payload.code === 'background_unavailable' ||
+          payload.code === 'sync_cursor_changed')) { return payload.code; }
+    } catch { /* Preserve the original status on malformed or incomplete input. */ }
+    return '';
+  }
+  // Only passive projection owners call this. Explicit status and server
+  // codes take precedence over any words in a transport error.
+  static retryRead(error: Error): boolean {
+    const reason = GatewayHttp.reason(error);
+    if (reason) { return reason === 'desktop_unavailable' || reason === 'background_unavailable'; }
+    if (/ [1-5][0-9]{2}$/.test(error.message)) {
+      return / (408|429|5[0-9]{2})$/.test(error.message) && !/ 501$/.test(error.message);
+    }
+    return GatewayHttp.temporary(error) || /timeout|timed out|connection reset|network (?:error|unavailable)/i.test(error.message);
+  }
   static temporary(error: Error): boolean {
     return [1007900005, 1007900006, 1007900007, 1007900028, 1007900052, 1007900055, 1007900056]
       .includes((error as BusinessError).code);
@@ -86,6 +134,17 @@ export class GatewayHttp {
   static report(): string {
     const label = ['已关闭', '轻量', '详细'][GatewayHttp.level];
     return '网络诊断 · ' + label + (GatewayHttp.samples.length ? '\n' + GatewayHttp.samples.join('\n') : '');
+  }
+  static diagnosticLevel(): number { return GatewayHttp.level; }
+  // Export only coarse network counters, never diagnostic IDs, paths,
+  // connection timestamps, server headers or request correlation fields.
+  static summary(): string {
+    const rows: string[] = [];
+    for (const sample of GatewayHttp.samples) {
+      const fields = /^(GET|POST) (recent|body|older|range|process|watch|auth|sessions|list|side-chat|delivery|send|message-management|updates|upload|download|preview|draft-upload|reply-request|interrupt-turn|asset|other) ([0-9]{1,3}) ([0-9]{1,16}) B ([0-9]{1,10}) ms(?: |$)/.exec(sample);
+      if (fields) { rows.push(fields.slice(1, 5).join(' ') + ' B ' + fields[5] + ' ms'); }
+    }
+    return rows.slice(-12).join('\n');
   }
   private static now(): number { return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP); }
   private static category(path: string): string {
@@ -171,7 +230,7 @@ export class GatewayHttp {
     } catch { return undefined; }
   }
   private sessions: Set<rcp.Session> = new Set();
-  private authWaiters: Set<() => void> = new Set();
+  private readWaiters: Set<() => void> = new Set();
   private idle: IdleRead | null = null;
   private timeout: number;
   private generation: number = 0;
@@ -183,7 +242,7 @@ export class GatewayHttp {
   private close(session: rcp.Session): void { if (this.sessions.delete(session)) { session.close(); } }
   cancel(): void {
     this.generation++;
-    for (const stop of this.authWaiters) { stop(); }
+    for (const stop of this.readWaiters) { stop(); }
     this.idle = null;
     for (const session of this.sessions) { this.close(session); }
   }
@@ -192,7 +251,8 @@ export class GatewayHttp {
     if (!idle || idle.batch !== batch) { return undefined; }
     this.idle = null;
     batch.owner = undefined;
-    if (idle.base === base && idle.proxy === proxy && idle.cookie === cookie) {
+    if (idle.base === base && idle.proxy === proxy && idle.cookie === cookie &&
+        idle.route === PrivateNetwork.revision && idle.revision === DeviceBinding.revision) {
       // The recipient assumes cancellation ownership synchronously, before fetch.
       return this.sessions.delete(idle.session) ? idle.session : undefined;
     }
@@ -203,7 +263,8 @@ export class GatewayHttp {
     if (batch.owner && batch.owner !== this) { batch.finish?.(); }
     if (this.idle) { this.close(this.idle.session); }
     batch.owner = this;
-    this.idle = { batch: batch, base: base, proxy: proxy, cookie: cookie, session: session };
+    this.idle = { batch: batch, base: base, proxy: proxy, cookie: cookie, session: session,
+      route: PrivateNetwork.revision, revision: DeviceBinding.revision };
     batch.finish = (): void => {
       if (batch.owner === this) { batch.owner = undefined; }
       if (this.idle?.batch === batch) {
@@ -214,15 +275,23 @@ export class GatewayHttp {
     };
   }
 
-  private async readAuth(base: string, cookie: string, limit: number, operation: GatewayOperation | undefined,
-    reads: GatewayReadBatch, group: GatewayAuthGroup): Promise<GatewayResponse> {
+  // Only requests still in flight can be joined. Each subscriber verifies
+  // membership, identity and view ownership against its own snapshot.
+  private async readOnce(base: string, path: string, cookie: string, limit: number, operation: GatewayOperation | undefined,
+    reads: GatewayReadBatch, group: GatewayAuthGroup, gzip: boolean): Promise<GatewayResponse> {
     const proxy = PrivateNetwork.endpoint(base), route = PrivateNetwork.revision, revision = DeviceBinding.revision;
-    const active = group.active;
-    if (!active || active.base !== base || active.proxy !== proxy || active.route !== route ||
+    const active = group.active, scope = path === '/api/auth' ? '' : reads.memberScope || '';
+    if (!active || active.gzip !== gzip || active.path !== path || active.scope !== scope ||
+        active.base !== base || active.proxy !== proxy || active.route !== route ||
         active.revision !== revision || active.cookie !== cookie) {
       const worker = new GatewayHttp(this.timeout), batch: GatewayReadBatch = {};
-      const result = worker.request(base, '/api/auth', cookie, limit, undefined, undefined, {}, operation, batch);
-      group.active = { base, proxy, route, revision, cookie, worker, batch, result, observers: 0 };
+      const inherited = reads.owner?.take(reads, base, proxy, cookie);
+      if (inherited) {
+        worker.sessions.add(inherited);
+        worker.park(batch, base, proxy, cookie, inherited);
+      }
+      const result = worker.request(base, path, cookie, limit, undefined, undefined, {}, operation, batch, gzip);
+      group.active = { gzip, path, scope, base, proxy, route, revision, cookie, worker, batch, result, observers: 0 };
     }
     const pending = group.active;
     if (!pending) { throw new Error('连接已切换'); }
@@ -230,17 +299,17 @@ export class GatewayHttp {
     let rejectWait: (error: Error) => void = () => {};
     const cancelled = new Promise<GatewayResponse>((_resolve, reject) => { rejectWait = reject; });
     const release = (): void => {
-      if (!this.authWaiters.delete(stop)) { return; }
+      if (!this.readWaiters.delete(stop)) { return; }
       if (--pending.observers === 0) {
         if (group.active === pending) { group.active = undefined; }
         pending.worker.cancel();
       }
     };
     const stop = (): void => { release(); rejectWait(new Error('已取消')); };
-    this.authWaiters.add(stop);
+    this.readWaiters.add(stop);
     try {
       const response = await Promise.race([pending.result, cancelled]);
-      if (!this.authWaiters.has(stop) || route !== PrivateNetwork.revision || revision !== DeviceBinding.revision ||
+      if (!this.readWaiters.has(stop) || route !== PrivateNetwork.revision || revision !== DeviceBinding.revision ||
           proxy !== PrivateNetwork.endpoint(base)) { throw new Error('连接已切换'); }
       // At most one still-active reader inherits the verified connection.
       // Each caller decodes its own response and independently checks scope.
@@ -264,7 +333,8 @@ export class GatewayHttp {
 
   async request(base: string, path: string, cookie: string, limit: number,
     consume?: (data: ArrayBuffer) => void, body?: string | ArrayBuffer, extra: Record<string, string> = {},
-    operation?: GatewayOperation, reads?: GatewayReadBatch, gzip: boolean = false): Promise<GatewayResponse> {
+    operation?: GatewayOperation, reads?: GatewayReadBatch, gzip: boolean = false,
+    remaining?: number): Promise<GatewayResponse> {
     if (GatewayUrl.origin(base) !== base || !path.startsWith('/api/') || /^\/api\/v\d+(?:[/?]|$)/.test(path) ||
       /[%\\]|(?:^|\/)\.{1,2}(?:\/|$)/.test(path.split('?')[0]) || /[\r\n#]/.test(path) || /[\r\n]/.test(cookie)) {
       throw new Error('无效网关请求');
@@ -301,6 +371,10 @@ export class GatewayHttp {
     const previewRead = fields.length > 0 && fields.every((key: string) =>
       key === 'If-None-Match' || key === 'X-Bridge-Preview');
     const batch = body === undefined && !consume && cookie && (!fields.length || previewRead) ? reads : undefined;
+    const route = PrivateNetwork.revision, revision = batch ? DeviceBinding.revision : -1;
+    // RCP hands us stream bytes before the final HTTP status. Save only the
+    // first bounded JSON envelope and discard it once it is clearly an SSE.
+    let streamError: Uint8Array | null = consume && path === '/api/updates' ? new Uint8Array(4096) : null;
     let receiving = true, reusable = false;
     const config: rcp.Configuration = {
       proxy: { url: proxy, createTunnel: 'always' },
@@ -311,6 +385,11 @@ export class GatewayHttp {
         if (receiveKey) { GatewayHttp.received(epoch, receiveKey, data.byteLength); }
         bytes += data.byteLength;
         if (bytes > limit) { overflow = true; if (client) { this.close(client); } return 0; }
+        if (streamError && data.byteLength) {
+          const part = new Uint8Array(data);
+          if (bytes > streamError.length || (bytes === part.length && part[0] !== 123)) { streamError = null; }
+          else { streamError.set(part, bytes - part.length); }
+        }
         try { if (consume) { consume(data); } else { chunks.push(new Uint8Array(data)); } }
         catch { failed = true; if (client) { this.close(client); } return 0; }
         return data.byteLength;
@@ -321,6 +400,9 @@ export class GatewayHttp {
     if (batch) { client = batch.owner?.take(batch, base, proxy, cookie); }
     if (!client) { client = rcp.createSession({ requestConfiguration: config }); }
     const session = client; this.sessions.add(session);
+    // A continuation can have less time left than one native RCP timeout.
+    // Close only this GET, never its sibling reader, the node or a writer.
+    let expiry = -1;
     try {
       const headers: Record<string, string> = {
         'Origin': GatewayUrl.httpOrigin(base), 'User-Agent': MobileIdentity.userAgent(),
@@ -345,10 +427,22 @@ export class GatewayHttp {
       const request = new rcp.Request(url, body === undefined ? 'GET' : 'POST', headers);
       if (batch) { request.configuration = config; }
       if (body !== undefined) { request.content = body; }
-      const response = await session.fetch(request).catch((error: Error) => {
+      const responseTask = session.fetch(request).catch((error: Error) => {
         if (overflow) { throw new Error('网关响应超过限制'); }
         throw error;
       });
+      let response: rcp.Response;
+      if (remaining !== undefined && batch && body === undefined && !consume) {
+        const limitMs = remaining;
+        const deadline = new Promise<rcp.Response>((_resolve, reject) => {
+          expiry = setTimeout(() => {
+            receiving = false;
+            reject(new Error('历史仍在准备'));
+            this.close(session);
+          }, limitMs);
+        });
+        response = await Promise.race([responseTask, deadline]);
+      } else { response = await responseTask; }
       if (overflow) { throw new Error('网关响应超过限制'); }
       if (failed) { throw new Error('无法安全接收网关响应'); }
       // Fail closed even if the platform ever ignores the redirect option.
@@ -382,10 +476,17 @@ export class GatewayHttp {
       }
       reusable = (status === 200 || (previewRead && status === 304 && bytes === 0 &&
         !!extra['If-None-Match'])) && this.sessions.has(session);
-      return { status: response.statusCode, headers: response.headers, data: joined };
+      const responseBody: GatewayResponse = { status: status, headers: response.headers, data: joined };
+      if (status >= 400) {
+        responseBody.reason = GatewayHttp.errorReason(status, response.headers, streamError ? streamError.slice(0, bytes) : joined);
+      }
+      return responseBody;
     } finally {
+      if (expiry !== -1) { clearTimeout(expiry); }
       receiving = false;
-      if (batch && reusable) { this.park(batch, base, proxy, cookie, session); }
+      if (batch && reusable && route === PrivateNetwork.revision && revision === DeviceBinding.revision) {
+        this.park(batch, base, proxy, cookie, session);
+      }
       else { this.close(session); }
       if (start && sampleKind >= 0 && sample && sample === GatewayHttp.readSample) {
         try { sample(sampleKind, GatewayHttp.now() - start, status, bytes); } catch { /* Debug only. */ }
@@ -398,15 +499,25 @@ export class GatewayHttp {
   }
 
   async json(base: string, path: string, cookie: string, body?: string, extra: Record<string, string> = {},
-    operation?: GatewayOperation, reads?: GatewayReadBatch): Promise<Object> {
+    operation?: GatewayOperation, reads?: GatewayReadBatch, remaining?: number): Promise<Object> {
+    const started = remaining === undefined ? 0 : Date.now();
     const limit = 2 * 1024 * 1024, generation = this.generation;
     const gzip = this.compressReads && body === undefined && !Object.keys(extra).length &&
       /^\/api\/(?:sessions(?:\?|\/[a-f0-9-]{36}\/sync\?)|desktop-sessions\/[a-z]+\/(?:list|sync)\?)/.test(path);
-    let response = path === '/api/auth' && cookie && body === undefined && !Object.keys(extra).length && reads?.auth ?
-      await this.readAuth(base, cookie, limit, operation, reads, reads.auth) :
-      await this.request(base, path, cookie, limit, undefined, body, extra, operation, reads, gzip);
-    if (generation !== this.generation) { throw new Error('已取消'); }
-    if (response.status !== 200) { throw new Error('网关请求失败 ' + response.status); }
+    const passive = !!cookie && body === undefined && !Object.keys(extra).length;
+    // Treat delayed refusals and successes alike. A retired batch cannot
+    // alter its successor's login or retry decoding over a different route.
+    const scoped = passive && !!reads;
+    const route = scoped ? PrivateNetwork.revision : 0, login = scoped ? DeviceBinding.revision : 0;
+    const active = (): boolean => generation === this.generation &&
+      (!scoped || (route === PrivateNetwork.revision && login === DeviceBinding.revision));
+    const group = path === '/api/auth' ? reads?.auth :
+      (reads?.memberScope && path.startsWith('/api/sessions?scope=host&') && /&member=[a-f0-9-]{36}$/.test(path) ? reads.member : undefined);
+    let response = passive && reads && group ?
+      await this.readOnce(base, path, cookie, limit, operation, reads, group, gzip) :
+      await this.request(base, path, cookie, limit, undefined, body, extra, operation, reads, gzip, remaining);
+    if (!active()) { throw new Error('已取消'); }
+    if (response.status !== 200) { throw GatewayHttp.failure(response); }
     if (path === '/api/auth' && cookie && response.headers) {
       // A passwordless server can create a replacement session. Only the
       // explicit connection flow can install, persist and read it back.
@@ -430,18 +541,22 @@ export class GatewayHttp {
       const size = new DataView(bytes.buffer).getUint32(bytes.length - 4, true);
       if (size > limit) { throw new Error('网关响应超过限制'); }
       const decoded = await this.inflateJson(bytes, size);
-      if (generation !== this.generation) { throw new Error('已取消'); }
+      if (!active()) { throw new Error('已取消'); }
       if (decoded) { bytes = decoded; }
       else {
         // Only a missing decoder may downgrade a safe GET. A malformed
         // stream, transport failure or denial never causes a retry.
         this.compressReads = false;
-        response = await this.request(base, path, cookie, limit, undefined, undefined, {}, operation, reads);
-        if (response.status !== 200) { throw new Error('网关请求失败 ' + response.status); }
+        const elapsed = Date.now() - started;
+        if (remaining !== undefined && (elapsed < 0 || elapsed >= remaining)) { throw new Error('历史仍在准备'); }
+        response = await this.request(base, path, cookie, limit, undefined, undefined, {}, operation, reads, false,
+          remaining === undefined ? undefined : remaining - elapsed);
+        if (!active()) { throw new Error('已取消'); }
+        if (response.status !== 200) { throw GatewayHttp.failure(response); }
         bytes = response.data;
       }
     }
-    if (bytes.length > limit || generation !== this.generation) { throw new Error('网关响应已失效'); }
+    if (bytes.length > limit) { throw new Error('网关响应已失效'); }
     return JSON.parse(util.TextDecoder.create('utf-8', { ignoreBOM: true }).decodeToString(bytes)) as Object;
   }
 

@@ -45,3 +45,8 @@ export function goalActions(status: string, idle: boolean): string[] {
   actions.push('cancel');
   return actions;
 }
+
+export function goalSummary(status: string, objective: string, supported: boolean, pending: boolean): string {
+  if (!objective.trim() || !status || status === 'complete' || (!supported && !pending)) { return ''; }
+  return goalLabel(status);
+}

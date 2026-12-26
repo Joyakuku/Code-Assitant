@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:code_assistant/history_image.dart';
 import 'package:code_assistant/passive_scope.dart';
 import 'package:code_assistant/reading.dart';
+import 'package:code_assistant/reference_inline.dart';
 import 'package:code_assistant/reply_files.dart';
 import 'package:code_assistant/session_window.dart';
 import 'window_media_fixture.dart';
@@ -199,7 +200,8 @@ void main() {
       await t.pumpAndSettle();
       expect(t.getTopLeft(find.text('案例 13')), top);
       await tap(t, find.byTooltip('回到最新消息'));
-      expect(find.text('notes.md').hitTestable(), findsOneWidget);
+      expect(find.byType(InlineDocumentIcon).hitTestable(), findsNWidgets(2));
+      expect(find.text('notes.md'), findsNothing);
       expect(w.location, mark);
       expect(w.before, before);
       expect(w.view, isNull);

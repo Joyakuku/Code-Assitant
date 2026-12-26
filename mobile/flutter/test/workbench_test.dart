@@ -238,7 +238,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('对话列表'));
     await tester.pumpAndSettle();
-    expect(find.text('搜索项目或对话'), findsOneWidget);
+    expect(find.text('搜索对话'), findsOneWidget);
     tester.view.physicalSize = const Size(1100, 720);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);

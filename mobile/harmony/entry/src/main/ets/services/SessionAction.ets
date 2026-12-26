@@ -107,3 +107,71 @@ export class SessionAction {
     return this.kind === 'delete' && !!this.preview && JSON.stringify(wire['scope']) === JSON.stringify(this.preview['scope']);
   }
 }
+
+// A local directory snapshot is a display hint only. Restoring a chat is
+// permitted only after the same archived entry is found again, including
+// its computer, provider, account, working directory and current capability.
+export class ArchivedSession extends SessionAction {
+  project: string;
+  writable: boolean;
+  private origin: string;
+  private binding: Object;
+
+  constructor(session: string, offset: number, row: ArchiveObject, writable: boolean, binding: Object, owner: string) {
+    super(session, offset, fieldOf(row, 'cwd'), fieldOf(row, 'title') || fieldOf(row, 'name') || '未命名对话', false, 'unarchive');
+    this.project = fieldOf(row, 'projectName') || this.cwd;
+    this.writable = writable;
+    this.binding = binding;
+    const access = row['access'] as ArchiveObject;
+    this.origin = JSON.stringify([owner, row['host'], row['endpointId'], access?.['source'], access?.['runtime'],
+      row['origin'], row['provider'], row['auth'], row['owner'],
+      row['modelProvider'], row['backend'], row['projectId'], row['projectKey'], row['webProfile'], row['account']]);
+  }
+
+  matches(next: ArchivedSession): boolean {
+    return this.writable && next.writable && this.session === next.session && this.binding === next.binding &&
+      this.origin === next.origin && this.title === next.title && this.cwd === next.cwd;
+  }
+
+  static visible(row: ArchiveObject, host: string, codex: boolean): boolean {
+    const access = row['access'] as ArchiveObject;
+    if (host.startsWith('wsl:') && (row['endpointId'] !== host || access?.['source'] !== 'cli' ||
+        access?.['runtime'] !== 'wsl')) { return false; }
+    // Native Codex list rows expose SQLite archived=1. DSH uses a boolean.
+    return (row['archived'] === true || (codex && row['archived'] === 1)) &&
+      (row['host'] === host || (!codex && !row['host'])) && !row['temporary'] && !row['attachedParent'] &&
+      !row['attachedParentId'] && !row['parentId'] && !row['sideChat'] && !row['orphanedSideChat'] &&
+      row['available'] !== false && row['readable'] !== false && access?.['readable'] !== false;
+  }
+
+  static restorable(row: ArchiveObject, codex: boolean): boolean {
+    const access = row['access'] as ArchiveObject, caps = row['capabilities'] as ArchiveObject;
+    if (row['readOnly'] || access?.['readOnly'] || row['running'] || row['awaitingResponse'] || row['notFullyIdle'] ||
+        ['active', 'running', 'inProgress', 'waiting', 'awaiting'].includes(fieldOf(row, 'status'))) { return false; }
+    for (const key of ['requests', 'queued']) {
+      if (row[key] !== undefined && row[key] !== null &&
+          (!Array.isArray(row[key]) || (row[key] as ArchiveObject[]).length)) { return false; }
+    }
+    if (codex) {
+      if (row['capabilities'] !== undefined && row['capabilities'] !== null &&
+          (typeof row['capabilities'] !== 'object' || Array.isArray(row['capabilities']))) { return false; }
+      for (const key of ['readOnly', 'running', 'awaitingResponse', 'notFullyIdle', 'pending', 'sideChat', 'orphanedSideChat']) {
+        if (row[key] !== undefined && row[key] !== null && row[key] !== false) { return false; }
+      }
+      for (const key of ['attachedParent', 'attachedParentId', 'parentId']) {
+        if (row[key] !== undefined && row[key] !== null) { return false; }
+      }
+      return access?.['readOnly'] === false && (caps?.['unarchive'] === undefined || caps['unarchive'] === true) &&
+        (access['canUnarchive'] === undefined || access['canUnarchive'] === true);
+    }
+    return row['backend'] === 'deepseek' && row['runtimeKnown'] === true && row['status'] === 'idle' &&
+      Array.isArray(row['requests']) && ['ready', 'detached'].includes(fieldOf(row, 'connectionState')) &&
+      caps?.['archive'] === true && caps?.['unarchive'] === true;
+  }
+}
+
+export class ArchivedDirectory {
+  items: ArchivedSession[] = [];
+  more: boolean = false;
+  rejected: boolean = false;
+}

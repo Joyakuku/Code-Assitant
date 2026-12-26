@@ -35,6 +35,19 @@ function httpFixture({status=200,effectiveUrl,headers={},parts=[Buffer.from('{"o
  load('GatewayUrl',context);load('DeviceBinding',context);const Http=load('GatewayHttp',context);
  return {http:new Http(),requests,sessions,context};
 }
+test('A06 a scan deadline only closes that GET, even if its native fetch outlives cancellation',async()=>{
+ const gate=Promise.withResolvers(),f=httpFixture({gate}),base='https://gateway.example.ts.net';
+ const timers=new Map();let count=0;
+ Object.assign(f.context,{setTimeout:(fn,ms)=>{timers.set(++count,{fn,ms});return count;},clearTimeout:id=>timers.delete(id)});
+ const read=f.http.json(base,'/api/sessions/a/sync?mode=recent','cookie',undefined,{},undefined,{},17);
+ const other=f.http.json(base,'/api/sessions/b/sync?mode=recent','cookie',undefined,{},undefined,{});
+ const first=timers.get(1);assert.equal(first.ms,17);assert.equal(timers.size,1);
+ first.fn();await assert.rejects(read,/历史仍在准备/);
+ assert.deepEqual(f.sessions.map(s=>s.closed),[1,0]);assert.equal(timers.size,0);
+ gate.resolve();assert((await other).ok);
+ assert.equal(f.sessions[0].closed,1);f.http.cancel();
+});
+
 test('Harmony credential requests are bounded, exact-origin and explicitly refuse automatic redirects',async()=>{
  const f=httpFixture(),base='https://gateway.example.ts.net';
  assert.deepEqual(JSON.parse(JSON.stringify(await f.http.json(base,'/api/auth','session=fixture'))),{ok:true});
@@ -467,4 +480,116 @@ test('JSON compression stays scoped to reads and rejects corrupt, oversized or c
  assert.deepEqual(legacy.requests.map(x=>x.headers['Accept-Encoding']),['gzip','identity']);
  fallback.context.zlib.createZip=async()=>{fallback.http.cancel();throw Error('closed');};
  await assert.rejects(fallback.http.json(base,path,token),/取消/);assert.equal(fallback.requests.length,1);
+});
+
+test('A06 classify only a complete gateway reason, and never pass the error body to a user',async()=>{
+ const base='https://gateway.example.ts.net',session='{"error":"private fixture","code":"session_denied"}';
+ for(const [status,body,expected,headers] of [
+  [403,session,'session_denied'],[403,session.slice(0,-1),''],
+  [403,session,'',{'Content-Length':String(session.length+1)}],
+  [403,session+' '.repeat(4096),''],
+  [403,session.replace('{','{"authStatus":"revoked",'),'revoked'],
+  [403,'{"authStatus":"revoked"}','revoked'],
+  [401,session,''],[409,session,''],[409,'{"code":"other"}',''],
+  ...['desktop_unavailable','background_unavailable','sync_cursor_changed'].map(code=>[409,JSON.stringify({code}),code])
+ ]){
+  const parts=[Buffer.from(body.slice(0,7)),Buffer.from(body.slice(7))];
+  const f=httpFixture({status,parts,headers});
+  await assert.rejects(f.http.json(base,'/api/sessions','fixture'),err=>{
+   assert.equal(err.message,'网关请求失败 '+status);
+   assert.equal(f.context.GatewayHttp.reason(err),expected);
+   return true;
+  });
+  const response=await f.http.request(base,'/api/updates','fixture',1024*1024,()=>{},'{}',{'X-CSRF-Token':'token'});
+  assert.equal(response.data.length,0);
+  assert.equal(f.context.GatewayHttp.reason(f.context.GatewayHttp.failure(response)),expected);
+ }
+});
+test('A06 a borrowed read cannot retain its connection across binding or route generations',async()=>{
+ const base='https://gateway.example.ts.net';
+ for(const mode of ['route','binding']){
+  const f=httpFixture(),scope={};
+  const read=()=>f.http.json(base,'/api/sessions','cookie',undefined,{},undefined,scope);
+  await read();
+  if(mode==='route')f.context.PrivateNetwork.revision=7;
+  else f.context.DeviceBinding.changes++;
+  await read();
+  assert.equal(f.sessions.length,2);assert.equal(f.sessions[0].closed,1);
+  scope.finish();assert.equal(f.sessions[1].closed,1);
+ }
+});
+
+test('A06 only simultaneous, identical passive memberships share a GET and nobody inherits a result cache',async()=>{
+ const base='https://gateway.example.ts.net',cookie='same',path='/api/sessions?scope=host&offset=0&member='+'1'.repeat(36);
+ for(const op of ['same','scope','path','no-lease','full','write']){
+  const gate=Promise.withResolvers(),f=httpFixture({gate}),member={};
+  const left={member,memberScope:'owner'},right=op==='no-lease'?{}:{member,memberScope:op==='scope'?'other':'owner'};
+  const read=(http,lease,resource=path,post=false)=>http.json(base,resource,cookie,post?'{}':undefined,{},undefined,lease);
+  const a=read(f.http,left),other=new f.context.GatewayHttp();
+  const b=read(other,right,op==='path'?path.replace('offset=0','offset=1'):op==='full'?path.split('&member')[0]:path,op==='write');
+  assert.equal(f.requests.length,op==='same'?1:2,op);
+  assert.equal(f.requests[0].headers['Accept-Encoding'],'gzip');
+  gate.resolve();
+  const [one,two]=await Promise.all([a,b]);assert.notEqual(one,two);assert.equal(member.active,undefined);
+  left.finish?.();right.finish?.();assert(f.sessions.every(s=>s.closed===1));
+  const count=f.requests.length;await read(f.http,left);assert.equal(f.requests.length,count+1);
+  left.finish();
+ }
+});
+
+test('A06 concurrent foreground refresh and stream preflight share auth and the exact member, cutting four GETs to three',async()=>{
+ const counts=[];
+ for(const together of [false,true]){
+  const f=httpFixture(),base='https://gateway.example.ts.net',cookie='fixture';
+  const auth={},member={},scope=()=>together?{auth,member,memberScope:'same root'}:{auth};
+  const id='1'.repeat(36);
+  const read=async(http,tail)=>{
+   const lease=scope(),get=path=>http.json(base,path,cookie,undefined,{},undefined,lease);
+   try{
+    await get('/api/auth');
+    await get('/api/sessions?scope=host&host=local&source=all&archived=false&offset=0&member='+id);
+    if(tail)await get('/api/sessions/'+id+'/sync?mode=recent');
+   }finally{lease.finish?.();}
+  };
+  await Promise.all([read(f.http,true),read(new f.context.GatewayHttp(),false)]);
+  assert(f.sessions.every(client=>client.closed===1));
+  assert(f.requests.every(request=>request.method==='GET'));
+  counts.push(f.requests.length);
+ }
+ assert.deepEqual(counts,[4,3]);
+});
+
+
+test('A06 ignore stale page success and denial after a route or login change even on a private, unshared GET',async()=>{
+ const base='https://gateway.example.ts.net';
+ for(const mode of ['route','binding']){
+  for(const status of [200,401,403]){
+   const gate=Promise.withResolvers(),f=httpFixture({status,gate}),lease={};
+   const pending=f.http.json(base,'/api/sessions/'+'1'.repeat(36)+'/sync?mode=recent','cookie',undefined,{},undefined,lease);
+   if(mode==='route')f.context.PrivateNetwork.revision=2;
+   else f.context.DeviceBinding.changes++;
+   gate.resolve();await assert.rejects(pending,/切换|取消/);
+   assert.equal(f.sessions[0].closed,1);assert(!lease.owner);
+  }
+ }
+});
+
+test('P2 native troubleshooting reset checks all three values before one flush and preserves the startup preference',async()=>{
+ const data=new Map();let writes=0,flushes=0,fail=false;
+ const context=vm.createContext({setTimeout,clearTimeout,preferences:{getPreferences:async()=>({
+  getSync:(k,fallback)=>data.get(k)??fallback,putSync:(k,v)=>{writes++;data.set(k,v);},
+  flush:async()=>{flushes++;if(fail)throw Error('unconfirmed');}
+ })}});
+ const Prefs=load('NativePreferences',context),prefs=new Prefs();await prefs.init({});
+ for(const key of ['connect','compose','preview'])await prefs.setEnabled(key,true,false);
+ const baseline={preview:false,delta:true,compose:false};
+ await assert.rejects(prefs.resetRecovery({...baseline,delta:false}),/重新核对/);
+ assert.equal(writes,3);assert.equal(flushes,3);
+ await prefs.resetRecovery(baseline);assert.equal(flushes,4);assert.equal(writes,5);
+ assert(!prefs.enabled('connect'));assert(prefs.enabled('compose')&&prefs.enabled('preview')&&prefs.enabled('delta'));
+ await prefs.setEnabled('compose',true,false);await prefs.setEnabled('preview',true,false);
+ fail=true;await assert.rejects(prefs.resetRecovery(baseline),/待确认/);
+ assert(!prefs.enabled('compose')&&!prefs.enabled('preview')&&prefs.enabled('delta'));
+ assert(prefs.recoveryUnconfirmed('compose')&&prefs.recoveryUnconfirmed('preview'));
+ await assert.rejects(prefs.resetRecovery(baseline));assert.equal(flushes,7);
 });

@@ -139,7 +139,7 @@ void main() {
     expect(io.reads, 1);
   });
   Future<void> tap(WidgetTester t, String label) async {
-    final f = find.text(label);
+    final f = find.text(label).last;
     await t.ensureVisible(f);
     await t.pumpAndSettle();
     await t.tap(f);
@@ -153,7 +153,16 @@ void main() {
     addTearDown(t.view.reset);
     t.platformDispatcher.textScaleFactorTestValue = 2;
     addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
-    await t.pumpWidget(MaterialApp(home: QueuePage(w, w.view!, w.generation)));
+    await t.pumpWidget(
+      MaterialApp(
+        home: QueuePage(
+          w,
+          w.view!,
+          w.generation,
+          section: MessageSection.review,
+        ),
+      ),
+    );
     await t.pumpAndSettle();
     expect(find.text('忽略本机记录'), findsNothing);
     await tap(t, '查看全文');

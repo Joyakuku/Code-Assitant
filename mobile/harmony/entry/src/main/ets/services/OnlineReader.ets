@@ -1,18 +1,25 @@
+import { HistoryScan } from './HistoryScan';
+import { HistoryTransfer } from './HistoryTransfer';
 import { QuotaView } from './ProviderQuota';
 import { ArchiveValue } from './ArchiveDatabase';
-import { SessionAction, BranchPoint, deletionMatches } from './SessionAction';
+import { SessionAction, BranchPoint, deletionMatches, ArchivedSession, ArchivedDirectory } from './SessionAction';
 import { util } from '@kit.ArkTS';
 import { WindowLink } from './WindowLink';
 import { Digest } from './Digest';
 import { DeliverySettings } from './DeliverySettings';
 import { Approval, liveApprovals } from './Approval';
 import { PicturePreview } from './PicturePreview';
+import { OriginalImage } from './OriginalImage';
 import { childId, ProjectImage, ProjectDownload, ProjectRequest, ProjectResponse, ProjectView } from './ProjectTools';
 import { DeviceBinding } from './DeviceBinding';
-import { GatewayAuthGroup, GatewayHttp, GatewayOperation, GatewayReadBatch } from './GatewayHttp';
+import { GatewayAuthGroup, GatewayHttp, GatewayOperation, GatewayReadBatch, GatewayResponse } from './GatewayHttp';
 import { NetworkProbe } from './NetworkProbe';
 import { OfflineArchive, ArchiveAccount, ArchiveObject } from './OfflineArchive';
 import { readingPoints, completeReadingBody, eventSummary, readingDestination, readingPath, ReadingBlock, ReadingFile, ReadingPage, ReadingRoute, ReadingRow } from './ArchiveReader';
+
+// A positive hint only requests a fresh read. Interruptions revoke actions
+// immediately. 'hidden' suspends presentation, 'denied' withdraws the page.
+export type ReadingHint = (valid: boolean, reason?: string) => void;
 
 function value(row: ArchiveObject, key: string): string {
   return typeof row[key] === 'string' ? row[key] as string : '';
@@ -45,6 +52,7 @@ export class SessionTarget {
       throw new Error('此来源请检查电脑端状态');
     }
   }
+  get deepseek(): boolean { return this.provider.split(':')[0] === 'deepseek'; }
   list(host: string = this.host, offset: number = 0): string {
     return listPath(this.entry, host, offset);
   }
@@ -160,12 +168,12 @@ export class SessionTarget {
   }
 }
 
-function listPath(entry: string, host: string, offset: number): string {
+function listPath(entry: string, host: string, offset: number, archived: boolean = false): string {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset % 100 || offset > 9900) {
     throw new Error('会话范围无效');
   }
   if (entry === 'codex' || /^(codex|wsl):[a-f0-9]{32}$/.test(entry)) {
-    return '/api/sessions?scope=host&host=' + encodeURIComponent(host) + '&source=all&archived=false&offset=' + offset;
+    return '/api/sessions?scope=host&host=' + encodeURIComponent(host) + '&source=all&archived=' + String(archived) + '&offset=' + offset;
   }
   if (offset || host !== 'local' || !/^(?:(?:claude|deepseek)(?::[a-f0-9]{32})?|zcode|antigravity)$/.test(entry)) {
     throw new Error('来源无效');
@@ -181,6 +189,9 @@ function completeCatalog(data: ArchiveObject, codex: boolean): boolean {
 }
 
 export class DirectorySnapshot {
+  // For the tablet shortcut only. Opening a stream still authenticates again.
+  windowStream: boolean = false;
+  windowReason: string = '';
   connected: boolean = false;
   authorized: ArchiveObject[] = [];
   excluded: string[] = [];
@@ -199,11 +210,14 @@ export class DirectorySnapshot {
   hosts: string[] = [];
   sessions: ArchiveObject[] = [];
   entry: string = '';
+  locatedSession: string = '';
   host: string = '';
   offset: number = 0;
   more: boolean = false;
   denied: boolean = false;
   identityRejected: boolean = false;
+  retryRead: boolean = false;
+  retryBusy: boolean = false;
   message: string = '暂时无法读取会话，请重试';
 }
 
@@ -247,9 +261,55 @@ export class ReferenceContent {
   // Local object identity survives a private 304 only. Never persisted.
   imageIdentity?: Object;
   bytes: Uint8Array | null = null;
+  // Raw UTF-8 may contain a BOM. Only the verified artifact path supplies
+  // these bytes. Consumers must not re-encode or save a project preview.
+  artifactBytes: Uint8Array | null = null;
+  artifactDigest: string = '';
+  artifactSize: number = 0;
+  previewNote: string = '';
   mime: string = '';
   text: string = '';
   project: ProjectView | null = null;
+
+  // A ranged 206 may be the entire file. Never mistake its first 512 KiB
+  // for a complete document, or offer a partial file to the system picker.
+  async artifact(response: GatewayResponse, download: boolean): Promise<boolean> {
+    const header = (field: string): string => {
+      const key = Object.keys(response.headers).find((name: string) => name.toLowerCase() === field);
+      return key ? String(response.headers[key]) : '';
+    };
+    const data = response.data, limit = 512 * 1024;
+    if (header('content-type').toLowerCase() !== 'application/octet-stream' ||
+        !['', 'identity'].includes(header('content-encoding').toLowerCase()) ||
+        data.length > (download ? 20 * 1024 * 1024 : limit)) { return false; }
+    const tag = /^"sha256-([a-f0-9]{64})"$/.exec(header('etag'));
+    const declared = header('content-length'), range = header('content-range');
+    if (response.status === 206 || download) {
+      if (!tag || declared !== String(data.length) || !/^attachment;/i.test(header('content-disposition'))) { return false; }
+    }
+    if (response.status === 206 && !download && tag) {
+      const window = /^bytes 0-([0-9]+)\/([1-9][0-9]*)$/.exec(range);
+      if (!window || !Number.isSafeInteger(Number(window[2])) || Number(window[1]) + 1 !== data.length ||
+          data.length !== Math.min(limit, Number(window[2]))) { return false; }
+      if (Number(window[2]) > limit) {
+        this.artifactSize = Number(window[2]);
+        this.artifactDigest = tag[1];
+        this.previewNote = '文件超过预览限制';
+        data.fill(0);
+        return true;
+      }
+    } else if (response.status !== 200 || range || (declared && declared !== String(data.length))) { return false; }
+    if (tag && !download && await Digest.sha256(data) !== tag[1]) { return false; }
+    if (tag) { this.artifactDigest = tag[1]; }
+    this.artifactBytes = data;
+    if (!download) {
+      try {
+        this.text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(data);
+        if (this.text.includes('\x00')) { throw new Error('binary'); }
+      } catch { this.text = ''; this.previewNote = '此文件无法按文字显示'; }
+    }
+    return true;
+  }
 }
 
 // Only live sync descriptors can supply an artifact ID. Host descriptors
@@ -345,11 +405,36 @@ export class ReaderSnapshot {
   windowStream: boolean = false;
   windowCapabilities?: ArchiveObject;
   bodyInterrupted: boolean = false;
+  retryRecent: boolean = false;
+  retryBusy: boolean = false;
+  cursorChanged: boolean = false;
+  sourceAdvanced: boolean = false;
+  commandInvalid: boolean = false;
   bodyWindow: number = 0;
   // In-memory proof of the original archive binding, shared only by readers
   // created from this workspace. It never enters a URL or the archive.
   binding: Object | null = null;
   writerScope: string = '';
+  // Comparison only. It cannot replace the live writer identity or grant actions.
+  desktopComparison: string = '';
+  liveDesktop: boolean = false;
+  // A versioned, detached local root may edit text. This is not a command grant.
+  get prepareDesktop(): boolean {
+    return this.canConnectDesktop && !this.canCompose && !this.denied && !this.sideParent && !this.temporary &&
+      !!this.binding && !!this.verifiedSession && this.page?.session === this.verifiedSession &&
+      !!this.directory && !!this.draftAccount && !!this.draftGateway && !!this.desktopComparison &&
+      /^[a-f0-9]{64}$/.test(this.attachEpoch);
+  }
+  acceptsDesktop(other: ReaderSnapshot): boolean {
+    return !this.canCompose && !this.denied && !other.denied && other.canCompose && other.liveDesktop &&
+      !!this.desktopComparison && this.desktopComparison === other.writerScope &&
+      !!this.binding && this.binding === other.binding && !this.sideParent && !other.sideParent &&
+      !this.temporary && !other.temporary && !!this.directory && this.directory === other.directory &&
+      !!this.draftAccount && this.draftAccount === other.draftAccount &&
+      !!this.draftGateway && this.draftGateway === other.draftGateway &&
+      !!this.verifiedSession && this.verifiedSession === other.verifiedSession &&
+      this.page?.session === this.verifiedSession && other.page?.session === this.verifiedSession;
+  }
   sourceVersion: string = '';
   listOffset: number = 0;
   verifiedSession: string = '';
@@ -360,12 +445,22 @@ export class ReaderSnapshot {
   attachEpoch: string = '';
   desktopLink: string = '';
   sameAttachment(other: ReaderSnapshot | null): boolean {
-    return !!other && !this.denied && !other.denied && !!this.binding && this.binding === other.binding &&
+    return !!other && this.attachEpoch === other.attachEpoch && this.sameAttachmentOwner(other);
+  }
+  // A restarted gateway may issue a new activation generation. Only an
+  // already verified local draft can stay mounted. No action crosses epochs.
+  sameDetachedEditor(other: ReaderSnapshot): boolean {
+    return this.prepareDesktop && other.prepareDesktop && this.sameAttachmentOwner(other) &&
+      !!this.writerScope && this.desktopComparison === other.desktopComparison &&
+      !this.webVersion && !this.liveDesktop && !other.liveDesktop;
+  }
+  private sameAttachmentOwner(other: ReaderSnapshot): boolean {
+    return !this.denied && !other.denied && !!this.binding && this.binding === other.binding &&
       this.canConnectDesktop && other.canConnectDesktop && !!this.verifiedSession &&
       this.verifiedSession === other.verifiedSession && other.page?.session === this.verifiedSession &&
       this.page?.session === this.verifiedSession && this.directory === other.directory &&
       this.draftGateway === other.draftGateway && this.draftAccount === other.draftAccount &&
-      this.writerScope === other.writerScope && this.attachEpoch === other.attachEpoch &&
+      this.writerScope === other.writerScope &&
       this.webVersion === other.webVersion && !other.sideParent && !other.temporary;
   }
   webVersion: string = '';
@@ -373,6 +468,11 @@ export class ReaderSnapshot {
   webGoal: ArchiveObject | null = null;
   webContinue: boolean = false;
   webQueueActions: boolean = false;
+  // Verified display metadata can outlive a configuration grant. Only
+  // modelVersion and permissionMode below can open an editable catalog.
+  modelDisplayProvided: boolean = false;
+  permissionDisplayProvided: boolean = false;
+  displayedPermission: string = '';
   permissionTitle: string = '';
   canSelectSkills: boolean = false;
   canPlan: boolean = false;
@@ -395,6 +495,8 @@ export class ReaderSnapshot {
   model: string = '';
   effort: string = '';
   approvals: Approval[] = [];
+  // Local, visible-turn display only. Never serialized or treated as a request.
+  confirmedReviews: ArchiveObject[] = [];
   // Visibility comes from the current session, submission from a separate grant.
   questionCount: number = 0;
   patch: ArchiveObject | null = null;
@@ -419,16 +521,47 @@ export class ReaderSnapshot {
   denied: boolean = false;
   identityRejected: boolean = false;
   message: string = '暂时无法核对，请检查电脑端状态';
-  bindWeb(meta: ArchiveObject, enabled: boolean, terminal: boolean): void {
-    const state = meta['web'] as ArchiveObject, caps = meta['capabilities'] as ArchiveObject;
+  bindDeepSeek(meta: ArchiveObject, wire: ArchiveObject, member: ArchiveObject, terminal: boolean): void {
+    // Older desktop replies put the account, connection and capability grants
+    // on the envelope. A conflicting denial always wins over a grant.
+    const local = meta['capabilities'] as ArchiveObject, outer = wire['capabilities'] as ArchiveObject;
+    const caps = outer === undefined ? local : outer;
+    const connected = meta['connected'] === undefined ? wire['connected'] : meta['connected'];
+    const access = meta['access'] as ArchiveObject;
+    if (!this.binding || !this.page || this.page.session !== this.verifiedSession ||
+        !this.directory || meta['cwd'] !== this.directory || !queueDigest.test(this.draftGateway) ||
+        !queueDigest.test(this.draftAccount) || wire['session'] !== meta ||
+        (wire['draftAccountIdentity'] !== undefined && wire['draftAccountIdentity'] !== this.draftAccount) ||
+        connected !== true || (wire['connected'] !== undefined && wire['connected'] !== true) ||
+        member['readOnly'] || member['connected'] === false || wire['readOnly'] || meta['readOnly'] || access?.['readOnly'] ||
+        meta['archived'] || meta['preview'] || meta['loadingHistory'] || meta['activating'] ||
+        !Array.isArray(meta['requests']) || !caps || typeof caps !== 'object' || Array.isArray(caps)) { return; }
+    for (const source of [local, outer]) {
+      if (source === undefined) { continue; }
+      if (!source || typeof source !== 'object' || Array.isArray(source) ||
+          (source['optimisticLock'] !== undefined && typeof source['optimisticLock'] !== 'boolean')) { return; }
+    }
+    const send = caps['send'] === true && (local?.['send'] === undefined || local['send'] === true) &&
+      access?.['canSend'] !== false && (meta['actions'] as ArchiveObject)?.['send'] !== false;
+    const state = meta['web'] as ArchiveObject;
+    if (state === undefined) {
+      if (local?.['optimisticLock'] === true || outer?.['optimisticLock'] === true || member['webProfile'] === true ||
+          (member['capabilities'] as ArchiveObject)?.['optimisticLock'] === true || !send ||
+          meta['connectionState'] !== 'ready' || meta['runtimeKnown'] === false ||
+          !['idle', 'active'].includes(value(meta, 'status'))) { return; }
+      this.canCompose = true;
+      const clear = [meta['requests'], wire['requests'], meta['queued'], wire['queued']].every((items: Object | null) =>
+        items === undefined || (Array.isArray(items) && !(items as ArchiveObject[]).length));
+      if (meta['status'] === 'idle' && !meta['notFullyIdle'] && clear &&
+          (caps['sendModes'] as ArchiveObject)?.['send'] !== false) { this.modes.push('send'); }
+      return;
+    }
+    // A legacy web object also requires an intact lock, even without a flag.
+    if (!state || typeof state !== 'object' || Array.isArray(state)) { return; }
     const version = value(state, 'version');
-    this.modes = [];
-    const verified = enabled && !!this.page && !!this.directory && !!this.draftGateway && queueDigest.test(this.draftAccount) &&
-      digestPattern.test(version) && !!caps && meta['connected'] === true && !meta['readOnly'] && !meta['archived'] &&
-      !meta['preview'] && !meta['loadingHistory'] && !meta['activating'] && Array.isArray(meta['requests']);
-    this.canCompose = verified && state['live'] === true && caps['send'] === true && meta['connectionState'] === 'ready';
-    this.canConnectDesktop = verified && caps['resume'] === true && meta['connectionState'] === 'detached';
-    if (!verified) { return; }
+    if (!digestPattern.test(version)) { return; }
+    this.canCompose = state['live'] === true && send && meta['connectionState'] === 'ready';
+    this.canConnectDesktop = caps['resume'] === true && meta['connectionState'] === 'detached';
     this.webVersion = version;
     if (!this.canCompose) { return; }
     this.model = value(meta, 'model'); this.effort = value(meta, 'effort');
@@ -685,6 +818,11 @@ interface PreviewBytes {
   data: Uint8Array;
 }
 
+interface HistoryPicture {
+  preview: Uint8Array | null;
+  original: OriginalImage | null;
+}
+
 interface PreviewTransfer {
   thumbnail: boolean;
   current: () => boolean;
@@ -697,7 +835,37 @@ interface BodyFetch {
   error?: Error;
 }
 
+interface ActionWindow { revision: number; }
+
+// A capture receives only a checked account and the exact transfer endpoints.
+// No cookies, CSRF values or online writer grants enter an offline page.
+export class OfflineAccess {
+  archive: OfflineArchive;
+  account: ArchiveAccount;
+  owner: string;
+  current: () => boolean;
+  request: (path: string, source?: string) => Promise<ArchiveObject>;
+  fetch: (transfer: HistoryTransfer, event: ArchiveObject) => Promise<Object | null>;
+  constructor(archive: OfflineArchive, account: ArchiveAccount, owner: string, current: () => boolean,
+    request: (path: string, source?: string) => Promise<ArchiveObject>,
+    fetch: (transfer: HistoryTransfer, event: ArchiveObject) => Promise<Object | null>) {
+    this.archive = archive; this.account = account; this.owner = owner; this.current = current;
+    this.request = request; this.fetch = fetch;
+  }
+}
+
 export class OnlineReader {
+  // A route or login can disappear and return with the same cookie. Child
+  // readers share the workspace generation, with an extra local generation
+  // for a side conversation so its loss cannot cancel an unrelated root.
+  private actions: ActionWindow = { revision: 0 };
+  private sideActions: ActionWindow | null = null;
+  get actionEpoch(): string {
+    return JSON.stringify([DeviceBinding.revision, this.actions.revision, this.sideActions?.revision]);
+  }
+  interruptActions(): void {
+    if (this.sideActions) { this.sideActions.revision++; } else { this.actions.revision++; }
+  }
   private readingImages: Map<string, PreviewTransfer> = new Map();
   private previews: Map<string, PreviewBytes> = new Map();
   private clearRootAnswers: (() => void) | null = null;
@@ -714,6 +882,13 @@ export class OnlineReader {
   }
   private http: GatewayHttp = new GatewayHttp(10000);
   private readAuth: GatewayAuthGroup = {};
+  private readMember: GatewayAuthGroup = {};
+  private passiveChecks(proof: ReaderSnapshot): GatewayReadBatch {
+    return { auth: this.readAuth, member: this.readMember, memberScope: JSON.stringify([
+      proof.verifiedSession, proof.directory, proof.writerScope, proof.draftGateway, proof.draftAccount,
+      proof.sideParent, proof.parentAccount, proof.temporary, this.account.epoch, this.account.revision
+    ]) };
+  }
   private generation: number = 0;
   private archive: OfflineArchive;
   private account: ArchiveAccount;
@@ -749,13 +924,14 @@ export class OnlineReader {
     consume: (data: ArrayBuffer) => void, sideDirectory: boolean = false): Promise<number> {
     const topic = sideDirectory ? 'side-directory' : 'session';
     if (sideDirectory && (this.side || !this.permitsSide(proof))) { return 403; }
-    const ticket = this.generation, cookie = DeviceBinding.cookies(this.base);
-    const current = (): boolean => this.generation === ticket && this.selected() && this.account.status === 'valid' &&
+    const ticket = this.generation, login = DeviceBinding.revision, cookie = DeviceBinding.cookies(this.base);
+    const current = (): boolean => this.generation === ticket && login === DeviceBinding.revision &&
+      this.selected() && this.account.status === 'valid' &&
       !!cookie && DeviceBinding.cookies(this.base) === cookie && this.allowsStream(proof);
     if (!current()) { return 403; }
     const target = new SessionTarget(proof.verifiedSession), identity = new ReaderSnapshot();
     const operation = GatewayHttp.begin('stream');
-    const reads: GatewayReadBatch = { auth: this.readAuth };
+    const reads = this.passiveChecks(proof);
     let csrf = '', supported = false;
     const get = async (path: string): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('已取消'); }
@@ -770,12 +946,18 @@ export class OnlineReader {
     };
     try {
       const enabled = await this.authenticate(cookie, get, identity);
+      if (login !== DeviceBinding.revision) { return 0; }
       if (current() && identity.identityRejected) { return 401; }
       if (!enabled?.includes(target.entry) || identity.draftGateway !== proof.draftGateway || !current()) { return 403; }
       if (!supported || !/^[a-zA-Z0-9_-]{32,128}$/.test(csrf)) { return 501; }
       identity.listOffset = proof.listOffset;
-      if (!await this.scope(target, identity, get, true) || identity.sideParent !== proof.sideParent ||
-          identity.temporary !== proof.temporary || identity.parentAccount !== proof.parentAccount) { return 403; }
+      if (!await this.scope(target, identity, get, true)) {
+        // A temporarily incomplete catalog cannot confirm or revoke membership.
+        // Back off and recheck the full scope before opening a new stream.
+        return current() && identity.retryRecent && !identity.denied ? 0 : 403;
+      }
+      if (identity.sideParent !== proof.sideParent || identity.temporary !== proof.temporary ||
+          identity.parentAccount !== proof.parentAccount) { return 403; }
       // Some temporary listings omit cwd. Never substitute the root's path
       // or infer that an unknown child path still matches its earlier page.
       if (this.side && !this.side.directory) {
@@ -801,12 +983,21 @@ export class OnlineReader {
         if (!current()) { throw new Error('会话已变化'); }
         consume(data);
       }, JSON.stringify({ 'specs': [spec] } as ArchiveObject), { 'X-CSRF-Token': csrf }, operation);
-      return current() ? response.status : 403;
+      if (login !== DeviceBinding.revision) { return 0; }
+      if (!current()) { return 403; }
+      if (response.reason === 'revoked' || (response.status === 403 && !this.side && !sideDirectory &&
+          response.reason !== 'session_denied')) { return 401; }
+      if (response.reason === 'desktop_unavailable' || response.reason === 'background_unavailable') { return 0; }
+      return response.status;
     } catch (error) {
+      if (login !== DeviceBinding.revision) { return 0; }
       if (!current()) { return 403; }
       const message = (error as Error).message;
       if (message === GatewayHttp.UPGRADE) { return 426; }
+      const reason = GatewayHttp.reason(error as Error);
+      if (reason === 'revoked' || (/ 403$/.test(message) && !this.side && !sideDirectory && reason !== 'session_denied')) { return 401; }
       if (this.side && / (400|404|410)$/.test(message)) { return 403; }
+      if (reason === 'desktop_unavailable' || reason === 'background_unavailable') { return 0; }
       const status = / ([45]\d\d)$/.exec(message);
       return status ? Number(status[1]) : 0;
     } finally { reads.finish?.(); }
@@ -842,7 +1033,7 @@ export class OnlineReader {
     const saved = await DeviceBinding.load(this.base);
     if (!saved || DeviceBinding.credential(cookie, saved.name)?.token !== saved.token) { result.deny(); return null; }
     // A 403 on the identity endpoint revokes the whole login. A 403 on a
-    // later membership or child read can only revoke that particular scope.
+    // later read must be classified according to its endpoint and reason.
     const generation = this.generation;
     let auth: ArchiveObject;
     try { auth = await get('/api/auth'); }
@@ -852,7 +1043,8 @@ export class OnlineReader {
       return null;
     }
     const sync = auth['sessionSync'] as ArchiveObject, clients = auth['enabledClients'] as string[];
-    if (auth['authenticated'] !== true || sync?.['version'] !== 1 || sync['gatewayId'] !== this.account.gateway ||
+    if (auth['authStatus'] === 'revoked' || auth['authenticated'] !== true || sync?.['version'] !== 1 ||
+        sync['gatewayId'] !== this.account.gateway ||
         sync['identity'] !== this.account.identity || !Array.isArray(clients) ||
         clients.some((id: string) => typeof id !== 'string' || !id)) { result.deny(true); return null; }
     result.recentDelivery = auth['recentDelivery'] === 1;
@@ -960,6 +1152,72 @@ export class OnlineReader {
     const counts = await this.archive.serial(async () => current() ? await this.archive.usage(this.account, this.base) : null);
     return current() ? counts as ArchiveObject | null : null;
   }
+  offlineReader(): OnlineReader {
+    const child = this.projectReader();
+    child.composeEnabled = false; child.deltaEnabled = false;
+    return child;
+  }
+  async offlineSaved(): Promise<string[]> {
+    if (this.side || !this.selected() || !await this.bound()) { return []; }
+    const sessions = await this.archive.serial(async () => {
+      const account = await this.archive.current(this.account);
+      const rows = await this.archive.db.rows('SELECT s.id FROM sessions s WHERE s.account=? AND ' +
+        'EXISTS(SELECT 1 FROM records r WHERE r.account=s.account AND r.session=s.id)', [account.id]);
+      return rows.map(row => String(row[0]));
+    }) as string[];
+    return this.selected() && await this.bound() ? sessions : [];
+  }
+  async offlineOwner(proof: ReaderSnapshot): Promise<string> {
+    if (this.side || !this.ownsReading(proof) || !this.selected() || !digestPattern.test(proof.sourceVersion) ||
+        !queueDigest.test(proof.writerScope) || proof.parentAccount || proof.sideParent || proof.temporary) {
+      throw new Error('请重新核对会话归属');
+    }
+    return Digest.sha256(new util.TextEncoder().encodeInto(JSON.stringify([
+      this.account.gateway, this.account.identity, proof.verifiedSession, proof.writerScope,
+      proof.draftGateway, proof.draftAccount, proof.directory])));
+  }
+  async offlineAccess(proof: ReaderSnapshot, active: () => boolean, reject: () => void): Promise<OfflineAccess> {
+    const cookie = DeviceBinding.cookies(this.base), login = DeviceBinding.revision;
+    const current = (): boolean => !!cookie && active() && !this.side && !this.composeEnabled && this.selected() &&
+      DeviceBinding.revision === login && DeviceBinding.cookies(this.base) === cookie && this.ownsReading(proof);
+    const owner = await this.offlineOwner(proof);
+    if (!current() || !await this.bound() || !current()) { throw new Error('离线保存来源已变化'); }
+    const request = async (path: string, source: string = ''): Promise<ArchiveObject> => {
+      const check = (): void => { if (!current()) { throw new Error('已停止读取'); } };
+      check();
+      const url = '/api/history-transfer/' + path;
+      if (!source) {
+        if (!/^(?:catalog\?cursor=[0-9]{1,15}|manifest\?id=[0-9a-f]{32}&cursor=a[0-9]{1,15}|chunk\?id=[0-9a-f]{32}&item=[0-9a-f]{64}&index=[0-9]{1,15})$/.test(path)) {
+          throw new Error('附件清单参数无效');
+        }
+        const data = await this.http.json(this.base, url, cookie) as ArchiveObject;
+        check(); return data;
+      }
+      if (path !== 'manifest' || !queueDigest.test(source)) { throw new Error('无法核对附件来源'); }
+      const target = new SessionTarget(proof.verifiedSession), identity = new ReaderSnapshot();
+      let csrf = '';
+      const get = async (query: string): Promise<ArchiveObject> => {
+        check();
+        const data = await this.http.json(this.base, query, cookie) as ArchiveObject;
+        check();
+        if (query === '/api/auth') { csrf = value(data, 'csrf'); }
+        return data;
+      };
+      const enabled = await this.authenticate(cookie, get, identity);
+      if (identity.identityRejected && current()) { reject(); }
+      identity.listOffset = proof.listOffset;
+      if (!enabled?.includes(target.entry) || !/^[a-zA-Z0-9_-]{32,128}$/.test(csrf) ||
+          identity.draftGateway !== proof.draftGateway || !await this.scope(target, identity, get, true) ||
+          (identity.directory && identity.directory !== proof.directory) ||
+          (await get(target.sync('mode=watch&waitMs=0')))['version'] !== proof.sourceVersion ||
+          !await this.bound() || !current()) { throw new Error('附件归属已变化'); }
+      const response = await this.http.json(this.base, url, cookie,
+        JSON.stringify({ 'ids': [source] } as ArchiveObject), { 'X-CSRF-Token': csrf }) as ArchiveObject;
+      check(); return response;
+    };
+    return new OfflineAccess(this.archive, this.account, owner, current, request,
+      (transfer: HistoryTransfer, event: ArchiveObject) => transfer.fetch(this.account, event, this.base, cookie, current));
+  }
   // Expose only a fixed, actionable reason. Never render server error bodies,
   // routes, or credentials in a settings page.
   settingsIssue: string = '';
@@ -1012,6 +1270,10 @@ export class OnlineReader {
       totals[key] = count;
     }
     return totals;
+  }
+  private deepSeekCreation(row: ArchiveObject): boolean {
+    return row['id'] === 'deepseek' && (row['nativeEnabled'] ?? row['enabled']) === true &&
+      row['connected'] !== false && !row['readOnly'] && (row['capabilities'] as ArchiveObject)?.['create'] === true;
   }
   private creationQuery(entry: string, host: string): string {
     if (this.side || !this.selected()) { throw new Error('接入已变化'); }
@@ -1072,11 +1334,12 @@ export class OnlineReader {
     }) as string;
   }
   async createConversation(entry: string, host: string, project: string, title: string): Promise<string> {
+    const actionEpoch = this.actionEpoch;
     const ticket = this.generation, cookie = DeviceBinding.cookies(this.base), proof = new ReaderSnapshot();
     const query = this.creationQuery(entry, host);
-    const valid = (): boolean => ticket === this.generation && this.selected() && DeviceBinding.cookies(this.base) === cookie;
+    const valid = (): boolean => actionEpoch === this.actionEpoch && ticket === this.generation && this.selected() && DeviceBinding.cookies(this.base) === cookie;
     if (!project || Array.from(title).length > 120 || !valid() ||
-        !(await this.creationProjects(entry, host)).some((item: ArchiveObject) => item['key'] === project)) {
+        !(await this.creationProjects(entry, host)).some((item: ArchiveObject) => item['key'] === project) || !valid()) {
       throw new Error('项目已变化');
     }
     let csrf = '';
@@ -1086,7 +1349,12 @@ export class OnlineReader {
     }, proof);
     if (!clients?.includes(entry) || !valid() || !/^[a-zA-Z0-9_-]{32,128}$/.test(csrf) || !proof.draftGateway || !await this.bound() || !valid()) { throw new Error('登录已变化'); }
     const headers: Record<string, string> = { 'X-CSRF-Token': csrf };
-    if (entry !== 'deepseek' && !query && project !== 'local|independent') {
+    if (entry === 'deepseek') {
+      const apps = await this.http.json(this.base, '/api/clients', cookie) as ArchiveObject;
+      const rows = apps['clients'] as ArchiveObject[];
+      if (!valid() || apps['pending'] || apps['refreshError'] || !Array.isArray(rows) ||
+          !rows.some((row: ArchiveObject) => this.deepSeekCreation(row))) { throw new Error('应用创建权限已变化'); }
+    } else if (!query && project !== 'local|independent') {
       const trust = await this.http.json(this.base, '/api/projects/trust', cookie,
         JSON.stringify({ key: project, confirmed: false }), headers) as ArchiveObject;
       if (trust['required'] !== false || !valid()) { throw new Error('需要确认目录'); }
@@ -1127,8 +1395,9 @@ export class OnlineReader {
   // single explicit edit uses the saved revision and a fresh CSRF proof.
   async delivery(reject: () => void, idle: () => Promise<boolean>, prior: DeliverySettings | null = null,
     key: string = '', enabled: boolean = false): Promise<DeliverySettings> {
+    const actionEpoch = this.actionEpoch;
     const ticket = this.generation, cookie = DeviceBinding.cookies(this.base), proof = new ReaderSnapshot();
-    const current = (): boolean => ticket === this.generation && this.selected() && this.account.status === 'valid' &&
+    const current = (): boolean => actionEpoch === this.actionEpoch && ticket === this.generation && this.selected() && this.account.status === 'valid' &&
       !!cookie && DeviceBinding.cookies(this.base) === cookie;
     const path = '/api/notifications/channels/overview';
     let csrf = '', available = false, issued = false;
@@ -1174,8 +1443,8 @@ export class OnlineReader {
   // cancelled directory must never cancel the open conversation's reader.
   async watchDirectory(entry: string, specs: ArchiveObject[], consume: (data: ArrayBuffer) => void,
     ready: (read: (hosts: ArchiveObject) => Promise<ArchiveObject[]>) => void): Promise<number> {
-    const ticket = this.generation, cookie = DeviceBinding.cookies(this.base);
-    const current = (): boolean => ticket === this.generation && this.selected() && !this.side &&
+    const ticket = this.generation, login = DeviceBinding.revision, cookie = DeviceBinding.cookies(this.base);
+    const current = (): boolean => ticket === this.generation && login === DeviceBinding.revision && this.selected() && !this.side &&
       this.account.status === 'valid' && !!cookie && DeviceBinding.cookies(this.base) === cookie;
     const identity = new ReaderSnapshot(), reads: GatewayReadBatch = { auth: this.readAuth };
     let csrf = '';
@@ -1186,6 +1455,7 @@ export class OnlineReader {
       return data;
     };
     const enabled = await this.authenticate(cookie, get, identity).finally(() => { reads.finish?.(); });
+    if (login !== DeviceBinding.revision) { return 0; }
     if (!current() || !enabled?.includes(entry) || !/^[a-zA-Z0-9_-]{32,128}$/.test(csrf)) {
       return identity.identityRejected ? 401 : 403;
     }
@@ -1204,17 +1474,46 @@ export class OnlineReader {
         if (!current()) { throw new Error('已取消'); }
         consume(data);
       }, JSON.stringify({ 'specs': specs } as ArchiveObject), headers);
-      return response.status;
+      if (!current()) { return 0; }
+      return response.reason === 'revoked' ? 401 : response.status;
     } finally { if (this.catalogStream === stream) { this.catalogStream = null; } }
   }
   private catalogStream: GatewayHttp | null = null;
+  // Only an explicit empty key proves that there is no saved route. A
+  // timeout, rejection or cancellation must not select a different chat.
+  private async locateDirectory(locate: (current: () => boolean) => Promise<string | null>,
+    current: () => boolean): Promise<string | null> {
+    let active = true;
+    const until = Date.now() + 200;
+    const eligible = (): boolean => active && Date.now() < until && current() && this.account.status === 'valid';
+    const deadline = this.waitForCatalog(200).then((): string | null => { active = false; return null; });
+    const stop = this.pendingCatalog;
+    try {
+      const key = await Promise.race([locate(eligible), deadline]);
+      return eligible() && typeof key === 'string' ? key : null;
+    } catch { return null; }
+    finally {
+      active = false;
+      if (this.pendingCatalog === stop) { stop?.(); }
+    }
+  }
+  private locatedEntry(key: string, visible: ArchiveObject[]): string {
+    try {
+      const target = new SessionTarget(key);
+      return target.host === 'local' && ['codex', 'deepseek'].includes(target.entry) &&
+        visible.some((app: ArchiveObject) => app['id'] === target.entry && app['family'] === target.provider) ? target.entry : '';
+    } catch { return ''; }
+  }
   async directory(entry: string = '', host: string = '', offset: number = 0,
-    hidden?: () => Promise<string[]>, mark?: (stage: string) => void): Promise<DirectorySnapshot | null> {
+    hidden?: () => Promise<string[]>, mark?: (stage: string) => void,
+    locate?: (current: () => boolean) => Promise<string | null>): Promise<DirectorySnapshot | null> {
     this.cancel();
+    const automatic = entry === '' && host === '' && offset === 0;
     const ticket = this.generation, result = new DirectorySnapshot(), proof = new ReaderSnapshot();
     const reads: GatewayReadBatch = { auth: this.readAuth };
-    const cookie = DeviceBinding.cookies(this.base);
-    const current = (): boolean => ticket === this.generation && this.selected() && DeviceBinding.cookies(this.base) === cookie;
+    const login = DeviceBinding.revision, cookie = DeviceBinding.cookies(this.base);
+    const current = (): boolean => ticket === this.generation && login === DeviceBinding.revision &&
+      this.selected() && DeviceBinding.cookies(this.base) === cookie;
     const get = async (path: string): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('已取消'); }
       const data = await this.http.json(this.base, path, cookie, undefined, {}, undefined, reads) as ArchiveObject;
@@ -1226,7 +1525,7 @@ export class OnlineReader {
       const enabled = await this.authenticate(cookie, get, proof);
       if (!enabled || (entry && !enabled.includes(entry))) {
         result.denied = true; result.identityRejected = proof.identityRejected;
-        return ticket === this.generation ? result : null;
+        return current() ? result : null;
       }
       // Start a display-only lookup after authentication. Never use it to
       // add an instance or authorize a host. Handle rejection even on early exit.
@@ -1237,11 +1536,12 @@ export class OnlineReader {
       }).catch((): string[] | null => null) : null;
       let apps = await get('/api/clients');
       mark?.('应用列表已返回');
-      // Each v2 read already waits for the shared refresh. Allow one more
-      // bounded read, never deriving a target from a pending snapshot.
-      if (apps['pending'] === true && !apps['refreshError'] && Array.isArray(apps['clients'])) {
-        mark?.('等待应用状态');
-        await this.waitForCatalog(250);
+      // Some gateways return a pending snapshot immediately while scanning.
+      // Match Android's bounded foreground wait. Never use an unconfirmed target.
+      for (const delay of [100, 250, 450]) {
+        if (apps['pending'] !== true || apps['refreshError'] || !Array.isArray(apps['clients'])) { break; }
+        if (delay === 100) { mark?.('等待应用状态'); }
+        await this.waitForCatalog(delay);
         if (!current() || this.account.status !== 'valid') { return null; }
         apps = await get('/api/clients');
         if (!apps['pending'] && !apps['refreshError'] && Array.isArray(apps['clients'])) {
@@ -1261,8 +1561,9 @@ export class OnlineReader {
             !(id === family || id.startsWith(family + ':') || (family === 'codex' && id.startsWith('wsl:')))) { return; }
         try { listPath(id, 'local', 0); } catch { return; }
         seen.add(id);
+        const create = family === 'codex' ? (row['capabilities'] as ArchiveObject)?.['create'] !== false : this.deepSeekCreation(row);
         choices.push({ 'id': id, 'name': value(row, 'name') || value(row, 'label') || id,
-          'family': family, 'create': (family === 'codex' || id === 'deepseek' && row['webProfile'] === true) && (row['capabilities'] as ArchiveObject)?.['create'] !== false } as ArchiveObject);
+          'family': family, 'create': create } as ArchiveObject);
       };
       for (const row of apps['clients'] as ArchiveObject[]) {
         const id = value(row, 'id'), family = id.split(':')[0];
@@ -1274,6 +1575,9 @@ export class OnlineReader {
       }
       if (entry && !seen.has(entry)) { result.denied = true; return result; }
       const catalog = new DirectorySnapshot();
+      result.windowStream = proof.windowStream;
+      result.windowReason = proof.windowCapabilities ? value(proof.windowCapabilities, 'reason') : '';
+      catalog.windowStream = result.windowStream; catalog.windowReason = result.windowReason;
       catalog.authorized = choices;
       let filtered = choices;
       if (visibility) {
@@ -1283,9 +1587,22 @@ export class OnlineReader {
         catalog.excluded = excluded.slice();
         filtered = catalog.filterIcons();
         if (entry && !filtered.some((choice: ArchiveObject) => choice['id'] === entry)) { entry = ''; }
-        if (!entry && filtered.length === 1) {
-          entry = value(filtered[0], 'id'); host = ''; offset = 0;
-        }
+        if (automatic && !locate && filtered.length === 1) { entry = value(filtered[0], 'id'); }
+      }
+      let locatedSession = '';
+      if (locate && automatic && visibility && filtered.length > 0) {
+        // Finish the empty directory first. An optional lookup that outlives
+        // its budget may still be holding the same archive queue as bound().
+        const bound = await this.bound();
+        if (!current()) { return null; }
+        if (!bound || this.account.status !== 'valid') { result.denied = true; return result; }
+        const key = await this.locateDirectory(locate, current);
+        if (!current()) { return null; }
+        if (this.account.status !== 'valid') { result.denied = true; return result; }
+        if (key === '' && filtered.length === 1) { entry = value(filtered[0], 'id'); }
+        else if (key) { entry = this.locatedEntry(key, filtered); }
+        if (!entry) { catalog.clients = filtered; catalog.message = ''; return catalog; }
+        locatedSession = key || '';
       }
       if (entry) {
         const instance = /^(codex|wsl):/.test(entry);
@@ -1315,14 +1632,18 @@ export class OnlineReader {
       }
       if (!await this.bound()) { result.denied = true; result.sessions = []; return result; }
       if (!current()) { return null; }
+      result.locatedSession = locatedSession;
       result.authorized = choices; result.excluded = catalog.excluded;
       result.clients = filtered; result.message = '';
       return result;
     } catch (error) {
-      if (ticket !== this.generation) { return null; }
+      if (ticket !== this.generation || login !== DeviceBinding.revision) { return null; }
       result.sessions = [];
-      result.identityRejected = current() && / (401|403)$/.test((error as Error).message);
+      const failure = error as Error;
+      result.identityRejected = current() && (/ (401|403)$/.test(failure.message) || GatewayHttp.reason(failure) === 'revoked');
       result.denied = !current() || result.identityRejected;
+      result.retryRead = !result.denied && GatewayHttp.retryRead(failure);
+      result.retryBusy = / 429$/.test(failure.message);
       return result;
     } finally { reads.finish?.(); }
   }
@@ -1362,6 +1683,7 @@ export class OnlineReader {
     synced: number, wide: boolean = false): ReaderSnapshot {
     const meta = (wire['session'] || wire['meta']) as ArchiveObject;
     if (wire['pending'] || wire['reset'] || wire['loadingHistory'] || meta?.['loadingHistory']) {
+      result.retryRecent = route.mode === 'recent' && !wire['scan'] && !wire['scanReset'] && !wire['scanExhausted'] && !wire['reset'];
       result.message = '电脑仍在读取历史，请稍后核对'; return result;
     }
     if ((route.mode === 'recent' && !meta) || (meta && !this.allows(target, meta)) ||
@@ -1378,9 +1700,9 @@ export class OnlineReader {
       result.message = ''; return result;
     }
     const index = wire['index'] as ArchiveObject[], rows = wire['rows'] as ArchiveObject[];
-    // A newly created Codex main thread has no first turn yet. An empty
+    // A newly created main thread has no first turn yet. An empty
     // recent page is only meaningful when the entire history is accounted for.
-    const emptyMain = !this.side && (target.provider === 'codex' || target.provider === 'deepseek' && !!meta?.['web']) && !meta?.['savedHistoryMore'] &&
+    const emptyMain = !this.side && (target.provider === 'codex' || target.deepseek) && !meta?.['savedHistoryMore'] &&
       !wire['previous'] && !wire['hasEarlier'] && !wire['scan'] && !wire['scanReset'] &&
       (wire['unchanged'] === undefined || (Array.isArray(wire['unchanged']) && !(wire['unchanged'] as string[]).length)) &&
       (wire['turns'] === undefined || (Array.isArray(wire['turns']) && !(wire['turns'] as ArchiveObject[]).length));
@@ -1406,7 +1728,8 @@ export class OnlineReader {
         if (row[name] !== item[name]) { return result; }
       }
       if (item['status'] !== undefined && item['status'] !== row['status']) { return result; }
-      if (JSON.stringify(row['commandActions']) !== JSON.stringify(item['commandActions'])) { return result; }
+      if (JSON.stringify(row['commandActions']) !== JSON.stringify(item['commandActions']) ||
+          JSON.stringify(row['processStats']) !== JSON.stringify(item['processStats'])) { return result; }
       for (const flag of ['originalQuestion', 'forkable']) {
         if ((row[flag] !== undefined && typeof row[flag] !== 'boolean') ||
             (item[flag] !== undefined && item[flag] !== row[flag])) { return result; }
@@ -1418,7 +1741,7 @@ export class OnlineReader {
         if (process || row['role'] !== 'activity' || row['processCursor'] !== key ||
             !/^process-[0-9a-f]{24}$/.test(key)) { return result; }
         projected.push({ 'key': key, 'version': row['version'], 'turnId': row['turnId'], 'order': row['order'],
-          'role': 'process', 'title': '执行过程', 'stepsOnly': wire['separateProse'] === 1,
+          'role': 'process', 'title': '执行过程', 'stepsOnly': wire['separateProse'] === 1, 'processStats': row['processStats'],
           'planRevision': row['planRevision'], 'processCount': row['processCount'], 'reasoningCount': row['reasoningCount'], 'turnStatus': row['turnStatus'],
           'turnStartedAt': row['turnStartedAt'], 'turnCompletedAt': row['turnCompletedAt'],
           'turnError': row['turnError'], 'turnCompletionKnown': row['turnCompletionKnown'],
@@ -1566,19 +1889,20 @@ export class OnlineReader {
   // Only an explicit tap may ask the original local desktop to open this
   // conversation. The acknowledgement is never an editor or send grant.
   async connectDesktop(proof: ReaderSnapshot, visible: () => boolean): Promise<boolean> {
+    const actionEpoch = this.actionEpoch;
     const session = proof.verifiedSession;
     if (!visible() || this.side || !this.composeEnabled || proof.sideParent || proof.temporary || proof.denied ||
         !proof.canConnectDesktop || proof.binding !== this.binding || proof.page?.session !== session) { return false; }
     const target = new SessionTarget(session);
     if (!['codex', 'deepseek'].includes(target.provider) || target.host !== 'local') { return false; }
     const fresh = await this.recent(session, proof.listOffset);
-    if (!visible() || !fresh?.page || fresh.denied || fresh.binding !== proof.binding || fresh.verifiedSession !== session ||
+    if (actionEpoch !== this.actionEpoch || !visible() || !fresh?.page || fresh.denied || fresh.binding !== proof.binding || fresh.verifiedSession !== session ||
         fresh.draftGateway !== proof.draftGateway || fresh.draftAccount !== proof.draftAccount ||
         fresh.directory !== proof.directory || fresh.sideParent || fresh.temporary) { return false; }
-    if (fresh.canCompose) { return true; }
+    if (fresh.canCompose) { return fresh.writerScope === proof.writerScope || proof.acceptsDesktop(fresh); }
     if (!proof.sameAttachment(fresh)) { return false; }
     const ticket = this.generation, cookie = DeviceBinding.cookies(this.base), identity = new ReaderSnapshot();
-    const current = (): boolean => visible() && this.selected() && ticket === this.generation &&
+    const current = (): boolean => actionEpoch === this.actionEpoch && visible() && this.selected() && ticket === this.generation &&
       !!cookie && cookie === DeviceBinding.cookies(this.base);
     let csrf = '';
     const enabled = await this.authenticate(cookie, async (path: string): Promise<ArchiveObject> => {
@@ -1602,8 +1926,9 @@ export class OnlineReader {
   }
   async commandAccess(proof: ReaderSnapshot, cookie: string, operation?: GatewayOperation,
     checks?: GatewayReadBatch): Promise<string> {
+    const actionEpoch = this.actionEpoch;
     const ticket = this.generation, identity = new ReaderSnapshot();
-    const current = (): boolean => this.generation === ticket && this.selected() && DeviceBinding.cookies(this.base) === cookie;
+    const current = (): boolean => actionEpoch === this.actionEpoch && this.generation === ticket && this.selected() && DeviceBinding.cookies(this.base) === cookie;
     let csrf = '';
     const enabled = await this.authenticate(cookie, async (path: string): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('已取消'); }
@@ -1626,6 +1951,7 @@ export class OnlineReader {
   // version and expected account are rechecked by the gateway under its lock.
   async messageQueue(proof: ReaderSnapshot, current: () => boolean, receipt: string = '',
     change: ArchiveObject | null = null): Promise<ArchiveObject> {
+    const actionEpoch = this.actionEpoch;
     const session = proof.verifiedSession, cookie = DeviceBinding.cookies(this.base);
     const target = new SessionTarget(session), parent = proof.sideParent ? new SessionTarget(proof.sideParent) : null;
     const path = parent ? parent.sideQueue(target, proof.temporary, proof.queueVersion, receipt, !!change) :
@@ -1638,7 +1964,7 @@ export class OnlineReader {
         proof.page?.session !== session || !queueDigest.test(proof.draftGateway)) { throw new Error('无法核对会话'); }
     const fresh = parent ? await this.sideWriteProof(proof) : await this.recent(session, proof.listOffset);
     const ticket = this.generation;
-    const valid = (): boolean => current() && this.selected() && this.generation === ticket &&
+    const valid = (): boolean => actionEpoch === this.actionEpoch && current() && this.selected() && this.generation === ticket &&
       DeviceBinding.cookies(this.base) === cookie && !proof.denied && this.account.status === 'valid';
     if (!valid() || !fresh || fresh.denied || fresh.page?.session !== session ||
         (parent ? !fresh.sideEditable || fresh.sideParent !== proof.sideParent ||
@@ -1676,10 +2002,11 @@ export class OnlineReader {
     return response;
   }
   async projectAccess(proof: ReaderSnapshot, transfer: boolean = true): Promise<ProjectAccess> {
+    const actionEpoch = this.actionEpoch;
     if (this.side || proof.sideParent) { throw new Error('请从主聊打开项目'); }
     const ticket = this.generation, identity = new ReaderSnapshot(), cookie = DeviceBinding.cookies(this.base);
     const session = proof.verifiedSession, directory = proof.directory, gateway = proof.draftGateway;
-    const current = (): boolean => ticket === this.generation && this.selected() && !!cookie &&
+    const current = (): boolean => actionEpoch === this.actionEpoch && ticket === this.generation && this.selected() && !!cookie &&
       this.account.status === 'valid' && DeviceBinding.cookies(this.base) === cookie && proof.binding === this.binding &&
       !proof.denied && !!directory && directory === proof.directory && !!gateway && gateway === proof.draftGateway &&
       session === proof.verifiedSession && session === proof.page?.session;
@@ -1753,7 +2080,8 @@ export class OnlineReader {
     }
     const cookie = DeviceBinding.cookies(this.base);
     const key = JSON.stringify([prior.verifiedSession, prior.sourceVersion, prior.listOffset, prior.directory,
-      prior.draftAccount, prior.draftGateway, prior.sideParent, prior.parentAccount, this.account.revision, this.account.epoch]);
+      prior.draftAccount, prior.draftGateway, prior.sideParent, prior.parentAccount, prior.temporary, prior.writerScope,
+      this.account.revision, this.account.epoch, DeviceBinding.revision]);
     if (this.refreshing && prior === this.refreshSource && prior.binding === this.binding &&
         this.refreshKey === key && this.refreshCookie === cookie && this.selected() && this.account.status === 'valid') {
       return this.refreshing;
@@ -1786,23 +2114,83 @@ export class OnlineReader {
       anchor.version, current)) === true;
   }
   private collectBranchPoints: boolean = false;
-  async branchPoints(key: string, offset: number): Promise<BranchPoint[]> {
+  async branchPoints(key: string, offset: number,
+    accepts: ((proof: ReaderSnapshot) => boolean) | null = null): Promise<BranchPoint[]> {
     this.collectBranchPoints = true;
     try {
       const proof = await this.recent(key, offset);
-      if (!proof?.page || proof.denied || proof.verifiedSession !== key || proof.page.session !== key) {
+      if (!proof?.page || proof.denied || proof.verifiedSession !== key || proof.page.session !== key ||
+          (accepts && !accepts(proof))) {
         throw new Error('无法读取此会话，请刷新后再试');
       }
       return BranchPoint.list(proof.originals, !!proof.webVersion);
     } finally { this.collectBranchPoints = false; }
   }
+  private async archivedScope(entry: string, host: string, offset: number, proof: ReaderSnapshot,
+    get: (path: string) => Promise<ArchiveObject>): Promise<ArchivedDirectory> {
+    const deep = /^(deepseek|deepseek:[a-f0-9]{32})$/.test(entry);
+    const codex = entry === 'codex' || /^(codex|wsl):[a-f0-9]{32}$/.test(entry);
+    const issue = '无法核对归档来源，请刷新';
+    if ((!deep && !codex) || !host || (entry !== 'codex' && host !== (deep ? 'local' : entry))) {
+      throw new Error(issue);
+    }
+    if (entry === 'codex' && host !== 'local') {
+      const inventory = await get(listPath(entry, 'local', 0));
+      if (!completeCatalog(inventory, true) || !Array.isArray(inventory['remoteHosts']) ||
+          /^(wsl|desktop|codex):/.test(host) || !(inventory['remoteHosts'] as string[]).includes(host)) {
+        throw new Error(issue);
+      }
+    }
+    // DSH lists both live and archived rows on one authenticated endpoint.
+    const data = await get(listPath(entry, host, offset, true));
+    if (!completeCatalog(data, codex)) { throw new Error(issue); }
+    const result = new ArchivedDirectory(), rows = data['sessions'] as ArchiveObject[], seen = new Set<string>();
+    for (const row of rows) {
+      const id = row ? value(row, 'id') : '';
+      if (!id || seen.has(id)) { throw new Error(issue); }
+      seen.add(id);
+      if (!ArchivedSession.visible(row, host, codex) || (codex && seen.size > offset + 100)) { continue; }
+      const session = JSON.stringify([codex ? 'codex' : entry, host, id]);
+      const target = new SessionTarget(session);
+      if (target.entry !== entry) { throw new Error(issue); }
+      const writable = this.composeEnabled && data['readOnly'] !== true && data['connected'] !== false &&
+        ArchivedSession.restorable(row, codex);
+      const owner = JSON.stringify([proof.draftGateway, DeviceBinding.revision, this.account.revision, this.account.epoch]);
+      result.items.push(new ArchivedSession(session, offset, row, writable, this.binding, owner));
+    }
+    result.more = codex && rows.length > offset + 100 && offset < 9900;
+    return result;
+  }
+  async archived(entry: string, host: string, offset: number, current: () => boolean): Promise<ArchivedDirectory> {
+    const ticket = this.generation, login = DeviceBinding.revision, cookie = DeviceBinding.cookies(this.base);
+    const active = (): boolean => !this.side && ticket === this.generation && login === DeviceBinding.revision &&
+      !!cookie && DeviceBinding.cookies(this.base) === cookie && this.account.status === 'valid' && this.selected() && current();
+    const check = (): void => { if (!active()) { throw new Error('接入已变化'); } };
+    const get = async (path: string): Promise<ArchiveObject> => {
+      check();
+      const data = await this.http.json(this.base, path, cookie) as ArchiveObject;
+      check(); return data;
+    };
+    check();
+    const proof = new ReaderSnapshot(), clients = await this.authenticate(cookie, get, proof);
+    if (proof.identityRejected) {
+      const rejected = new ArchivedDirectory(); rejected.rejected = true; return rejected;
+    }
+    if (!clients?.includes(entry)) { throw new Error('接入已变化'); }
+    const listing = await this.archivedScope(entry, host, offset, proof, get);
+    if (!await this.bound() || !active()) { throw new Error('接入已变化'); }
+    return listing;
+  }
   private menuWriting: boolean = false;
   async sessionAction(action: SessionAction, current: () => boolean): Promise<ArchiveObject> {
+    const actionEpoch = this.actionEpoch, login = DeviceBinding.revision;
     const target = new SessionTarget(action.session), cookie = DeviceBinding.cookies(this.base), ticket = this.generation;
-    const active = (): boolean => ticket === this.generation && current() && this.selected() &&
+    const active = (): boolean => actionEpoch === this.actionEpoch && login === DeviceBinding.revision &&
+      ticket === this.generation && current() && this.selected() &&
       this.account.status === 'valid' && !!cookie && cookie === DeviceBinding.cookies(this.base);
     const blocked = '会话或权限已变化，请刷新列表后再试';
-    if (this.menuWriting || this.side || !this.composeEnabled || !active() || !['codex', 'deepseek'].includes(target.provider) ||
+    if (this.menuWriting || this.side || !this.composeEnabled || !active() ||
+        (!['codex', 'deepseek'].includes(target.provider) && !(action.kind === 'unarchive' && target.deepseek)) ||
         (action.kind === 'delete' && target.host !== 'local' && !target.host.startsWith('codex:'))) { throw new Error(blocked); }
     this.menuWriting = true;
     let sent = false;
@@ -1822,6 +2210,22 @@ export class OnlineReader {
         return auth;
       }, proof);
       if (!clients?.includes(target.entry) || !/^[a-zA-Z0-9_-]{32,128}$/.test(csrf)) { throw new Error(blocked); }
+      if (action.kind === 'unarchive') {
+        if (!(action instanceof ArchivedSession) || !action.writable) { throw new Error(blocked); }
+        const listing = await this.archivedScope(target.entry, target.host, action.offset, proof, get);
+        const member = listing.items.find((item: ArchivedSession) => item.session === action.session);
+        if (!member || !action.matches(member) || !await this.bound() || !active()) { throw new Error(blocked); }
+        const payload: ArchiveObject = { 'id': util.generateRandomUUID(), 'archived': false };
+        if (target.deepseek) { payload['sessionId'] = target.id; }
+        sent = true;
+        const response = await this.http.json(this.base, target.endpoint('archive'), cookie,
+          JSON.stringify(payload), { 'X-CSRF-Token': csrf }) as ArchiveObject;
+        if (!active() || response['status'] !== 'confirmed' || response['id'] !== target.id ||
+            response['archived'] !== false || (!target.deepseek && response['host'] !== target.host)) {
+          throw new Error('unknown');
+        }
+        return response;
+      }
       const catalog = await this.root(target, proof, get);
       const row = (catalog?.['sessions'] as ArchiveObject[])?.find((item: ArchiveObject) => item['id'] === target.id);
       if (target.provider === 'deepseek' && row?.['webProfile'] === true && !catalog?.['readOnly']) {
@@ -1903,6 +2307,8 @@ export class OnlineReader {
     get: (path: string) => Promise<ArchiveObject>, memberOnly: boolean = false): Promise<ArchiveObject | null> {
     if (target.provider === 'codex' && target.host !== 'local' && target.entry === 'codex') {
       const inventory = await get(target.list('local'));
+      result.retryRecent = inventory['pending'] === true || inventory['complete'] === false;
+      if (result.retryRecent) { return null; }
       if (inventory['complete'] !== true || !Array.isArray(inventory['remoteHosts']) ||
           !(inventory['remoteHosts'] as string[]).includes(target.host)) { return null; }
     }
@@ -1911,7 +2317,10 @@ export class OnlineReader {
     const projection = memberOnly && target.provider === 'codex' ? '&member=' + target.id : '';
     const catalog = await get(target.list(target.host, result.listOffset) + projection);
     const rows = catalog['sessions'] as ArchiveObject[];
-    if (!completeCatalog(catalog, target.provider === 'codex')) { return null; }
+    if (!completeCatalog(catalog, target.provider === 'codex')) {
+      result.retryRecent = catalog['pending'] === true || catalog['complete'] === false;
+      return null;
+    }
     const matches = rows.filter((row: ArchiveObject) => row['id'] === target.id);
     if (matches.length !== 1) { result.message = '近期列表中未确认此会话，请检查电脑端状态'; return null; }
     if (!target.allowed(matches[0])) { result.deny(); return null; }
@@ -1924,7 +2333,8 @@ export class OnlineReader {
     const child = new OnlineReader(this.archive, this.account, this.base, this.selected,
       this.deltaEnabled, this.composeEnabled, this.isolatedDrafts);
     child.binding = this.binding; child.side = this.side; child.sideRoot = this.sideRoot;
-    child.readAuth = this.readAuth;
+    child.actions = this.actions; child.sideActions = this.sideActions;
+    child.readAuth = this.readAuth; child.readMember = this.readMember;
     child.previews = this.previews; child.readingImages = this.readingImages;
     child.memoryListeners = this.memoryListeners;
     // Notify the owner without sharing any of its cached text with a child.
@@ -1940,7 +2350,7 @@ export class OnlineReader {
         original.temporary !== thread.temporary || !original.sideEditable || original.denied) { return null; }
     const parent = new OnlineReader(this.archive, this.account, this.base, this.selected,
       this.deltaEnabled, this.composeEnabled, this.isolatedDrafts);
-    parent.binding = this.binding;
+    parent.binding = this.binding; parent.actions = this.actions;
     this.checkingParent = parent;
     const ticket = this.generation;
     try {
@@ -2001,7 +2411,7 @@ export class OnlineReader {
       result.items = items; result.message = ''; return result;
     } catch (error) {
       if (this.generation !== ticket) { return null; }
-      result.identityRejected = current() && / 401$/.test((error as Error).message);
+      result.identityRejected = current() && (/ 401$/.test((error as Error).message) || GatewayHttp.reason(error as Error) === 'revoked');
       result.denied = result.identityRejected || !current() || / 403$/.test((error as Error).message);
       return result;
     }
@@ -2011,7 +2421,7 @@ export class OnlineReader {
       throw new Error('侧聊不可用');
     }
     const child = this.projectReader();
-    child.side = thread; child.sideRoot = proof;
+    child.side = thread; child.sideRoot = proof; child.sideActions = { revision: 0 };
     return child;
   }
   private async scope(target: SessionTarget, result: ReaderSnapshot,
@@ -2096,12 +2506,14 @@ export class OnlineReader {
     return second;
   }
   async previewReference(proof: ReaderSnapshot, row: ReadingRow, file: ReadingFile, thumbnail: boolean = false,
-    retained: boolean = false): Promise<ReferenceContent | null> {
+    retained: boolean = false, download: boolean = false): Promise<ReferenceContent | null> {
     this.cancel();
     this.referenceIssue = '文件引用已失效，请重新打开对话。';
     this.referenceStale = false;
     const session = proof.verifiedSession, version = proof.sourceVersion;
     if (!proof.page || proof.page.session !== session || proof.binding !== this.binding || proof.denied ||
+        (download && (retained || thumbnail || file.image || proof.temporary || !proof.writerScope ||
+          !proof.draftGateway || !proof.draftAccount || !/^[a-f0-9]{64}$/.test(file.id))) ||
         file.session !== session || !digestPattern.test(file.version) ||
         (retained ? !file.image || !digestPattern.test(version) || !cursorPattern.test(row.key) ||
           !digestPattern.test(row.version) : file.version !== version) ||
@@ -2166,17 +2578,19 @@ export class OnlineReader {
         this.referenceIssue = '';
         return result;
       } else {
-        const limit = 512 * 1024;
-        const reply = await this.http.request(this.base, artifact, cookie, limit);
-        if (!current() || reply.status !== 200 || reply.data.length > limit) { return null; }
-        const key = Object.keys(reply.headers).find((name: string) => name.toLowerCase() === 'content-type');
-        this.referenceIssue = '此文件无法作为 UTF-8 文本预览。';
-        if (!key || String(reply.headers[key]).toLowerCase() !== 'application/octet-stream') { return null; }
-        result.text = util.TextDecoder.create('utf-8', { fatal: true }).decodeToString(reply.data);
-        if (result.text.includes('\x00')) { return null; }
+        const limit = download ? 20 * 1024 * 1024 : 512 * 1024;
+        const fields: Record<string, string> = {};
+        if (!download) { fields['Range'] = 'bytes=0-' + (limit - 1); }
+        let reply = await this.http.request(this.base, artifact, cookie, limit, undefined, undefined, fields);
+        if (!download && reply.status === 416 && current()) {
+          // An empty document has no satisfiable range. Confirm it with
+          // the same bounded read, rather than treating a 416 as empty.
+          reply = await this.http.request(this.base, artifact, cookie, limit);
+        }
+        if (!current() || !await result.artifact(reply, download)) { return null; }
       }
       this.referenceIssue = '无法核对最新文件状态，请重新打开文件。';
-      if (!await matches() || !await this.bound() || !current()) { return null; }
+      if (!await matches() || !await this.bound() || !current()) { result.artifactBytes?.fill(0); return null; }
       this.referenceIssue = '';
       return result;
     } catch (error) {
@@ -2332,9 +2746,18 @@ export class OnlineReader {
     return image;
   }
   async previewImage(proof: ReaderSnapshot, row: ReadingRow, index: number): Promise<Uint8Array | null> {
+    return (await this.historyPicture(proof, row, index, false))?.preview || null;
+  }
+  async originalImage(proof: ReaderSnapshot, row: ReadingRow, index: number): Promise<OriginalImage | null> {
+    return (await this.historyPicture(proof, row, index, true))?.original || null;
+  }
+  private async historyPicture(proof: ReaderSnapshot, row: ReadingRow, index: number,
+    download: boolean): Promise<HistoryPicture | null> {
     this.cancel();
     if (!proof.page || proof.binding !== this.binding || proof.denied || proof.verifiedSession !== proof.page.session ||
         !digestPattern.test(proof.sourceVersion) || !row.turn || !row.key || !row.version ||
+        (download && (proof.temporary || !proof.writerScope || !proof.draftGateway || !proof.draftAccount ||
+          row.response || !cursorPattern.test(row.key) || !digestPattern.test(row.version))) ||
         !!proof.sideParent !== !!this.side || (this.side && (proof.sideParent !== this.side.parent ||
           proof.temporary !== this.side.temporary || proof.verifiedSession !== this.side.session)) ||
         !Number.isSafeInteger(index) || index < 0 || index >= row.attachmentRefs.length) { return null; }
@@ -2360,11 +2783,26 @@ export class OnlineReader {
       if (!enabled?.includes(target.entry) || !await this.scope(target, check, get, true) ||
           check.draftGateway !== proof.draftGateway || (check.directory && check.directory !== proof.directory) ||
           !current()) { return null; }
-      const result = await this.imageBytes(proof, path, cookie, false, current, async (): Promise<boolean> => {
+      const matches = async (): Promise<boolean> => {
         const stamp = await get(target.sync('mode=watch&waitMs=0'));
-        return stamp['version'] === proof.sourceVersion;
-      }, reads);
-      return result?.data || null;
+        return stamp['version'] === version && current();
+      };
+      if (download) {
+        // Never promote cached or inline bytes. Authorize a fresh original
+        // against the same session, then check again after the transfer.
+        if (!await matches() || !await this.bound() || !current()) { return null; }
+        const reply = await this.http.request(this.base, path + '&download=1', cookie, PicturePreview.openLimit,
+          undefined, undefined, {}, undefined, reads);
+        let accepted = false;
+        try {
+          const original = await OriginalImage.verify(reply, ref, target.deepseek, current);
+          if (!original || !await matches() || !await this.bound() || !current()) { return null; }
+          accepted = true;
+          return { preview: null, original: original };
+        } finally { if (!accepted) { reply.data.fill(0); } }
+      }
+      const result = await this.imageBytes(proof, path, cookie, false, current, matches, reads);
+      return result ? { preview: result.data, original: null } : null;
     } catch { return null; }
     finally { reads.finish?.(); }
   }
@@ -2464,7 +2902,7 @@ export class OnlineReader {
       if (ticket !== this.generation) { return null; }
       const message = (error as Error).message;
       if (!current()) { result.denied = true; return result; }
-      if (/ 401$/.test(message) || (!authenticated && / 403$/.test(message))) {
+      if (GatewayHttp.reason(error as Error) === 'revoked' || / 401$/.test(message) || (!authenticated && / 403$/.test(message))) {
         result.denied = true; result.identityRejected = true;
       } else if (message === '网关响应超过限制' || / 413$/.test(message)) {
         result.message = '图片超过 20 MiB 或电脑端的传输限额。';
@@ -2508,21 +2946,65 @@ export class OnlineReader {
     offset: number = 0, prior: ReaderSnapshot | null = null, preview?: StartupPreview): Promise<ReaderSnapshot | null> {
     return this.readVerified(route, parent, startup, offset, prior, preview);
   }
+  // A process can roll out of the live tail as another command arrives.
+  // Only a directly selected, versioned Codex command with a complete
+  // original scope may keep a read-only cursor across that projection change.
+  commandReadAccess(proof: ReaderSnapshot): (() => boolean) | null {
+    if (this.side || !this.ownsReading(proof) || !proof.directory || !queueDigest.test(proof.writerScope) ||
+        !queueDigest.test(proof.draftGateway) || !queueDigest.test(proof.draftAccount) ||
+        !digestPattern.test(proof.sourceVersion) || (proof.attachEpoch && !queueDigest.test(proof.attachEpoch))) { return null; }
+    try { if (new SessionTarget(proof.verifiedSession).provider !== 'codex') { return null; } }
+    catch { return null; }
+    const login = DeviceBinding.revision, cookie = DeviceBinding.cookies(this.base);
+    return (): boolean => !!cookie && login === DeviceBinding.revision && DeviceBinding.cookies(this.base) === cookie &&
+      this.selected() && this.ownsReading(proof);
+  }
+  async selectedCommand(route: ReadingRoute, proof: ReaderSnapshot): Promise<ReaderSnapshot | null> {
+    if (route.mode !== 'body' || !route.activity || route.bodyKind !== 'commandExecution' ||
+        route.bodyRole !== 'activity' || !route.bodyTurn || route.session !== proof.verifiedSession ||
+        route.wideChunk || !/^[0-9a-f]{24}-[0-9]+$/.test(route.key) || !this.commandReadAccess(proof)?.()) { return null; }
+    return this.readVerified(route, proof, false, 0, null, undefined, -1, false, undefined, undefined,
+      undefined, undefined, true);
+  }
+  // A changing whole-conversation stamp cannot by itself disprove a
+  // particular command version. Check current read authority independently,
+  // without fetching messages, refreshing the list, or activating anything.
+  private async confirmCommand(target: SessionTarget, parent: ReaderSnapshot, result: ReaderSnapshot,
+    get: (path: string) => Promise<ArchiveObject>): Promise<boolean> {
+    const index = await get(target.sync('mode=recent&limit=1&indexOnly=1'));
+    const meta = (index['session'] || index['meta']) as ArchiveObject;
+    const actions = meta?.['actions'] as ArchiveObject | undefined;
+    if (!this.ownsReading(parent) || index['readable'] === false || index['temporary'] || index['attachedParent'] ||
+        (meta && (!this.allows(target, meta) || actions?.['read'] === false))) {
+      result.commandInvalid = true; return false;
+    }
+    if (!meta || index['pending'] || index['reset'] || index['loadingHistory'] || index['scan'] || index['scanReset'] ||
+        meta['loadingHistory'] || meta['preview'] || meta['activating'] || !digestPattern.test(value(index, 'sourceVersion'))) { return false; }
+    if (value(meta, 'draftAccountIdentity') !== parent.draftAccount || value(meta, 'cwd') !== parent.directory ||
+        (parent.attachEpoch ? actions?.['read'] !== true || value(actions, 'epoch') !== parent.attachEpoch :
+          meta['actions'] !== undefined || (target.host === 'local' && (meta['access'] as ArchiveObject)?.['source'] === 'desktop')) ||
+        await this.writerIdentity(parent.directory, meta) !== parent.writerScope) {
+      result.commandInvalid = true; return false;
+    }
+    return true;
+  }
   private async readVerified(route: ReadingRoute, parent: ReaderSnapshot | null, startup: boolean,
     offset: number, prior: ReaderSnapshot | null, preview?: StartupPreview, fileIndex: number = -1, forSend: boolean = false,
     showBody?: (page: ReadingPage) => void, operation?: GatewayOperation,
-    checks?: GatewayReadBatch, lookup?: SendLookup): Promise<ReaderSnapshot | null> {
-    const session = route.session;
+    checks?: GatewayReadBatch, lookup?: SendLookup, command: boolean = false): Promise<ReaderSnapshot | null> {
+    const session = route.session, login = DeviceBinding.revision;
     this.cancel();
     const ticket = this.generation, result = new ReaderSnapshot();
     if (!this.selected() || this.account.status !== 'valid') { return result.deny(); }
     const cookie = DeviceBinding.cookies(this.base);
-    const current = (): boolean => ticket === this.generation && this.selected() && DeviceBinding.cookies(this.base) === cookie;
-    const reads: GatewayReadBatch = checks || {};
-    if (prior && !forSend && !checks && !lookup) { reads.auth = this.readAuth; }
-    const get = async (path: string): Promise<ArchiveObject> => {
+    const current = (): boolean => ticket === this.generation && login === DeviceBinding.revision &&
+      this.selected() && DeviceBinding.cookies(this.base) === cookie;
+    const reads: GatewayReadBatch = checks || (prior && !forSend && !lookup ? this.passiveChecks(prior) : {});
+    const get = async (path: string, remaining?: number): Promise<ArchiveObject> => {
       if (!current()) { throw new Error('已取消'); }
-      const response = await this.http.json(this.base, path, cookie, undefined, {}, operation, reads) as ArchiveObject;
+      const response = (remaining === undefined ?
+        await this.http.json(this.base, path, cookie, undefined, {}, operation, reads) :
+        await this.http.json(this.base, path, cookie, undefined, {}, operation, reads, remaining)) as ArchiveObject;
       if (!current()) { throw new Error('已取消'); }
       return response;
     };
@@ -2544,7 +3026,7 @@ export class OnlineReader {
       if (!this.side && (parent?.sideParent || prior?.sideParent)) { return result.deny(); }
       // Explicit opens, refreshes and sends only need the selected member
       // of this host page. Startup and preview still rank the whole page.
-      const memberOnly = !startup && !preview && ((!!parent && (route.mode === 'process' || !!route.rangeStart)) ||
+      const memberOnly = !startup && !preview && ((!!parent && (route.mode === 'process' || !!route.rangeStart || command)) ||
         (!parent && route.mode === 'recent' && !route.cursor && (forSend || !!prior || !!showBody)));
       const catalog = await this.scope(target, result, get, memberOnly);
       if (!catalog) { return result; }
@@ -2609,47 +3091,75 @@ export class OnlineReader {
         }
       }
       let wire: ArchiveObject;
+      const started = Date.now();
+      let requests = 0;
+      // The DSH gateway binds a continuation to the exact initial options,
+      // including known versions. Resolve that window before any delta fallback.
+      const windows = target.deepseek ? new HistoryScan(started, 0) : null;
+      const fetchWindow = (options: string): Promise<ArchiveObject> => {
+        if (!windows) { requests++; return get(target.sync(options)); }
+        return windows.read(current, (token: string, remaining: number) =>
+          get(target.sync(options + (token ? '&scan=' + token : '')), remaining),
+          forSend || lookup ? undefined : (ms: number) => this.waitForCatalog(ms));
+      };
       const observe = result.continuitySupported && !this.side && !prior && !parent && !forSend &&
         !lookup && route.mode === 'recent' && !route.cursor && target.entry === 'codex' && target.host === 'local';
-      try { wire = await get(target.sync(query + delta + (observe ? '&continuity=1' : ''))); }
+      try { wire = await fetchWindow(query + delta + (observe ? '&continuity=1' : '')); }
       catch (error) {
-        // A gateway rollback can retire an advertised optional query.
-        if (!tail || !current() || !/ 400$/.test((error as Error).message)) { throw error as Error; }
-        delta = ''; wire = await get(target.sync(query));
+        if (command && parent && current() && GatewayHttp.reason(error as Error) === 'sync_cursor_changed') {
+          // Only a typed conflict on this body may renew a compacted process
+          // index. A single retry uses exactly the same version and cursor.
+          if (!await this.confirmCommand(target, parent, result, get)) {
+            result.message = '电脑正在更新执行记录，暂时无法核对原命令'; return result;
+          }
+          if (!await this.bound()) { return result.deny(); }
+          wire = await fetchWindow(query);
+        } else {
+          // A gateway rollback can retire an advertised optional query.
+          if (!tail || windows?.advanced || !current() || !/ 400$/.test((error as Error).message)) { throw error as Error; }
+          delta = ''; wire = await fetchWindow(query);
+        }
       }
+      if (windows && wire['readable'] === false) { return result.deny(); }
       if (delta && Array.isArray(wire['rows'])) {
         for (const changed of wire['rows'] as ArchiveObject[]) {
           if (!changed || changed['textRef'] === undefined) { continue; }
           if (!fingerprint || changed['textRef'] !== fingerprint || changed['text'] !== undefined) {
-            delta = ''; wire = await get(target.sync(query)); break;
+            delta = ''; wire = await fetchWindow(query); break;
           }
           changed['text'] = previewText; changed['textRef'] = '';
         }
       }
-      if (prior && delta && (wire['pending'] || !recentDelta(wire, prior))) {
-        wire = await get(target.sync(query));
+      if (prior && delta && (wire['pending'] ? !windows : !recentDelta(wire, prior))) {
+        wire = await fetchWindow(query);
       }
-      const scans = new Set<string>();
-      let restarted = false;
-      for (let n = 0; wire['pending'] && n < 8; n++) {
-        const scan = value(wire, 'scan');
-        if (wire['scanReset'] && !restarted) {
-          restarted = true; scans.clear(); wire = await get(target.sync(query)); continue;
-        }
-        if (wire['scanReset'] || !/^[a-f0-9]{32}$/.test(scan) || scans.has(scan)) { break; }
-        scans.add(scan);
-        wire = await get(target.sync(query + '&scan=' + scan));
+      if (!windows && (wire['pending'] || wire['scan'] !== undefined || wire['scanReset'])) {
+        wire = await new HistoryScan(started, requests).finish(wire, current, (token: string, remaining: number) =>
+          get(target.sync(query + (token ? '&scan=' + token : '')), remaining));
       }
+      if (wire['readable'] === false) { return result.deny(); }
       const observedAt = Date.now();
       const checkpoint = value(wire, 'continuity');
       if (observe && /^[a-f0-9]{32}$/.test(checkpoint)) { result.continuity = checkpoint; }
       result.sourceVersion = parent ? parent.sourceVersion : value(wire, 'sourceVersion');
+      if (command && !wire['pending'] && (wire['key'] !== route.key || wire['version'] !== route.version ||
+          wire['offset'] !== Number(route.cursor) || (wire['turnId'] !== undefined && wire['turnId'] !== route.bodyTurn))) {
+        result.commandInvalid = true; result.message = '命令版本已变化，请重新选择'; return result;
+      }
       if (parent && !wire['pending']) {
         // A single version probe, never a watch loop or a second subscription.
         const proof = await get(target.sync('mode=watch&waitMs=0'));
         if (proof['version'] !== parent.sourceVersion ||
             (wire['sourceVersion'] && wire['sourceVersion'] !== parent.sourceVersion)) {
-          result.message = '在线内容已变化，请返回列表重新核对'; return result;
+          if (!command || !digestPattern.test(value(proof, 'version')) ||
+              (wire['sourceVersion'] && wire['sourceVersion'] !== parent.sourceVersion) ||
+              wire['reset'] || wire['loadingHistory'] || (wire['attachments'] !== undefined &&
+                (!Array.isArray(wire['attachments']) || (wire['attachments'] as ArchiveObject[]).length)) ||
+              !await this.confirmCommand(target, parent, result, get)) {
+            result.sourceAdvanced = true;
+            result.message = command ? '会话已更新，暂时无法核对原命令' : '在线内容已变化，请返回列表重新核对';
+            return result;
+          }
         }
       }
       if (this.side && (!this.sideRoot || !this.permitsSide(this.sideRoot) ||
@@ -2657,6 +3167,15 @@ export class OnlineReader {
             .some((item: SideThread) => this.side!.matches(item)))) { return result.deny(); }
       if (!await this.bound()) { return result.deny(); }
       if (!current()) { return null; }
+      if (route.bridgeGap) {
+        const scope = (wire['session'] || wire['meta']) as ArchiveObject;
+        if (!parent || this.side || route.mode !== 'recent' || !route.cursor || route.rangeStart || !scope ||
+            !parent.draftAccount || !parent.draftGateway || !parent.writerScope || wire['sourceVersion'] !== parent.sourceVersion ||
+            wire['gaps'] || wire['pending'] || wire['reset'] || wire['loadingHistory'] || scope['loadingHistory'] ||
+            value(scope, 'draftAccountIdentity') !== parent.draftAccount || (scope['cwd'] && scope['cwd'] !== parent.directory) ||
+            await this.writerIdentity(parent.directory, scope) !== parent.writerScope) { return result; }
+        if (!current()) { return null; }
+      }
       if (route.rangeStart) {
         // The range and the enclosing recent read must describe the same
         // projection. A watch stamp alone cannot authenticate an older range.
@@ -2854,7 +3373,7 @@ export class OnlineReader {
           }
         }
       }
-      if (snapshot.page && !snapshot.denied && Array.isArray(wire['files'])) {
+      if (!command && snapshot.page && !snapshot.denied && Array.isArray(wire['files'])) {
         bindReadingFiles(snapshot.page, wire, snapshot.sourceVersion,
           parent?.directory || result.directory || (meta ? value(meta, 'cwd') : ''));
       }
@@ -2967,12 +3486,13 @@ export class OnlineReader {
             meta['connected'] === false && actions?.['desktopLink'] === 'disconnected') {
           snapshot.desktopLink = '电脑网关尚未连接 Codex，请在电脑端检查接入';
         }
-        snapshot.draftAccount = value(meta, 'draftAccountIdentity');
+        snapshot.draftAccount = target.deepseek && meta['draftAccountIdentity'] === undefined ?
+          value(wire, 'draftAccountIdentity') : value(meta, 'draftAccountIdentity');
         if (prior && ((prior.draftGateway && snapshot.draftGateway && prior.draftGateway !== snapshot.draftGateway) ||
             (prior.draftAccount && snapshot.draftAccount && prior.draftAccount !== snapshot.draftAccount))) {
           return snapshot.deny(false, 6);
         }
-        snapshot.canCompose = this.composeEnabled && !!snapshot.page && !!snapshot.draftGateway && /^[a-f0-9]{64}$/.test(snapshot.draftAccount) &&
+        snapshot.canCompose = this.composeEnabled && !target.deepseek && !!snapshot.page && !!snapshot.draftGateway && /^[a-f0-9]{64}$/.test(snapshot.draftAccount) &&
           !meta['readOnly'] && !meta['loadingHistory'] && !meta['activating'] && !meta['preview'] && !access?.['readOnly'] &&
           (target.provider === 'codex' ? meta['connected'] === true && access?.['canSend'] === true :
             capabilities?.['send'] === true && (meta['connected'] === true ||
@@ -2989,6 +3509,29 @@ export class OnlineReader {
             (Array.isArray(meta[name]) && !(meta[name] as Object[]).length)) &&
           access?.['source'] === 'desktop' && access['canReconnect'] === true && !access['readOnly'] &&
           (actions ? actions['attach'] === true && !!snapshot.attachEpoch : access['canSend'] === true);
+        snapshot.liveDesktop = !this.side && target.entry === 'codex' && target.host === 'local' &&
+          access?.['source'] === 'desktop' && access['runtime'] === 'desktop' && actions?.['read'] === true &&
+          !meta['archived'] && !meta['temporary'] && !meta['sideChat'] && !meta['attachedParent'] &&
+          !meta['parentId'] && !meta['attachedParentId'] && !meta['connecting'];
+        if (!this.side && target.entry === 'codex' && target.host === 'local' && access?.['source'] === 'desktop' &&
+            access['runtime'] === null && meta['connected'] === false && actions?.['read'] === true &&
+            actions['send'] === false && actions['approve'] !== true && actions['stop'] !== true &&
+            !meta['archived'] && !meta['temporary'] && !meta['sideChat'] && !meta['attachedParent'] &&
+            !meta['parentId'] && !meta['attachedParentId'] && !meta['preview'] && !meta['loadingHistory'] &&
+            queueDigest.test(snapshot.draftAccount) && snapshot.draftGateway && snapshot.directory) {
+          snapshot.desktopComparison = await this.writerIdentity(snapshot.directory, meta, true);
+          if (!current()) { return null; }
+        }
+        if (target.provider === 'codex' && (snapshot.canCompose || snapshot.prepareDesktop)) {
+          snapshot.modelDisplayProvided = meta['model'] !== undefined || meta['effort'] !== undefined;
+          snapshot.permissionDisplayProvided = meta['permissionMode'] !== undefined;
+          snapshot.model = value(meta, 'model');
+          snapshot.effort = value(meta, 'effort');
+          const permission = value(meta, 'permissionMode');
+          if (['ask', 'auto-review', 'full-access', 'custom'].includes(permission)) {
+            snapshot.displayedPermission = permission;
+          }
+        }
         if (snapshot.canCompose && target.provider === 'codex') {
           const usage = meta['contextUsage'] as ArchiveObject | null;
           const used = usage?.['usedTokens'], limit = usage?.['contextWindow'];
@@ -3029,7 +3572,8 @@ export class OnlineReader {
         if (snapshot.canCompose && Array.isArray(meta['requests']) && (meta['requests'] as Object[]).length === (proposal ? 1 : 0)) {
           const runtime = access ? value(access, 'runtime') : '';
           if (target.provider === 'codex' && target.host === 'local' && !meta['attachedParent'] && !meta['temporary'] &&
-              meta['status'] === 'idle' && access?.['canChangePermissions'] === true && meta['linuxPermissionChecks'] === true &&
+              meta['status'] === 'idle' && access?.['canChangePermissions'] === true &&
+              (meta['linuxPermissionChecks'] === true || (runtime === 'cli' && meta['cliPermissionChecks'] === true)) &&
               ['desktop', 'cli'].includes(runtime) && ['ask', 'auto-review', 'full-access', 'custom'].includes(value(meta, 'permissionMode'))) {
             snapshot.permissionMode = value(meta, 'permissionMode'); snapshot.permissionRuntime = runtime;
           }
@@ -3038,7 +3582,6 @@ export class OnlineReader {
           if (target.provider === 'codex' && access?.['canChangeModel'] === true && meta['status'] === 'idle' &&
               digestPattern.test(value(meta, 'modelVersion'))) {
             snapshot.modelVersion = value(meta, 'modelVersion');
-            snapshot.model = value(meta, 'model'); snapshot.effort = value(meta, 'effort');
           }
           const modes = capabilities?.['sendModes'] as ArchiveObject | null;
           if (meta['status'] === 'idle' && (!actions || actions['send'] === true) && modes?.['send'] !== false) { snapshot.modes.push('send'); }
@@ -3057,10 +3600,13 @@ export class OnlineReader {
         if (snapshot.sideChats && snapshot.canCompose && digestPattern.test(value(meta, 'sideVersion'))) {
           snapshot.sideVersion = value(meta, 'sideVersion');
         }
-        if (target.provider === 'deepseek' && meta['web']) {
-          snapshot.bindWeb(meta, this.composeEnabled, !this.isolatedDrafts);
+        if (target.deepseek) {
+          const member = rows.find((row: ArchiveObject) => row['id'] === target.id);
+          if (member && this.composeEnabled && !catalog['readOnly'] && catalog['connected'] !== false) {
+            snapshot.bindDeepSeek(meta, wire, member, !this.isolatedDrafts);
+          }
         }
-        snapshot.tasks = target.provider === 'codex' || (meta['capabilities'] as ArchiveObject)?.['tasks'] === true;
+        snapshot.tasks = target.provider === 'codex' || capabilities?.['tasks'] === true;
       }
       if (lookup?.requested && current() && snapshot.canCompose && !snapshot.denied &&
           snapshot.draftAccount === lookup.account && snapshot.verifiedSession === session) {
@@ -3079,10 +3625,21 @@ export class OnlineReader {
       if (refreshAnchor) { this.saveStartupAnchor(session, snapshot, current).catch(() => false); }
       return snapshot;
     } catch (error) {
-      if (ticket !== this.generation) { return null; }
+      if (ticket !== this.generation || login !== DeviceBinding.revision) { return null; }
       if (!current()) { return result.deny(); }
-      if (this.side && / (400|403|404|410)$/.test((error as Error).message)) { return result.deny(); }
-      if (/ (401|403)$/.test((error as Error).message)) { return result.deny(true); }
+      const failure = error as Error, message = failure.message, reason = GatewayHttp.reason(failure);
+      // authenticate() handles identity-endpoint failures before this catch.
+      // Legacy main reads have no scope code, so keep the strict rejection.
+      if (reason === 'revoked' || / 401$/.test(message)) { return result.deny(true); }
+      if (this.side && / (400|403|404|410)$/.test(message)) { return result.deny(); }
+      if (/ 403$/.test(message)) { return result.deny(reason !== 'session_denied'); }
+      if (parent && !forSend && !lookup && reason === 'sync_cursor_changed') {
+        result.cursorChanged = true; result.message = '此处内容已变化，请重新查看'; return result;
+      }
+      if (!forSend && !lookup && route.mode === 'recent' && !result.page) {
+        result.retryRecent = GatewayHttp.retryRead(failure);
+        result.retryBusy = / 429$/.test(message);
+      }
       return result;
     } finally { if (!checks) { reads.finish?.(); } }
   }

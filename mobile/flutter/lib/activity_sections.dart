@@ -1,67 +1,55 @@
 import 'package:flutter/material.dart';
 import 'activity_copy.dart';
 import 'reading.dart';
+import 'quote_reading.dart';
+import 'quote_selection.dart';
 import 'preferences.dart';
 import 'transport.dart';
 
-// Preserve the original body offsets. A preview or page may end midway
-// through the command, the two newlines, or the output.
-Map<ActivityPart, String>? activityFragments(Json row, {Json? page}) {
-  final source = ActivityText(row);
-  if (!source.split || source.choices.isEmpty) return null;
-  final text = str((page ?? row)['text']);
-  final runes = text.runes;
-  final start = page == null ? 0 : page['offset'];
-  final end = source.length as int, output = source.offset as int;
-  if (start is! int ||
-      start < 0 ||
-      page != null &&
-          (page['activityInputLength'] != end ||
-              page['activityOutputOffset'] != output ||
-              page['key'] != row['key'] ||
-              page['version'] != row['version'] ||
-              page['turnId'] != null && page['turnId'] != row['turnId'] ||
-              page['bodyLength'] is! int)) {
+import 'activity_fragments.dart';
+export 'activity_fragments.dart';
+
+String? activityQuoteLabel(Json row, ActivityPart part, {Json? page}) {
+  if (page == null
+      ? row['truncated'] == true
+      : page['offset'] != 0 || page['next'] != null) {
     return null;
   }
-  final length = runes.length, stop = start + length;
-  final total = page != null
-      ? page['bodyLength'] as int
-      : row['truncated'] == true
-      ? null
-      : length;
-  if (total != null &&
-      (stop > total ||
-          output > total ||
-          output == end && end > 0 && total != end ||
-          output > end && output == total)) {
-    return null;
-  }
-  String fragment(int a, int b) => String.fromCharCodes(
-    runes
-        .skip((a - start).clamp(0, length))
-        .take((b.clamp(start, stop) - a.clamp(start, stop)).clamp(0, length)),
-  );
-  if (fragment(end, output).runes.any((r) => r != 10)) return null;
-  return {
-    if (start < end && length > 0) ActivityPart.input: fragment(start, end),
-    if (stop > output && length > 0)
-      ActivityPart.output: fragment(output, stop),
+  return switch (part) {
+    ActivityPart.input => row['kind'] == 'commandExecution' ? '引用命令' : '引用输入',
+    ActivityPart.output => '引用输出',
+    ActivityPart.body => null,
   };
 }
 
+typedef LocalActivityQuote =
+    Widget Function(ActivityPart part, String text, Widget child);
+
 class ActivitySections extends StatelessWidget {
-  ActivitySections(Reading reading, this.row, {super.key, this.page})
-    : prefs = reading.w.preferences,
-      scope = reading.snapshot.binding,
-      reveal = false;
+  ActivitySections(
+    Reading reading,
+    this.row, {
+    super.key,
+    this.page,
+    this.origin,
+    this.reveal = false,
+  }) : source = reading,
+       localQuote = null,
+       prefs = reading.w.preferences,
+       scope = reading.snapshot.binding;
   const ActivitySections.offline(
     this.scope,
     this.prefs,
     this.row, {
     super.key,
     this.reveal = false,
-  }) : page = null;
+    this.localQuote,
+  }) : page = null,
+       source = null,
+       origin = null;
+  final LocalActivityQuote? localQuote;
+  final Reading? source;
+  final ProcessStepSource? origin;
   final DisplayPreferences prefs;
   final String scope;
   final bool reveal;
@@ -72,16 +60,60 @@ class ActivitySections extends StatelessWidget {
     final labels = ActivityText(row).choices;
     final pieces = activityFragments(row, page: page);
     final text = str((page ?? row)['text']);
-    Widget body(String content) => SelectableText(
-      content,
-      key: const PageStorageKey('activity-text'),
-      style: TextStyle(height: 1.5, fontSize: prefs.fontSize.toDouble()),
-    );
+    Widget body(String content, [ActivityPart part = ActivityPart.body]) {
+      final child = SelectableText(
+        content,
+        key: const PageStorageKey('activity-text'),
+        contextMenuBuilder: quoteToolbar,
+        style: TextStyle(height: 1.5, fontSize: prefs.fontSize.toDouble()),
+      );
+      if (isReasoning(row) ||
+          content.isEmpty ||
+          part == ActivityPart.body && row.containsKey('activityInputLength')) {
+        return child;
+      }
+      final reading = source;
+      if (reading == null) {
+        return localQuote?.call(part, content, child) ?? child;
+      }
+      return ReadingQuote(
+        reading,
+        step: origin,
+        part: part,
+        page: page,
+      ).wrap(child, content, whole: activityQuoteLabel(row, part, page: page));
+    }
+
     if (isReasoning(row)) return body(text);
     if (pieces == null && (reveal || prefs.expandInput && prefs.expandOutput)) {
       return body(text);
     }
     final parts = pieces ?? {ActivityPart.body: text};
+    if (reveal && row['kind'] == 'commandExecution') {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final part in parts.entries) ...[
+            if (part.key == ActivityPart.output)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  '运行结果',
+                  style: Theme.of(context).textTheme.labelMedium,
+                ),
+              ),
+            Container(
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              padding: const EdgeInsets.all(14),
+              child: body(part.value, part.key),
+            ),
+          ],
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -108,7 +140,7 @@ class ActivitySections extends StatelessWidget {
                   ActivityPart.body => false,
                 },
             title: Text(labels[e.key] ?? '工具内容'),
-            children: [body(e.value)],
+            children: [body(e.value, e.key)],
           ),
       ],
     );

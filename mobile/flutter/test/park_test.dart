@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/timing.dart';
 import 'package:code_assistant/workbench.dart';
@@ -103,6 +104,33 @@ void main() {
         ]);
       },
     );
+    for (final code in ['route_offline', 'route_changed', 'private']) {
+      test(
+        'foreground node startup classifies only route failures: $code',
+        () async {
+          messenger.setMockMethodCallHandler(channel, (call) async {
+            calls.add(call.method);
+            if (call.method == 'load') return 'closed';
+            if (call.method == 'stop') return true;
+            if (call.method == 'start') throw PlatformException(code: code);
+            fail(call.method);
+          });
+          await expectLater(
+            io.connect(host, reports.add, restoreOnly: true),
+            throwsA(
+              predicate<Object>(
+                (failure) =>
+                    transientReadFailure(failure) == (code != 'private') &&
+                    (code == 'private'
+                        ? failure is PlatformException
+                        : failure is PrivateFailure),
+              ),
+            ),
+          );
+          expect(calls, ['load', 'start']);
+        },
+      );
+    }
     test('missing saved node fails without creating an identity', () async {
       messenger.setMockMethodCallHandler(channel, (call) async {
         calls.add(call.method);
@@ -156,7 +184,19 @@ void main() {
         } else {
           phases.add(phase);
         }
-        await io.connect(host, reports.add);
+        bool? timeout;
+        await io.connect(
+          host,
+          reports.add,
+          onRebuild: (value) => timeout = value,
+        );
+        expect(timeout, phase == 'timeout');
+        expect(
+          io.probeFailure?.name,
+          const ['missing', 'offline', 'timeout', 'changed'].contains(phase)
+              ? phase
+              : 'unavailable',
+        );
         expect(calls, [
           'wake',
           if (wake) 'status',

@@ -79,7 +79,7 @@ void main() {
       final io = Fixture();
       await start(t, io, size: size, scale: 2);
       await tap(t, find.byTooltip('会话详情与工作区'));
-      final button = find.byTooltip('复制会话 ID');
+      final button = find.text('会话详情');
       final view = find
           .descendant(
             of: find.byType(WorkspaceDrawer),
@@ -89,6 +89,12 @@ void main() {
       await t.scrollUntilVisible(button, 220, scrollable: view);
       await t.pumpAndSettle();
       expect(button.hitTestable(), findsOneWidget);
+      await tap(t, button);
+      final copy = find.byTooltip('复制会话 ID');
+      await t.scrollUntilVisible(copy, 180, scrollable: view);
+      expect(copy.hitTestable(), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
       await t.dragFrom(Offset(size.width - 205, 300), const Offset(390, 0));
       await t.pumpAndSettle();
       expect(find.text('工作区'), findsNothing);

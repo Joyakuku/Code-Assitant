@@ -156,3 +156,51 @@ test('desktop controls allow a signed gateway check and download only, never an 
   assert.equal(f.view().computer.state,'downloading');
   assert.equal(f.view().build,0);
 });
+
+test('Harmony 236 237 verifies an interrupted download or cancellation by status before allowing a new request', async t=>{
+  for(const operation of ['download','cancel']){
+    const f=fixture();t.after(()=>f.flow.close());f.flow.open(true);
+    f.api.reply=action=>{
+      if(action===operation){
+        assert.equal(JSON.parse(f.stored()).transfer,operation);
+        throw Error('reply lost');
+      }
+      return snapshot({response:{state:operation==='download'?'idle':'downloading'}});
+    };
+    await f.flow.request('check');await f.flow.request(operation);await f.flow.request(operation);
+    assert.deepEqual(f.calls.map(c=>c.action),['check',operation]);assert.equal(f.view().transfer,operation);
+    const resumed=fixture(f.stored());t.after(()=>resumed.flow.close());
+    resumed.api.reply=()=>snapshot({response:{state:operation==='download'?'ready':'idle'}});
+    resumed.flow.start();await new Promise(setImmediate);
+    assert.deepEqual(resumed.calls.map(c=>c.action),['status']);
+    assert.equal(resumed.view().pending,false);
+  }
+});
+test('Harmony 239 240 will not accept an installation receipt for a different release', async t=>{
+  const f=fixture();t.after(()=>f.flow.close());f.flow.open(true);
+  f.api.reply=action=>{
+    if(action==='install')throw Error('lost');
+    if(action==='status')return snapshot({asset:{build:149},document:{seq:6},response:{state:'installed'}});
+    return snapshot({response:{state:'ready'}});
+  };
+  await f.flow.request('check');await f.flow.request('install');await f.flow.request('status');
+  assert.equal(f.view().pending,true);assert.match(f.view().message,/待核对/);
+  await f.flow.request('install');assert.equal(f.calls.filter(c=>c.action==='install').length,1);
+});
+test('Harmony 241 reconciles a gateway download on the original platform without resending it', async t=>{
+  const f=fixture();t.after(()=>f.flow.close());f.flow.open(true);
+  const name='Code-Assitant-Gateway.zip';
+  const reply=(action,fields)=>{
+    assert.equal(fields.platform,'gateway');assert.equal(fields.channel,'public');
+    if(action==='download')throw new Error('lost');
+    return snapshot({asset:{platform:'gateway',channel:'public',name,build:10001,version:'0.10.1',
+      url:'https://github.com/Joyakuku/Code-Assitant/releases/download/v0.9.4/'+name},
+      response:{gatewayVersion:'0.10.0',gatewayBuild:10000,state:'idle'}});
+  };
+  f.api.reply=reply;await f.flow.request('gateway-check');await f.flow.request('gateway-download');
+  assert.equal(f.view().transfer,'gateway-download');
+  await f.flow.request('gateway-download');assert.equal(f.calls.length,2);
+  const resumed=fixture(f.stored());t.after(()=>resumed.flow.close());resumed.api.reply=reply;
+  resumed.flow.start();await new Promise(setImmediate);
+  assert.deepEqual(resumed.calls.map(c=>c.action),['status']);assert.equal(resumed.view().pending,false);
+});

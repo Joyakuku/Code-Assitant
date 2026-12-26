@@ -36,8 +36,11 @@ class BackgroundFixture extends ArchivedSideResumeFixture {
   int running = 2, waiting = 1, taskRev = 1, checks = 0;
   bool complete = true, supported = true, restart = false, race = false;
   int? status, childStatus;
-  bool pendingFinal = false;
+  String? childCode;
+  bool childRevoked = false;
+  bool pendingFinal = false, confirmedEmpty = false;
   bool longAnswer = false;
+  bool prose = false;
   Completer<void>? delayed;
   final readsInBackground = <String>[];
   final subscriptionsToTasks = <List<Json>>[];
@@ -68,7 +71,13 @@ class BackgroundFixture extends ArchivedSideResumeFixture {
     if (q['background'] == '1') {
       readsInBackground.add(path);
       final fail = q.containsKey('parent') ? childStatus : status;
-      if (fail != null) throw GatewayHttpFailure(fail);
+      if (fail != null) {
+        throw GatewayHttpFailure(
+          fail,
+          code: q.containsKey('parent') ? childCode : null,
+          revoked: q.containsKey('parent') && childRevoked,
+        );
+      }
       await delayed?.future;
       if (q['mode'] == 'body' && longAnswer) {
         final offset = int.parse(q['offset']!);
@@ -93,10 +102,18 @@ class BackgroundFixture extends ArchivedSideResumeFixture {
     }
     final data = await super.request(path, body);
     if (path == '/api/auth' && supported) {
+      if (prose) data['sessionProse'] = 1;
       data['backgroundTasks'] = 1;
       data['updateTopics'] = [...data['updateTopics'], 'tasks'];
     }
+    if (q['prose'] == '1') data['separateProse'] = 1;
     if (q['background'] == '1') {
+      if (confirmedEmpty) data['noPendingRequests'] = true;
+      data['readOnly'] = true;
+      data['meta']
+        ..remove('requests')
+        ..['status'] = 'idle'
+        ..['connected'] = true;
       if (pendingFinal) {
         data['pendingFinal'] = true;
       } else {
@@ -145,6 +162,55 @@ void main() {
     if (io.status != 403) expect(w.suspended, isTrue);
     expect(w.canSubmit, isFalse);
   }
+
+  testWidgets(
+    'passive mixed history preserves mounted public progress between steering messages',
+    (t) async {
+      await start(t);
+      io.prose = true;
+      await w.api.authenticate();
+      Json row(String key, String role, String kind, {String? phase}) => {
+        'turnId': 'same',
+        'turnStatus': 'completed',
+        'key': key,
+        'version': 'a' * 24,
+        'text': key,
+        'role': role,
+        'kind': kind,
+        'phase': ?phase,
+      };
+      io.messages
+        ..clear()
+        ..addAll([
+          row('q', 'user', 'userMessage'),
+          row('c1', 'assistant', 'agentMessage', phase: 'commentary'),
+          row('s1', 'user', 'steeringUserMessage'),
+          row('c2', 'assistant', 'agentMessage', phase: 'commentary'),
+          row('s2', 'user', 'steeringUserMessage'),
+        ]);
+      await w.refresh(directory: false);
+      expect(w.view!.separateProse, isTrue);
+      io.messages[1] = row('mixed-1', 'activity', 'processPage');
+      io.messages[3] = row('mixed-2', 'activity', 'processPage');
+      io.messages.add(
+        row('answer', 'assistant', 'agentMessage', phase: 'final_answer'),
+      );
+      await hide(t);
+      expect(io.readsInBackground, isNotEmpty);
+      expect(io.readsInBackground.any((p) => p.contains('prose=')), isFalse);
+      expect(w.launchReading!.mountedRows!.map((item) => item['key']), [
+        'q',
+        'c1',
+        's1',
+        'c2',
+        's2',
+        'answer',
+      ]);
+      expect(w.draft, '保留编辑');
+      expect(io.writes, isEmpty);
+      await finish(t);
+    },
+  );
 
   for (final temporary in [false, true]) {
     testWidgets(
@@ -341,6 +407,57 @@ void main() {
       await finish(t);
     },
   );
+  for (final (confirmed, expanded) in [
+    (true, false),
+    (false, false),
+    (true, true),
+  ]) {
+    testWidgets(
+      'background completion requires verified idle and respects manual expansion, confirmed=$confirmed expanded=$expanded',
+      (t) async {
+        await start(t);
+        await hide(t);
+        io.running = io.waiting = 0;
+        io.confirmedEmpty = confirmed;
+        if (expanded) w.launchReading!.open.add(('end', 'q'));
+        io.taskRev++;
+        for (final (key, role, phase) in [
+          ('q', 'user', null),
+          ('step', 'assistant', 'commentary'),
+          ('process', 'activity', null),
+          ('final', 'assistant', 'final_answer'),
+        ]) {
+          io.messages.add({
+            'key': key,
+            'role': role,
+            'version': 'a' * 24,
+            'turnId': 'end',
+            'turnStatus': 'completed',
+            'kind': switch (role) {
+              'user' => 'userMessage',
+              'activity' => 'processPage',
+              _ => 'agentMessage',
+            },
+            'phase': ?phase,
+            if (role == 'user') 'originalQuestion': true,
+            'text': key,
+          });
+        }
+        io.signals.add(null);
+        await t.pump();
+        final display = w.launchReading!.mountedRows!;
+        expect(display.last['key'], 'final', reason: w.backgroundStatus);
+        final folded = confirmed && !expanded;
+        expect(display.any((row) => row['key'] == 'step'), isTrue);
+        expect(
+          display.singleWhere((row) => row['key'] == 'q')['summary'],
+          folded ? '思考与执行' : null,
+        );
+        expect(io.writes, isEmpty);
+        await finish(t);
+      },
+    );
+  }
   testWidgets('gateway restart and unobserved providers cannot certify idle', (
     t,
   ) async {
@@ -359,6 +476,29 @@ void main() {
       await finish(t);
     }
   });
+  for (final code in [null, 'session_denied']) {
+    testWidgets(
+      'unscoped or revoked side rejection disables all access, code=$code',
+      (t) async {
+        await start(t);
+        final space = SideSpace(w);
+        final reader = SideReader(space, (await space.directory()).items.first);
+        await reader.refresh();
+        w.openedSide = reader;
+        io.childStatus = 403;
+        io.childCode = code;
+        io.childRevoked = code != null;
+        w.hideWindow();
+        await t.pump();
+        expect(reader.invalid, isTrue);
+        expect(w.launchReading, isNull);
+        expect(host.armed, isNull);
+        expect(w.canSubmit, isFalse);
+        await finish(t);
+      },
+    );
+  }
+
   testWidgets('a revoked side disappears without cancelling the root reader', (
     t,
   ) async {
@@ -368,6 +508,7 @@ void main() {
     await reader.refresh();
     w.openedSide = reader;
     io.childStatus = 403;
+    io.childCode = 'session_denied';
     await hide(t);
     await t.pump(Duration.zero);
     expect(reader.invalid, isTrue);
@@ -463,6 +604,39 @@ void main() {
       );
     },
   );
+  for (final mode in ['smart', 'always']) {
+    testWidgets('focus return rearms $mode after an unclaimed grant', (
+      t,
+    ) async {
+      await start(t, mode: mode);
+      final first = host.armed!;
+      host.stopped!(first, 'limited');
+      expect(host.armed, isNull);
+      expect(w.connected, isTrue);
+      expect(w.runtime.hidden, isFalse);
+      w.showWindow();
+      await t.pump();
+      expect(host.armed, isNotNull);
+      expect(host.armed, isNot(first));
+      expect(host.starts, 0);
+      await hide(t);
+      expect(host.starts, 1);
+      expect(io.readsInBackground, isNotEmpty);
+      expect(io.writes, isEmpty);
+      await finish(t);
+    });
+  }
+  testWidgets('focus return respects a user stop before handoff', (t) async {
+    await start(t, mode: 'always');
+    host.stopped!(host.armed!, 'user');
+    w.showWindow();
+    await t.pump();
+    expect(host.armed, isNull);
+    await hide(t);
+    expect(host.starts, 0);
+    expect(io.readsInBackground, isEmpty);
+    await finish(t);
+  });
   for (final mode in ['off', 'legacy', 'always', 'denied']) {
     testWidgets('background gate $mode', (t) async {
       await start(

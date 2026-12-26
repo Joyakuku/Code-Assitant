@@ -185,48 +185,81 @@ func (r *privateRoute) prepare(parent context.Context) string {
 	return r.prepareInterval(parent, false)
 }
 
-func (r *privateRoute) prepareInterval(parent context.Context, resumed bool) string {
-	attempts, dialLimit, backoff := 3, 10*time.Second, 500*time.Millisecond
-	if resumed {
-		// Leave a second independent peer-map lookup within the 2.5s budget.
-		attempts, dialLimit, backoff = 2, 1100*time.Millisecond, 150*time.Millisecond
+const resumeProbeBudget = 2500 * time.Millisecond
+
+// A status or socket can arrive after its deadline but before the timer
+// goroutine publishes ctx.Err(). Never start a dial or keep a late socket.
+func probeError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	ctx, cancel := context.WithTimeout(parent, 18*time.Second)
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (r *privateRoute) probe(ctx context.Context) error {
+	dest, err := r.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	if err := probeError(ctx); err != nil {
+		return err
+	}
+	conn, err := r.dial(ctx, "tcp", dest.addr)
+	if err == nil {
+		err = probeError(ctx)
+	}
+	if err != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		return err
+	}
+	r.mu.Lock()
+	r.warm, r.peer = conn, dest
+	r.expiry = time.AfterFunc(3*time.Second, r.discardWarm)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *privateRoute) prepareInterval(parent context.Context, resumed bool) string {
+	attempts, budget, dialLimit, backoff := 3, 18*time.Second, 10*time.Second, 500*time.Millisecond
+	if resumed {
+		attempts, budget, dialLimit, backoff = 2, resumeProbeBudget, 1100*time.Millisecond, 150*time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	var err error
-	for attempt := 0; attempt < attempts && ctx.Err() == nil; attempt++ {
-		if attempt > 0 {
+	for attempt := 1; attempt <= attempts && probeError(ctx) == nil; attempt++ {
+		var d context.Context
+		var stop context.CancelFunc
+		if resumed && attempt == attempts {
+			// A fresh map and TCP handshake share only the original time left.
+			d, stop = context.WithCancel(ctx)
+		} else {
+			d, stop = context.WithTimeout(ctx, dialLimit)
+		}
+		err = r.probe(d)
+		// Immediate dial errors (even DeadlineExceeded) still need time for
+		// the peer map to converge. A full first timeout already provided it.
+		exhausted := resumed && probeError(d) == context.DeadlineExceeded
+		stop()
+		if err == nil {
+			return ""
+		}
+		if attempt < attempts && !exhausted {
 			select {
 			case <-ctx.Done():
-				continue
 			case <-time.After(time.Duration(attempt) * backoff):
 			}
 		}
-		d, stop := context.WithTimeout(ctx, dialLimit)
-		var dest target
-		dest, err = r.resolve(d)
-		if err == nil {
-			var conn net.Conn
-			conn, err = r.dial(d, "tcp", dest.addr)
-			if err == nil {
-				err = d.Err()
-				if err == nil {
-					r.mu.Lock()
-					r.warm, r.peer = conn, dest
-					r.expiry = time.AfterFunc(3*time.Second, r.discardWarm)
-					r.mu.Unlock()
-					stop()
-					return ""
-				}
-				conn.Close()
-			}
-		}
-		stop()
 	}
 	if parent.Err() == context.Canceled {
 		return "closed"
 	}
-	if parent.Err() == context.DeadlineExceeded {
+	if probeError(parent) == context.DeadlineExceeded || resumed && probeError(ctx) == context.DeadlineExceeded {
 		return "timeout"
 	}
 	if errors.Is(err, errMissing) {

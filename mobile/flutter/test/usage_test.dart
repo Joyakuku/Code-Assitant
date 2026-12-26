@@ -273,6 +273,33 @@ void main() {
       await done(t);
     });
   }
+  testWidgets(
+    'draft counters open the bound local section and cleanup never deletes on entry',
+    (t) async {
+      await start();
+      await settings(t);
+      await tap(t, find.text('草稿与本机待发'));
+      expect(find.text('输入框草稿'), findsOneWidget);
+      await tap(t, find.text('输入框草稿'));
+      expect(find.text('保留的草稿'), findsOneWidget);
+      await t.pageBack();
+      await t.pumpAndSettle();
+      await tap(t, find.text('清理本机数据'));
+      expect(find.text('清除图片缓存'), findsOneWidget);
+      expect(find.text('清除未完成的下载'), findsOneWidget);
+      expect(find.text('清除此账号的离线内容'), findsOneWidget);
+      await tap(t, find.text('按保存时间清理'));
+      expect(find.text('清理 30 天前的副本'), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      await t.pageBack();
+      await t.pumpAndSettle();
+      expect((await shelf.list()).isNotEmpty, isTrue);
+      expect(w.draft, '保留的草稿');
+      await done(t);
+    },
+  );
+
   testWidgets('return from management refreshes counts and keeps draft', (
     t,
   ) async {

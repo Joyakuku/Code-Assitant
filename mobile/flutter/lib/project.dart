@@ -415,7 +415,21 @@ class ProjectReader {
     }),
   );
 
-  Future<ProjectResult> read(ProjectQuery query) async {
+  Future<ProjectResult> read(
+    ProjectQuery query, {
+    ProjectQuery? stagedOrigin,
+  }) async {
+    if (stagedOrigin != null) {
+      _check(
+        query.tool == ProjectTool.diff &&
+            query.section == 'staged' &&
+            stagedOrigin.tool == ProjectTool.status &&
+            stagedOrigin.section == 'staged' &&
+            stagedOrigin.version == query.version &&
+            stagedOrigin.offset == query.offset &&
+            _version.hasMatch(query.version),
+      );
+    }
     final chat = snapshot.chat, path = query.route(chat);
     bool allowed() =>
         current &&
@@ -465,17 +479,22 @@ class ProjectReader {
     final response = await _readOnce(path);
     _check(allowed());
     if (query.tool == ProjectTool.diff) {
-      final status = ProjectQuery(
-        ProjectTool.status,
-        offset: query.offset,
-        version: query.version,
-      );
+      // A filtered staged page and the all-changes list have independent
+      // offsets. Confirm membership in exactly the index the user inspected.
+      final status =
+          stagedOrigin ??
+          ProjectQuery(
+            ProjectTool.status,
+            offset: query.offset,
+            version: query.version,
+          );
       final verified = ProjectResult(
         status,
         await w.io.request(status.route(chat)),
       );
       _check(
         allowed() &&
+            (stagedOrigin == null || verified.data['section'] == 'staged') &&
             verified.items.any(
               (r) =>
                   r.target?.path == query.path &&

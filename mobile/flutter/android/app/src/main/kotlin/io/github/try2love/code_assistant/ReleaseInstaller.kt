@@ -35,7 +35,7 @@ internal class ReleaseInstaller(private val activity: Activity) {
 
     fun info(): Map<String, Any> {
         val app = installed()
-        return mapOf("build" to build(app), "version" to app.versionName.orEmpty(),
+        return mapOf("package" to app.packageName, "build" to build(app), "version" to app.versionName.orEmpty(),
             "signer" to signer(app), "cache" to stage.path)
     }
 

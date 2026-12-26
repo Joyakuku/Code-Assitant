@@ -1,5 +1,5 @@
 import { QuotaView, QuotaWindow } from '../services/ProviderQuota';
-import { ReadingAction } from './ActionButton';
+import { ActionButton, ReadingAction } from './ActionButton';
 import { PageMetrics, TypeScale } from './TypeScale';
 
 @Component
@@ -30,6 +30,7 @@ export struct QuotaPanel {
   @Prop view: QuotaView | null = null;
   @Prop busy: boolean = false;
   refresh: () => void = () => {};
+  manage?: () => void;
   build() {
     Column({ space: PageMetrics.group }) {
       Row({ space: PageMetrics.pair }) {
@@ -49,6 +50,9 @@ export struct QuotaPanel {
         Text(this.busy ? '正在读取额度' : this.view?.message || '请刷新额度')
           .fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.subtle'))
           .wordBreak(WordBreak.BREAK_WORD).width('100%')
+      }
+      if (!this.busy && this.view?.unsupported && this.manage) {
+        ActionButton({ label: '查看应用管理', quiet: true, secondary: true, action: () => this.manage?.() })
       }
       if (this.view?.balance) {
         Text(this.view.balance).fontSize(TypeScale.brand).fontFeature('"tnum" on')

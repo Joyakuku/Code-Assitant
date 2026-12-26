@@ -7,6 +7,32 @@ import 'package:uuid/uuid.dart';
 import 'release_package.dart';
 import 'transport.dart';
 
+enum UpdateStep {
+  current,
+  incompatible,
+  available,
+  paused,
+  interrupted,
+  verifying,
+  preparing,
+  authorization,
+  signature,
+  installation,
+  permission,
+  downloaded,
+}
+
+/// A UI hint about a native handoff, never an authorization token. Retained
+/// across a trip to Settings only for the same account, package and signer.
+class _InstallHandoff {
+  _InstallHandoff(this.scope, this.signer, this.release);
+  final String scope, signer;
+  final Release release;
+  bool permission = false;
+  bool matches(String owner, InstalledApp app) =>
+      owner == scope && release.package == app.package && signer == app.signer;
+}
+
 /// One owner at a time. The updater cannot reconnect, start a node, or join a
 /// background reader. It uses the already authenticated foreground transport.
 class ReleaseController extends ChangeNotifier {
@@ -26,7 +52,48 @@ class ReleaseController extends ChangeNotifier {
   bool get gatewayNewer =>
       gateway != null && gateway!.build > gateway!.data['gatewayBuild'];
   bool get pendingSignature =>
-      _operation != null && (latest?.state == 'unknown' || _receiptDenied);
+      _differentReceipt ||
+      _operation != null && (latest?.state != 'installed' || _receiptDenied);
+  bool _differentReceipt = false;
+  bool get canReviewSignature => pendingSignature && !_differentReceipt;
+  _InstallHandoff? _handoff;
+  bool get installerPending =>
+      app != null && _handoff?.matches(_scope, app!) == true;
+  bool get permissionPending => installerPending && _handoff!.permission;
+  String _gatewayPaused = '', _cancelled = '';
+  final _unconfirmed = <String>{};
+  final _interrupted = <String>{};
+
+  UpdateStep step(Release r) {
+    final desktop = r.platform == 'gateway';
+    if (desktop ? !gatewayNewer : !newer) return UpdateStep.current;
+    if (!r.compatible) return UpdateStep.incompatible;
+    if (!desktop) {
+      if (pendingSignature) return UpdateStep.signature;
+      if (installerPending && _handoff!.release.id == r.id) {
+        return permissionPending
+            ? UpdateStep.permission
+            : UpdateStep.installation;
+      }
+      if (downloaded) {
+        return r.authorized ? UpdateStep.downloaded : UpdateStep.authorization;
+      }
+    } else if (r.ready) {
+      return UpdateStep.downloaded;
+    }
+    if (_unconfirmed.contains(r.id)) return UpdateStep.verifying;
+    if (desktop
+        ? _gatewayPaused == r.id
+        : _paused == r.id && _cancelled != r.id) {
+      return UpdateStep.paused;
+    }
+    if (r.state == 'downloading') return UpdateStep.preparing;
+    if (_interrupted.contains(r.id) || r.state == 'failed') {
+      return UpdateStep.interrupted;
+    }
+    return UpdateStep.available;
+  }
+
   bool _receiptDenied = false;
   String get gatewayVersion => str((gateway ?? latest)?.data['gatewayVersion']);
   bool busy = false, checking = true, automatic = true, autoDownload = false;
@@ -47,7 +114,10 @@ class ReleaseController extends ChangeNotifier {
     _active = () => false;
     _canInstall = () async => false;
     _operation = null;
-    _receiptDenied = false;
+    _receiptDenied = _differentReceipt = false;
+    _gatewayPaused = _cancelled = '';
+    _unconfirmed.clear();
+    _interrupted.clear();
     latest = gateway = _transfer = null;
     app = null;
     _scope = _settings = _skipped = _paused = message = failure = '';
@@ -77,6 +147,7 @@ class ReleaseController extends ChangeNotifier {
     _run((ticket) async {
       final installed = await InstalledApp.read();
       _guard(ticket);
+      if (_handoff?.matches(scope, installed) != true) _handoff = null;
       app = installed;
       _settings = 'release-settings:$scope:${installed.channel}';
       final raw = await io.read(_settings);
@@ -86,6 +157,7 @@ class ReleaseController extends ChangeNotifier {
       autoDownload = prefs['download'] == true;
       _skipped = str(prefs['skip']);
       _paused = str(prefs['pause']);
+      _cancelled = str(prefs['cancelled']);
       if (automatic) await _check(ticket, false);
     });
     _timer = Timer.periodic(const Duration(hours: 6), (_) {
@@ -114,6 +186,10 @@ class ReleaseController extends ChangeNotifier {
       await action(ticket);
     } catch (e) {
       if (ticket != _epoch || e is _Interrupted) return;
+      final transfer = _transfer;
+      if (transfer != null && !install && !_unconfirmed.contains(transfer.id)) {
+        _interrupted.add(transfer.id);
+      }
       failure = switch (e) {
         FormatException() => '版本或签名校验失败，请重新检查更新。',
         GatewayHttpFailure(status: 403) => '设备未获授权，请在电脑上核对。',
@@ -166,6 +242,8 @@ class ReleaseController extends ChangeNotifier {
           'download': download,
           'skip': skip,
           'pause': paused,
+          if (_cancelled.isNotEmpty && paused == _cancelled)
+            'cancelled': _cancelled,
         }),
       );
 
@@ -187,6 +265,9 @@ class ReleaseController extends ChangeNotifier {
     _guard(ticket);
     final r = await _verifier.verify(raw, channel, platform: platform);
     _guard(ticket);
+    if (platform == 'android' && r.package != app!.package) {
+      throw const _UpdateError('该版本属于另一安装包，请使用与本机包名和签名一致的版本。');
+    }
     if (expected != null &&
         (expected.id != r.id ||
             expected.seq != r.seq ||
@@ -206,7 +287,11 @@ class ReleaseController extends ChangeNotifier {
 
   Future<void> check({bool manual = true}) =>
       _run((ticket) => _check(ticket, manual));
-  Future<void> _check(int ticket, bool manual) async {
+  Future<void> _check(
+    int ticket,
+    bool manual, {
+    bool allowDownload = true,
+  }) async {
     latest = null;
     downloaded = false;
     final r = await _query(
@@ -223,16 +308,65 @@ class ReleaseController extends ChangeNotifier {
             saved['device'] == r.device
         ? saved['operation'] as String?
         : null;
+    _differentReceipt = raw != null && _operation == null;
     latest = r;
+    if (_differentReceipt) {
+      message = '上次签名属于其他版本或设备，请在电脑上核对后再处理。';
+      return;
+    }
     if (!newer) {
       message = '已是最新版本';
-      if (raw != null) await io.save(_operationKey, null);
+      if (raw != null && app?.build == r.build && app?.version == r.version) {
+        await io.save(_operationKey, null);
+        _guard(ticket);
+        _operation = null;
+      }
       return;
     }
     if (!r.compatible) {
       message = '请先在电脑上升级网关，再检查更新。';
       return;
     }
+    await _reconcile(ticket, r, allowDownload: allowDownload);
+  }
+
+  // A manual review can read the original receipt or the current download
+  // status. It never starts a download, signature, or Android installer.
+  Future<void> review(Release expected) => _run((ticket) async {
+    final desktop = expected.platform == 'gateway';
+    if (!identical(expected, desktop ? gateway : latest) ||
+        !expected.compatible) {
+      return;
+    }
+    if (!desktop && _differentReceipt) {
+      message = '请在电脑上核对原版本与设备的签名记录。';
+      return;
+    }
+    if (!desktop && _operation != null) {
+      await _reconcile(ticket, expected, allowDownload: false);
+      return;
+    }
+    final r = await _query(ticket, 'status', expected: expected);
+    _unconfirmed.remove(r.id);
+    if (desktop) {
+      gateway = r;
+      message = r.ready
+          ? '网关已下载，请在电脑上确认安装。'
+          : r.state == 'downloading'
+          ? '电脑正在下载网关。'
+          : '网关下载已停止。';
+      return;
+    }
+    latest = r;
+    downloaded = false;
+    await _reconcile(ticket, r, allowDownload: false);
+  });
+
+  Future<void> _reconcile(
+    int ticket,
+    Release r, {
+    required bool allowDownload,
+  }) async {
     if (_operation != null) {
       try {
         latest = await _query(
@@ -271,8 +405,17 @@ class ReleaseController extends ChangeNotifier {
     }
     if (r.local && latest!.ready) {
       downloaded = true;
-      message = '电脑已备好安装包，确认安装后使用原密钥签名。';
-    } else if (autoDownload && !skipped && _paused != r.id) {
+      message = _operation != null
+          ? '已核对原签名，仍需确认安装。'
+          : r.authorized
+          ? '电脑已备好安装包，确认安装后使用原密钥签名。'
+          : '需要电脑授权';
+    } else if (allowDownload &&
+        autoDownload &&
+        !skipped &&
+        _paused != r.id &&
+        !_unconfirmed.contains(r.id) &&
+        r.state != 'downloading') {
       checking = false;
       await _prepare(ticket);
     }
@@ -281,17 +424,26 @@ class ReleaseController extends ChangeNotifier {
   Future<void> download() => _run(_prepare, transfer: true);
   Future<void> _prepare(int ticket) async {
     final r = latest!;
-    if (!newer || !r.compatible || pendingSignature) return;
+    if (!newer ||
+        !r.compatible ||
+        pendingSignature ||
+        _unconfirmed.contains(r.id) ||
+        r.state == 'downloading' ||
+        downloaded) {
+      return;
+    }
     _transfer = r;
     if (_paused == r.id) {
       await _save(automatic, autoDownload, _skipped, '');
       _guard(ticket);
-      _paused = '';
+      _paused = _cancelled = '';
     }
+    _interrupted.remove(r.id);
     message = '电脑正在下载更新';
     notifyListeners();
     Release next = r;
     if (!r.ready) {
+      _unconfirmed.add(r.id);
       next = await _query(
         ticket,
         'download',
@@ -299,6 +451,8 @@ class ReleaseController extends ChangeNotifier {
         expected: r,
       );
       next = await _poll(ticket, next, signing: false);
+      _unconfirmed.remove(r.id);
+      latest = next;
     }
     if (!next.ready) throw const _UpdateError('电脑未能完成下载，请重试。');
     latest = _transfer = next;
@@ -363,19 +517,24 @@ class ReleaseController extends ChangeNotifier {
     busy = false;
     await _run((ticket) async {
       if (r.platform == 'gateway') {
+        _unconfirmed.add(r.id);
         gateway = await _query(
           ticket,
           'cancel',
           expected: r,
           args: {'seq': r.seq},
         );
-        message = '电脑网关下载已暂停';
+        _unconfirmed.remove(r.id);
+        _gatewayPaused = r.id;
+        message = gateway!.ready ? '网关已下载，请在电脑上确认安装。' : '电脑网关下载已暂停';
         return;
       }
+      _cancelled = '';
       _paused = r.id;
       await _save(automatic, autoDownload, _skipped, _paused);
       _guard(ticket);
       if (!r.ready) {
+        _unconfirmed.add(r.id);
         latest = await _query(
           ticket,
           'cancel',
@@ -383,9 +542,22 @@ class ReleaseController extends ChangeNotifier {
           expected: r,
         );
       }
+      _unconfirmed.remove(r.id);
       message = '下载已暂停';
     });
   }
+
+  // Pausing has already released this device's server-side interest. End
+  // the local task without deleting a package shared by another consumer.
+  Future<void> cancelPaused(Release expected) => _run((ticket) async {
+    if (!identical(expected, latest) || step(expected) != UpdateStep.paused) {
+      return;
+    }
+    _cancelled = expected.id;
+    await _save(automatic, autoDownload, _skipped, _paused);
+    _guard(ticket);
+    message = '已取消本次下载。已缓存的内容保留，后续下载需主动开始。';
+  });
 
   Future<void> checkGateway() => _run((ticket) async {
     gateway = null;
@@ -399,7 +571,17 @@ class ReleaseController extends ChangeNotifier {
 
   Future<void> downloadGateway() => _run((ticket) async {
     final r = gateway;
-    if (r == null || !r.compatible || !gatewayNewer || r.ready) return;
+    if (r == null ||
+        !r.compatible ||
+        !gatewayNewer ||
+        r.ready ||
+        _unconfirmed.contains(r.id) ||
+        r.state == 'downloading') {
+      return;
+    }
+    _gatewayPaused = '';
+    _interrupted.remove(r.id);
+    _unconfirmed.add(r.id);
     _transfer = r;
     message = '正在下载电脑网关';
     notifyListeners();
@@ -410,6 +592,7 @@ class ReleaseController extends ChangeNotifier {
       expected: r,
     );
     gateway = await _poll(ticket, response, signing: false);
+    _unconfirmed.remove(r.id);
     if (!gateway!.ready) throw const _UpdateError('网关下载中断，请重新下载。');
     message = '网关已下载，安装仍需在电脑命令行确认。';
   }, transfer: true);
@@ -421,18 +604,44 @@ class ReleaseController extends ChangeNotifier {
     await io.save(_operationKey, null);
     _guard(ticket);
     _operation = null;
-    await _check(ticket, false);
+    _differentReceipt = _receiptDenied = false;
+    await _check(ticket, false, allowDownload: false);
+  });
+
+  Future<void> reviewInstallation() => _run((ticket) async {
+    final handoff = _handoff;
+    if (handoff == null || !installerPending) return;
+    final installed = await InstalledApp.read();
+    _guard(ticket);
+    if (!identical(handoff, _handoff) || !handoff.matches(_scope, installed)) {
+      throw const _UpdateError('应用或账号已变化，请重新核对安装版本。');
+    }
+    final target = handoff.release;
+    if (installed.build == target.build &&
+        installed.version == target.version) {
+      app = installed;
+      downloaded = false;
+      message = '已安装 ${installed.version}';
+    } else {
+      message = handoff.permission
+          ? '如已允许安装，请再次确认。'
+          : '尚未核对到目标版本。如需继续，请再次确认安装。';
+    }
+    _handoff = null;
   });
 
   Future<void> install(Release confirmed, bool Function() visible) => _run((
     ticket,
   ) async {
+    String? submitted;
     final clock = Stopwatch()..start();
     Future<void> ensureSafe() async {
       _guard(ticket);
       if (!visible() ||
           !identical(confirmed, latest) ||
           !downloaded ||
+          (_operation != null && _operation != submitted && pendingSignature) ||
+          _differentReceipt ||
           !newer ||
           !confirmed.compatible ||
           !confirmed.authorized ||
@@ -467,7 +676,7 @@ class ReleaseController extends ChangeNotifier {
           }),
         );
         _guard(ticket);
-        _operation = operation;
+        _operation = submitted = operation;
         await ensureSafe();
         message = '等待电脑使用原密钥签名';
         notifyListeners();
@@ -505,11 +714,14 @@ class ReleaseController extends ChangeNotifier {
       throw const FormatException();
     }
     await ensureSafe();
+    final handoff = _handoff = _InstallHandoff(_scope, app!.signer, r);
     final result = await PrivateTransport.channel.invokeMethod<String>(
       'openRelease',
       {'token': token},
     );
+    handoff.permission = result == 'permission';
     _guard(ticket);
+    latest = finalState;
     message = result == 'permission' ? '允许此应用安装更新后，请返回再次确认。' : '请在系统安装器中确认。';
   }, install: true);
 }

@@ -186,6 +186,14 @@ test('A08 distinct queue and steer submissions require the original turn, use on
   }
 });
 
+test('P1 197 mismatched approval receipt stays locked across new command controllers', async t => {
+  const f=await fixture(t),card={id:'question',version:'2'.repeat(24)};
+  f.proof.approvals=[card];f.live={...f.proof};
+  f.respond=async()=>({status:'submitted',version:'3'.repeat(24)});
+  const submit=()=>f.commands().control(f.proof,card,{decision:'decline'});
+  assert.equal(await submit(),'mismatch');assert.equal(await submit(),'blocked');assert.equal(f.posts().length,1);
+});
+
 test('A08 control rechecks version, account and turn, never repeats a lost request', async t => {
   const f = await fixture(t);
   Object.assign(f.proof, {activeTurn:'t',stopVersion:'1'.repeat(24)});
@@ -390,6 +398,72 @@ test('A08 current desktop plan initializes only a blank editor, preserving subse
   draft.fields.text='pending'; draft.plan=true;
   transfer.refresh({...f.live,workMode:'default'}); assert.equal(draft.plan,true);
   assert.equal(draft.fields.text,'pending'); assert.equal(f.calls.length,0);
+});
+
+test('ordinary DSH sends text with a fresh delivery receipt and never inherits locked actions',async t=>{
+  const f=await fixture(t), session=JSON.stringify(['deepseek','local','session-42']);
+  Object.assign(f.proof,{verifiedSession:session,page:{session,title:'DSH'},sideChats:false});
+  f.live={...f.proof};
+  const {draft,transfer}=await f.open();
+  draft.fields.text='plain message';
+  await draft.store();
+  assert.equal(draft.canAttach,false);
+  assert.equal(draft.skillsEnabled(),false);
+  assert.equal(draft.quotable(),true);
+  for(const change of [{canCompose:false},{directory:'/changed'},{draftAccount:digest('0')},
+    {webVersion:'7'.repeat(24)},{modes:[]}]){
+    f.live={...f.proof,...change};
+    assert.equal(await transfer.submit('send'),'blocked');
+  }
+  assert.equal(f.calls.length,0);
+  f.live={...f.proof};
+  assert.equal(await transfer.submit('send'),'submitted');
+  assert.equal(f.calls.length,2);
+  const [get,post]=f.calls;
+  assert.equal(get.path,post.path);
+  assert.equal(get.body,null);
+  assert.match(post.path,/^\/api\/desktop-sessions\/deepseek\/delivery\?sessionId=session-42&/);
+  assert(post.path.includes('&account='+f.proof.draftAccount+'&gatewayId='+f.account.gateway));
+  assert.deepEqual(post.body,{id:post.body.id,sessionId:'session-42',mode:'send',text:'plain message'});
+});
+
+test('DSH rejects locked extras on an ordinary proof and a changed version before dispatch',async t=>{
+  const f=await fixture(t), session=JSON.stringify(['deepseek','local',f.root]);
+  Object.assign(f.proof,{verifiedSession:session,page:{session}});
+  const text={id:randomUUID(),mode:'send',text:'plain'};
+  const submit=body=>f.commands().send(f.proof,body,async()=>true,async()=>true);
+  f.live={...f.proof};
+  for(const change of [{attachments:[randomUUID()]},{references:[{}]},{workMode:'default'},{webVersion:'a'.repeat(24)}]){
+    assert.equal(await submit({...text,...change}),'blocked');
+  }
+  f.proof.webVersion='b'.repeat(24);
+  f.live.webVersion='c'.repeat(24);
+  assert.equal(await submit(text),'blocked');
+  assert.equal(f.calls.length,0);
+  f.live.webVersion=f.proof.webVersion;
+  assert.equal(await submit(text),'submitted');
+  assert.match(f.posts()[0].path,/deepseek\/delivery/);
+});
+
+test('DSH permissions bind confirmation to the same enabled label and scope', async t=>{
+  const f=await fixture(t), session=JSON.stringify(['deepseek','local',f.root]);
+  Object.assign(f.proof,{verifiedSession:session,page:{session},webVersion:'7'.repeat(24),
+    permissionRuntime:'dsh',permissionMode:'ask'});
+  f.live={...f.proof};
+  const option={value:'audit',label:'仅审阅',description:'只读'};
+  let current=option;
+  f.respond=({body})=>body ? {status:'accepted',id:body.id,mode:body.mode} :
+    {mode:'ask',modes:['ask','audit'],options:[current]};
+  const commands=f.commands(), catalog=await commands.permissions(f.proof);
+  for(const override of [{disabled:true},{available:false},{label:'已改变'},{description:'新范围'}]){
+    current={...option,...override};
+    assert.equal(await commands.permission(f.proof,'audit',true,catalog),'blocked');
+  }
+  current=option;
+  assert.equal(await commands.permission(f.proof,'audit',false,catalog),'blocked');
+  assert.equal(f.posts().length,0);
+  assert.equal(await commands.permission(f.proof,'audit',true,catalog),'applied');
+  assert.equal(f.posts().length,1);
 });
 
 test('A08 conversation permissions read the actual options and require a second full-access confirmation',async t=>{
@@ -704,4 +778,19 @@ test('temporary draft capacity refuses a new save without evicting existing unse
   const first=await open(children[0]); assert.equal(first.fields.text,'保留0');
   first.fields.text='继续写'; assert(await first.save()); await first.release();
   assert.equal(f.posts().length,0);
+});
+
+
+test('A06 recovery cannot release an old command between proof, editor check and dispatch',async t=>{
+ for(const at of ['auth','editor','claim']){
+  const f=await fixture(t),{draft,transfer}=await f.open();
+  f.reader.actionEpoch=3;
+  draft.fields.text='保留文字';await draft.store();
+  const target=at==='auth'?f.reader:draft,method=at==='auth'?'commandAccess':at==='editor'?'unchanged':'claim';
+  const original=target[method].bind(target);
+  target[method]=async(...args)=>{const result=await original(...args);f.reader.actionEpoch++;return result;};
+  assert.equal(await transfer.submit('send'),at==='claim'?'unknown':'blocked',at);
+  assert.equal(f.posts().length,0,at);
+  assert.equal(draft.pending().length,at==='claim'?1:0,at);
+ }
 });

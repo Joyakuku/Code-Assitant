@@ -5,6 +5,7 @@ import { PageMetrics, TypeScale } from './TypeScale';
 export struct CommandMenu {
   @Prop names: string[] = [];
   @Prop query: string = '';
+  @Prop goalPending: boolean = false;
   choose: (name: string, query: string) => void = () => {};
   build() {
     Scroll() {
@@ -21,6 +22,7 @@ export struct CommandMenu {
             .padding({ left: PageMetrics.group, right: PageMetrics.group })
             .borderRadius(PageMetrics.corner).backgroundColor(Color.Transparent)
             .accessibilityText('/' + name + '，' + commandLabel(name))
+            .enabled(name !== 'goal' || !this.goalPending)
             .onClick(() => this.choose(name, this.query))
         }, (name: string) => name)
       }.width('100%')

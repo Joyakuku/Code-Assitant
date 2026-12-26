@@ -1,3 +1,4 @@
+import 'agent_notice.dart';
 import 'passive_scope.dart';
 import 'offline_process.dart';
 import 'dart:convert';
@@ -87,6 +88,7 @@ class OfflineCapture {
             'attachments',
           ])
             row[key],
+          if (row['kind'] == 'subAgentActivity') pureAgentNotice(row),
         ],
     ]);
     _guard(content(page) == content(tail));
@@ -122,6 +124,7 @@ class OfflineCapture {
       final wire = await w.api.page(
         s.chat,
         'mode=older&limit=50&before=${encode(cursor)}',
+        prose: s.separateProse,
       );
       _guard(safePage(s, wire));
       final page = rows(wire['rows']);
@@ -239,12 +242,17 @@ class OfflineBatch extends PassiveScope {
   final List<Chat> candidates;
   bool started = false;
   final saved = <String>{}, skipped = <String>{}, failed = <String>{};
-  String title = '';
-  int count = 0;
+  String title = '', status = '正在核对离线存储…';
+  int count = 0, stepCount = 0, savedFiles = 0;
   @override
   bool get current => super.current && w.archiveAvailable;
 
-  Future<void> run(Set<String> keys, void Function() update) async {
+  Future<void> run(
+    Set<String> keys,
+    void Function() update, {
+    bool processes = false,
+    bool attachments = false,
+  }) async {
     final targets = candidates.where((c) => keys.contains(c.key)).toList();
     check(
       !started &&
@@ -258,6 +266,7 @@ class OfflineBatch extends PassiveScope {
     for (final chat in targets) {
       if (!current) break;
       title = chat.title;
+      status = '正在核对对话…';
       count = 0;
       update();
       try {
@@ -267,14 +276,24 @@ class OfflineBatch extends PassiveScope {
         if (old != null) {
           skipped.add(chat.key);
         } else {
-          await OfflineCapture._passive(this, s).capture(
+          final capture = OfflineCapture._passive(this, s);
+          await capture.capture(
             history: true,
+            processes: processes,
+            attachments: attachments,
             progress: (n) {
               count = n;
+              status = capture.committing
+                  ? '正在保存本机副本…'
+                  : capture.status.isEmpty
+                  ? '已读取 $n 条消息'
+                  : capture.status;
               if (current) update();
             },
           );
           saved.add(chat.key);
+          stepCount += capture.stepCount;
+          savedFiles += capture.savedFiles;
         }
       } catch (_) {
         if (!current) break;

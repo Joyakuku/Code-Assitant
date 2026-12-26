@@ -104,10 +104,10 @@ const catalog = () => ({host:'local',entry:'codex',connected:true,offset:0,
 test('A02 folded groups aggregate live activity, clear stale marks, retain filters',()=>{
   const model=new WorkspaceCatalog(), data=catalog(); model.replace(data);
   model.updateActivity('local',ids,ids.map((id,i)=>({id,host:'local',status:'active',awaitingResponse:i===1,connected:i!==2})));
-  const list=()=>model.rows('',false,'');
+  const list=()=>model.rows('');
   model.toggle(list()[0].key); assert.equal(list().length,1);
   assert.equal(list()[0].running,1); assert.equal(list()[0].awaiting,1);
-  assert.equal(model.rows('task1',false,'')[1].awaiting,1);
+  assert.equal(model.rows('task1')[1].awaiting,1);
   model.replace(data); assert.equal(list()[0].running,1);
   model.replace({...data,connected:false}); assert.equal(list()[0].running+list()[0].awaiting,0);
   model.updateActivity('local',ids,[{id:ids[1],host:'elsewhere',connected:true,status:'active'}]);
@@ -128,7 +128,7 @@ test('A02 one visible SSE feed coalesces invalidations and ignores cancelled rep
   await new Promise(resolve=>setTimeout(resolve,150));
   assert.deepEqual([subscriptions,lists,reads],[1,1,1]);
   feed.stop(); finish([{id:ids[0],host:'local',connected:true,status:'active'}]); await new Promise(setImmediate);
-  assert.equal(stops,2);assert.equal(paints,0);assert.equal(model.rows('',false,'')[1].running,0);
+  assert.equal(stops,2);assert.equal(paints,0);assert.equal(model.rows('')[1].running,0);
 });
 
 test('A04 session actions keep open contours and theme-specific contrast',()=>{
@@ -210,16 +210,16 @@ test('stream focus defers burst reads once, cancels old projection, keeps denial
   const part=(a,b)=>src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
   const methods=part('  private syncStreamFocus()', "  @Prop @Watch('presentationChanged') presented:")+
     part('  private hint(valid:', '  // Process details')+
-    part('  private async refreshRecent(', '  @State copying:');
+    part('  private async refreshRecent(', '  @State composing:');
   const jobs=new Map();let next=0;
   const C=runInNewContext(stripTypeScriptTypes('class Reader { '+methods+' }\nReader'),{
     setTimeout:fn=>{jobs.set(++next,fn);return next;},clearTimeout:id=>jobs.delete(id)});
   for(const side of [true,false]){
     const page=new C();let reads=0,cancels=0,projection=0,resolve;
     const proof={page:{session:'same'}};
-    Object.assign(page,{side,attached:true,proof,streamFocused:false,presented:true,liveGeneration:1,liveTimer:-1,
-      canPrepend:true,liveRead:{cancel(){cancels++;},refresh(){reads++;return new Promise(r=>resolve=r);}},
-      motion:{stop(){},paragraphs:{skip(){}}},cancelBodyRecovery(){},cancelChunk(){},remember(){projection++;},cancelCopy(){},closeBlock(){},setComposer(){},
+    Object.assign(page,{recentRecovery:{reset(){}},historyRecovery:{reset(){}},side,attached:true,proof,streamFocused:false,presented:true,liveGeneration:1,liveTimer:-1,
+      canPrepend:true,liveRead:{interruptActions(){},cancel(){cancels++;},refresh(){reads++;return new Promise(r=>resolve=r);}},
+      motion:{stop(){},paragraphs:{skip(){}}},cancelBodyRecovery(){},cancelChunk(){},remember(){projection++;},closeBlock(){},setComposer(){},
       draft:{value:'pending'},route:{anchorKey:'k'},first:4});
     const old=page.refreshRecent('tail');
     page.streamFocused=true;page.presented=false;page.syncStreamFocus();page.syncStreamFocus();
@@ -527,6 +527,52 @@ test('P1 live-to-final handoff flushes a last line once, holds complete markup, 
   assert.equal(reopened.staged,-1);assert.equal(reopened.blocks.length,9);
 });
 
+test('P1 only two sealed blocks ahead shorten the current fade, without exposing or skipping the next block',()=>{
+  const ask=row('问',{role:'user',key:'q'});
+  for (const final of [false,true]) {
+    const win=paragraphWindow(),text='甲\n\n乙\n\n丙\n\n丁\n\n';
+    win.source.load([ask]);
+    const reply=final?row(text,{turnStatus:'completed',phase:'final_answer'}):row(text);
+    win.source.update([ask,reply],true,true);
+    const v=win.mount(),durations=[];
+    for(let i=0;i<4;i++){
+      assert.equal(v.staged,i);assert.equal(v.blocks.length,i+1);
+      const ticket=v.ticket;
+      win.measure(0);
+      for(let frame=0;frame<24&&v.staged===i;frame++)win.frame();
+      const fades=win.draws.filter(draw=>draw.ticket===ticket&&draw.alpha>0&&draw.alpha<1);
+      assert(fades.every(draw=>draw.shown===i+1));durations.push(fades.length);
+    }
+    assert.deepEqual(durations,[5,5,9,9],'90 ms versus 165 ms at 60 Hz');
+    assert.equal(v.staged,-1);assert.deepEqual(Array.from(v.blocks,b=>b.text),['甲','乙','丙','丁']);
+  }
+  for(const tail of ['乙\n\n未完成','乙\n\n\n\n','~~~\n内容\n\n围栏中\n\n','$$\n内容\n\n公式中\n\n']){
+    const win=paragraphWindow();
+    win.source.load([ask]);win.source.update([ask,row('甲\n\n'+tail)],true,true);
+    const v=win.mount();win.measure(0);
+    for(let frame=0;frame<10;frame++)win.frame();
+    assert.equal(v.staged,0);assert(win.alpha>0 && win.alpha<1,tail);win.interrupt();
+  }
+});
+
+test('P1 reconnect during the third fast fade releases the remaining text without replay or another scroll',()=>{
+  const win=paragraphWindow(),ask=row('问',{role:'user',key:'q'});
+  const text=Array.from({length:10},(_,i)=>'段落'+i).join('\n\n')+'\n\n';
+  win.source.load([ask]);win.source.update([ask,row(text)],true,true);
+  const v=win.mount();
+  for(let i=0;i<2;i++){
+    win.measure(0);for(let frame=0;frame<18&&v.staged===i;frame++)win.frame();
+  }
+  assert.equal(v.staged,2);win.measure(0);
+  for(let frame=0;frame<4;frame++)win.frame();
+  assert(win.alpha>0&&win.alpha<1);
+  const y=win.y;
+  win.source.update([ask,row(text+'接续')],true,false);
+  for(let frame=0;frame<10&&win.frames.length;frame++)win.frame();
+  assert.equal(v.staged,-1);assert.equal(v.blocks.length,11);assert.equal(v.blocks.at(-1).text,'接续');
+  assert.equal(v.sealedEnds.length,0);assert.equal(win.frames.length,0);assert.equal(win.y,y);
+});
+
 test('P1 stop, reduce motion, skip, lost transport and a corrected prefix cannot replay or drop text',()=>{
   for(const action of ['touch','reduce','skip','resume','detach']){
     const win=paragraphWindow(), question=row('问',{role:'user',key:'q'});
@@ -616,6 +662,75 @@ test('A07 replacing an evicted tool before the viewport never exposes a temporar
   assert.deepEqual(events,[['=',1,5,'visible'],['+',5,6,'visible']]);
   assert.equal(source.getData(3),before[3]);assert.notEqual(source.getData(1).renderId,before[1].renderId);
   assert.match(read('pages/ReadingPage'),/maintainVisibleContentPosition\(true\)/);
+});
+
+test('A07 mixed process keys never remove equal slots between surviving prose while other rows arrive',()=>{
+  for(const inserted of [0,6]){
+    const source=new ReadingSource(),events=[];
+    const make=key=>row(key,{key,version:key,role:key.startsWith('p')?'process':'assistant',phase:'commentary'});
+    const before=['q','A','p1','B','p2','C','p3','D'].map(make);
+    const next=['q','A','p4','B','p5','C','p6','D'];next.splice(inserted,0,'extra');
+    source.load(before);
+    const mounted=source.items.slice();
+    const record=(op,i)=>{
+      const keys=Array.from(source.items,r=>r.key);
+      assert.equal(keys[i],next[i]);assert.equal(keys.length,new Set(keys).size);
+      const visible=keys.filter(k=>k!=='extra');
+      assert.equal(visible[1],'A'); assert.equal(visible[3],'B'); assert.equal(visible[5],'C');
+      assert(visible[2].startsWith('p')&&visible[4].startsWith('p'));
+      events.push([op,i]);
+    };
+    source.registerDataChangeListener({onDataChange:i=>record('=',i),onDataAdd:i=>record('+',i),
+      onDataDelete:i=>events.push(['-',i]),onDataReloaded:()=>assert.fail('full reload')});
+    source.update(next.map(make));
+    assert.deepEqual(Array.from(source.items,r=>r.key),next);
+    const replacements=events.filter(e=>e[0]==='=').map(e=>e[1]);
+    assert.deepEqual(replacements,inserted===0?[3,5,7]:[2,4]);
+    for(const key of ['A','B','C','D'])assert.equal(source.getData(next.indexOf(key)),mounted.find(r=>r.key===key));
+    for(const index of replacements)assert(!mounted.some(r=>r.renderId===source.getData(index).renderId));
+    assert.deepEqual(events.filter(e=>e[0]==='-'),inserted===0?[]:[['-',6]]);
+  }
+});
+
+test('A07 bounded replacements publish once, never pair across survivors or affect ordinary directory diffs',()=>{
+  const patch=runInNewContext(stripTypeScriptTypes(read('services/RowUpdates'))+'\npatchRows');
+  const run=(keys,targets,slots=true)=>{
+    const exposed=keys.slice(),mirror=keys.slice(),events=[];
+    const record=(op,i)=>{
+      if(op==='-')mirror.splice(i,1);
+      else if(op==='+')mirror.splice(i,0,targets[i]);
+      else mirror[i]=targets[i];
+      assert.deepEqual(exposed,mirror);assert.equal(new Set(exposed).size,exposed.length);
+      events.push(op+i);
+    };
+    patch(exposed,targets,[{onDataAdd:i=>record('+',i),onDataDelete:i=>record('-',i),
+      onDataChange:i=>record('=',i),onDataReloaded:()=>assert.fail()}],keys,targets,targets.map(()=>false),slots);
+    assert.deepEqual(exposed,targets);return events;
+  };
+  const old=['a','x','y','b','c'],next=['new','a','q','r','b','c'];
+  assert.deepEqual(run(old,next),['+0','=2','=3']);
+  assert.deepEqual(run(old,next,false),['-2','-1','+0','+2','+3']);
+  for(const [before,after] of [
+    [old,['new','a','q','b','c']],
+    [old,['new','a','q','r','s','b','c']],
+    [old,['new','a','b','q','r','c']],
+    [old,['new','a','q','r','c','b']],
+    [['x','a','b','c'],['y','a','new','b','c']],
+    [['a','b','x'],['new','a','b','y']]
+  ])assert.deepEqual(run(before,after),run(before,after,false));
+  const untouched=old.slice();patch(untouched,next,[],old,next,[],true);assert.deepEqual(untouched,old);
+});
+
+test('A07 bounded replacements scan a mixed window only a linear number of times',()=>{
+  const patch=runInNewContext(stripTypeScriptTypes(read('services/RowUpdates'))+'\npatchRows');
+  const keys=['a0'],targets=['new','a0'];
+  for(let i=1;i<=512;i++){keys.push('old'+i,'a'+i);targets.push('new'+i,'a'+i);}
+  const source=keys.slice();let added=0,rebound=0,lookups=0;
+  const counted=items=>new Proxy(items,{get(list,key){if(typeof key==='string'&&/^\d+$/.test(key))lookups++;return list[key];}});
+  patch(source,targets,[{onDataAdd(){added++;},onDataChange(){rebound++;},
+    onDataDelete:()=>assert.fail(),onDataReloaded:()=>assert.fail()}],counted(keys),counted(targets),targets.map(()=>true),true);
+  assert.deepEqual(source,targets);assert.equal(added,1);assert.equal(rebound,keys.length);
+  assert(lookups<keys.length*24,'window lookups: '+lookups);
 });
 
 test('A07 structural edits ahead of the reader retain the visible identity and publish real insertions and deletions',()=>{

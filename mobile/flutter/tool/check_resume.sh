@@ -6,13 +6,13 @@ serial=${CODE_ASSISTANT_EMULATOR:?Use the isolated emulator}
 [[ "$serial" =~ ^emulator-[0-9]+$ ]]
 device() { adb -s "$serial" "$@"; }
 [[ "$(device shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]]
-app=io.github.try2love.code_assistant
+app=io.github.try2love.code_assistant.preview
 flutter build apk --no-pub --debug --target-platform android-x64 -t test/resume_preview.dart
 device install -r build/app/outputs/flutter-apk/app-debug.apk
 previous=''
 for state in STAGED_OK RESUME_OK; do
   device shell am force-stop "$app"
-  device shell am start -W -n "$app/.MainActivity" >/dev/null
+  device shell am start -W -n "$app/io.github.try2love.code_assistant.MainActivity" >/dev/null
   pid=$(device shell pidof "$app" | tr -d '\r')
   [[ -n "$pid" && "$pid" != "$previous" ]]
   previous=$pid

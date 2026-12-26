@@ -277,6 +277,8 @@ void main() {
     );
     await t.pumpAndSettle();
     for (final value in ['书房', '']) {
+      await t.tap(find.byTooltip('电脑操作').first);
+      await t.pumpAndSettle();
       await t.tap(find.text('重命名电脑'));
       await t.pumpAndSettle();
       await t.enterText(find.byType(TextFormField), value);

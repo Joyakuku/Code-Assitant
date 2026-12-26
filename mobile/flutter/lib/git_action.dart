@@ -163,7 +163,8 @@ class GitIntent {
     this.origin, {
     this.branch = '',
     this.revision = '',
-  }) : ledger = GitLedger(reader) {
+  }) : ledger = GitLedger(reader),
+       _permit = reader.w.writePermit {
     final q = origin.query;
     switch (q.tool) {
       case ProjectTool.diff:
@@ -197,6 +198,7 @@ class GitIntent {
   }
   final ProjectReader reader;
   final GitLedger ledger;
+  final Object? _permit;
   final GitAction action;
   final ProjectResult origin;
   final String branch, revision;
@@ -208,8 +210,25 @@ class GitIntent {
       posted = false,
       cancelled = false;
   final _paths = <String>{};
+  final _pages = <List<String>>[];
+  ProjectQuery? _nextStaged;
+  bool _reading = false;
   Iterable<String> get paths => _paths;
-  bool get ready => _ready && !_consumed && !cancelled;
+  int get stagedPages => _pages.length;
+  bool get moreStaged => _nextStaged != null;
+  bool get valid =>
+      !cancelled &&
+      _permit != null &&
+      _permit == reader.w.writePermit &&
+      reader.current &&
+      gitWritable(reader.w.view);
+  bool get ready => _ready && !_consumed && !_reading && valid;
+  List<String> stagedFiles(int index) {
+    _check();
+    _require(index >= 0 && index < stagedPages);
+    return _pages[index];
+  }
+
   String get title => action == GitAction.commit && _state?.merging == true
       ? '完成合并'
       : action.title;
@@ -223,9 +242,7 @@ class GitIntent {
         match['current'] == false;
   }
 
-  void _check() {
-    _require(!cancelled && reader.current && gitWritable(reader.w.view));
-  }
+  void _check() => _require(valid);
 
   Future<GitState> _inspect({String input = ''}) async {
     _check();
@@ -303,41 +320,110 @@ class GitIntent {
     _state = state;
     _expected = state.version;
     if (action == GitAction.commit) {
-      ProjectQuery? q = ProjectQuery(
+      _nextStaged = ProjectQuery(
         ProjectTool.status,
         version: _expected,
         section: 'staged',
       );
-      while (q != null) {
-        _check();
-        final result = await reader.read(q);
-        _check();
-        final data = result.data;
-        _require(
-          data['section'] == 'staged' &&
-              data['branch'] == state.branch &&
-              data['scope'] == '.' &&
-              data['total'] == state.staged &&
-              data['commit'] == state.commit &&
-              data['offset'] == _paths.length,
-        );
-        for (final row in rows(data['entries'])) {
-          final path = str(row['path']);
-          _require(
-            projectPath(path) &&
-                _paths.add(path) &&
-                row['untracked'] != true &&
-                row['conflict'] != true &&
-                str(row['index']).isNotEmpty &&
-                row['index'] != '.',
-          );
-        }
-        q = result.next;
-        _require(_paths.length == (q?.offset ?? state.staged));
-      }
+      await nextStaged();
+    } else {
+      _check();
+      _ready = true;
     }
+  }
+
+  // Each page is requested by the reviewer. Validate all of it before
+  // publishing any path, and block execution until we cover the exact total.
+  Future<void> nextStaged() async {
+    final query = _nextStaged, state = _state;
     _check();
-    _ready = true;
+    _require(!_reading && !_consumed && query != null && state != null);
+    _reading = true;
+    try {
+      final result = await reader.read(query!);
+      _check();
+      final data = result.data;
+      _require(
+        data['section'] == 'staged' &&
+            data['version'] == state!.version &&
+            data['branch'] == state.branch &&
+            data['scope'] == '.' &&
+            data['total'] == state.staged &&
+            data['commit'] == state.commit &&
+            data['operation'] == state.data['operation'] &&
+            data['offset'] == _paths.length,
+      );
+      final additions = <String>{};
+      final entries = rows(data['entries']);
+      _require(
+        data['entries'] is List &&
+            entries.length == (data['entries'] as List).length,
+      );
+      for (final row in entries) {
+        final path = str(row['path']);
+        _require(
+          projectPath(path) &&
+              !_paths.contains(path) &&
+              additions.add(path) &&
+              row['untracked'] == false &&
+              row['conflict'] == false &&
+              str(row['index']).isNotEmpty &&
+              row['index'] != '.',
+        );
+      }
+      final next = result.next;
+      _require(
+        _paths.length + additions.length == (next?.offset ?? state!.staged),
+      );
+      _paths.addAll(additions);
+      if (additions.isNotEmpty) _pages.add(List.unmodifiable(additions));
+      _nextStaged = next;
+      _ready = next == null;
+    } catch (_) {
+      cancelled = true;
+      rethrow;
+    } finally {
+      _reading = false;
+    }
+  }
+
+  Future<ProjectResult> stagedDiff(int page, String path) async {
+    _check();
+    _require(!_consumed && !_reading && stagedFiles(page).contains(path));
+    _reading = true;
+    try {
+      final offset = page * 200;
+      final result = await reader.read(
+        ProjectQuery(
+          ProjectTool.diff,
+          section: 'staged',
+          offset: offset,
+          version: _expected,
+          path: path,
+        ),
+        stagedOrigin: ProjectQuery(
+          ProjectTool.status,
+          section: 'staged',
+          offset: offset,
+          version: _expected,
+        ),
+      );
+      _check();
+      _require(
+        const [
+          'diff',
+          'binary',
+          'submodule',
+          'large',
+        ].contains(result.data['kind']),
+      );
+      return result;
+    } catch (_) {
+      cancelled = true;
+      rethrow;
+    } finally {
+      _reading = false;
+    }
   }
 
   Future<String> execute(String input) async {
@@ -374,12 +460,13 @@ class GitIntent {
       await w.io.save(ledger.key, marker);
       try {
         _check();
+        _require(w.projectWriteCurrent);
         posted = true;
         final receipt = await w.io.request(
           chat.route('workspace/git-action'),
           body,
         );
-        _require(reader.current);
+        _require(reader.current && w.projectWriteCurrent);
         final result = obj(receipt['state']), outcome = receipt['outcome'];
         _require(
           result['available'] == true &&
@@ -405,7 +492,9 @@ class GitIntent {
         await w.io.save(ledger.key, null);
         return unfinished ? '合并尚未完成，请检查冲突和暂存内容' : '$title已完成';
       } catch (_) {
-        if (!posted) await w.io.save(ledger.key, null);
+        if (!posted && await w.io.read(ledger.key) == marker) {
+          await w.io.save(ledger.key, null);
+        }
         rethrow;
       }
     });

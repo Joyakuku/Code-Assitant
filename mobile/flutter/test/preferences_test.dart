@@ -320,13 +320,8 @@ void main() {
       expect(find.text('智能保持'), findsOneWidget);
       expect(find.textContaining('当前网关不支持后台同步'), findsOneWidget);
       for (final item in [('持久在线', 'always'), ('关闭', 'off')]) {
-        await tap(
-          t,
-          find.descendant(
-            of: find.byType(ChoiceChip),
-            matching: find.text(item.$1),
-          ),
-        );
+        await tap(t, find.text('后台保持'));
+        await tap(t, find.text(item.$1));
         expect(w.preferences.background, item.$2);
         expect(w.preferences.alerts, isFalse);
       }
@@ -353,7 +348,9 @@ void main() {
       await tap(t, find.byTooltip('对话列表'));
       await tap(t, find.byTooltip('设置'));
       await tap(t, find.text('外观'));
+      await tap(t, find.text('主题'));
       await tap(t, find.text('深色'));
+      await tap(t, find.text('对话字号'));
       await tap(t, find.text('大'));
       expect(w.preferences.fontSize, 20);
       expect(
@@ -405,7 +402,7 @@ void main() {
       t.view.physicalSize = const Size(320, 600);
       t.view.viewInsets = const FakeViewPadding(bottom: 325);
       await t.pumpAndSettle();
-      await t.enterText(find.widgetWithText(TextField, '搜索项目或对话'), '接口');
+      await t.enterText(find.widgetWithText(TextField, '搜索对话'), '接口');
       await t.pumpAndSettle();
       await t.scrollUntilVisible(
         find.text('整理接口文档'),

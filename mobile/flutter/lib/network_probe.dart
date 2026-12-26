@@ -72,6 +72,9 @@ class NetworkProbeController extends ChangeNotifier {
     result = null;
   }
 
+  /// Stop as soon as the test route is popped, before its exit animation.
+  void stop() => _clear();
+
   void _checkOwner() {
     if (_owner != null && _current != _owner) {
       _clear();

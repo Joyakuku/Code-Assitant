@@ -75,7 +75,7 @@ function identityFixture(){
     bind:async()=>{state.binds++;return account;},status:async(_,value)=>{state.status=value;}};
   const Identity=component('NativeIdentity',{GatewayHttp,DeviceBinding,util:{TextDecoder:{create:()=>({decodeToString:bytes=>new TextDecoder().decode(bytes)})}}});
   const identity=new Identity(archive,guard);identity.authorized=()=>state.confirmed++;
-  return Object.assign(state,{identity,account,connect:()=>identity.connect(origin,7,()=>state.active)});
+  return Object.assign(state,{identity,account,DeviceBinding,connect:()=>identity.connect(origin,7,()=>state.active)});
 }
 test('A02 A06 native cold start and resume require the same verified identity and archive revision', async()=>{
   const f=identityFixture();await f.connect();
@@ -88,11 +88,12 @@ test('A02 A06 native cold start and resume require the same verified identity an
   assert(!f.identity.owns(f.account,origin));
 });
 test('A03 A04 late, unauthenticated and incomplete proofs cannot open a workspace',async()=>{
-  for(const scenario of ['late','background','unauthenticated','incomplete','insecure']){
+  for(const scenario of ['late','background','unauthenticated','incomplete','insecure','revoked']){
     const f=identityFixture();f.gate=Promise.withResolvers();
     const result=f.connect();await new Promise(setImmediate);
     if(scenario==='late')f.identity.detach();
     if(scenario==='background')f.active=false;
+    if(scenario==='revoked')f.auth.authStatus='revoked';
     if(scenario==='unauthenticated')f.auth.authenticated=false;
     if(scenario==='incomplete')delete f.auth.sessionSync.identity;
     if(scenario==='insecure')f.header='codex_mobile_session='+'x'.repeat(42)+'; HttpOnly';
@@ -111,9 +112,9 @@ test('A14 prior binding evidence survives an empty address list',async()=>{
 });
 
 test('only unavailable transport can defer cold identity proof, without binding or granting access',async()=>{
-  for(const httpStatus of [408,502,503,504,401,403,302,500]){
+  for(const httpStatus of [408,429,502,503,504,401,403,302,500,501]){
     const f=identityFixture();f.httpStatus=httpStatus;
-    if([408,502,503,504].includes(httpStatus))assert.equal(await f.connect(),false);
+    if([408,429,502,503,504].includes(httpStatus))assert.equal(await f.connect(),false);
     else await assert.rejects(f.connect());
     assert.deepEqual([f.confirmed,f.binds,f.captures],[0,0,0]);
   }
@@ -142,4 +143,33 @@ test('a cold denial retires the matching saved preview grant, never a replacemen
     assert.equal(rejected,['denied','explicit','different'].includes(mode)?1:0,mode);
     assert.equal(f.confirmed,0);
   }
+});
+
+test('A06 same-cookie replacement, cancellation and a later verification retire old resume results before any revocation',async()=>{
+ for(const scenario of ['binding','cancel','superseded','revision']){
+  const f=identityFixture();await f.connect();
+  let rejected=0;f.identity.unauthorized=()=>rejected++;
+  const gate=Promise.withResolvers();
+  f.identity.resumeHttp.json=()=>gate.promise;
+  const old=f.identity.verifyResume(origin,7);
+  if(scenario==='binding')f.DeviceBinding.revision=1;
+  if(scenario==='cancel')f.identity.cancelResume();
+  if(scenario==='revision')f.revision='2';
+  if(scenario==='superseded'){
+   f.identity.resumeHttp.json=async()=>f.auth;
+   assert.equal(await f.identity.verifyResume(origin,7),true);
+  }
+  gate.reject(Error('HTTP 403'));
+  assert.equal(await old,scenario==='revision'?false:null);
+  assert.equal(rejected,0);assert(!f.cleared);assert(!f.status);
+  assert(f.identity.owns(f.account,origin));
+ }
+});
+
+
+test('A06 a revoked resume takes precedence over contradictory authenticated fields',async()=>{
+ const f=identityFixture();await f.connect();
+ f.auth.authStatus='revoked';
+ assert.equal(await f.identity.verifyResume(origin,7),false);
+ assert.equal(f.status,'unknownRejected');assert(!f.identity.owns(f.account,origin));
 });

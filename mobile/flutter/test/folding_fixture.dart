@@ -76,6 +76,7 @@ class FoldingFixture extends Fixture {
               'role': 'activity',
               'kind': 'commandExecution',
               'key': 'cmd',
+              if (messages[1]['processAlert'] == 'failed') 'status': 'failed',
               'turnId': 't',
               'title': '运行测试',
               'activityInputLength': 12,

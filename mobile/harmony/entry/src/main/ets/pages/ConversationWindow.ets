@@ -12,13 +12,14 @@ struct ConversationWindow {
   build() {
     Column() {
       Row() {
-        Text('独立阅读').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).layoutWeight(1)
+        Text('只读 · 此窗口不会切换主聊').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).layoutWeight(1)
         ActionButton({ label: '关闭', quiet: true, action: () => this.view?.close() })
       }.width('100%').padding({ left: PageMetrics.inset, right: PageMetrics.pair })
       Divider().color($r('app.color.separator'))
       if (this.view) {
         Column() {
           NativeReadingPage({ readingOnly: true, auxiliary: true, initialProof: this.view.proof,
+            windowCurrent: () => !!this.view && this.view === SessionWindow.current,
             online: this.view.reader, display: this.view.display, registerBack: (handler) => { this.back = handler; },
             close: () => this.view?.close(), unavailable: () => this.view?.close(), reject: () => this.view?.close() })
         }.layoutWeight(1).width('100%')

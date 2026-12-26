@@ -1,20 +1,33 @@
 import 'dart:async';
 import 'timeline_gap.dart';
+import 'agent_capsule.dart';
+import 'task_page.dart';
+import 'tasks.dart';
 import 'timing.dart';
 import 'chat_timeline.dart';
 import 'question_button.dart';
 import 'search_controls.dart';
+import 'message_search.dart';
 import 'search_mark.dart';
 import 'message_paths.dart';
+import 'chat_links.dart';
+import 'reply_files.dart' show displayReference, citationSyntax;
+import 'reference_inline.dart';
 import 'reply_layout.dart';
 import 'reply_badge.dart';
 import 'message_header.dart';
+import 'context_compaction.dart';
 import 'app_theme.dart';
+import 'composer_options.dart';
+import 'model_directory.dart' show effortLabels;
 export 'app_theme.dart' show CodeLayout;
 import 'quote_bar.dart';
+import 'quote_reading.dart';
+import 'quote_selection.dart';
 import 'draft_cursor.dart';
-import 'outbox_page.dart';
 import 'composer.dart';
+import 'composer_goal.dart';
+import 'composer_field.dart';
 import 'slash_input.dart';
 import 'command_bar.dart';
 import 'body_reader.dart';
@@ -27,7 +40,6 @@ import 'passive_scope.dart';
 import 'turn_page.dart';
 import 'reading_preview.dart';
 import 'answer_controls.dart';
-import 'answers.dart';
 import 'reading_position.dart';
 import 'queue_page.dart';
 import 'composer_controls.dart';
@@ -226,6 +238,7 @@ class _ConversationState extends State<Conversation>
     if (!mounted || !scroll.hasClients) return;
     selectionHold = false;
     scroll.jumpTo(scroll.position.maxScrollExtent);
+    widget.w.showLatestHistory();
     if (!following) {
       clearPosition();
       searchHit = null;
@@ -296,7 +309,7 @@ class _ConversationState extends State<Conversation>
       });
     }
     localFrame = local != null;
-    if (s != null) {
+    if (s != null && !w.onlineActionsPaused) {
       lastStatus = timelineStatus(
         s,
         online:
@@ -305,11 +318,28 @@ class _ConversationState extends State<Conversation>
             !w.pickerPaused &&
             !w.error.startsWith('更新失败'),
       );
+      if (lastStatus == '等待你的确认' &&
+          w.recovery.compose &&
+          !w.busy &&
+          !w.projectBusy &&
+          !w.picking &&
+          w.pending.isEmpty) {
+        final cards = s.cards;
+        if (cards.isNotEmpty &&
+            cards.length == rows(s.meta['requests']).length &&
+            !w.questionForms.compact(cards) &&
+            cards.every(w.questionForms.available)) {
+          lastStatus = '';
+        }
+      }
     }
     final key = (s, local, local?.revision, w.messages, w.answers);
     final changed = _projectionKey != key;
     if (changed && local != null) {
-      _layout = TurnLayout.local(local.mountedRows ?? local.rows);
+      _layout = TurnLayout.local(
+        local.mountedRows ?? local.rows,
+        gaps: local.mountedGaps,
+      );
       _projectionKey = key;
     } else if (changed && s != null) {
       _layout = turns.project(
@@ -317,6 +347,7 @@ class _ConversationState extends State<Conversation>
         w.messages,
         w.answers,
         complete: (row) => w.bodies.presentedComplete(s, row),
+        verified: (row) => w.bodies.complete(s, row),
       );
       _projectionKey = key;
       w.screenRows(_layout);
@@ -352,6 +383,8 @@ class _ConversationState extends State<Conversation>
     } else if (arrival || local?.newTail == true) {
       _newTail = true;
     }
+    // A paused subscription invalidates live actions and status. Already
+    // verified paragraphs keep their cursor instead of flushing the backlog.
     final presentTail =
         s != null &&
         tail.canAnimate &&
@@ -360,7 +393,7 @@ class _ConversationState extends State<Conversation>
         !handingOff &&
         !w.suspended &&
         !w.pickerPaused &&
-        !w.error.startsWith('更新失败');
+        (w.inlineSyncError || !w.error.startsWith('更新失败'));
     final items = projected;
     final c = Theme.of(context).colorScheme;
     if (following && changed && (local?.mountedRows == null || localArrival)) {
@@ -395,13 +428,20 @@ class _ConversationState extends State<Conversation>
                     items[i],
                     local.prefs.fontSize.toDouble(),
                   ) ??
-                  LocalMessage(items[i], local.prefs.fontSize.toDouble())
+                  LocalMessage(
+                    items[i],
+                    local.prefs.fontSize.toDouble(),
+                    binding: local.binding,
+                    deferActions: layout.deferred.containsKey(items[i]),
+                    reserveActions: layout.reserved.contains(items[i]),
+                  )
             : SearchMark.apply(
                 following ? null : searchHit,
                 items[i],
                 Message(
                   w,
                   items[i],
+                  layout: layout,
                   processFrames: processFrames,
                   turnOpen: layout.expanded.contains(items[i]),
                   follow: presentTail && w.messages.lastOrNull == items[i],
@@ -489,6 +529,23 @@ class _ConversationState extends State<Conversation>
                   ? null
                   : w.bodies.searchable(w.view!, w.messages),
               onMove: (next) => w.locate(searchTicket, next),
+              onSearch: (term) {
+                final hit = searchHit;
+                if (hit is! SearchCursor || searchTicket != w.generation) {
+                  return;
+                }
+                Navigator.push<void>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => MessageSearch(
+                      w,
+                      searchTicket,
+                      initialQuery: term,
+                      initialOrigin: hit.origin,
+                    ),
+                  ),
+                );
+              },
               onReturn: () {
                 final hit = searchHit;
                 if (hit is! SearchCursor || searchTicket != w.generation) {
@@ -623,7 +680,8 @@ class _ConversationState extends State<Conversation>
                                 SliverToBoxAdapter(
                                   child: TimelineStatus(
                                     lastStatus,
-                                    pending: localFrame,
+                                    pending:
+                                        localFrame || w.onlineActionsPaused,
                                   ),
                                 ),
                             ],
@@ -647,22 +705,57 @@ class _ConversationState extends State<Conversation>
                           label: const Text('正在找回阅读位置，点按取消'),
                         ),
                       ),
-                    )
-                  else if (!following)
-                    Positioned(
-                      bottom: 10,
-                      right: 18,
-                      child: IconButton.filledTonal(
-                        tooltip: _newTail ? '有新消息，回到底部' : '回到底部',
-                        onPressed: jump,
-                        icon: Badge(
-                          isLabelVisible: local?.newTail == true || _newTail,
-                          child: const Icon(Icons.arrow_downward_rounded),
-                        ),
-                      ),
-                    )
-                  else if (presentTail)
-                    latestShortcut(),
+                    ),
+                  Positioned(
+                    left: 8,
+                    right: 14,
+                    bottom: 5,
+                    child: AgentDock(
+                      key: ValueKey((w.connection, w.generation, s?.binding)),
+                      events: w.agentNotices,
+                      canPresent: () =>
+                          mounted &&
+                          s != null &&
+                          !s.deep &&
+                          !localFrame &&
+                          !w.seeking &&
+                          !w.suspended &&
+                          !w.pickerPaused &&
+                          w.connected &&
+                          !w.onlineActionsPaused &&
+                          w.view?.binding == s.binding &&
+                          w.view?.canReadTasks == true,
+                      open: (id) {
+                        if (s == null ||
+                            w.view?.binding != s.binding ||
+                            w.view?.canReadTasks != true) {
+                          return;
+                        }
+                        final reader = TaskReader(w);
+                        if (!reader.current || s.deep) return;
+                        Navigator.of(context).push<void>(
+                          MaterialPageRoute(
+                            builder: (_) => TaskPage(reader, agentId: id ?? ''),
+                          ),
+                        );
+                      },
+                      shortcut: w.seeking
+                          ? null
+                          : !following
+                          ? IconButton.filledTonal(
+                              tooltip: _newTail ? '有新消息，回到底部' : '回到底部',
+                              onPressed: jump,
+                              icon: Badge(
+                                isLabelVisible:
+                                    local?.newTail == true || _newTail,
+                                child: const Icon(Icons.arrow_downward_rounded),
+                              ),
+                            )
+                          : presentTail
+                          ? latestShortcut()
+                          : null,
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -709,8 +802,10 @@ class _ConversationState extends State<Conversation>
     final w = widget.w, s = w.view!;
     final reuse =
         s.active &&
+        !w.onlineActionsPaused &&
         s.cards.isEmpty &&
         w.pending.isEmpty &&
+        w.session.editor.next.text.isEmpty &&
         !w.busy &&
         !w.projectBusy &&
         !w.picking &&
@@ -730,6 +825,7 @@ class _ConversationState extends State<Conversation>
             s.canStop,
             s.writable,
             s.canModel,
+            s.canPermissions,
             s.canAttachSession,
             s.desktopReadHint,
             canUpload(s),
@@ -758,21 +854,34 @@ class _ConversationState extends State<Conversation>
         }
         final controls = ComposerControls(w), input = SlashInput(w.draft);
         final tools = _toolDisplay = (
-          hint: s.writable
+          hint: s.connectOnSend
+              ? (s.desktopReadHint.isEmpty
+                    ? '发消息给 Codex，发送时连接原会话'
+                    : s.desktopReadHint)
+              : s.writable
               ? '发消息给 ${s.chat.entry.deep ? 'DeepSeek' : 'Codex'}'
               : s.desktopReadHint.isNotEmpty && !s.canAttachSession
               ? s.desktopReadHint
               : '当前只读，可编辑草稿',
           label: [
-            str(s.meta['model']).isEmpty ? '模型' : str(s.meta['model']),
-            if (str(s.meta['effort']).isNotEmpty) str(s.meta['effort']),
+            w.modelLabel(s),
+            if (str(s.meta['effort']).isNotEmpty)
+              effortLabels[s.meta['effort']] ?? str(s.meta['effort']),
           ].join(' · '),
-          attach:
-              !s.cards.any(w.questionForms.manual) &&
-              (canUpload(s) || canReferenceProject(s)),
+          permission: composerPermission(s),
           stop: s.canStop,
         );
-        final locked = w.busy || w.projectBusy || w.pending.isNotEmpty;
+        final showGoal =
+            showGoalSummary(s) &&
+            !input.reserved &&
+            (input.match == null ||
+                input.matches(controls.commands.keys).isEmpty);
+        final editingLocked = w.busy || w.projectBusy || w.pending.isNotEmpty;
+        final locked = editingLocked || w.onlineActionsPaused;
+        final explainPause =
+            w.onlineActionsPaused &&
+            !editingLocked &&
+            (w.draft.trim().isNotEmpty || w.files.isNotEmpty);
         return ConstrainedBox(
           constraints: BoxConstraints(
             maxHeight:
@@ -788,7 +897,7 @@ class _ConversationState extends State<Conversation>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                if (s.canAttachSession && w.pending.isEmpty)
+                if (s.canAttachSession && !s.connectOnSend && w.pending.isEmpty)
                   TextButton.icon(
                     onPressed: locked || w.reading || w.picking
                         ? null
@@ -815,9 +924,15 @@ class _ConversationState extends State<Conversation>
                             }
                           },
                     icon: const Icon(Icons.link_rounded),
-                    label: Text(s.chat.entry.wsl ? '恢复 WSL 会话' : '连接原桌面会话'),
+                    label: Text(
+                      w.attachingSession
+                          ? '正在连接…'
+                          : s.chat.entry.wsl
+                          ? '恢复 WSL 会话'
+                          : '连接原桌面会话',
+                    ),
                   ),
-                if (s.cards.isNotEmpty && !s.cards.any(w.questionForms.manual))
+                if (s.cards.isNotEmpty && !w.questionForms.compact(s.cards))
                   QuestionButton(
                     w.questionForms,
                     s.cards,
@@ -846,41 +961,21 @@ class _ConversationState extends State<Conversation>
                       }
                     },
                   ),
-                if (w.canCheckMessage && s.rootWriter)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: TextButton.icon(
-                      icon: const Icon(Icons.playlist_play),
-                      label: const Text('查看队列与本机记录'),
-                      onPressed: w.busy || w.projectBusy
-                          ? null
-                          : () {
-                              final ticket = w.generation;
-                              Navigator.push<void>(
-                                context,
-                                MaterialPageRoute(
-                                  builder: (_) => QueuePage(w, s, ticket),
-                                ),
-                              );
-                            },
-                    ),
-                  ),
                 if (w.pending.isNotEmpty)
-                  TextButton(
-                    onPressed: w.busy || w.projectBusy
-                        ? null
-                        : () => inspectPending(context, w),
-                    child: Text(
-                      w.canCheckMessage
-                          ? '查询发送回执 · 不会自动重发'
-                          : '操作结果待核对 · 不会自动重发',
-                    ),
-                  ),
+                  PendingActionBar(w, s)
+                else if (w.session.editor.next.text.isNotEmpty)
+                  _RetainedDraft(w, w.session.editor.next),
                 if (w.outbox.occupied)
                   TextButton.icon(
                     onPressed: w.busy || w.projectBusy
                         ? null
-                        : () => showOutbox(context, w),
+                        : () => showMessageManager(
+                            context,
+                            w,
+                            s,
+                            w.generation,
+                            section: MessageSection.local,
+                          ),
                     icon: const Icon(Icons.outbox_outlined),
                     label: Text(
                       w.outbox.damaged
@@ -888,15 +983,21 @@ class _ConversationState extends State<Conversation>
                           : '本机待发 ${w.outbox.items.length} 条 · 手动处理',
                     ),
                   ),
-                if (!input.reserved) LiveSend(w, s),
-                Container(
-                  margin: const EdgeInsets.fromLTRB(12, 6, 12, 10),
-                  padding: const EdgeInsets.fromLTRB(12, 4, 8, 7),
-                  decoration: BoxDecoration(
-                    color: c.surfaceContainerLow,
-                    border: Border.all(color: c.outlineVariant),
-                    borderRadius: BorderRadius.circular(26),
+                if (showGoal)
+                  GoalSummary(
+                    s,
+                    w.busy ||
+                            w.projectBusy ||
+                            w.onlineActionsPaused ||
+                            w.suspended ||
+                            w.pickerPaused
+                        ? null
+                        : () => controls.run(context, 'goal'),
                   ),
+                Container(
+                  margin: EdgeInsets.fromLTRB(12, showGoal ? 0 : 6, 12, 10),
+                  padding: const EdgeInsets.fromLTRB(12, 4, 8, 7),
+                  decoration: composerSurface(c),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -934,28 +1035,36 @@ class _ConversationState extends State<Conversation>
                           child: AttachmentBar(w),
                         ),
                       if (w.projectBusy) const LinearProgressIndicator(),
-                      TextField(
-                        key: inputKey,
-                        controller: editor,
-                        readOnly: locked,
-                        onTap: w.cancelSeek,
-                        onChanged: (text) =>
-                            w.edit(text, selection: editor.selection),
-                        minLines: 1,
-                        maxLines: MediaQuery.sizeOf(context).height < 520
-                            ? 2
-                            : 5,
-                        decoration: InputDecoration(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 12,
+                      if (w.canCheckMessage)
+                        _NextField(w.session.editor.next, inputKey)
+                      else
+                        ComposerField(
+                          key: inputKey,
+                          controller: editor,
+                          readOnly: editingLocked,
+                          onTap: w.cancelSeek,
+                          onChanged: (text) =>
+                              w.edit(text, selection: editor.selection),
+                          minLines: 1,
+                          maxLines: MediaQuery.sizeOf(context).height < 520
+                              ? 2
+                              : 5,
+                          decoration: InputDecoration(
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 12,
+                            ),
+                            hintText: tools.hint,
                           ),
-                          hintText: tools.hint,
                         ),
-                      ),
                       Row(
                         children: [
-                          if (s.cards.any(w.questionForms.manual))
+                          _ComposerTools(
+                            onPressed: locked
+                                ? null
+                                : () => controls.menu(context),
+                          ),
+                          if (w.questionForms.compact(s.cards))
                             QuestionButton(
                               w.questionForms,
                               s.cards,
@@ -974,38 +1083,39 @@ class _ConversationState extends State<Conversation>
                                 }
                               },
                               compact: true,
-                            )
-                          else if (tools.attach)
-                            IconButton(
-                              tooltip: '添加附件',
-                              icon: const Icon(Icons.add_circle_outline),
-                              onPressed: locked || w.files.length >= 10
-                                  ? null
-                                  : () => chooseAttachment(context, w),
                             ),
                           Expanded(
-                            child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: TextButton.icon(
-                                onPressed: locked || !s.canModel
-                                    ? null
-                                    : () => models(context, w, s),
-                                icon: const Icon(Icons.tune_rounded, size: 18),
-                                label: Text(
-                                  tools.label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
+                            child: ComposerOptions(
+                              model: tools.label,
+                              permission: tools.permission,
+                              chooseModel: locked || !s.canModel
+                                  ? null
+                                  : () => models(context, w, s),
+                              choosePermission: locked || !s.canPermissions
+                                  ? null
+                                  : () => controls.run(context, 'permissions'),
                             ),
                           ),
-                          IconButton(
-                            tooltip: '对话工具',
-                            onPressed: locked
-                                ? null
-                                : () => controls.menu(context),
-                            icon: const Icon(Icons.grid_view_rounded, size: 21),
-                          ),
+                          if (s.canStop)
+                            ComposerStop(
+                              onPressed: locked
+                                  ? null
+                                  : () async {
+                                      final permit = w.writePermit;
+                                      if (permit != null &&
+                                          await confirm(
+                                            context,
+                                            '停止当前任务？',
+                                            '已执行的操作会保留。',
+                                            '停止',
+                                          ) &&
+                                          mounted &&
+                                          w.writePermit == permit &&
+                                          w.view?.proof == s.proof) {
+                                        await w.act(s, 'stop');
+                                      }
+                                    },
+                            ),
                           if (input.command.isNotEmpty && !s.canStop)
                             IconButton.filled(
                               tooltip: '打开指令',
@@ -1024,31 +1134,26 @@ class _ConversationState extends State<Conversation>
                                     ),
                               icon: const Icon(Icons.arrow_forward_rounded),
                             )
-                          else if (s.canStop)
-                            IconButton.filled(
-                              tooltip: '停止任务',
-                              onPressed: locked
-                                  ? null
-                                  : () async {
-                                      if (await confirm(
-                                            context,
-                                            '停止当前任务？',
-                                            '已执行的操作会保留。',
-                                            '停止',
-                                          ) &&
-                                          mounted) {
-                                        await w.act(s, 'stop');
-                                      }
-                                    },
-                              icon: const Icon(Icons.stop_rounded),
-                            )
                           else
                             IconButton.filled(
-                              tooltip: '发送',
-                              onPressed: w.canSubmit && w.draft != "/"
-                                  ? () => w.act(s, 'send')
+                              tooltip: s.active ? '发送或排队' : '发送',
+                              style: composerAction(c, paused: explainPause),
+                              onPressed: explainPause
+                                  ? () =>
+                                        noticeAnswer(context, '正在恢复连接，可继续编辑草稿')
+                                  : s.active
+                                  ? canOfferLiveSend(w, s)
+                                        ? () => chooseLiveSend(context, w, s)
+                                        : null
+                                  : w.canSubmit && w.draft != "/"
+                                  ? () => w.sendFromComposer(s)
                                   : null,
-                              icon: w.busy
+                              // Checking the original receipt is read-only. Keep
+                              // the disabled send button steady while editing
+                              // the next draft, even across a reconnect.
+                              icon:
+                                  (w.busy && w.pending.isEmpty) ||
+                                      w.attachingSession
                                   ? const SizedBox.square(
                                       dimension: 20,
                                       child: CircularProgressIndicator(
@@ -1071,12 +1176,104 @@ class _ConversationState extends State<Conversation>
   }
 }
 
+Widget sourceMessage(BuildContext context, Json row, String text, double size) {
+  if (rowPaths(row, text).isNotEmpty) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: markdown(context, text, fontSize: size).toList(),
+    );
+  }
+  return ChatSourceText(
+    text,
+    onSelectionChanged: (value, _) => ReadingSelection.changed(context, value),
+    style: TextStyle(fontSize: size, height: 1.55),
+  );
+}
+
+class UserMessageBubble extends StatelessWidget {
+  const UserMessageBubble(this.row, this.text, this.size, {super.key});
+
+  final Json row;
+  final String text;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final signed =
+        row['interaction'] != 'response' &&
+        !delegatedInput(row) &&
+        text.trim().isNotEmpty;
+    final hasLastLine = signed && text.endsWith('\n');
+    return LayoutBuilder(
+      builder: (inner, limits) {
+        final source = sourceMessage(inner, row, text, size);
+        return Container(
+          constraints: BoxConstraints(maxWidth: limits.maxWidth * .84),
+          padding: EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: signed && !hasLastLine ? 5 : 12,
+          ),
+          decoration: questionBubble(colors),
+          // Preserve the selectable source, including its final line break.
+          child: !signed
+              ? source
+              : Stack(
+                  alignment: Alignment.bottomLeft,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.only(bottom: hasLastLine ? 0 : 14),
+                      child: source,
+                    ),
+                    IgnorePointer(
+                      child: SizedBox(
+                        height: 14,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerLeft,
+                          child: Text.rich(
+                            const TextSpan(
+                              children: [
+                                TextSpan(
+                                  text: 'by-',
+                                  style: TextStyle(
+                                    fontFamily: 'serif',
+                                    fontStyle: FontStyle.italic,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                                TextSpan(
+                                  text: '碳基小模型',
+                                  style: TextStyle(letterSpacing: 1),
+                                ),
+                              ],
+                            ),
+                            maxLines: 1,
+                            style: TextStyle(
+                              fontSize: 11,
+                              height: 1.1,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+        );
+      },
+    );
+  }
+}
+
 class Message extends StatelessWidget {
   const Message(
     this.w,
     this.item, {
     super.key,
     this.window,
+    this.layout,
     this.processFrames,
     this.follow = false,
     this.arrival = false,
@@ -1084,19 +1281,20 @@ class Message extends StatelessWidget {
   });
   final bool turnOpen, follow, arrival;
   final WindowReader? window;
+  final TurnLayout? layout;
   final ProcessFrames? processFrames;
   final Workbench w;
   final Json item;
   @override
   Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    if (isContextCompaction(item)) return const ContextCompaction();
-    final user = item['role'] == 'user', text = str(item['text']);
-    final process = isProcess(item);
-    final answer = window == null ? w.answers[str(item['key'])] : null;
+    if (isContextCompaction(item)) {
+      return ContextCompaction(
+        item,
+        key: ValueKey((item['turnId'], item['key'], item['version'])),
+      );
+    }
     Reading sourceReading() =>
         window == null ? Reading(w, item) : Reading.window(window!, item);
-    final ticket = w.generation;
     void details() {
       final reading = sourceReading();
       Navigator.push(
@@ -1105,8 +1303,20 @@ class Message extends StatelessWidget {
       );
     }
 
-    if (item['role'] == 'fileChanges') return ChangeTile(sourceReading());
-    if (process) {
+    if (item['role'] == 'fileChanges') {
+      final card = ChangeTile(sourceReading());
+      if (window != null) return card;
+      final prior = layout?.afterChanges[item];
+      return ConversationChanges(
+        card,
+        card.reading.snapshot.binding,
+        item,
+        actions: prior != null && identical(w.answers[prior.key], prior)
+            ? AnswerActions(w, prior, key: ValueKey(prior.signature))
+            : null,
+      );
+    }
+    if (isProcess(item)) {
       return InlineProcess(
         sourceReading(),
         details,
@@ -1117,106 +1327,103 @@ class Message extends StatelessWidget {
         key: ValueKey(item['key']),
       );
     }
-    Widget renderBody(String value) => user
-        ? LayoutBuilder(
-            builder: (inner, limits) => Container(
-              constraints: BoxConstraints(maxWidth: limits.maxWidth * .84),
-
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              decoration: BoxDecoration(
-                color: c.primaryContainer.withValues(alpha: .58),
-                borderRadius: BorderRadius.circular(18),
-              ),
-              child: SelectableText(
-                value,
-                onSelectionChanged: (v, _) =>
-                    ReadingSelection.changed(inner, v),
-                style: TextStyle(
-                  fontSize: w.preferences.fontSize.toDouble(),
-                  height: 1.55,
-                ),
-              ),
-            ),
-          )
-        : Arrival(
-            animate: arrival && !liveCandidate(item),
-            child: ChatBody(
-              row: item,
-              text: value,
-              follow: follow,
-              arrival: arrival,
-              fontSize: w.preferences.fontSize.toDouble(),
-            ),
-          );
-    final source = sourceReading();
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-      child: Column(
-        crossAxisAlignment: user
-            ? CrossAxisAlignment.end
-            : CrossAxisAlignment.start,
-        children: [
-          if (user) MessageHeader(item),
-          if (item['kind'] == 'plan') PlanList(item),
-          ...historyBadges(
-            context,
-            item,
-            attachmentLabels(source),
-            reading: source,
-          ),
-          if (!user && item['role'] != 'assistant')
-            Text(
-              str(item['title'] ?? item['kind'] ?? item['role']),
-              style: TextStyle(color: c.primary, fontWeight: FontWeight.w600),
-            ),
-          if (source.bodyIdentity != null)
-            InlineBody(source, renderBody, key: ValueKey(item['key']))
-          else if (!user || text.isNotEmpty)
-            MessagePaths.online(source, text, renderBody(text)),
-          if (answer != null || legacyReply(item))
-            Wrap(
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (answer != null)
-                  AnswerActions(w, answer, key: ValueKey(answer.signature))
-                else if (legacyReply(item)) ...[
-                  copyButton(
-                    context,
-                    text,
-                    resolve: () => source.current ? text : null,
-                  ),
-                  if (window == null)
-                    IconButton(
-                      tooltip: '引用到草稿',
-                      icon: const Icon(Icons.format_quote_rounded, size: 20),
-                      onPressed:
-                          w.view?.writable != true ||
-                              w.busy ||
-                              w.projectBusy ||
-                              w.pending.isNotEmpty
-                          ? null
-                          : () async {
-                              try {
-                                await quoteText(
-                                  w,
-                                  ticket,
-                                  text,
-                                  source: str(item['key']),
-                                );
-                              } on StateError catch (e) {
-                                if (context.mounted) {
-                                  noticeAnswer(context, e.message);
-                                }
-                              }
-                            },
-                    ),
-                ],
-              ],
-            ),
-        ],
-      ),
+    final answer = window == null ? w.answers[str(item['key'])] : null;
+    return onlineMessage(
+      context,
+      ReadingQuote(sourceReading()),
+      arrival: arrival,
+      follow: follow,
+      deferActions: layout?.deferred.containsKey(item) == true,
+      actions: answer == null
+          ? null
+          : AnswerActions(w, answer, key: ValueKey(answer.signature)),
     );
   }
+}
+
+// Build the same body for primary, secondary and read-only windows. Each
+// caller owns its action guards and source. Keep the row subtree stable.
+Widget onlineMessage(
+  BuildContext context,
+  ReadingQuote quote, {
+  required bool arrival,
+  required bool follow,
+  required bool deferActions,
+  required Widget? actions,
+}) {
+  final source = quote.reading;
+  final item = source.root;
+  final side = source.side != null;
+  final user = item['role'] == 'user', text = str(item['text']);
+  final fontSize = source.w.preferences.fontSize.toDouble();
+  Widget renderBody(String value) => user
+      ? UserMessageBubble(item, value, fontSize)
+      : Arrival(
+          animate: arrival && !liveCandidate(item),
+          child: ChatBody(
+            row: item,
+            text: value,
+            follow: follow,
+            arrival: arrival,
+            fontSize: fontSize,
+          ),
+        );
+  return Padding(
+    padding: side
+        ? const EdgeInsets.fromLTRB(16, 10, 16, 2)
+        : const EdgeInsets.fromLTRB(16, 12, 16, 4),
+    child: Column(
+      crossAxisAlignment: user
+          ? CrossAxisAlignment.end
+          : CrossAxisAlignment.start,
+      children: [
+        if (user) MessageHeader(item),
+        if (item['kind'] == 'plan') PlanList(item),
+        ...historyBadges(
+          context,
+          item,
+          attachmentLabels(source),
+          reading: source,
+        ),
+        if (!side && !user && item['role'] != 'assistant')
+          Text(
+            str(item['title'] ?? item['kind'] ?? item['role']),
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.primary,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        if (source.bodyIdentity != null)
+          InlineBody(
+            source,
+            renderBody,
+            quote: quote,
+            key: ValueKey(item['key']),
+          )
+        else if (!user || text.isNotEmpty)
+          MessagePaths.online(source, text, quote.wrap(renderBody(text), text)),
+        if (!deferActions && (actions != null || legacyReply(item)))
+          Wrap(
+            crossAxisAlignment: side
+                ? WrapCrossAlignment.start
+                : WrapCrossAlignment.center,
+            children: [
+              if (actions != null)
+                actions
+              else ...[
+                copyButton(
+                  context,
+                  text,
+                  resolve: () => source.current ? text : null,
+                ),
+                if (source.mainChat || source.side?.view?.editable == true)
+                  LegacyReplyMenu(quote, text),
+              ],
+            ],
+          ),
+      ],
+    ),
+  );
 }
 
 Widget copyButton(
@@ -1379,28 +1586,52 @@ Iterable<Widget> markdown(
     r'^ {0,3}(([`~])\2{2,})([^\n]*)\n([\s\S]*?)(?:(^ {0,3}\1\2*[ \t]*\r?$)|(?![\s\S]))',
     multiLine: true,
   );
-  final style = MarkdownStyleSheet.fromTheme(
-    Theme.of(context),
-  ).copyWith(p: TextStyle(fontSize: fontSize, height: 1.6), blockSpacing: 12);
+  final style = MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
+    p: TextStyle(fontSize: fontSize, height: 1.6),
+    a: TextStyle(
+      color: referenceBlue(context),
+      fontWeight: FontWeight.w500,
+      decoration: TextDecoration.none,
+    ),
+    code: TextStyle(
+      fontSize: fontSize * .91,
+      fontFamily: 'monospace',
+      color: Theme.of(context).colorScheme.onSurface,
+      backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+    ),
+    blockSpacing: 12,
+  );
+  void openReference(String href) {
+    if (localOnly) {
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(const SnackBar(content: Text('离线附件不打开链接')));
+    } else if (browserAddress(href) != null || displayReference(href).isEmpty) {
+      unawaited(openChatWebsite(context, href));
+    } else if (openFile != null) {
+      openFile(href);
+    } else {
+      MessagePaths.open(context, href);
+    }
+  }
+
   Widget prose(String value) => MarkdownBody(
     data: value.trim(),
+    extensionSet: chatMarkdown,
+    inlineSyntaxes: [
+      DocumentLinkSyntax(),
+      citationSyntax(
+        (href) => inlineDocument(href, displayReference(href), ''),
+      ),
+    ],
+    builders: {'document-icon': DocumentIconBuilder(fontSize, openReference)},
     styleSheet: style,
     selectable: true,
+    contextMenuBuilder: quoteToolbar,
     onSelectionChanged: (_, selection, _) =>
         ReadingSelection.changed(context, selection),
     onTapLink: (_, href, _) {
-      if (localOnly) {
-        ScaffoldMessenger.maybeOf(
-          context,
-        )?.showSnackBar(const SnackBar(content: Text('离线附件不打开链接')));
-        return;
-      }
-      if (href == null) return;
-      if (openFile != null) {
-        openFile(href);
-      } else {
-        MessagePaths.open(context, href);
-      }
+      if (href != null) openReference(href);
     },
     imageBuilder: (uri, title, alt) {
       if (localOnly || uri.hasScheme || uri.hasAuthority) {
@@ -1531,6 +1762,8 @@ class _CodeBlockState extends State<CodeBlock> {
         text: spans == null ? source : null,
         children: spans,
       ),
+      contextMenuBuilder: (ctx, state) =>
+          quoteToolbar(ctx, state, code: closed ? source : null),
       onSelectionChanged: (selection, _) =>
           ReadingSelection.changed(context, selection),
     );
@@ -1564,7 +1797,17 @@ class _CodeBlockState extends State<CodeBlock> {
                           : Icons.account_tree_outlined,
                     ),
                     onPressed: () {
-                      final preview = ReadingPreview(kind, source, size + 3);
+                      final original = source;
+                      final preview = ReadingPreview(
+                        kind,
+                        original,
+                        size + 3,
+                        current: () =>
+                            mounted &&
+                            widget.source == original &&
+                            widget.closed &&
+                            previewKind(widget.language, widget.source) == kind,
+                      );
                       final local = context
                           .findAncestorWidgetOfExactType<ReadingTheme>();
                       Navigator.push(
@@ -1602,10 +1845,33 @@ class _CodeBlockState extends State<CodeBlock> {
 }
 
 class LocalMessage extends StatelessWidget {
-  const LocalMessage(this.row, this.size, {this.side = false, super.key});
-  final bool side;
+  const LocalMessage(
+    this.row,
+    this.size, {
+    this.side = false,
+    this.binding,
+    this.deferActions = false,
+    this.reserveActions = false,
+    super.key,
+  });
+  final bool side, deferActions, reserveActions;
+  final String? binding;
   final Json row;
   final double size;
+  static Widget _disabledActions({bool more = true}) => Wrap(
+    crossAxisAlignment: WrapCrossAlignment.center,
+    children: [
+      const IconButton(
+        onPressed: null,
+        icon: Icon(Icons.copy_rounded, size: 17),
+      ),
+      if (more)
+        const IconButton(
+          onPressed: null,
+          icon: Icon(Icons.more_horiz, size: 20),
+        ),
+    ],
+  );
   @override
   Widget build(BuildContext context) {
     final user = row['role'] == 'user';
@@ -1617,12 +1883,11 @@ class LocalMessage extends StatelessWidget {
         bool net,
         bool current,
       ]) {
-        return ChangeSummary(
-          count,
-          added,
-          removed,
-          net ? '净变更' : '累计修改',
-          current,
+        return ConversationChanges(
+          ChangeSummary(count, added, removed, net ? '净变更' : '累计修改', current),
+          binding,
+          row,
+          actions: reserveActions ? _disabledActions() : null,
         );
       }
       return const ListTile(
@@ -1636,7 +1901,6 @@ class LocalMessage extends StatelessWidget {
     if (row['slot'] == true && str(row['text']).isEmpty) {
       return const SizedBox(height: 48);
     }
-    final c = Theme.of(context).colorScheme;
     final text = str(row['text']);
     final layout = row['parsePaths'] == true
         ? ReplyLayout([], rowPaths(row, text).length, {})
@@ -1663,27 +1927,7 @@ class LocalMessage extends StatelessWidget {
               row,
               text,
               user
-                  ? LayoutBuilder(
-                      builder: (_, limits) => Container(
-                        constraints: BoxConstraints(
-                          maxWidth: limits.maxWidth * .84,
-                        ),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 12,
-                        ),
-                        decoration: BoxDecoration(
-                          color: c.primaryContainer.withValues(alpha: .58),
-                          borderRadius: BorderRadius.circular(18),
-                        ),
-                        child: SelectableText(
-                          text,
-                          onSelectionChanged: (value, _) =>
-                              ReadingSelection.changed(context, value),
-                          style: TextStyle(fontSize: size, height: 1.55),
-                        ),
-                      ),
-                    )
+                  ? UserMessageBubble(row, text, size)
                   : ChatBody(
                       row: row,
                       text: text,
@@ -1695,33 +1939,123 @@ class LocalMessage extends StatelessWidget {
             ),
           if (row['partial'] == true)
             Text('正文尚未接收完整', style: Theme.of(context).textTheme.labelSmall),
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              if (row['actions'] == true)
-                const IconButton(
-                  onPressed: null,
-                  icon: Icon(Icons.copy_rounded, size: 17),
-                ),
-              if (row['actions'] == true &&
-                  (row['answer'] == true || row['paged'] != true))
-                const IconButton(
-                  onPressed: null,
-                  icon: Icon(Icons.format_quote_rounded, size: 20),
-                ),
-              if (row['answer'] == true)
-                const IconButton(onPressed: null, icon: Icon(Icons.more_vert)),
-            ],
-          ),
+          if (!deferActions && row['actions'] == true)
+            _disabledActions(
+              more: row['answer'] == true || row['paged'] != true,
+            ),
         ],
       ),
     );
   }
 }
 
+// A second controller cannot change the pending text, attachment set or
+// receipt revision. It never supplies a send action or slash command.
+class _NextField extends StatefulWidget {
+  _NextField(this.draft, this.fieldKey) : super(key: ObjectKey(draft));
+  final NextDraft draft;
+  final GlobalKey fieldKey;
+  @override
+  State<_NextField> createState() => _NextFieldState();
+}
+
+class _NextFieldState extends State<_NextField> {
+  late final controller = TextEditingController.fromValue(
+    DraftCursor.value(widget.draft.text, widget.draft.selection),
+  )..addListener(_remember);
+
+  void _remember() {
+    if (mounted) widget.draft.change(controller.text, controller.selection);
+  }
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ComposerField(
+    key: widget.fieldKey,
+    controller: controller,
+    maxLines: MediaQuery.sizeOf(context).height < 520 ? 2 : 5,
+    decoration: const InputDecoration(
+      contentPadding: EdgeInsets.symmetric(horizontal: 6, vertical: 12),
+      hintText: '可先写下一条',
+      helperText: '仅暂存于当前会话，退出后丢弃',
+      helperMaxLines: 2,
+    ),
+  );
+}
+
+// A negative receipt or manual acknowledgement keeps both texts. Never
+// merge the next text into a previous message with files or quotations.
+class _RetainedDraft extends StatelessWidget {
+  const _RetainedDraft(this.w, this.next);
+  final Workbench w;
+  final NextDraft next;
+  @override
+  Widget build(BuildContext context) {
+    final available = !w.busy && !w.projectBusy;
+    return ExpansionTile(
+      title: Text(
+        '下一条 · ${next.text}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      children: [
+        SelectableText(next.text),
+        Wrap(
+          children: [
+            TextButton(
+              onPressed: w.canUseNextDraft(next)
+                  ? () => w.useNextDraft(next)
+                  : null,
+              child: const Text('放入空白输入框'),
+            ),
+            TextButton(
+              onPressed: !available
+                  ? null
+                  : () async {
+                      if (await confirm(context, '丢弃下一条？', '当前草稿会保留。', '丢弃') &&
+                          context.mounted &&
+                          w.session.editor.next == next &&
+                          w.pending.isEmpty) {
+                        next.clear();
+                        w.editorRevision.value++;
+                      }
+                    },
+              child: const Text('丢弃下一条'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _ComposerTools extends StatelessWidget {
+  const _ComposerTools({this.onPressed, this.restoring = false});
+  final VoidCallback? onPressed;
+  final bool restoring;
+  @override
+  Widget build(BuildContext context) => IconButton(
+    key: const ValueKey('composer-tools'),
+    tooltip: restoring ? null : '对话工具',
+    style: IconButton.styleFrom(minimumSize: const Size.square(48)),
+    onPressed: onPressed,
+    icon: const Icon(Icons.add_rounded, size: 22),
+  );
+}
+
 // These values live only in the mounted conversation, outside the encrypted
 // launch excerpt. A hot resume paints disabled controls without any grants.
-typedef RestoringTools = ({String hint, String label, bool attach, bool stop});
+typedef RestoringTools = ({
+  String hint,
+  String label,
+  bool stop,
+  String permission,
+});
 
 class RestoringComposer extends StatelessWidget {
   const RestoringComposer(
@@ -1756,11 +2090,7 @@ class RestoringComposer extends StatelessWidget {
       child: Container(
         margin: const EdgeInsets.fromLTRB(12, 6, 12, 10),
         padding: const EdgeInsets.fromLTRB(12, 4, 8, 7),
-        decoration: BoxDecoration(
-          color: c.surfaceContainerLow,
-          border: Border.all(color: c.outlineVariant),
-          borderRadius: BorderRadius.circular(26),
-        ),
+        decoration: composerSurface(c),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1782,33 +2112,32 @@ class RestoringComposer extends StatelessWidget {
                   ),
                 ),
               ),
-            TextField(
-              key: fieldKey,
-              controller: editor,
-              readOnly: local?.editable != true,
-              canRequestFocus: local != null,
-              onChanged: local == null
-                  ? null
-                  : (text) => w.typeLocally(local, text, editor.selection),
-              minLines: 1,
-              maxLines: MediaQuery.sizeOf(context).height < 520 ? 2 : 5,
-              decoration: InputDecoration(
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 6,
-                  vertical: 12,
+            if (local != null && local.writingNext)
+              _NextField(local.editor.next, fieldKey)
+            else
+              ComposerField(
+                key: fieldKey,
+                controller: editor,
+                readOnly: local?.editable != true,
+                canRequestFocus: local != null,
+                onChanged: local == null
+                    ? null
+                    : (text) => w.typeLocally(local, text, editor.selection),
+                minLines: 1,
+                maxLines: MediaQuery.sizeOf(context).height < 520 ? 2 : 5,
+                decoration: InputDecoration(
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 12,
+                  ),
+                  hintText: local?.editable == true
+                      ? tools?.hint ?? '暂时无法发送'
+                      : '暂时无法发送',
                 ),
-                hintText: local?.editable == true
-                    ? tools?.hint ?? '暂时无法发送'
-                    : '暂时无法发送',
               ),
-            ),
             Row(
               children: [
-                if (tools?.attach == true)
-                  const IconButton(
-                    onPressed: null,
-                    icon: Icon(Icons.add_circle_outline),
-                  ),
+                const _ComposerTools(restoring: true),
                 if (failed)
                   Expanded(
                     child: Align(
@@ -1822,17 +2151,10 @@ class RestoringComposer extends StatelessWidget {
                   )
                 else if (tools != null)
                   Expanded(
-                    child: Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        onPressed: null,
-                        icon: const Icon(Icons.tune_rounded, size: 18),
-                        label: Text(
-                          tools.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
+                    child: ComposerOptions(
+                      model: tools.label,
+                      permission: tools.permission,
+                      restoring: true,
                     ),
                   )
                 else
@@ -1847,19 +2169,24 @@ class RestoringComposer extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
-                if (local != null)
-                  const IconButton(
-                    onPressed: null,
-                    icon: Icon(Icons.grid_view_rounded, size: 21),
+                if (tools?.stop == true)
+                  const Visibility.maintain(
+                    visible: false,
+                    child: ComposerStop(),
                   ),
                 IconButton.filled(
-                  onPressed: null,
+                  onPressed:
+                      local?.editable == true &&
+                          tools?.stop != true &&
+                          editor.text.trim().isNotEmpty
+                      ? () => noticeAnswer(
+                          context,
+                          failed ? '暂时离线，草稿不会自动发送' : '正在恢复连接，可继续编辑草稿',
+                        )
+                      : null,
+                  style: composerAction(c, paused: true),
                   tooltip: '暂时无法发送',
-                  icon: Icon(
-                    tools?.stop == true
-                        ? Icons.stop_rounded
-                        : Icons.arrow_upward_rounded,
-                  ),
+                  icon: const Icon(Icons.arrow_upward_rounded),
                 ),
               ],
             ),

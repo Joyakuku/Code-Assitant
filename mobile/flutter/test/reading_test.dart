@@ -163,7 +163,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('对话列表'));
       await tester.pumpAndSettle();
-      final search = find.widgetWithText(TextField, '搜索项目或对话');
+      final search = find.widgetWithText(TextField, '搜索对话');
       await tester.enterText(search, '历史 9');
       await tester.pump(const Duration(milliseconds: 350));
       await tester.enterText(search, '库存');

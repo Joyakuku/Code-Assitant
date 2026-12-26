@@ -22,7 +22,10 @@ export class QuotaView {
     return this.isKeyQuota ? '维构 AI · 密钥剩余额度' : this.balance ? '维构 AI · 账户钱包' : this.source || '当前接入';
   }
   windows: QuotaWindow[] = [];
-  constructor(message: string = '') { this.message = message; }
+  unsupported: boolean = false;
+  constructor(message: string = '', unsupported: boolean = false) {
+    this.message = message; this.unsupported = unsupported;
+  }
 
   percent(): number {
     let least = -1;
@@ -52,7 +55,7 @@ export class QuotaView {
   static read(raw: ArchiveObject, entry: string, wallet: boolean, keyQuota: boolean = false): QuotaView {
     const missing = new QuotaView('暂时无法读取额度');
     const time = raw['updatedAt'], source = raw['source'], binding = raw['binding'];
-    if (raw['status'] === 'unsupported') { return new QuotaView('当前服务商不支持额度查询'); }
+    if (raw['status'] === 'unsupported') { return new QuotaView('当前服务商不支持额度查询', true); }
     const key = raw['kind'] === 'keyQuota';
     if (key && !keyQuota) { return missing; }
     const money = raw['kind'] === 'wallet' || key;

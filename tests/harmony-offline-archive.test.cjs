@@ -121,6 +121,7 @@ function privateReaderContext(f){
 
 function nativeReader(f) {
  if(!f.context.reading){
+ f.context.url={URL:{parseURL:value=>new URL(value)}};
  const picture=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/PicturePreview.ets','utf8')
    .replace(/^import .*;\r?\n/gm,'').replaceAll('export ','');
  vm.runInContext(stripTypeScriptTypes(picture),f.context);
@@ -313,12 +314,19 @@ test('A15 a split native final answer gains exactly one copy action only after b
 // method, credentials, headers and diagnostic mode are unchanged.
 function assertPlainRead(args) {
  if(args.length===3)return;
- assert.equal(args.length,7);
+ if(args.length===8){
+  assert(args[1].includes('/sync?') && Number.isInteger(args[7]) && args[7]>0 && args[7]<=45000);
+ }else assert.equal(args.length,7);
  assert.equal(args[3],undefined);
  assert.deepEqual(Object.keys(args[4]),[]);
  assert.equal(args[5],undefined);
  if(args[6].auth){
-  assert.deepEqual(Object.keys(args[6]),['auth']);
+  if(args[6].member){
+   assert.deepEqual(Object.keys(args[6]),['auth','member','memberScope']);
+   assert.deepEqual(Object.keys(args[6].member),[]);
+   const scope=JSON.parse(args[6].memberScope);
+   assert.equal(scope.length,10);assert.equal(typeof scope[0],'string');assert.equal(typeof scope[7],'boolean');
+  }else assert.deepEqual(Object.keys(args[6]),['auth']);
   assert.deepEqual(Object.keys(args[6].auth),[]);
  }else assert.deepEqual(Object.keys(args[6]),[]);
 }
@@ -335,7 +343,7 @@ function snapshotFixture(f){
  const toolsCode=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/ProjectTools.ets','utf8')
   .replace(/^import .*;\r?\n/gm,'').replaceAll('export ','');
  vm.runInContext(stripTypeScriptTypes(toolsCode)+'\nglobalThis.project={ProjectLayout,ProjectRequest,ProjectView,ProjectBookmarks};',f.context);
- const code=['ProviderQuota','OnlineReader'].map(name=>fs.readFileSync('mobile/harmony/entry/src/main/ets/services/'+name+'.ets','utf8')).join('\n')
+ const code=['ProviderQuota','HistoryScan','OnlineReader'].map(name=>fs.readFileSync('mobile/harmony/entry/src/main/ets/services/'+name+'.ets','utf8')).join('\n')
   .replace(/^import .*;\r?\n/gm,'').replaceAll('export ','');
  vm.runInContext(stripTypeScriptTypes(code)+'\nglobalThis.online={OnlineReader,SessionTarget}',f.context);
  f.context.DeviceBinding.load=async()=>({name:'session',token:'fixture'});
@@ -433,6 +441,47 @@ test('A03 A06 a delayed A → B → A read or a cleanup during online verificati
   wait[0](wire);assert.equal(await a,null);
   await f.archive.clear(f.account,0,1);wait[1](wire);assert.equal((await a2).denied,true);
  }finally{f.close();}
+});
+
+test('A07 warm return folds a cut completed turn without scrolling and rejects changed prefix evidence', async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,wire,respond,target}=snapshotFixture(f);
+  const version='a'.repeat(24),stamp='b'.repeat(24),key=i=>i.toString(16).padStart(24,'0')+'-0';
+  const row=(i,phase)=>({key:key(i),version,order:i,turnId:'t',turnStatus:'completed',
+    role:i?'assistant':'user',kind:i?'agentMessage':'userMessage',originalQuestion:!i,
+    ...(phase?{phase}:{}),text:'text '+i});
+  const records=[row(0),...Array.from({length:42},(_,i)=>row(i+1,'commentary')),row(43,'final_answer')];
+  const frame=(rows,more)=>({rows,index:structuredClone(rows),version,sourceVersion:stamp,
+    meta:{...wire.meta,status:'idle',requests:[],connected:true,liveActivity:null},
+    hasMore:more,before:more?rows[0].key:null});
+  const proof=await reader.recent(target());
+  page=nativeLivePage(f,reader,proof);page.liveRead=reader;page.following=()=>true;
+  const calls=[];let changed=true;
+  reader.http.json=async(...args)=>{
+    if(!args[1].includes('/sync?'))return respond(...args);
+    assertPlainRead(args);const q=new URL(args[1],'https://fixture.invalid').searchParams;
+    calls.push(q.get('mode'));
+    if(q.get('mode')==='watch')return {version:changed?'c'.repeat(24):stamp};
+    if(q.get('mode')==='older'){assert.equal(q.get('before'),key(4));return frame(records.slice(0,4),false);}
+    const fresh=frame(records.slice(4),true),known=new Set(q.getAll('known'));
+    fresh.unchanged=fresh.index.filter(r=>known.has(r.key+':'+r.version)).map(r=>r.key);
+    fresh.rows=fresh.rows.filter(r=>!fresh.unchanged.includes(r.key));
+    return fresh;
+  };
+  for(const stale of [true,false]){
+    changed=stale;calls.length=0;page.signal(false);
+    await page.refreshRecent('tail');
+    assert.deepEqual(calls,['recent','older','watch']);
+    assert.equal(page.source.totalCount(),stale?40:44);
+    if(!stale){
+      // All 42 public paragraphs are real messages. An older mixed
+      // process index must never replace these already verified rows.
+      for (let i=0;i<44;i++) assert.equal(page.source.getData(i).text,'text '+i);
+      assert(!page.historyOpen);assert.equal(page.proof.page.rows.length,40);
+    }
+  }
+ }finally{page?.aboutToDisappear();f.close();}
 });
 
 test('A07 A10 a native online window overlaps neither the extra initial question nor its process summaries',async()=>{
@@ -579,7 +628,7 @@ test('A10 native body reads use Unicode code points, pin versions, and bound rep
   const {ReadingRoute}=f.context.reading,key='a'.repeat(24)+'-0',version='b'.repeat(24),session=target();
   wire.sourceVersion='c'.repeat(24);
   Object.assign(wire.rows[1],{key,version,detailCursor:key,truncated:true});Object.assign(wire.index[1],wire.rows[1]);
-  const scan='d'.repeat(32),pending=[{pending:true,scan},{pending:true,scanReset:true},{pending:true,scan}];
+  const scan='d'.repeat(32),pending=[{pending:true,scan},{pending:true,scanReset:true},{pending:true,scan:'a'.repeat(32)}];
   let body={key,version,text:'🍵茶',offset:0,next:2};
   reader.http.json=async(...args)=>{
    const original=await respond(...args);
@@ -600,10 +649,43 @@ test('A10 native body reads use Unicode code points, pin versions, and bound rep
   pending.push({pending:true,scan},{pending:true,scan});
   assert.equal((await reader.recent(session)).page,null);
   assert.equal(requests.filter(s=>s.includes('mode=recent')).length,2);
-  pending.push(...Array.from({length:12},(_,i)=>({pending:true,scan:i.toString(16).padStart(32,'0')})));
-  requests.length=0;assert.equal((await reader.recent(session)).page,null);
-  assert.equal(requests.filter(s=>s.includes('mode=recent')).length,9);
+  const windows=count=>Array.from({length:count},(_,i)=>({pending:true,scan:i.toString(16).padStart(32,'0')}));
+  pending.push(...windows(12));
+  requests.length=0;assert.ok((await reader.recent(session)).page);
+  assert.equal(requests.filter(s=>s.includes('mode=recent')).length,13);
+  pending.push(...windows(33));
+  requests.length=0;const limited=await reader.recent(session);
+  assert.equal(limited.page,null);assert.equal(limited.retryRecent,false);
+  assert.equal(requests.filter(s=>s.includes('mode=recent')).length,32);
+  pending.length=0;
+  pending.push({pending:true,scan,readable:false});
+  const denied=await reader.recent(session);assert(denied.denied);assert.equal(denied.page,null);
  }finally{f.close();}
+});
+
+test('slow native scans share one time limit, cancel stale results and stop on inconsistent cursors',async()=>{
+ let now=5000;
+ const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/HistoryScan.ets','utf8')
+  .replace(/^import .*;\r?\n/gm,'').replaceAll('export ','');
+ const ctx=vm.createContext({Date:{now:()=>now}});
+ vm.runInContext(stripTypeScriptTypes(source)+'\nglobalThis.Scan=HistoryScan;',ctx);
+ const scan='a'.repeat(32),first={pending:true,scan},ok=()=>true;
+ const windows=()=>new ctx.Scan(now,1);
+ const attempts=[];
+ const exhausted=await windows().finish(first,ok,async(token,remaining)=>{
+   attempts.push(remaining);now+=23000;return attempts.length===1?{pending:true,scan:'b'.repeat(32)}:{rows:[]};
+ });
+ assert.deepEqual(attempts,[45000,22000]);assert.equal(exhausted.scanExhausted,true);
+ const failed=()=>assert.fail('unexpected follow-up');
+ assert.equal((await windows().finish({...first,scanReset:true},ok,failed)).scanExhausted,true);
+ assert.equal((await windows().finish({...first,pending:false},ok,failed)).scanExhausted,true);
+ assert.equal((await windows().finish({...first,scan:'bad'},ok,failed)).scanExhausted,true);
+ const reset=await windows().finish({pending:true,scanReset:true},ok,async()=>({pending:true,scanReset:true}));
+ assert.equal(reset.scanExhausted,true);
+ let current=true;
+ await assert.rejects(windows().finish(first,()=>current,async()=>{current=false;return {rows:[]};}),/已取消/);
+ const late=await windows().finish(first,ok,async()=>{now+=51000;return {readable:false};});
+ assert.equal(late.readable,false);
 });
 
 test('A02 A04 the encrypted startup index requires a unique independently confirmed root and a matching saved record',async()=>{
@@ -752,7 +834,7 @@ function directoryFixture(f){
  const base=snapshotFixture(f);
  const code=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/WorkspaceCatalog.ets','utf8')
   .replace(/^import .*;\r?\n/gm,'').replaceAll('export ','');
- vm.runInContext(stripTypeScriptTypes(code)+'\nglobalThis.workspace={WorkspaceCatalog,DirectorySnapshot};',f.context);
+ vm.runInContext(stripTypeScriptTypes(code)+'\nglobalThis.workspace={WorkspaceCatalog,DirectorySnapshot,DirectoryFilter};',f.context);
  const instance='codex:'+'c'.repeat(32),wsl='wsl:'+'a'.repeat(32),dsh='deepseek:'+'b'.repeat(32);
  const apps={clients:[
   {id:'codex',enabled:true,entries:[{id:'desktop',enabled:true,name:'Codex'},{id:instance,enabled:true,name:'Codex 2'},
@@ -816,7 +898,7 @@ test('A03 A07 directory consumes growing host prefixes and revalidates a session
   for(let offset=0;offset<=1000;offset+=100){
    const data=await reader.directory('codex','local',offset);
    assert.equal(data.more,offset<1000);model.replace(data);
-   assert.equal(model.rows('',false,'').length,Math.min(offset+100,1001)+5);
+   assert.equal(model.rows('').length,Math.min(offset+100,1001)+5);
   }
   const key=target('codex','local',rows[1000].id);wire.meta=rows[1000];
   assert.equal((await reader.recent(key)).denied,false);
@@ -824,10 +906,23 @@ test('A03 A07 directory consumes growing host prefixes and revalidates a session
   const result=await reader.recent(key,1000);
   assert.equal(result.page.session,key);assert.equal(result.listOffset,1000);assert.equal(result.verifiedSession,key);
   assert.match(requests.at(-2),/offset=1000$/);
-  assert.equal(model.rows('会话 1000',false,'').length,2);
+  assert.equal(model.rows('会话 1000').length,2);
   rows.splice(0,1);model.replace(await reader.directory('codex','local',1000));
   assert.equal(model.contains(target('codex','local','12345678-1234-4234-9234-000000000000')),false);
   assert.equal((await reader.directory('codex','local',-100)).sessions.length,0);
+ }finally{f.close();}
+});
+
+test('A03 unassigned headers hide paths but keep independent directory search',async()=>{
+ const f=await fixture();try{
+  const {reader,model,catalog,dsh}=directoryFixture(f);
+  catalog.sessions=['one','two'].map(id=>({id,cwd:'/work/'+id,title:id,source:'desktop',
+    projectKey:'local|unassigned',projectName:'未归类'}));
+  model.replace(await reader.directory(dsh));
+  const headers=model.rows('').filter(item=>item.group);
+  assert.equal(headers.length,2);
+  assert(headers.every(item=>item.title==='未归类'&&!item.subtitle));
+  assert.equal(model.rows('/work/one').filter(item=>!item.group).length,1);
  }finally{f.close();}
 });
 
@@ -842,15 +937,29 @@ test('A03 workspace retains collapse across searches, separates duplicate names 
    row('child','/one/code',90,{parentId:'latest'}),row('hidden','/one/code',100,{readable:false}),
    row('wrong','/one/code',80,{host:'other'}),row('temp','/',70,{temporary:true}),row('unassigned','',1)];
   const original=JSON.stringify(catalog.sessions),data=await reader.directory(dsh);model.replace(data);
-  const visible=()=>Array.from(model.rows('',false,''),item=>item.title);
+  const visible=()=>Array.from(model.rows(''),item=>item.title);
   assert.deepEqual(visible(),['code','pin','latest','code','second','code','project','未分配','unassigned']);
-  const headers=model.rows('',false,'').filter(row=>row.group);
+  const headers=model.rows('').filter(row=>row.group);
   assert.equal(new Set(headers.map(h=>h.subtitle)).size,4);
   assert.equal(model.contains(target(dsh,'local','latest')),true);
   model.toggle(headers[0].key);
   assert(!visible().includes('latest'));
-  assert.deepEqual(Array.from(model.rows('LaTeSt',false,''),r=>r.title),['code','latest']);
-  assert.deepEqual(Array.from(model.rows('',true,'cli'),r=>r.title),['code','pin']);
+  assert.deepEqual(Array.from(model.rows('LaTeSt'),r=>r.title),['code','latest']);
+  const filter=new f.context.workspace.DirectoryFilter();filter.pinned=true;filter.source='cli';
+  const names=(flags,keys)=>Array.from(model.rows('',flags,keys),r=>r.title);
+  assert.deepEqual(names(filter),['code','pin']);
+  const only=filter.copy();only.unread=true;
+  const pin=target(dsh,'local','pin'),latest=target(dsh,'local','latest');
+  assert.deepEqual(names(only,new Set([latest])),[]);
+  assert.deepEqual(names(only,new Set([pin])),['code','pin']);
+  const activity=filter.copy();activity.pinned=false;activity.source='';activity.phase='running';
+  model.detail(latest).running=1;model.detail(pin).awaiting=1;
+  assert.deepEqual(names(activity),['code','latest']);
+  activity.phase='awaiting';assert.deepEqual(names(activity),['code','pin']);
+  assert.equal(model.detail(latest).project,'code');
+  assert.equal(model.detail(target(dsh,'local','project')).project,'code');
+  assert.equal(filter.unread,false);assert.equal(filter.phase,'');assert.equal(filter.source,'cli');
+  assert(!visible().includes('latest'));
   model.replace(data);assert(!visible().includes('latest'));
   model.replace({...data,entry:'deepseek'});assert(visible().includes('latest'));
   assert.throws(()=>model.replace({...data,sessions:[data.sessions[0],data.sessions[0]]}));
@@ -886,7 +995,14 @@ test('A04 unsupported online content permits explicit workspace handoff only for
 
 // Exercise the actual page controller without evaluating ArkUI's declarative
 // layout DSL. Pixel output, focus and touch routing require the platform.
+function bindRecovery(f){
+ if(!f.context.ReadRecovery){
+  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/services/ReadRecovery.ets','utf8').replace('export ','');
+  vm.runInContext(stripTypeScriptTypes(src)+'\nglobalThis.ReadRecovery=ReadRecovery;',f.context);
+ }
+}
 function directoryPage(f,reader){
+ bindRecovery(f);
  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/WorkspacePage.ets','utf8')
   .split('  @Builder')[0].replace(/^import .*;\r?\n/gm,'').replace('@Component','')
   .replace('export struct WorkspacePage','class WorkspacePage').replace(/@Watch[(]'(?:connectionChanged|syncRail)'[)] /g,'').replace(/@(State|Prop) /g,'')+'}';
@@ -960,7 +1076,7 @@ function projectPanel(f,reader,proof){
  const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ProjectPanel.ets','utf8')
   .split('  @Builder')[0].replace(/^import .*;\r?\n/gm,'').replace('@Component','')
   .replace(/struct TaskOutput[\s\S]*?export struct ProjectPanel/,'class ProjectPanel')
-  .replace(/@(State|Prop) /g,'').replaceAll("@Watch('adaptTools') ",'');
+  .replace(/@(State|Prop) /g,'').replace(/@Watch[(]'(?:adaptTools|syncLock)'[)] /g,'');
  Object.assign(f.context,{clearTimeout,setTimeout,Scroller:class{scrollToIndex(){}},ScrollAlign:{START:0},LengthMetrics:{vp:n=>n}});
  vm.runInContext(stripTypeScriptTypes(source+'}')+'\nglobalThis.Panel=ProjectPanel;',f.context);
  const panel=new f.context.Panel();panel.reader=reader;panel.proof=proof;return panel;
@@ -993,7 +1109,9 @@ test('A11 A13 native panel preserves 560 vp of reading space, hides the left pan
   page.measure(673,1077);assert.equal(page.panelSize(),673*0.9);
   page.measure(1077,673);assert.equal(page.panelSize(),420);assert.equal(page.projectReader,initial);
   assert.equal(page.resizePanel,undefined);
-  let back=0;page.projectBack=()=>back++;page.back();assert.equal(back,1);
+  let back=0;page.projectBack=()=>back++;page.back();assert.equal(back,0);
+  assert.equal(page.panelOpen,false);
+  page.reveal();page.panelIndex=false;page.back();assert.equal(back,1);
   page.dismiss();assert.equal(page.panelReady,false);assert.equal(page.projectReader,null);
  }finally{f.close();}
 });
@@ -1103,7 +1221,7 @@ with tempfile.TemporaryDirectory(dir='.tmp') as folder:
  path.write_text('second\n',encoding='utf-8')
  git('add','example.txt');git('commit','-qm','second')
  path.write_text('staged\n',encoding='utf-8');git('add','example.txt')
- path.write_text('unstaged\n',encoding='utf-8')
+ path.write_bytes(b'unstaged\n')
  view=Workspace(root); repo=GitWorkspace(view); history=repo.history(); oid=history['commits'][0]['id']
  print(json.dumps(dict(files=view.listing(),preview=view.read('example.txt'),status=repo.status(limit=200),
    history=history,detail=repo.commit_detail(oid),historical=repo.historical_diff(oid,'example.txt'),
@@ -1357,8 +1475,10 @@ test('A11 A13 session drawer and project tools preserve one reader, focus and mo
 
 function nativeLivePage(f,reader,proof){
  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingPage.ets','utf8');
+ bindRecovery(f);
  const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingMotion.ets','utf8').replace(/^import .*;$/gm,'').replace('export ','')+'\n'+
    fs.readFileSync('mobile/harmony/entry/src/main/ets/services/RowUpdates.ets','utf8').replace('export ','')+'\n'+
+   fs.readFileSync('mobile/harmony/entry/src/main/ets/services/AgentNotice.ets','utf8').replace(/^import .*;$/gm,'').replaceAll('export ','')+'\n'+
    src.slice(src.indexOf('class ReadingSource'),src.indexOf('@Component'))+
    src.slice(src.indexOf('export struct NativeReadingPage')).split('  build() {')[0]
     .replace('export struct NativeReadingPage','class LivePage').replace(/@Watch\('[a-zA-Z]+'\) /g,'').replace(/@(State|Prop) /g,'')+'}';
@@ -1570,6 +1690,28 @@ async function nativeDraftFixture(f){
  return {session,account,gateway,read,write,seed,open,mount,target,snapshot};
 }
 
+test('P1 49/209 returning a local record uses one exact revision and preserves unknown deliveries',async()=>{
+ const f=await fixture();try{
+  const {seed,open,read,write}=await nativeDraftFixture(f);
+  const item={id:crypto.randomUUID(),state:'pending',createdAt:Date.now(),body:{mode:'send',text:'移动的草稿',workMode:'default'}};
+  const pending={...item,id:crypto.randomUUID(),state:'checking'};
+  await seed({draft:{text:''},outbox:[item,pending]});
+  const edit=await open(),[first,uncertain]=edit.pending();
+  assert(edit.canReturnPending(first));assert(!edit.canReturnPending(uncertain));
+  edit.fields.text='覆盖风险';assert(!edit.canReturnPending(first));edit.fields.text='';
+  await edit.takePending(first);const after=(await read()).value;
+  assert.equal(after.draft.text,item.body.text);assert.equal(after.outbox.length,1);
+  assert.equal(after.outbox[0].state,'checking');assert.equal(after.outbox[0].id,pending.id);
+  await seed({draft:{text:''},outbox:[item]});const stale=await open();
+  await write({...((await read()).value),draft:{text:'已保存的新草稿'}});
+  await assert.rejects(stale.takePending(stale.pending()[0]));
+  assert.equal((await read()).value.draft.text,'已保存的新草稿');
+  for(const broken of [{bad:true},[item,item]]){
+    await seed({outbox:broken});const before=(await read()).revision;
+    await assert.rejects(open(),/本机待发/);assert.equal((await read()).revision,before);
+  }
+ }finally{f.close();}
+});
 test('A08 native enqueue preserves an independent draft and quote selection',async()=>{
  const f=await fixture();try{
   const {seed,open,mount,read,write}=await nativeDraftFixture(f);
@@ -1809,6 +1951,100 @@ async function transferFixture(f,directory=""){
  return {...draft,state,proof,transfer,take,create,acquire:open};
 }
 
+test('A06 A08 gateway restart preserves only the same detached editor and revokes a pending send',async()=>{
+ const f=await fixture();
+ try{
+  const {snapshot,session,state}=await transferFixture(f,'/work');
+  const {wire,reader}=snapshot;
+  const initial='c'.repeat(64),renewed='d'.repeat(64);
+  Object.assign(wire.meta,{connected:false,status:'notLoaded',requests:[],
+   access:{source:'desktop',runtime:null,canSend:true,canReconnect:true,readOnly:false},
+   actions:{read:true,attach:true,send:false,epoch:initial}});
+  const proof=await reader.recent(session);assert(proof.prepareDesktop);
+  const file=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/Index.ets','utf8');
+  const method=file.slice(file.indexOf('  private async openComposer('),file.indexOf('  private closeReader('));
+  const shell=vm.runInContext(stripTypeScriptTypes('new (class EditorShell {\n'+method+'\n})()'),f.context);
+  let visible=proof;
+  const targets={root:'opened',selected:session,rootView:()=>visible};
+  Object.assign(shell,{reading:f.account,workspaceCurrent:()=>true,targets:()=>targets,workspaceOpen:true,
+   onlineReader:reader,activeOrigin:reader.base,foreground:()=>true,runtime:{bindEditor(){}},
+   archive:f.archive,editorProof:proof});
+  reader.allowsEditor=()=>true;
+  const transfer=await shell.openComposer(proof);
+  const model=transfer.input();
+  model.fields.select(1,0);
+  const gate=Promise.withResolvers();
+  model.unchanged=()=>gate.promise;
+  const old=transfer.submit('send');
+  wire.meta.actions.epoch=renewed;
+  visible=await reader.recent(session);
+  assert.equal(proof.sameAttachment(visible),false);
+  assert(proof.sameDetachedEditor(visible));
+  assert(transfer.refresh(visible));
+  assert.equal(transfer.input(),model);
+  assert.deepEqual([model.fields.text,model.fields.start,model.fields.end],['A',1,0]);
+  gate.resolve(true);assert.equal(await old,'blocked');assert.equal(state.posts.length,0);
+  for(const changes of [{attachEpoch:'invalid'},{denied:true},{writerScope:'other'},{draftAccount:'another'},
+      {directory:'/else'},{binding:'other'},{desktopComparison:'other'},{draftGateway:'other'},{temporary:true}]){
+   const mismatch=Object.assign(Object.create(Object.getPrototypeOf(visible)),visible,changes);
+   assert(!proof.sameDetachedEditor(mismatch),Object.keys(changes).join(','));
+  }
+  wire.meta.actions.epoch='e'.repeat(64);
+  const hidden=await reader.recent(session);assert(!transfer.refresh(hidden));
+  shell.cover=true;visible=hidden;assert(!transfer.refresh(visible));
+  shell.cover=false;assert(transfer.refresh(visible));
+  const send=f.context.GatewayHttp.prototype.json;let attempts=0;
+  f.context.GatewayHttp.prototype.json=async function(...args){
+   if(!args[1].includes('/reconnect?'))return send.apply(this,args);
+   attempts++;assert.deepEqual(JSON.parse(args[3]),{activate:true,epoch:'e'.repeat(64)});
+   throw Error('HTTP 409');
+  };
+  assert.equal(await transfer.submit('send'),'connection');
+  assert.equal(attempts,1);assert.equal(state.posts.length,0);
+  await transfer.release();
+ }finally{f.close();}
+});
+
+for(const variant of ['ok','rejected','switched','owner','edited','lost']){
+ test('A08 detached desktop first send '+variant,async()=>{
+  const f=await fixture();try{
+   const {snapshot,transfer,session,state,read}=await transferFixture(f,'/work');
+   const {wire,reader}=snapshot,epoch='e'.repeat(64);
+   Object.assign(wire.meta,{connected:false,status:'notLoaded',requests:[],
+    access:{source:'desktop',runtime:null,canSend:true,canReconnect:true,readOnly:false},
+    actions:{read:true,attach:true,send:false,epoch}});
+   const proof=await reader.recent(session,0);
+   assert(proof.prepareDesktop&&!proof.canCompose);
+   const editor=await transfer.open(f.archive,f.account,proof,true);
+   const send=f.context.GatewayHttp.prototype.json;
+   let connects=0;
+   f.context.GatewayHttp.prototype.json=async function(...args){
+    if(!args[1].includes('/reconnect?'))return send.apply(this,args);
+    connects++;assert.deepEqual(JSON.parse(args[3]),{activate:true,epoch});
+    if(variant==='rejected')throw Error('HTTP 409');
+    if(variant==='switched')state.active=false;
+    if(variant==='edited')editor.fields.text='B';
+    if(variant==='owner')wire.meta.owner='other';
+    Object.assign(wire.meta,{connected:true,status:'idle',actions:{read:true,attach:false,send:true,epoch}});
+    wire.meta.access.runtime='desktop';return {ok:true,connected:true};
+   };
+   assert(editor.allows('send'));assert(!editor.canQueue());assert.equal(connects,0);
+   state.lost=variant==='lost';
+   const results=await Promise.all([transfer.submit('send'),transfer.submit('send')]);
+   assert.equal(connects,1);assert.equal(results[1],'blocked');
+   if(variant==='ok'||variant==='lost'){
+    assert.equal(results[0],variant==='lost'?'unknown':'submitted');
+    assert.deepEqual(state.posts.map(item=>item.text),['A']);
+   }else{
+    assert.equal(state.posts.length,0);assert.equal((await read()).value.draft.text,'A');
+    if(variant==='rejected')assert.equal(results[0],'connection');
+    assert.equal((await read()).value.outbox.length,0);
+   }
+   await transfer.release();
+  }finally{f.close();}
+ });
+}
+
 test('A08 A14 native editing is exclusive and explicitly delivers A once without clearing B',async()=>{
  const f=await fixture();try{
   const {take,transfer,state,read,create,acquire,snapshot}=await transferFixture(f);
@@ -1918,7 +2154,9 @@ test('A08 native stop is only available after live verification, cancellation an
    page.stopTask=async checked=>{assert.equal(checked.activeTurn,'t');sends++;return 'unknown';};
    let task=page.confirmStop();resolve({index:0});await task;assert.equal(sends,0);
    task=page.confirmStop();page.signal(false);resolve({index:1});await task;assert.equal(sends,0);
-   page.setComposer(proof);task=page.confirmStop();await page.confirmStop();resolve({index:1});await task;
+   page.setComposer(proof);await page.confirmStop();assert.equal(sends,0);
+   page.interrupted=false;page.setComposer(proof);
+   task=page.confirmStop();await page.confirmStop();resolve({index:1});await task;
    assert.equal(sends,1);assert.match(page.stopNotice,/待确认/);
    page.setComposer(proof);assert.equal(page.stopVersion,'');
    wire.meta.status='idle';page.setComposer(await reader.recent(target()));
@@ -1931,6 +2169,52 @@ test('A08 native stop is only available after live verification, cancellation an
  }finally{f.close();}
 });
 
+test('P1 45/213 a changed stop owner cancels the gesture and a lost dispatch is rechecked without replay',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,auth,wire,target}=snapshotFixture(f);auth.draftIdentity='d'.repeat(64);
+  Object.assign(wire.meta,{connected:true,requests:[],draftAccountIdentity:'c'.repeat(64),stopVersion:'1'.repeat(24),
+    liveActivity:{turnId:'t',phase:'thinking'},access:{canSend:true,canInterrupt:true}});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+  page.editable=()=>true;page.setComposer(proof);
+  let resolve,sends=0,checks=0;
+  page.hint=()=>{checks++;};
+  page.getUIContext=()=>({getPromptAction:()=>({showDialog:()=>new Promise(done=>{resolve=done;})})});
+  page.stopTask=async()=>{sends++;throw Error('lost');};
+  for(const change of [{writerScope:'other'},{attachEpoch:'new'},{binding:{}},{draftGateway:'other'},{activeTurn:'other'}]){
+    const task=page.confirmStop();page.proof={...proof,...change};resolve({index:1});await task;assert.equal(sends,0);
+    page.proof=proof;
+  }
+  const task=page.confirmStop();resolve({index:1});await task;
+  assert.match(page.stopNotice,/停止结果待确认/);assert.equal(sends,1);
+  page.setComposer(proof);await page.confirmStop();page.recheckControl(false);assert.equal(sends,1);assert(checks>=2);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+test('P1 46/47/197 only matching approvals enter the same-turn read-only list',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,auth,wire,target}=snapshotFixture(f);auth.draftIdentity='d'.repeat(64);
+  Object.assign(wire.meta,{connected:true,draftAccountIdentity:'c'.repeat(64),access:{canSend:true,canApprove:true},
+    requests:[{id:'cmd',method:'item/commandExecution/requestApproval',supported:true,params:{turnId:'t',command:'test command'}}],
+    approvalVersions:[{id:'cmd',version:'a'.repeat(24),decisions:['accept','decline']}]});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);page.editable=()=>true;
+  page.hint=()=>{};page.setComposer(proof);assert.equal(page.reviewTitle(),'有待处理的审批');
+  page.getUIContext=()=>({getPromptAction:()=>({showDialog:async()=>({index:1})})});
+  const card=page.approvals[0];let calls=0;
+  page.respond=async()=>{calls++;return 'mismatch';};
+  await page.confirmReply(card,card.reply('accept'));assert.equal(calls,1);
+  assert.match(page.responseNotice,/审批回执不匹配/);assert.equal(page.responsePending,true);
+  page.setComposer(proof);await page.confirmReply(card,card.reply('accept'));assert.equal(calls,1);
+  assert.equal(proof.confirmedReviews.length,0);
+  wire.meta.approvalVersions[0].version='b'.repeat(24);
+  const next=await reader.recent(target());page.proof=next;page.setComposer(next);
+  page.respond=async()=>{calls++;return 'requested';};
+  const allowed=page.approvals[0];await page.confirmReply(allowed,allowed.reply('accept'));
+  assert.equal(calls,2);assert.equal(next.confirmedReviews.length,1);
+  assert.equal(next.confirmedReviews[0].text,'test command');assert.equal(next.confirmedReviews[0].turn,'t');
+  page.setComposer({...next,writerScope:'other',confirmedReviews:[]});assert.equal(page.confirmedReviews.length,0);
+ }finally{page?.aboutToDisappear();f.close();}
+});
 test('A08 native approvals preserve exact options, custom replies and form state across fresh snapshots',async()=>{
  const f=await fixture();try{
   const {reader,auth,wire,target}=snapshotFixture(f);
@@ -2008,8 +2292,12 @@ test('A08 production question fields edit the submitted card, survive an outage 
    field.locked=true;field.write('禁止覆盖');field.choose('乙');
    let replied;panel.submit=(card,response)=>{replied={card,response};};panel.respond('answer');
    assert.deepEqual(JSON.parse(JSON.stringify(replied.response)),{answers:{many:['乙','甲','额外意见']}});
-   page.signal(false);assert.equal(page.approvals.length,0);page.setComposer(await reader.recent(target()));
+   page.signal(false);assert.equal(page.approvals.length,0);
+   let suspendedWrites=0;page.respond=async()=>{suspendedWrites++;return 'requested';};
+   await page.confirmReply(replied.card,replied.response);assert.equal(suspendedWrites,0);
+   page.proof=await reader.recent(target());page.interrupted=false;page.setComposer(page.proof);
    assert.equal(page.approvals[0],panel.card);
+   assert.equal(page.pendingReview,true);assert.equal(page.reviewTitle(),'有待回答的问题');
    page.respond=async()=> 'blocked';await page.confirmReply(replied.card,replied.response);
    assert.match(page.responseNotice,/未发出/);assert.equal(page.approvals[0],panel.card);
    let calls=0;page.respond=async()=>{calls++;throw Error('no receipt');};
@@ -2039,9 +2327,10 @@ test('sketch edits survive only a transient outage on the same live request and 
    page.editable=()=>true;page.setComposer(root);
    const original=page.approvals[0];assert.equal(original.sketch,proof.sketch);mark(original);
    page.signal(false);assert.equal(page.approvals.length,0);
-   page.setComposer(await reader.recent(target()));
+   page.proof=await reader.recent(target());page.interrupted=false;page.setComposer(page.proof);
    assert.equal(page.approvals[0],original);assert.equal(original.sketchDraft,ink);assert.ok(original.uploading);
-   proof.scope='b'.repeat(24);page.setComposer(await reader.recent(target()));
+   assert.equal(page.reviewTitle(),'有待标注的草图');
+   proof.scope='b'.repeat(24);page.proof=await reader.recent(target());page.setComposer(page.proof);
    empty(original);const changed=page.approvals[0];assert.notEqual(changed,original);mark(changed);
    let settle;
    page.respond=async()=>new Promise(resolve=>{settle=resolve;});
@@ -2129,6 +2418,25 @@ test('A08 a completed live proposal retains composer controls and follows only t
     assert.deepEqual(Array.from(next.modes),[]);assert(!next.permissionMode&&!next.modelVersion);
    }
   }finally{page.aboutToDisappear();}
+ }finally{f.close();}
+});
+
+test('local CLI permission controls require the live CLI grant and disappear on withdrawal',async()=>{
+ const f=await fixture();try{
+  const {reader,auth,wire,target}=snapshotFixture(f);
+  auth.draftIdentity='d'.repeat(64);
+  const access={runtime:'cli',canSend:true,canChangePermissions:true};
+  Object.assign(wire.meta,{status:'idle',liveActivity:null,connected:true,draftAccountIdentity:'c'.repeat(64),
+    access,requests:[],permissionMode:'auto-review',cliPermissionChecks:true});
+  const original={...wire.meta};
+  const live=await reader.recent(target());
+  assert.equal(live.permissionRuntime,'cli');assert.equal(live.permissionMode,'auto-review');
+  for(const change of [{cliPermissionChecks:false},{access:{...access,runtime:'desktop'}},
+      {access:{...access,canChangePermissions:false}},{status:'active'},{requests:[{id:'pending'}]}]){
+    wire.meta={...original,...change};
+    const fresh=await reader.recent(target());
+    assert.equal(fresh.permissionRuntime,'');assert.equal(fresh.permissionMode,'');
+  }
  }finally{f.close();}
 });
 
@@ -2282,6 +2590,35 @@ async function modelEditorFixture(f){
  assert.ok(panel.catalog,panel.modelError);
  return {...base,meta,editor,panel,paths,commands,data,version,stamp};
 }
+test('P1 active editor shows the verified directory label and persistent effort with no new write grant',async()=>{
+ const f=await fixture();try{
+  const {editor,transfer,meta,snapshot,session,mount,commands,paths,data,panel:picker}=await modelEditorFixture(f);
+  const panel=mount(editor);
+  assert.equal(panel.modelLabel,'当前模型');
+  data.models[0].displayName='显示名称';
+  await editor.readModels(true);panel.syncOptions();assert.equal(panel.modelLabel,'显示名称');
+  Object.assign(meta,{status:'active',requests:[],effort:'persistent',permissionMode:'ask'});
+  const refresh=async()=>{
+    const current=await snapshot.reader.recent(session);
+    assert.equal(transfer.refresh(current),true);panel.syncOptions();
+    assert.equal(editor.readModels,null);assert.equal(editor.readPermissions,null);
+    return current;
+  };
+  const active=await refresh();
+  assert.equal(active.modelVersion,'');assert.equal(active.permissionMode,'');
+  assert.equal(panel.modelLabel,'显示名称');assert.equal(panel.effortLabel,'持续');
+  assert.equal(panel.permissionText,'按需询问');
+  assert.equal(picker.catalog.allows('current','persistent'),false);
+  delete meta.model;delete meta.effort;delete meta.permissionMode;
+  await refresh();assert.equal(panel.modelLabel,'显示名称');assert.equal(panel.effortLabel,'持续');
+  assert.equal(panel.permissionText,'按需询问');
+  Object.assign(meta,{model:'not-listed',permissionMode:'unsupported',effort:''});
+  await refresh();assert.equal(panel.modelLabel,'not-listed');assert.equal(panel.permissionText,'');
+  assert.equal(panel.effortLabel,'');
+  assert.equal(paths.length,2);assert.equal(commands.length,0);
+  panel.aboutToDisappear();picker.aboutToDisappear();await transfer.release();
+ }finally{f.close();}
+});
 test('A08 native model catalog preserves the draft, refresh selection and exact owner without starting a turn',async()=>{
  const f=await fixture();try{
   const {state,transfer,panel,paths,commands,version,stamp,meta,account,read}=await modelEditorFixture(f);
@@ -2516,7 +2853,7 @@ test('A06 A12 production file picker abandons stale results, closes short reads 
   }});
   vm.runInContext(stripTypeScriptTypes(selected+'\nclass Host {\n'+methods+'}\nglobalThis.Host=Host;'),context);
   const host=new context.Host();
-  Object.assign(host,{workspaceCurrent:()=>live,update:()=>{},openingDraft:false,choosingReference:false,
+  Object.assign(host,{active:true,workspaceCurrent:()=>live,update:()=>{},openingDraft:false,choosingReference:false,
    editingDraft:{canUpload:true,files:Array(mode==='full'?10:0),remainingBytes:()=>mode==='total'?3:999},
    transferDraft:{projectProof:()=>true,async uploadFile(...args){
     assert.equal(opened,closed);calls.push(args);return mode==='unconfirmed'?'unknown':mode==='unsaved'?'unsaved':'ready';
@@ -2531,7 +2868,7 @@ test('A06 A12 production file picker abandons stale results, closes short reads 
    if(mode==='receipt')assert.deepEqual(calls[0],['',null,'original']);
    else{assert.equal(calls[0][0],'照片 #.png');assert.equal(calls[0][1].byteLength,4);}
    assert.equal(flushes,mode==='unsaved'?2:1);
-   if(mode==='unconfirmed')assert.match(notices[0],/待确认/);
+   if(mode==='unconfirmed')assert.match(notices[0],/待核对.*不会自动重传/);
   }else assert.equal(calls.length,0,mode);
  }
 });
@@ -2604,7 +2941,7 @@ test('A13 native settings preserve the active category, reconcile failed font ch
    calls++;assert.deepEqual([key,prior,next],['fontSize','17','20']);
    return new Promise(ok=>{finish=ok;});
   }};
-  page.widthVp=700;page.openPreferences();await page.readOptions();
+  page.foreground=true;page.widthVp=700;page.openPreferences();await page.readOptions();
   assert(page.sideWidth);scale=1.5;page.settingsLayout();assert.equal(page.sideWidth,0);assert.equal(page.category,0);
   page.back();assert.equal(page.category,-1);assert(page.settings);
   page.selectCategory(1);
@@ -2644,7 +2981,9 @@ test('A07 A10 A15 native Markdown preserves raw answers and reuses only stable b
   assert.equal(expected[2].cells[1][0],'a|b');assert.equal(expected[3].kind,'code');
   assert.equal(expected[3].text,'| a | b |\n| --- | --- |\n\n**literal**');
   assert.deepEqual(markup.update('别的消息',false),readingBlocks('别的消息'));
-  for(const text of ['a | b\n--- | ---\nx | y | z','a | b\n--- | ---\n`x|y` | 2','**未闭合','[原文](https://example.invalid)']){
+  const [website]=readingBlocks('[原文](https://example.invalid)');
+  assert.equal(website.visible,'原文');assert.equal(website.spans[0].website,'https://example.invalid');
+  for(const text of ['a | b\n--- | ---\nx | y | z','a | b\n--- | ---\n`x|y` | 2','**未闭合','[原文](ftp://example.invalid)']){
    const blocks=readingBlocks(text);assert.equal(blocks[0].visible,text);assert.equal(blocks[0].kind,'text');
   }
   const long=readingBlocks('## 一段\n\n'+('正文'.repeat(150)+'\n\n').repeat(125)+'## 终点');
@@ -2722,7 +3061,10 @@ test('A07 A15 A16 process disclosure follows nonempty prose in its own turn once
   next.text+=' block';win.rows();group.version='changed';assert(bind().revealed);
   assert.equal(seg.choices.expanded('another',false,group),false);
   assert.equal(seg.choices.expanded(f.session,true,group),false);
-  group.alert='failed';assert(seg.choices.expanded('another',false,group));assert.match(bind().summary(),/失败/);
+  group.alert='failed';assert(seg.choices.expanded('another',false,group));
+  const failed=bind();assert.equal(failed.summary(),'执行记录');
+  assert.equal(failed.status({...page.rows[1],status:'failed'}),'执行失败');
+  failed.aboutToDisappear();
   group.alert='approval';assert.match(bind().summary(),/审批/);
   for(let i=0;i<160;i++)seg.choices.choose('scope'+i,false,group,true);
   assert.equal(seg.choices.choices.size,128);
@@ -2760,7 +3102,7 @@ test('A07 A11 a collapsed or evicted segment cancels its own pending detail read
  }finally{f.close();}
 });
 
-test('A15 native command and output copy use validated Unicode boundaries, never a preview or a partial page',async()=>{
+test('A15 native command and output details use validated Unicode boundaries, never a preview or a partial page',async()=>{
  const f=await fixture();
  try{
   nativeReader(f);const Row=vm.runInContext('ReadingRow',f.context);
@@ -2924,45 +3266,184 @@ test('A06 A12 replacing or hiding a native picture releases late decoded pixels 
  }finally{f.close();}
 });
 
-test('A10 A15 native activity copying reads the whole saved chain and rejects gaps, changed boundaries and mixed cursor units',async()=>{
+function commandWindow(f,row,session,online){
+ const Window=vm.runInContext(stripTypeScriptTypes(fs.readFileSync('mobile/harmony/entry/src/main/ets/services/CommandWindow.ets','utf8')
+   .replace(/^import .*;$/gm,'').replaceAll('export ',''))+'\nCommandWindow',f.context);
+ return new Window(row,session,online);
+}
+
+test('P1 native selected command consumes a real Python 180-byte projection and only its own verified body pages',async()=>{
+ const f=await fixture();let page;
+ try {
+  const {reader,target,respond}=snapshotFixture(f);
+  const script=String.raw`
+import json
+from bridge.features.sessions.timeline import Timeline
+from bridge.features.sessions import sync
+t=Timeline()
+command='echo '+'a'*240
+output='abc'+'\n'+'x'*18000
+msgs=[dict(id='q',role='user',kind='userMessage',text='Question'),
+      dict(id='run',role='activity',kind='commandExecution',status='completed',text=command,output=output),
+      dict(id='ans',role='assistant',kind='agentMessage',phase='final_answer',text='Done')]
+t.update(dict(id='12345678-1234-4234-9234-123456789011',host='local',sequence=2,connected=True,status='idle',
+    turns=[dict(id='turn',status='completed',messages=msgs)]),conversation=True)
+recent=sync.read(t,'recent',limit=40)
+group=next(row for row in recent['rows'] if row.get('processCursor'))
+process=sync.read(t,'process',key=group['key'])
+step=process['rows'][0]
+body=sync.read(t,'body',key=step['key'],version=step['version'])
+next_body=sync.read(t,'body',key=step['key'],version=step['version'],offset=body['next'])
+watch=sync.read(t,'watch')
+print(json.dumps(dict(recent=recent,process=process,body=body,second=next_body,watch=watch)))
+`;
+  const projections=JSON.parse(require('node:child_process').execFileSync(process.platform==='win32'?'python':'python3',
+    ['-B','-c',script],{encoding:'utf8'}));
+  const requests=[];
+  const serve=async(...args)=>{
+   if(!args[1].includes('/sync?'))return respond(...args);
+   const params=new URL(args[1],'https://fixture.invalid').searchParams,mode=params.get('mode');
+   assertPlainRead(args);
+   if(mode==='body'){
+    requests.push([params.get('key'),params.get('version'),params.get('offset')]);
+    return structuredClone(Number(params.get('offset'))?projections.second:projections.body);
+   }
+   return structuredClone(projections[mode]);
+  };
+  reader.http.json=serve;
+  const create=reader.projectReader.bind(reader);
+  reader.projectReader=()=>{const r=create();r.http.json=serve;return r;};
+  const proof=await reader.recent(target());
+  assert(proof.page,proof.message);page=nativeLivePage(f,reader,proof);
+  page.toggleTurn(page.source.items.find(row=>row.role==='turnSummary'));
+  const owner=page.source.items.find(row=>row.role==='process');
+  assert(owner);
+  const steps=await page.readSegment(owner,()=>{});
+  const segment=owner.sections[0]||owner,step=segment.inlineSteps[0]||steps[0];
+  assert(step&&step.truncated&&step.command);assert.equal(step.text.length,180);
+  assert.equal(requests.length,0);
+  const window=commandWindow(f,step,target(),true);
+  const first=await page.readCommand(owner,segment,step,window.cursor(0),()=>{});
+  assert(first);const fragment=window.accept(0,first);assert(fragment);
+  assert.equal(fragment.input,'echo '+'a'.repeat(240));assert.equal(fragment.output.length,16000-247);
+  assert.deepEqual(requests,[[step.key,step.version,'0']]);
+  const next=await page.readCommand(owner,segment,step,window.cursor(1),()=>{});
+  assert.equal(window.accept(1,next).output.length,2251);
+  assert.deepEqual(requests[1],[step.key,step.version,'16000']);
+  assert.equal(page.route.mode,'recent');assert.equal(page.source.items.find(row=>row.role==='process'),owner);
+  projections.watch.version='c'.repeat(24);
+  assert.equal(await page.readCommand(owner,segment,step,'',()=>{}),null);
+ } finally {page?.aboutToDisappear();f.close();}
+});
+
+test('P3 detached Codex command verifies the same reader, scope and body while 409 and moving watch stamps race',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,target,respond,wire,catalog,auth}=snapshotFixture(f),session=target();
+  const cwd='/fixture',source='a'.repeat(24),epoch='b'.repeat(64);
+  auth.draftIdentity='c'.repeat(64);
+  Object.assign(wire.meta,{cwd,owner:'original',provider:'codex',auth:'desktop',connected:true,
+    draftAccountIdentity:'d'.repeat(64),actions:{read:true,epoch},access:{source:'desktop',runtime:'desktop',readable:true}});
+  catalog.sessions[0].cwd=cwd;wire.sourceVersion=source;
+  const proof=await reader.recent(session);
+  assert(proof.page,proof.message);assert.equal(proof.attachEpoch,epoch);assert(reader.commandReadAccess(proof)?.());
+  page=nativeLivePage(f,reader,proof);
+  const Row=page.source.getData(0).constructor;
+  const key='e'.repeat(24)+'-0',version='f'.repeat(24),owner=new Row({key:'process-'+source,version:source,turnId:'turn'},'process');
+  const row=new Row({key,version,turnId:'turn',role:'activity',kind:'commandExecution',text:'cmd',
+    activityInputLength:3,activityOutputOffset:5,truncated:true,status:'completed'});
+  page.source.load([owner]);owner.inlineSteps=[row];
+  const window=commandWindow(f,row,session,true);
+  let mode='',conflicts=1,stamp=0;
+  const calls=[];
+  const serve=async(...args)=>{
+   const path=args[1];assertPlainRead(args);
+   if(!path.includes('/sync?')){
+    if(path!=='/api/auth')assert(path.endsWith('&member='+wire.meta.id));
+    return respond(...args);
+   }
+   const params=new URL(path,'https://fixture.invalid').searchParams,request=params.get('mode');
+   calls.push(request);
+   if(request==='body'){
+    assert.equal(params.get('key'),key);assert.equal(params.get('version'),version);
+    if(mode==='generic')throw f.context.GatewayHttp.failure({status:409,reason:''});
+    if(conflicts-->0)throw f.context.GatewayHttp.failure({status:409,reason:'sync_cursor_changed'});
+    const offset=Number(params.get('offset'));
+    return {key,version:mode==='version'?source:version,bodyLength:13,text:offset?'rest':'cmd\n\npart',
+      activityInputLength:3,activityOutputOffset:5,offset,next:offset?null:9};
+   }
+   if(request==='watch')return {version:String(++stamp).padStart(24,'0')};
+   assert.equal(request,'recent');assert.equal(params.get('limit'),'1');assert.equal(params.get('indexOnly'),'1');
+   const meta=structuredClone(wire.meta);
+   if(mode==='writer')meta.owner='elsewhere';
+   if(mode==='epoch')meta.actions.epoch='f'.repeat(64);
+   if(mode==='account')meta.draftAccountIdentity='e'.repeat(64);
+   if(mode==='read')meta.actions.read=false;
+   if(mode==='directory')meta.cwd='/different';
+   if(mode==='other')meta.id=crypto.randomUUID();
+   if(mode==='preview')meta.preview=true;
+   return {meta,sourceVersion:String(++stamp).padStart(24,'0'),index:[],rows:[]};
+  };
+  const create=reader.projectReader.bind(reader);
+  reader.projectReader=()=>{const r=create();r.http.json=serve;return r;};
+  const selected=page.selectCommand(owner,owner,row);assert(selected);
+  page.source.load([]);assert.equal(page.selectCommand(owner,owner,row),null);
+  const first=await selected.read(window.cursor(0),()=>{});assert(first,selected.reason);
+  assert.equal(window.accept(0,first).output,'part');
+  const next=await selected.read(window.cursor(1),()=>{});assert(next,selected.reason);
+  assert.equal(window.accept(1,next).output,'rest');
+  assert.deepEqual(calls,['body','recent','body','watch','recent','body','watch','recent']);
+  assert.equal(page.route.mode,'recent');assert.equal(page.source.totalCount(),0);
+  calls.length=0;conflicts=2;
+  assert.equal(await selected.read('9',()=>{}),null);
+  assert.match(selected.reason,/原命令/);assert(selected.current());
+  assert.deepEqual(calls,['body','recent','body']);
+  calls.length=0;mode='generic';assert.equal(await selected.read('9',()=>{}),null);
+  assert.deepEqual(calls,['body']);assert(selected.current());
+  for(mode of ['writer','account','epoch','directory','read','other','preview','version']){
+   page.source.load([owner]);const local=page.selectCommand(owner,owner,row);page.source.load([]);
+   const before=calls.length;
+   assert.equal(await local.read('',()=>{}),null,mode);
+   assert.deepEqual(calls.slice(before),mode==='version'?['body']:['body','watch','recent'],mode);
+   assert.equal(local.current(),mode==='preview',mode);
+  }
+  mode='read';conflicts=1;calls.length=0;
+  page.source.load([owner]);const denied=page.selectCommand(owner,owner,row);page.source.load([]);
+  assert.equal(await denied.read('',()=>{}),null);assert(!denied.current());
+  assert.deepEqual(calls,['body','recent']);
+  mode='';const cookies=f.context.DeviceBinding.cookies;
+  f.context.DeviceBinding.cookies=()=> 'session=replaced';assert(!selected.current());
+  f.context.DeviceBinding.cookies=cookies;assert(selected.current());
+  f.context.DeviceBinding.revision=1;
+  assert(!selected.current());const before=calls.length;
+  assert.equal(await selected.read('',()=>{}),null);assert.equal(calls.length,before);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('A10 A15 a saved command detail retains Unicode boundaries without reassembling a clipboard copy',async()=>{
  const f=await fixture();try{
-  const {reader,route}=nativeReader(f),copy=vm.runInContext('activityText',f.context);
+  const {reader,route}=nativeReader(f);
   const input='😀'.repeat(7999)+'x',output='中文🌊'.repeat(7000),text=input+'\n\n'+output;
   const activity={role:'activity',kind:'commandExecution',activityInputLength:8000,activityOutputOffset:8002};
   await f.merge({turns:[{id:'turn',questionTime:1,messages:[message('cmd',text,1,activity)]}]});
   const recent=route('recent',f.session),segment=recent.detail((await reader.read(recent)).rows[0]);
-  const body=segment.detail((await reader.read(segment)).rows[0]),first=await reader.read(body);
-  const next=body.advance(first.next),shown=(await reader.read(next)).rows[0];
+  const step=(await reader.read(segment)).rows[0],window=commandWindow(f,step,f.session,false);
+  const body=segment.detail(step),first=await reader.read(body);
+  const next=body.advance(first.next),second=await reader.read(next),shown=second.rows[0];
+  const a=window.accept(0,first);assert(a);
+  assert.equal(window.cursor(1),first.next);
+  const b=window.accept(1,second);assert(b);
+  assert((a.input+b.input).startsWith('😀'));assert(input.startsWith(a.input+b.input));
+  assert(output.startsWith(a.output+b.output));
   assert.equal(shown.command,true);assert.equal(shown.pagedActivity,true);assert.equal(shown.turn,'turn');
-  const read=q=>reader.read(q);
-  assert.equal(await copy(next,shown,'input',false,read),input);
-  assert.equal(await copy(next,shown,'output',false,read),output);
-  assert.equal(await copy(next,shown,'input',true,read),'');
-  for(const changed of ['gap','text','cursor','offset','version','delimiter','turn','session','surrogate']){
-   const bad=async q=>{
-    const page=await read(q),row=page.rows[0];
-    if(q.cursor===next.cursor){
-     if(changed==='gap')return null;
-     if(changed==='text')row.text+='extra';
-     if(changed==='offset')row.outputOffset++;
-     if(changed==='version')row.version='v2';
-     if(changed==='turn')row.turn='other';
-     if(changed==='session')page.session='foreign';
-    }else if(!q.cursor){
-     if(changed==='delimiter')row.text=row.text.slice(0,-1)+'?';
-     if(changed==='cursor')row.bodyNext=page.next=String(Array.from(row.text).length);
-     if(changed==='surrogate')row.text='\udc00'+row.text.slice(1);
-    }
-    return page;
-   };
-   assert.equal(await copy(next,shown,'output',false,bad).catch(()=>''),'',changed);
-  }
+  assert.equal(shown.inputLength,8000);assert.equal(shown.outputOffset,8002);
+  assert.equal(first.rows[0].text+shown.text,text.slice(0,(first.rows[0].text+shown.text).length));
   await f.archive.clear(f.account,0,2);
-  await assert.rejects(copy(next,shown,'output',false,read));
+  await assert.rejects(reader.read(next));
  }finally{f.close();}
 });
 
-test('A04 A10 A12 A15 paged online tools retain image scope, copy once and cancel on interruption or back',async()=>{
+test('A04 A10 A12 A15 paged online tools retain image scope without clipboard actions or eager reads',async()=>{
  const f=await fixture();try{
   const {reader,wire,respond,target,auth}=snapshotFixture(f),session=target();
   const key='a'.repeat(24)+'-0',version='b'.repeat(24),desktopId='c'.repeat(64);
@@ -2970,41 +3451,34 @@ test('A04 A10 A12 A15 paged online tools retain image scope, copy once and cance
   const Row=vm.runInContext('ReadingRow',f.context);
   const step=new Row({role:'activity',kind:'commandExecution',key,version,turnId:'t',truncated:true});
   const parts=[{text:'运行😀\n',offset:0,next:4},{text:'\n第一行\n🌊',offset:4,next:10},{text:'尾行',offset:10,next:null}];
-  let stamp=wire.sourceVersion,hold=false,finish,bodyRequests=0;
+  const stamp=wire.sourceVersion;let bodyRequests=0;
   reader.http.json=async(...args)=>{
    const url=new URL(args[1],'https://fixture.invalid'),q=url.searchParams;
    if(q.get('mode')==='body'){
     bodyRequests++;
     const part=parts.find(p=>p.offset===Number(q.get('offset')));
-    if(hold)await new Promise(resolve=>{finish=resolve;});
     return {...part,key,version,activityInputLength:3,activityOutputOffset:5,
      attachments:[{type:'toolImage',name:'plot.png',desktopId,path:'/hidden/path'}]};
    }
    if(q.get('mode')==='watch')return {version:stamp};
    return respond(...args);
   };
-  const proof=await reader.recent(session),page=nativeLivePage(f,reader,proof),saved=[],toasts=[];
+  const proof=await reader.recent(session),page=nativeLivePage(f,reader,proof);
   const route=page.route.detail(step);
   const initial=await reader.read(route,proof);
   assert.equal(initial.page.rows[0].attachmentRefs[0].session,session);
   assert.equal(initial.page.rows[0].attachmentRefs[0].desktopId,desktopId);
   assert.doesNotMatch(JSON.stringify(initial.page.rows[0]),/hidden/);
-  page.getUIContext=()=>({getPromptAction:()=>({showToast:item=>toasts.push(item.message)})});
-  f.context.pasteboard={getSystemPasteboard:()=>({setData:async data=>saved.push(data)}),createData:(_,text)=>text};
-  const fork=reader.projectReader.bind(reader);
-  reader.projectReader=()=>{const fresh=fork();
-   fresh.http.json=reader.http.json;return fresh;};
+  const before=bodyRequests;
   await page.detailPage(route,'open');
   const shown=page.source.getData(0);
-  await page.copyActivity(shown,'input');await page.copyActivity(shown,'output');
-  assert.deepEqual(saved,['运行😀','第一行\n🌊尾行']);assert.equal(page.copying,'');
-  stamp='e'.repeat(24);await page.copyActivity(shown,'output');assert.equal(saved.length,2);stamp=wire.sourceVersion;
-  for(const cancel of [()=>page.back(),()=>page.signal(false),()=>page.aboutToDisappear()]){
-   hold=true;const before=bodyRequests,copy=page.copyActivity(shown,'input');
-   await new Promise(setImmediate);await page.copyActivity(shown,'output');
-   assert.equal(bodyRequests,before+1);assert.equal(page.copying,'命令');
-   cancel();finish();await copy;assert.equal(page.copying,'');assert.equal(saved.length,2);
-  }
+  assert.equal(shown.command,true);assert.equal(shown.pagedActivity,true);
+  assert.equal(shown.attachmentRefs[0].desktopId,desktopId);
+  assert.equal(bodyRequests,before+1);
+  assert.equal(page.copyActivity,undefined);
+  const source=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingPage.ets','utf8');
+  assert.doesNotMatch(source,/copyActivity|activityText|复制输入|复制输出/);
+  page.back();page.aboutToDisappear();
   auth.sessionSync.identity='new';assert.equal((await reader.read(route,proof)).denied,true);
  }finally{f.close();}
 });
@@ -3922,7 +4396,7 @@ test('A07 A13 only one font and theme survive across native settings, startup an
   const store=data=>f.sql.prepare('INSERT OR REPLACE INTO appearance VALUES(?,?)').run(f.account.id,JSON.stringify(data));
   store(raw);
   const service=new Options('https://gateway.example.ts.net',f.account,()=>true,f.archive,()=>{});
-  assert.deepEqual({...await service.read()},{theme:'dark',fontSize:'20',startup:'recent'});
+  assert.deepEqual({...await service.read()},{theme:'dark',fontSize:'20',startup:'recent',wrapBlocks:'off',expandActivities:'off'});
   for(const [key,value] of Object.entries(old)){
    assert.equal(Options.allowed(key,value),false,key);
    assert.equal(await service.change(key,undefined,value),'blocked',key);
@@ -4165,18 +4639,24 @@ test('A07 rotation keeps a verified bottom in either reader until the user or a 
  }
 });
 
-test('A07 A15 A16 command disclosure is scoped, survives lazy eviction, and never changes the source for copy',async()=>{
+test('A07 A15 A16 command details stay open while other tool choices are scoped and survive lazy eviction',async()=>{
  const f=await fixture();try{
   nativeReader(f);
-  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingMessage.ets','utf8');
+  const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingMessage.ets','utf8').replaceAll('\r\n','\n');
   const code=src.slice(src.indexOf('export struct ReadingMessage'),src.indexOf('  @Builder'))+
     src.slice(src.indexOf('  item: ReadingRow'),src.indexOf('  @Builder\n  private executionText'))+'}';
   const Msg=vm.runInContext(stripTypeScriptTypes(code.replace('export struct ReadingMessage','class Msg').replace(/@(State|Prop) /g,''))+'\nMsg',f.context);
   const {Row,Choices}=vm.runInContext('({Row:ReadingRow,Choices:ProcessChoices})',f.context);
-  const choices=new Choices(),item=new Row({role:'activity',key:'command',turnId:'t',kind:'commandExecution',
+  const choices=new Choices(),item=new Row({role:'activity',key:'tool',turnId:'t',kind:'mcpToolCall',
     text:'命😀\n\n1\n2',activityInputLength:2,activityOutputOffset:4});
   f.context.Motion={timing:ms=>ms};
   const mount=(patch={})=>{const msg=new Msg();msg.getUIContext=()=>({animateTo:(_,apply)=>apply()});Object.assign(msg,{session:'main',online:true,item,choices,inputOpen:false,...patch});msg.aboutToAppear();return msg;};
+  const command=new Row({role:'activity',key:'command',turnId:'t',kind:'commandExecution',
+    text:'命😀\n\n1\n2',activityInputLength:2,activityOutputOffset:4});
+  for(const part of ['input','output'])choices.choosePart('main',true,command,part,false);
+  const detail=mount({item:command,outputOpen:false});
+  assert.equal(detail.partOpen(true),true);assert.equal(detail.partOpen(false),true);
+  assert.equal(detail.item.input,'命😀');assert.equal(detail.item.output,'1\n2');
   const m=mount();assert.equal(m.partOpen(true),false);assert.equal(m.partOpen(false),true);
   m.togglePart(true);m.togglePart(false);item.version='updated';const restored=mount();
   assert.equal(restored.partOpen(true),true);assert.equal(restored.partOpen(false),false);
@@ -4477,6 +4957,160 @@ test('A03 one visible instance uses one authenticated pass and hidden hosts neve
  }finally{f.close();}
 });
 
+test('A03 a cold directory locates only the exact visible local app and reads one list after identity',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,requests,target,auth,apps,catalog}=directoryFixture(f);
+  auth.enabledClients.push('deepseek');apps.clients.push({id:'deepseek',enabled:true});
+  const bound=reader.bound.bind(reader);let checks=0;
+  reader.bound=async()=>{checks++;return bound();};
+  for(const provider of ['codex','deepseek']){
+   requests.length=0;checks=0;
+   const key=target(provider);let active,at;
+   const result=await reader.directory('','',0,async()=>[],undefined,async current=>{
+    active=current;at=[checks,current(),...requests];return key;
+   });
+   assert.deepEqual(at,[2,true,'/api/auth','/api/clients']);assert.equal(active(),false);
+   assert.equal(result.entry,provider);assert.equal(result.host,'local');assert.equal(result.locatedSession,key);
+   assert.equal(result.message,'');assert.equal(checks,3);assert.equal(requests.length,3);
+   assert.equal(requests[2],provider==='codex'?'/api/sessions?scope=host&host=local&source=all&archived=false&offset=0':'/api/desktop-sessions/deepseek/list');
+   assert.equal(reader.pendingCatalog,null);
+  }
+  catalog.sessions=[];
+  const absent=await reader.directory('','',0,async()=>[],undefined,async()=>target());
+  assert.equal(absent.sessions.length,0);assert.equal(absent.locatedSession,target());
+ }finally{f.close();}
+});
+
+test('A03 a cold directory never widens a hidden, missing, malformed or separately configured source',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,requests,target,instance,wsl,dsh,auth,apps}=directoryFixture(f);
+  const inspect=async(key,hidden=[])=>{
+   requests.length=0;
+   const result=await reader.directory('','',0,async()=>hidden,undefined,async()=>key);
+   assert.deepEqual(requests,['/api/auth','/api/clients']);
+   assert.equal(result.locatedSession,'');assert.equal(result.entry,'');assert.equal(result.message,'');
+   assert(result.clients.length>1);return result;
+  };
+  for(const key of ['','broken',' '+target(),target('codex','local','bad'),target('codex','remote'),
+    target('codex',instance),target('codex',wsl),target(dsh),target('deepseek')])await inspect(key);
+  const hidden=await inspect(target(),['codex']);
+  assert.deepEqual(Array.from(hidden.clients,c=>c.id),[instance,dsh]);
+  assert.equal(hidden.authorized.length,4);assert.deepEqual(Array.from(hidden.excluded),['codex']);
+  apps.clients.push({id:'deepseek',enabled:true});await inspect(target('deepseek'));
+  auth.enabledClients=auth.enabledClients.filter(id=>id!=='codex');await inspect(target());
+ }finally{f.close();}
+});
+
+test('A03 a sole visible source opens only for its own cold key or confirmed absence of a route',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,requests,target,instance,wsl,dsh,auth}=directoryFixture(f);
+  const bound=reader.bound.bind(reader);let checks=0,lookups=0;
+  reader.bound=async()=>{checks++;return bound();};
+  const single=async()=>[instance,wsl,dsh];
+  for(const key of [target(),'',null,undefined,'broken',' '+target(),target('deepseek'),target('codex',wsl)]){
+   requests.length=0;checks=0;lookups=0;
+   const result=await reader.directory('','',0,single,undefined,async()=>{lookups++;return key;});
+   const opens=key===target()||key==='';
+   assert.equal(lookups,1);assert.equal(checks,opens?3:2);assert.equal(requests.length,opens?3:2);
+   assert.equal(result.message,'');assert.equal(result.entry,opens?'codex':'');
+   assert.equal(result.locatedSession,key===target()?key:'');assert.equal(result.sessions.length,opens?1:0);
+   assert.deepEqual(Array.from(result.clients,c=>c.id),['codex']);
+  }
+  for(const revoked of [false,true]){
+   if(revoked)auth.enabledClients=[dsh];
+   const hidden=async()=>revoked?[]:['codex',instance];
+   requests.length=0;
+   const result=await reader.directory('','',0,hidden,undefined,async()=>target());
+   assert.deepEqual(Array.from(result.clients,c=>c.id),[dsh]);
+   assert.equal(result.locatedSession,'');assert.equal(result.entry,'');
+   assert.deepEqual(requests,['/api/auth','/api/clients']);
+  }
+  requests.length=0;
+  const empty=await reader.directory('','',0,async()=>[],undefined,async()=>'');
+  assert.equal(empty.entry,dsh);assert.equal(empty.locatedSession,'');assert.equal(requests.length,3);
+  assert.equal(new URL(requests[2],'https://fixture.invalid').searchParams.get('entry'),dsh);
+ }finally{f.close();}
+});
+
+test('A03 cold lookup skips explicit, unverified, fully hidden and failed directory paths',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,requests,target,instance,dsh,auth}=directoryFixture(f);
+  let lookups=0;
+  const load=(entry,host,offset,hidden)=>reader.directory(entry,host,offset,hidden,undefined,async()=>{lookups++;return target();});
+  for(const [entry,host,offset,hidden,count] of [
+   ['codex','',0,async()=>[],3],['codex','',0,async()=>['codex'],2],['','local',0,async()=>[],2],
+   ['','',100,async()=>[],2],['','',0,undefined,2],['codex','local',0,async()=>['codex',instance],2],
+   ['','',0,async()=>['codex',instance,dsh],2]]){
+   requests.length=0;
+   assert.equal((await load(entry,host,offset,hidden)).message,'');assert.equal(requests.length,count);
+  }
+  requests.length=0;
+  const hidden=await reader.directory('codex','local',0,async()=>['codex',instance]);
+  assert.equal(hidden.entry,'');assert.deepEqual(Array.from(hidden.clients,c=>c.id),[dsh]);
+  assert.deepEqual(requests,['/api/auth','/api/clients']);
+  assert((await load('','',0,async()=>{throw Error('preferences');})).message);
+  let checks=0;reader.bound=async()=>++checks===1;
+  assert((await load('','',0,async()=>[])).denied);assert.equal(checks,2);
+  checks=0;auth.sessionSync.identity='changed';requests.length=0;
+  assert((await load('','',0,async()=>[])).identityRejected);assert.deepEqual(requests,['/api/auth']);
+  assert.equal(lookups,0);
+ }finally{f.close();}
+});
+
+test('A03 a cold directory stops waiting at 200ms even while the locator holds the archive queue',async()=>{
+ const f=await fixture(),held=Promise.withResolvers();
+ try{
+  const {reader,requests,target,instance,wsl,dsh}=directoryFixture(f),entered=Promise.withResolvers();
+  let elapsed=0,deadline,active;
+  f.context.Date=class extends Date{static now(){return elapsed;}};
+  f.context.setTimeout=(fn,ms)=>{deadline={fn,ms};return 1;};f.context.clearTimeout=()=>{deadline=null;};
+  const load=locate=>reader.directory('','',0,async()=>[instance,wsl,dsh],undefined,locate);
+  const waiting=load(current=>f.archive.serial(async()=>{active=current;entered.resolve();return held.promise;}));
+  await entered.promise;
+  assert.equal(deadline.ms,200);assert(active());deadline.fn();
+  const result=await waiting;
+  assert.equal(result.message,'');assert.equal(result.clients.length,1);assert.equal(result.locatedSession,'');assert.equal(result.entry,'');
+  assert.equal(active(),false);held.resolve(target());await f.archive.serial(async()=>null);
+  assert.deepEqual(requests,['/api/auth','/api/clients']);
+  for(const locate of [async()=>{elapsed+=200;return target();},async()=>{elapsed+=200;return '';},async()=>{throw Error('no local chat');}]){
+   requests.length=0;assert.equal((await load(locate)).entry,'');assert.equal(deadline,null);
+   assert.deepEqual(requests,['/api/auth','/api/clients']);
+  }
+ }finally{held.resolve('');f.close();}
+});
+
+test('A03 cancellation, login changes and failed list reads cannot publish a located session',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,requests,target,read,catalog,instance,wsl,dsh}=directoryFixture(f);
+  const load=locate=>reader.directory('','',0,async()=>[instance,wsl,dsh],undefined,locate);
+  const entered=Promise.withResolvers(),stale=Promise.withResolvers();
+  const waiting=load(current=>{entered.resolve(current);return stale.promise;});
+  const active=await entered.promise;reader.cancel();assert.equal(active(),false);
+  assert.equal(await waiting,null);stale.resolve(target());
+  assert.deepEqual(requests,['/api/auth','/api/clients']);
+  assert.equal(await load(async()=>{f.context.DeviceBinding.revision=1;return target();}),null);
+  for(const code of [429,503,403]){
+   requests.length=0;
+   reader.http.json=async(...args)=>{const data=await read(...args);if(args[1].startsWith('/api/sessions?'))throw Error('HTTP '+code);return data;};
+   const result=await load(async()=>target());
+   assert.equal(requests.length,3);assert.equal(result.locatedSession,'');assert(result.message);
+   assert.equal(result.denied,code===403);assert.equal(result.retryBusy,code===429);assert.equal(result.retryRead,code!==403);
+  }
+  reader.http.json=read;catalog.complete=false;assert((await load(async()=>target())).message);
+  catalog.complete=true;let checks=0;reader.bound=async()=>++checks<3;
+  for(const key of [target(),'']){
+   checks=0;
+   const denied=await load(async()=>key);
+   assert.equal(checks,3);assert(denied.denied);assert.equal(denied.sessions.length,0);assert.equal(denied.locatedSession,'');
+  }
+ }finally{f.close();}
+});
+
 test('A03 A13 a stalled settings read times out, ignores its late result and permits an explicit retry',async()=>{
  const f=await fixture();
  try{
@@ -4644,6 +5278,67 @@ test('A03 A13 app management reads all configured instances without activating o
  }finally{f.close();}
 });
 
+test('A03 A13 disabled DSH keeps a failed setup visible without forwarding diagnostics or invoking a connection',async()=>{
+ const f=await fixture();try{
+  const {reader,auth}=directoryFixture(f),child=reader.projectReader(),requests=[];
+  const {panel}=appSettings(f,child);
+  const dsh={id:'deepseek',name:'DSH',enabled:false,setupStatus:'failed',connectionState:'idle',reason:'private detail'};
+  child.http.json=async(...args)=>{
+   assert.equal(args.length,3);requests.push(args[1]);
+   return args[1]==='/api/auth'?auth:{clients:[dsh]};
+  };
+  panel.reader=child;panel.preferences={hiddenApplications:async()=>[]};
+  await panel.refresh();
+  assert.deepEqual(requests,['/api/auth','/api/clients']);
+  assert.match(panel.groups[0].summary(),/连接失败.+未启用.+电脑网关.+连接 DSH/);
+  assert(!JSON.stringify(panel.groups).includes('private detail'));
+  dsh.setupStatus='';await panel.refresh();assert.equal(panel.groups[0].summary(),'未启用');
+ }finally{f.close();}
+});
+
+test('A03 A13 sidebar opens management from a single app and only switches visible, reverified directories',async()=>{
+ const f=await fixture();try{
+  const {reader,read,requests,target,instance,wsl,dsh,auth}=directoryFixture(f);
+  nativeOptions(f);
+  const page=directoryPage(f,reader);
+  page.hiddenApplications=async()=>[instance,wsl,dsh];
+  await page.load('codex','local');await page.read(target());
+  const proof=page.proof,readerGeneration=page.generation;
+  page.foreground=true;page.drawer=true;page.syncRail=()=>{};page.focus=()=>{};
+  page.widthVp=420;page.values=initialOptions();
+  page.getUIContext=()=>({px2vp:x=>x,fp2px:x=>x,animateTo:(_,apply)=>apply()});
+  assert.equal(page.name(),'Codex');
+  assert.deepEqual(Array.from(page.catalog.clients,item=>item.id),['codex']);
+  page.openPreferences();assert(page.settings);assert.equal(page.category,-1);
+  page.back();assert(!page.settings);assert.equal(page.proof,proof);
+  page.iconChanged(dsh,true);page.hiddenApplications=async()=>[instance,wsl];
+  assert.deepEqual(Array.from(page.catalog.clients,item=>page.applicationName(item)),['Codex','DSH 2']);
+  await page.switchApplication('codex');
+  requests.length=0;
+  page.iconChanged(dsh,false);await page.switchApplication(dsh);
+  await page.switchApplication(instance);await page.switchApplication('unknown');
+  page.iconChanged(dsh,true);page.readingOnly=true;
+  await page.switchApplication(dsh);page.readingOnly=false;
+  assert.deepEqual(requests,[]);
+  const fork=reader.projectReader.bind(reader);
+  reader.projectReader=()=>{const child=fork();child.http.json=read;return child;};
+  await page.switchApplication(dsh);
+  assert.equal(page.catalog.entry,dsh);assert.equal(page.catalog.host,'local');
+  assert.deepEqual(requests.slice(0,2),['/api/auth','/api/clients']);
+  assert.equal(new URL(requests.at(-1),'https://fixture.invalid').searchParams.get('entry'),dsh);
+  assert.equal(page.proof,proof);assert.equal(page.selection,target());assert.equal(page.generation,readerGeneration);
+  assert.equal(page.name(),'DSH 2');
+  assert.equal(page.name(page.selection),'Codex');
+  requests.length=0;auth.enabledClients=[dsh];
+  await page.switchApplication('codex');assert.deepEqual(requests,['/api/auth']);
+  assert.equal(page.proof,proof);assert.equal(page.selection,target());assert(page.directoryError);
+  const workspace=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/WorkspacePage.ets','utf8');
+  assert.doesNotMatch(workspace,/切换应用|applicationMenu/);
+  assert.match(workspace,/this\.applicationIcon\(app\)/);
+  assert.match(workspace,/Text\(this\.applicationName\(app\)\)/);
+ }finally{f.close();}
+});
+
 test('A03 A13 application panel reconciles the original icon after a conflict, rejects duplicate taps and never retries a lost write',async()=>{
  const f=await fixture();try{
   const {reader}=directoryFixture(f),{panel}=appSettings(f,reader);
@@ -4733,11 +5428,12 @@ test('A02 A13 settings reuse the verified directory read, retry a timeout on req
   }};
   await page.readOptions();page.openPreferences();await new Promise(setImmediate);
   assert.equal(reads,1);assert.equal(page.values.theme,'system');assert(!page.loadingOptions);
+  page.foreground=true;page.category=1;
   await page.modify('theme','dark');assert.equal(writes,1);assert.equal(reads,2);
   assert(!page.values.theme);assert.match(page.preferenceMessage,/待确认/);
   await page.readOptions();assert.match(page.preferenceMessage,/超时/);assert(!page.values.theme);
   await page.readOptions();assert.equal(page.values.theme,'system');assert.equal(reads,4);assert.equal(writes,1);
-  page.back();page.openPreferences();assert.equal(reads,4);assert.equal(page.preferenceMessage,'');
+  page.back();page.back();page.openPreferences();assert.equal(reads,4);assert.equal(page.preferenceMessage,'');
   page.aboutToDisappear();
  }finally{f.close();}
 });
@@ -5070,7 +5766,7 @@ test('A06 A10 native streams require current identity, pause before reconnect, a
 });
 
 test('A03 A06 A13 pending application snapshots have a bounded cancellable wait and never choose an old instance',async()=>{
- for(const outcome of ['ready','still pending','failed','invalid','wrong cookie','cancel','replaced','hidden','revoked']){
+ for(const outcome of ['ready','third','fourth','late cancel','lost account','still pending','failed','invalid','wrong cookie','cancel','replaced','hidden','revoked']){
   const f=await fixture();
   try{
    const {reader,apps,read,requests,dsh,instance,wsl}=directoryFixture(f);
@@ -5085,7 +5781,7 @@ test('A03 A06 A13 pending application snapshots have a bounded cancellable wait 
    reader.http.json=async(...args)=>{
     const result=await read(...args);
     if(args[1]!=='/api/clients')return result;
-    if(++count===1||outcome==='still pending')
+    if(++count===1||outcome==='still pending'||['third','late cancel','lost account'].includes(outcome)&&count<3||outcome==='fourth'&&count<4)
      return {pending:true,clients:[{id:dsh,enabled:true}]};
     if(outcome==='failed')return {pending:true,clients:[],refreshError:'fixture'};
     if(outcome==='invalid')return {pending:true};
@@ -5100,20 +5796,28 @@ test('A03 A06 A13 pending application snapshots have a bounded cancellable wait 
    if(outcome==='cancel')reader.cancel();
    else if(outcome==='replaced'){
     const next=await start();assert.equal(next.entry,'codex');
-   }else await step(250);
+   }else{
+    await step(100);
+    if(outcome==='late cancel')reader.cancel();
+    if(outcome==='lost account')reader.account.status='revoked';
+    if(['still pending','third','fourth','lost account'].includes(outcome))await step(250);
+    if(['still pending','fourth'].includes(outcome))await step(450);
+   }
    const result=await pending;assert.equal(timers.size,0);assert.equal(preferences,outcome==='replaced'?2:1);
    assert.equal(requests.filter(path=>path==='/api/auth').length,preferences);
    assert(marks.includes('等待应用状态'));assert(!requests.some(path=>path.includes('deepseek')));
    if(['wrong cookie','cancel','replaced'].includes(outcome)){
     assert.equal(result,null);assert.equal(count,outcome==='replaced'?2:1);
-   }else if(outcome==='ready'){
-    assert.equal(result.entry,'codex');assert.equal(count,2);assert.equal(requests.length,4);
+   }else if(['late cancel','lost account'].includes(outcome)){
+    assert.equal(result,null);assert.equal(count,2);
+   }else if(['ready','third','fourth'].includes(outcome)){
+    assert.equal(result.entry,'codex');assert.equal(count,outcome==='ready'?2:outcome==='third'?3:4);assert.equal(requests.length,count+2);
     assert(marks.includes('应用状态已就绪'));
    }else if(outcome==='hidden'){
     assert.equal(result.clients.length,0);assert.equal(requests.length,3);
    }else if(outcome==='revoked')assert(result.identityRejected);
    else{
-    assert(result.message);assert.equal(count,2);
+    assert(result.message);assert.equal(count,outcome==='still pending'?4:2);
     assert.equal(requests.length,count+1);
    }
   }finally{f.close();}
@@ -5551,6 +6255,98 @@ test('A08 verified questions open once at the end, survive defer, revoke on repl
  }finally{f.close();}
 });
 
+test('A08 a question sent before private login opens from the first verified preview handoff, only when idle',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,auth,wire,target}=snapshotFixture(f);auth.draftIdentity='d'.repeat(64);
+  const previous=await reader.recent(target()),setup=nativeLivePage(f,reader,previous);
+  setup.aboutToDisappear();
+  const id='async:turn:ask',version='1'.repeat(24);
+  Object.assign(wire.meta,{connected:true,draftAccountIdentity:'c'.repeat(64),access:{canSend:true,canApprove:true},
+    requests:[{id,method:'bridge/requestUserInputAsync',supported:true,params:{questions:[{
+      id:JSON.stringify(['request_user_input_async','ask',0]),question:'选哪个？',options:[{label:'甲'},{label:'乙'}]}]}}],
+    approvalVersions:[{id,version,scope:'d'.repeat(24)}]});
+  for(const mode of ['idle','covered','writing','history','hidden','expired','unverified','revoked']){
+    const proof=await reader.recent(target());
+    if(mode==='expired')proof.liveObservedAt=Date.now()-20000;
+    if(mode==='revoked')proof.denied=true;
+    page=new f.context.LivePage();page.getUIContext=setup.getUIContext;page.initialPage=previous.page;
+    page.verifiedProof=()=>proof;page.verifiedOnline=()=>reader;page.editable=()=>mode!=='unverified';
+    page.readingOnly=mode==='covered';page.composing=mode==='writing';page.presented=mode!=='hidden';
+    page.aboutToAppear();page.listReady();assert.equal(page.questionVersion,'');
+    if(mode==='history'){page.movement=1;page.endRoute=null;}
+    page.verified=true;page.acceptVerified();
+    if(mode!=='idle')assert.equal(page.questionVersion,'',mode);
+    if(mode==='covered'){page.readingOnly=false;page.readingAccessChanged();}
+    if(mode==='writing'){page.composing=false;page.composerChanged();}
+    if(mode==='hidden'){page.presented=true;page.presentationChanged();}
+    if(['idle','covered','writing','hidden'].includes(mode)){
+      assert.equal(page.questionVersion,version,mode);
+      assert(!page.pendingReview);page.approvals[0].questions[0].toggle('乙');
+      page.deferQuestion();page.setComposer(await reader.recent(target()));page.syncQuestion();
+      assert.equal(page.questionVersion,'');assert.equal(page.approvals[0].questions[0].answer()[0],'乙');
+    }
+    if(mode==='history'){assert(page.pendingReview);page.reviewReturned();assert.equal(page.questionVersion,version);}
+    page.aboutToDisappear();page=null;
+  }
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('A08 manual question review survives blocked taps, favors a new question and never sends on open',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,auth,wire,target}=snapshotFixture(f);auth.draftIdentity='d'.repeat(64);
+  const old='a'.repeat(24),fresh='b'.repeat(24);
+  Object.assign(wire.meta,{connected:true,draftAccountIdentity:'c'.repeat(64),access:{canSend:true,canApprove:true},
+    requests:[{id:7,method:'item/tool/requestUserInput',supported:true,
+      params:{questions:[{id:'opt',question:'选哪个？',options:[{label:'甲'},{label:'乙'}]}]}}],
+    approvalVersions:[{id:'7',version:old}]});
+  const proof=await reader.recent(target());
+  page=nativeLivePage(f,reader,proof);page.editable=()=>true;page.setComposer(proof);page.listReady();
+  page.deferQuestion();wire.meta.approvalVersions=[];
+  page.setComposer(await reader.recent(target()));assert(!page.approvals.length && page.questionCount===1);
+  wire.meta.approvalVersions=[{id:'7',version:old}];
+  page.setComposer(await reader.recent(target()));assert.equal(page.questionVersion,'');
+  page.signal(false);page.interrupted=false;page.composing=true;
+  wire.meta.requests.push({...wire.meta.requests[0],id:8});
+  wire.meta.approvalVersions.push({id:'8',version:fresh});
+  page.setComposer(await reader.recent(target()));assert.equal(page.questionVersion,'');assert(page.pendingReview);
+  const context=page.getUIContext();let blurs=0,sends=0;
+  page.getUIContext=()=>({...context,getFocusController:()=>({clearFocus(){blurs++;}})});
+  page.respond=async()=>{sends++;return 'requested';};
+  page.stopping=true;page.reviewReturned();assert(page.pendingReview);assert.equal(blurs,0);
+  page.stopping=false;page.reviewReturned();assert.equal(page.questionVersion,fresh);
+  assert.equal(blurs,1);assert(!page.pendingReview);assert.equal(sends,0);
+  page.composing=false;page.deferQuestion();page.syncQuestion();assert.equal(page.questionVersion,'');
+  page.endRoute=null;wire.meta.approvalVersions[1].version='e'.repeat(24);
+  page.setComposer(await reader.recent(target()));assert.equal(page.questionVersion,'');
+  page.returnToEnd();assert.equal(page.questionVersion,'e'.repeat(24));assert.equal(sends,0);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('A08 warm return opens only new Codex questions when idle, with deferred choices preserved',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,auth,wire,target}=snapshotFixture(f);auth.draftIdentity='d'.repeat(64);
+  Object.assign(wire.meta,{connected:true,draftAccountIdentity:'c'.repeat(64),access:{canSend:true,canApprove:true},
+   requests:[{id:7,method:'item/tool/requestUserInput',supported:true,
+    params:{questions:[{id:'item',question:'选择',options:[{label:'甲'},{label:'乙'}]}]}}],
+   approvalVersions:[{id:'7',version:'a'.repeat(24)}]});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+  page.editable=()=>true;page.setComposer(proof);page.listReady();assert.equal(page.questionVersion,'a'.repeat(24));
+  page.approvals[0].questions[0].toggle('甲');page.back();page.signal(false);
+  wire.meta.requests.push({...wire.meta.requests[0],id:8});
+  wire.meta.approvalVersions.push({id:'8',version:'b'.repeat(24)});
+  page.interrupted=false;page.composing=true;page.setComposer(await reader.recent(target()));
+  assert.equal(page.questionVersion,'');assert(page.pendingReview);
+  page.composing=false;page.endRoute=null;page.syncQuestion();assert.equal(page.questionVersion,'');
+  page.endRoute=page.route;page.syncQuestion();assert.equal(page.questionVersion,'b'.repeat(24));assert(!page.pendingReview);
+  assert.equal(page.approvals[0].questions[0].answer()[0],'甲');
+  page.back();page.signal(false);page.interrupted=false;page.setComposer(await reader.recent(target()));
+  assert.equal(page.questionVersion,'');assert(page.pendingReview);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
 test('A07 A12 padded comparison references retain gateway identity and conflicting aliases remain unavailable',async()=>{
  const f=await fixture();try{
   const {reader,wire,target}=snapshotFixture(f);
@@ -5767,8 +6563,107 @@ async function startupCacheFixture(f){
  const proof=await reader.recent(target()),base=reader.base;
  const save=(snapshot=proof,current=()=>true,visible=[])=>local.save(f.archive,f.account,base,snapshot,current,visible);
  const load=(current=()=>true,origin=base)=>local.load(f.archive,Promise.resolve(true),origin,current);
- return {proof,base,save,load,requests,target,reader};
+ const locate=(owner=f.account,reading=f.account,current=()=>true,origin=base)=>
+  local.locate(f.archive,Promise.resolve(true),origin,current,owner,reading);
+ const activity=(session=target(),rows=[{role:'activity',kind:'commandExecution',key:'run',text:'private command'}])=>
+  ({...proof,verifiedSession:session,page:{...proof.page,session,rows,title:'private title'}});
+ return {proof,base,save,load,locate,activity,requests,target,reader};
 }
+test('A02 activity replaces the launch body atomically, never displays or revives a different archived page',async()=>{
+ const f=await fixture();try{
+  const {proof,base,save,load,locate,activity,target,requests}=await startupCacheFixture(f);
+  const before=requests.length,old=target(),next=target('deepseek','local','next-session');
+  const row=()=>f.sql.prepare('SELECT content,synced FROM launch_pages WHERE address=?').get(base);
+  const changes=()=>f.sql.prepare('SELECT total_changes() AS n').get().n;
+  assert.equal(await locate(),'');
+  await f.archive.startupMode(f.account,base,'recent',true);
+  await f.merge({sessionId:old,turns:[{id:'t',questionTime:1,messages:[message('anchor','older body',1)]}]});
+  assert(await f.archive.saveCandidate(f.account,base,old,'anchor','v1',()=>true));
+  assert.equal((await load()).page.session,old);
+  f.sql.exec('UPDATE startup_candidates SET format=2');
+  assert.equal(await locate(),null,'stale index is not an empty archive');
+  f.sql.exec('UPDATE startup_candidates SET format=1');
+  await save();const previous=row();
+  assert.equal(await locate(),old);assert.equal((await load()).page.rows.at(-1).text,'A');
+  const running=activity(next),run=f.archive.db.run;
+  let current=true;
+  f.archive.db.run=async(sql,args)=>{await run(sql,args);if(sql.startsWith('INSERT INTO launch_pages'))current=false;};
+  try{await assert.rejects(save(running,()=>current));}finally{f.archive.db.run=run;}
+  assert(!current);assert.deepEqual(row(),previous,'cancel rolls back the replacement');
+  await save(running);assert.equal(row().content,JSON.stringify({routeV1:next}));
+  assert.equal(await load(),null);assert.equal(await locate(),next);
+  const n=changes();
+  await save(activity(next,[{key:'note',role:'assistant',phase:'commentary',text:'private progress'}]));
+  await save(activity(next,[{key:'steps',role:'process',text:''}]));
+  assert.equal(changes(),n);assert.equal(await locate(),next);
+  f.sql.exec("UPDATE launch_pages SET content='{bad'");
+  assert.equal(await load(),null);assert.equal(await locate(),null);
+  await save(running);await save(proof);
+  assert.equal((await load()).page.rows.at(-1).text,'A');assert.equal(await locate(),old);
+  assert(!('routeV1' in JSON.parse(row().content)));assert.equal(requests.length,before);
+ }finally{f.close();}
+});
+test('A02 missing, partial or oversized body rows cannot be reclassified as activity-only locations',async()=>{
+ const f=await fixture();try{
+  const {save,load,activity,proof,target}=await startupCacheFixture(f);
+  const count=()=>f.sql.prepare('SELECT COUNT(*) n FROM launch_pages').get().n;
+  const running=activity(),run=running.page.rows[0];
+  for(const session of [target('codex','remote'),target('claude'),target('deepseek:'+'a'.repeat(32))]){
+   await save(activity(session));assert.equal(count(),0);
+  }
+  for(const patch of [{sideParent:'other'},{temporary:true},{denied:true},{verifiedSession:'other'}]){
+   await save({...running,...patch});assert.equal(count(),0);
+  }
+  for(const patch of [{cursor:'prior'},{gaps:true},{synced:0},{synced:-1},{synced:Date.now()+60000}]){
+   await save({...running,page:{...running.page,...patch}});assert.equal(count(),0);
+  }
+  const answer={role:'assistant',phase:'final_answer',completed:true,key:'a',text:'A'};
+  for(const rows of [[],[{...run,response:true}],[{...run,turnError:true}],[{...run,questionMirror:true}],
+    [{...run,truncated:true}],[{...run,key:''}],[{...run,text:' '}],
+    ...[{key:''},{truncated:true},{text:' '},{text:'x'.repeat(131073)},{text:'\x01'.repeat(30000)}]
+      .map(change=>[run,{...answer,...change}])]){
+   await save(proof);assert.equal(count(),1);
+   await save(activity(target(),rows));assert.equal(count(),0);assert.equal(await load(),null);
+  }
+ }finally{f.close();}
+});
+test('A02 a route-only lookup requires canonical bytes, current identity and an explicitly visible local source',async()=>{
+ const f=await fixture();try{
+  const {base,save,load,locate,activity,target}=await startupCacheFixture(f);
+  const key=target(),encoded=JSON.stringify({routeV1:key}),quoted=JSON.stringify(key);
+  await save();const body=JSON.parse(f.sql.prepare('SELECT content FROM launch_pages').get().content);
+  await save(activity());assert.equal(await load(),null);assert.equal(await locate(),key);
+  const set=f.sql.prepare('UPDATE launch_pages SET content=?,synced=?');
+  for(const raw of [' '+encoded,'{"routeV1":'+quoted+',"routeV1":'+quoted+'}',JSON.stringify({...body,routeV1:key}),
+    JSON.stringify({routeV1:key,extra:true}),JSON.stringify({routeV1:key+' '}),'{"routeV1":1}','x'.repeat(163841),
+    ...[target('codex','remote'),target('claude'),target('deepseek:'+'a'.repeat(32))].map(routeV1=>JSON.stringify({routeV1}))]){
+   set.run(raw,Date.now());assert.equal(await locate(),null);assert.equal(await load(),null);
+  }
+  for(const time of [-1,0,Date.now()+60000]){set.run(encoded,time);assert.equal(await locate(),null);}
+  set.run(encoded,Date.now());
+  for(const patch of [{id:-1},{epoch:-1},{revision:'other'},{identity:'other'},{gateway:'other'},{status:'revoked'}]){
+   const wrong={...f.account,...patch};assert.equal(await locate(wrong),null);assert.equal(await locate(f.account,wrong),null);
+  }
+  assert.equal(await locate(f.account,f.account,()=>false),null);
+  assert.equal(await locate(f.account,f.account,()=>true,base+'/other'),null);
+  const binding=f.context.DeviceBinding,credential=binding.credential;
+  binding.credential=()=>({token:'changed'});assert.equal(await locate(),null);binding.credential=credential;
+  await f.archive.startupMode(f.account,base,'empty',true);
+  assert.equal(await locate(),null);
+  await f.archive.startupMode(f.account,base,'recent',true);assert.equal(await locate(),'');
+  await save(activity());
+  f.sql.prepare('INSERT OR REPLACE INTO appearance VALUES(?,?)').run(f.account.id,JSON.stringify({nativeHidden:['codex']}));
+  assert.equal(await locate(),null);f.sql.exec('DELETE FROM appearance');
+  assert.equal(await locate(),key);
+  f.sql.exec('UPDATE accounts SET revision=revision+1');
+  const fresh=await f.archive.account(f.account.id);
+  assert.equal(await locate(fresh,fresh),null,'stale route is not an empty archive');
+  await f.archive.clear(fresh,0,200);
+  const cleared=await f.archive.account(f.account.id);
+  assert.equal(await locate(fresh,fresh),null);assert.equal(await locate(cleared,cleared),'');
+  await f.archive.status(cleared,'revoked');assert.equal(await locate(cleared,cleared),null);
+ }finally{f.close();}
+});
 test('A02 encrypted launch body survives re-open without network, write grants, tool details or a side conversation',async()=>{
  const f=await fixture();try{
   const {proof,save,load,requests,base}=await startupCacheFixture(f);
@@ -5838,6 +6733,152 @@ test('A07 both readers follow delayed row growth, never re-pin on stale bottom d
     page.scrollStarted(12,4);page.scrollFinished();page.scrollStarted(-4,4);end=true;page.scrollFinished();
     await wait(50);assert(!page.following());
    }finally{page.aboutToDisappear();}
+  }finally{f.close();}
+ }
+});
+
+test('A02 only an untouched automatic opening can read the verified cold location, never its neighbour',async()=>{
+ for(const mode of ['exact','missing','no-candidate','empty','disabled','explicit','notification','rail','setting','lookup-late','icon','suspend','busy']){
+  const f=await fixture();
+  try{
+   const {reader,requests,catalog,target,read}=directoryFixture(f);
+   const page=directoryPage(f,reader),session=target(),other=session.replace('11"','12"');
+   const opened=[];
+   let count=0,loading,manual=false,validAfter=true;
+   const original=page.load.bind(page);
+   page.load=(...args)=>(loading=original(...args));
+   page.startupPreview=()=>mode!=='disabled';
+   page.displayOptions={read:async()=>({theme:'system',startup:mode==='empty'?'empty':'recent'})};
+   page.read=async(key,opening)=>{opened.push([key,opening]);};
+   page.model.mostRecent=()=>other;
+   const alternate={...catalog.sessions[0],id:JSON.parse(other)[2],recency:100};
+   if(mode==='missing')catalog.sessions=[];
+   catalog.sessions.unshift(alternate);
+   if(mode==='notification')page.initialSession=session;
+   const intervene=()=>{
+    page.drawer=true;page.syncRail();
+    page.drawer=false;page.syncRail();
+   };
+   page.locateLaunch=async current=>{
+    count++;
+    assert(current());
+    if(mode==='rail')intervene();
+    if(mode==='setting'){page.settings=true;page.syncRail();page.settings=false;page.syncRail();}
+    if(mode==='icon')page.iconChanged('codex',false);
+    if(mode==='suspend')page.railActive(false);
+    validAfter=current();
+    return validAfter&&mode!=='no-candidate'?session:'';
+   };
+   reader.http.json=async(...args)=>{
+    const reply=await read(...args);
+    if(!manual&&args[1].startsWith('/api/sessions')){
+     if(mode==='lookup-late')intervene();
+     if(mode==='busy')throw new Error('HTTP 429');
+    }
+    return reply;
+   };
+   if(mode==='explicit'){
+    page.foreground=true;await page.load('codex','local',0,true);
+   }else{
+    page.aboutToAppear();await loading;
+   }
+   assert.equal(count,['explicit','notification','disabled','empty'].includes(mode)?0:1,mode);
+   if(mode==='suspend'){
+    page.railActive(true);await loading;
+    assert.equal(count,1,mode);
+   }
+   if(['rail','setting','icon','suspend'].includes(mode))assert.equal(validAfter,false,mode);
+   const expected=mode==='explicit'?[[other,'preview']]:mode==='exact'?[[session,'located']]:mode==='notification'?[[session,'manual']]:[];
+   assert.deepEqual(opened,expected,mode);
+   if(mode==='missing')assert.match(page.directoryError,/原对话/);
+   if(['rail','setting','icon','lookup-late','suspend','empty','no-candidate'].includes(mode))assert.equal(page.catalog.entry,'',mode);
+   if(mode==='busy'){
+    assert.equal(requests.filter(path=>path==='/api/clients').length,1);
+    assert(page.directoryError);
+   }
+   if(mode==='no-candidate'){
+    manual=true;
+    await page.load('codex','local',0,true);
+    assert.equal(count,1);
+    assert.deepEqual(opened,[[other,'preview']]);
+   }
+  }finally{f.close();}
+ }
+});
+
+test('A02 automatic entry protects a manual unread mark through a suspended online read',async()=>{
+ for(const mode of ['direct','suspend']){
+  const f=await fixture();
+  try{
+   const {reader,target}=directoryFixture(f),page=directoryPage(f,reader),session=target();
+   const proof=await reader.recent(session);
+   const cleared=[],reads=[];
+   let loaded,waiting,resume;
+   const open=page.load.bind(page);
+   page.load=(...args)=>(loaded=open(...args));
+   page.displayOptions={
+    read:async()=>({theme:'system',startup:'recent'}),
+    unread:async key=>{if(key)cleared.push(key);return key?[]:[session];}
+   };
+   page.startupPreview=()=>true;
+   page.locateLaunch=async()=>session;
+   reader.recent=async(key,_,preview)=>{
+    reads.push([key,!!preview]);
+    if(mode==='suspend'&&reads.length===1)return new Promise(ok=>{waiting=ok;});
+    return proof;
+   };
+   page.aboutToAppear();
+   if(mode==='suspend'){
+    for(let i=0;i<10&&!waiting;i++)await new Promise(setImmediate);
+    assert(waiting,'the passive read has started');
+    page.railActive(false);waiting(proof);await loaded;
+    assert(!page.proof);
+    const read=page.read.bind(page);
+    page.read=(...args)=>(resume=read(...args));page.railActive(true);await resume;
+   }else await loaded;
+   assert.equal(page.proof,proof,mode);assert.equal(page.selection,session);
+   assert.deepEqual(reads,Array(mode==='suspend'?2:1).fill([session,false]));
+   assert.deepEqual(cleared,[]);assert(page.unreadKeys.has(session));
+   await page.read(session);await new Promise(setImmediate);
+   assert.deepEqual(cleared,[session]);assert(!page.unreadKeys.has(session));
+  }finally{f.close();}
+ }
+});
+
+test('A02 single-source recent requires verified absence and an uninterrupted opening',async()=>{
+ for(const mode of ['absent','unverified','pre-lookup-pause','late-pause','browsed','stored']){
+  const f=await fixture();
+  try{
+   const {reader,target,catalog,read,requests}=directoryFixture(f),page=directoryPage(f,reader),session=target();
+   const other=session.replace('11"','12"'),opened=[];
+   catalog.sessions.unshift({...catalog.sessions[0],id:JSON.parse(other)[2],recency:200});
+   page.model.mostRecent=()=>other;
+   page.hiddenApplications=async()=>['codex:'+'c'.repeat(32),'wsl:'+'a'.repeat(32),'deepseek:'+'b'.repeat(32)];
+   page.startupPreview=()=>true;
+   page.displayOptions={read:async()=>({theme:'system',startup:'recent'})};
+   let loading,lookups=0,paused=false;
+   const original=page.load.bind(page);
+   page.load=(...args)=>(loading=original(...args));
+   page.read=async(key,intent)=>{opened.push([key,intent]);};
+   page.locateLaunch=async()=>{lookups++;return mode==='unverified'?null:mode==='stored'?session:'';};
+   reader.http.json=async(...args)=>{
+    const data=await read(...args);
+    if(!paused&&((mode==='pre-lookup-pause'&&args[1]==='/api/clients')||
+      (mode==='late-pause'&&args[1].startsWith('/api/sessions')))){
+     paused=true;page.railActive(false);
+    }
+    if(mode==='browsed'&&args[1].startsWith('/api/sessions')){
+     page.drawer=true;page.syncRail();page.drawer=false;page.syncRail();
+    }
+    return data;
+   };
+   page.aboutToAppear();await loading;
+   if(paused){page.railActive(true);await loading;}
+   if(mode.endsWith('-pause'))assert(paused,mode);
+   assert.equal(lookups,mode==='pre-lookup-pause'?0:1,mode);
+   assert.deepEqual(opened,mode==='stored'?[[session,'located']]:mode==='absent'?[[other,'preview']]:[],mode);
+   if(!opened.length)assert.equal(page.catalog.entry,'',mode);
+   if(['unverified','pre-lookup-pause'].includes(mode))assert(!requests.some(path=>path.startsWith('/api/sessions')),mode);
   }finally{f.close();}
  }
 });
@@ -6006,21 +7047,55 @@ test('A04 empty main still requires complete authenticated history and matching 
 });
 
 test('A04 creation acknowledgement opens that exact empty thread in place and retry only rereads a lagging list',async()=>{
- const f=await fixture();try{
-  const {reader,wire,target,catalog,requests}=directoryFixture(f),page=directoryPage(f,reader);
-  await page.load('codex','local');await page.read(target());
-  const id=crypto.randomUUID(),session=target('codex','local',id);
-  let receive,count=0;page.createChat=async(_e,_h,accept)=>{count++;receive=accept;};
-  await page.openCreation();assert(receive);
-  const tick=()=>new Promise(setImmediate);
-  receive(session);await tick();await tick();
-  assert.equal(page.pendingCreated,session);assert.match(page.error,/已创建/);assert(!page.proof);
-  emptyMainWire(wire);wire.meta.id=id;catalog.sessions.push({...wire.meta});
-  await page.openCreated(page.pendingCreated);
-  assert.equal(page.selection,session);assert.equal(page.proof?.page?.rows.length,0,page.error);
-  assert.equal(count,1);assert.equal(page.pendingCreated,'');assert(requests.at(-1).includes(id));
-  receive(session);assert.equal(page.selection,session);page.aboutToDisappear();
- }finally{f.close();}
+ for(const [width,height] of [[393,852],[1272,800]]){
+  const f=await fixture();try{
+   const {reader,wire,target,catalog,requests}=directoryFixture(f),page=directoryPage(f,reader);
+   page.foreground=true;page.measure(width,height);
+   // Quota, live feed and focus have separate fixtures. Use real navigation,
+   // receipt dispatch, list parsing and the subsequent passive session read.
+   page.showQuota=async()=>{};page.focus=()=>{};page.syncRail=()=>{};
+   await page.load('codex','local');await page.read(target());page.showSessions();
+   assert(page.sessionsVisible());assert.equal(page.covering(),width===393);
+   const id=crypto.randomUUID(),session=target('codex','local',id);
+   let receive,count=0;page.createChat=async(_e,_h,accept)=>{count++;receive=accept;};
+   await page.openCreation();assert(receive);
+   const tick=()=>new Promise(setImmediate);
+   receive(session);await tick();await tick();
+   assert.equal(page.pendingCreated,session);assert.match(page.error,/已创建/);assert(!page.proof);
+   emptyMainWire(wire);wire.meta.id=id;catalog.sessions.push({...wire.meta});
+   await page.openCreated(page.pendingCreated);
+   assert.equal(page.selection,session);assert.equal(page.proof?.page?.rows.length,0,page.error);
+   assert.equal(page.sessionsVisible(),width===1272);
+   assert.equal(count,1);assert.equal(page.pendingCreated,'');assert(requests.at(-1).includes(id));
+   receive(session);assert.equal(page.selection,session);page.aboutToDisappear();
+  }finally{f.close();}
+ }
+});
+
+test('A04 a late creation receipt cannot open a thread over a new choice, cover, animation or inactive window',async()=>{
+ for(const mode of ['choice','drawer','gesture','hidden','route','read-only']){
+  const f=await fixture();try{
+   const {reader,target}=directoryFixture(f),page=directoryPage(f,reader);
+   page.foreground=true;page.measure(393,852);
+   await page.load('codex','local');
+   const gate=Promise.withResolvers(),list=reader.directory.bind(reader),opened=[];
+   reader.directory=async(...args)=>{await gate.promise;return list(...args);};
+   page.showQuota=async()=>{};page.focus=()=>{};page.syncRail=()=>{};
+   page.read=async key=>opened.push(key);
+   if(mode==='route'){
+    const pending=reader.directory;
+    reader.directory=async(...args)=>Object.assign(await pending(...args),{host:'different'});
+   }
+   const waiting=page.openCreated(target());
+   if(mode==='choice')page.selection=target('codex','local',crypto.randomUUID());
+   if(mode==='drawer')page.showSessions();
+   if(mode==='gesture')page.moving=1;
+   if(mode==='hidden')page.railActive(false);
+   if(mode==='read-only')page.readingOnly=true;
+   gate.resolve();await waiting;
+   assert.deepEqual(opened,[],mode);
+  }finally{f.close();}
+ }
 });
 
 test('A04 cancel waiting during creation releases the UI, ignores late results and never posts twice',async()=>{
@@ -7124,6 +8199,100 @@ test('A11 a cold read-only root regains both creation options only after same-ed
  }finally{f.close();}
 });
 
+async function replayProcessFold(mode='anchor',side=false) {
+ const f=await fixture();let page;
+ try{
+  const {reader,target}=snapshotFixture(f);
+  const prior=await reader.recent(target()),fresh=await reader.recent(target());
+  const Row=prior.page.rows[0].constructor;
+  const make=(key,role,order,done)=>new Row({key,order,role,version:'a'.repeat(24),turnId:'t',
+   turnStatus:done?'completed':'inProgress',text:key,phase:role==='assistant'?'final_answer':'',processCount:role==='process'?2:0});
+  for(const proof of [prior,fresh]){
+   Object.assign(proof,{draftGateway:'a'.repeat(64),draftAccount:'b'.repeat(64),attachEpoch:4,sourceVersion:(proof===prior?'a':'b').repeat(24)});
+   if(side)Object.assign(proof,{sideParent:'other',parentAccount:'parent'});
+   proof.page.rows=['q','p','A','B','C','D','E'].map((key,i)=>make(key,i===0?'user':i===1?'process':'assistant',i,proof===fresh));
+  }
+  if(mode==='version')fresh.page.rows[2].version='c'.repeat(24);
+  if(mode==='text')fresh.page.rows[2].text='changed';
+  if(mode==='unverified')prior.sourceVersion='';
+  if(mode==='timer'){
+   fresh.page.rows.splice(1,1);
+   fresh.page.rows[0].turnStartedAt=1700000000000;
+   fresh.page.rows[1].turnCompletedAt=1700000000500;
+  }
+  if(mode==='epoch')fresh.attachEpoch++;
+  if(mode==='different')fresh.draftAccount='d'.repeat(64);
+  page=nativeLivePage(f,reader,prior);
+  const tasks=new Map(),calls=[];let seq=0,measures=0;
+  Object.assign(f.context,{ScrollSource:{DRAG:4},setTimeout(fn){tasks.set(++seq,fn);return seq;},clearTimeout(id){tasks.delete(id);}});
+  const y=mode==='offscreen'?451:mode==='short'?23:181;
+  page.listHeight=440;
+  page.scroll.getItemRect=i=>{
+   measures++;
+   if(i>1&&mode==='missing')throw Error('released');
+   if(i>1&&mode==='zero')return {y:0,height:0};
+   if(i>1&&mode==='nonfinite')return {y:NaN,height:61};
+   return i===1?{y:-19,height:y+19}:{y:y+(i-2)*300,height:300};
+  };
+  page.scroll.scrollToIndex=(index,animated,align,opts)=>calls.push([index,animated,opts.extraOffset]);
+  page.scroll.scrollEdge=()=>calls.push(['bottom']);
+  page.first=1;page.scrollStarted(-6,4);page.scrollFinished();
+  page.presented=false;page.signal(false,'tail','hidden');page.presentationChanged();
+  page.presented=true;page.presentationChanged();
+  page.liveRead.refresh=async()=>fresh;
+  if(mode==='held')page.listPressed=true;
+  if(mode==='scrolling')page.scrollStarted(-2,4);
+  await page.refreshRecent('tail');
+  const callbacks=Array.from(tasks.values());tasks.clear();
+  if(mode==='move')page.scrollStarted(-1,4);
+  if(mode==='touch')page.listTouch++;
+  if(mode==='select')page.protectSelection();
+  if(mode==='hidden')page.presented=false;
+  if(mode==='disabled')fresh.denied=true;
+  if(mode==='advanced')fresh.sourceVersion='d'.repeat(24);
+  if(mode==='replaced')page.proof={...fresh};
+  if(mode==='page')fresh.page={...fresh.page};
+  if(mode==='row')page.source.getData(2).version='e'.repeat(24);
+  if(mode==='body')page.source.getData(2).text='replaced';
+  if(mode==='owner')fresh.draftAccount='other';
+  if(mode==='binding')fresh.binding={};
+  if(mode==='directory')fresh.directory='other';
+  if(mode==='account')page.account.epoch++;
+  if(mode==='reader')page.online=null;
+  if(mode==='cancelled')page.liveGeneration++;
+  if(mode==='readonly')page.readingOnly=true;
+  if(mode==='gesture')page.movement++;
+  if(mode==='viewport')page.listHeight-=40;
+  callbacks.forEach(fn=>fn());
+  if(mode==='different')return calls;
+  if(mode!=='scrolling'){
+   assert.equal(page.route.anchorKey,'turn-summary:q',mode);
+   if(mode==='timer')assert(page.source.getData(1).timingOnly);
+   assert.equal(page.route.offset,0,'temporary negative offsets do not enter the bookmark');
+   assert.equal(page.following(),false);
+  }
+  assert(measures<=20);
+  return calls;
+ }finally{if(page?.attached)page.aboutToDisappear();f.close();}
+}
+test('A07 automatic process completion keeps the visible verified answer at its measured position once',async()=>{
+ for(const side of [false,true]){
+  assert.deepEqual(await replayProcessFold('anchor',side),[[2,false,-181]]);
+  assert.deepEqual(await replayProcessFold('short',side),[[2,false,-23]]);
+ }
+});
+test('A07 a missing, changed or unmeasured answer keeps the original safe fold target',async()=>{
+ for(const mode of ['timer','version','text','unverified','epoch','missing','offscreen','zero','nonfinite']){
+  assert.deepEqual(await replayProcessFold(mode),[[1,false,0]],mode);
+ }
+});
+test('A07 pending fold compensation yields to user input, viewport changes and invalidated owners',async()=>{
+ for(const mode of ['held','scrolling','move','touch','select','gesture','hidden','advanced','replaced','page','row',
+   'body','different','disabled','viewport','owner','binding','directory','account','reader','cancelled','readonly']){
+  assert.deepEqual(await replayProcessFold(mode),[],mode);
+ }
+});
+
 test('A07 main and side compensate measured drift above an unchanged anchor once and cancel stale work',async()=>{
  for(const side of [false,true]){
   const f=await fixture();
@@ -7156,6 +8325,179 @@ test('A07 main and side compensate measured drift above an unchanged anchor once
   }finally{f.close();}
  }
 });
+async function dshScanFixture(f){
+ const {reader,wire,auth,target,requests,respond}=snapshotFixture(f),entry='deepseek:'+'5'.repeat(32);
+ auth.enabledClients=[entry];
+ const session=target(entry,'local',wire.meta.id);
+ for(const [n,row] of wire.rows.entries()){
+  Object.assign(row,{key:String(n+1).repeat(24)+'-0',version:'b'.repeat(24)});
+  Object.assign(wire.index[n],row);
+ }
+ wire.unchanged=[];
+ const prior=await reader.recent(session);assert(prior.page);
+ const windows=[],delays=[],a='a'.repeat(32),b='b'.repeat(32);
+ let now=1000;
+ f.context.Date=class extends Date{static now(){return now;}};
+ reader.waitForCatalog=async ms=>{delays.push(ms);now+=ms;};
+ const fail=status=>()=>{throw f.context.GatewayHttp.failure({status,reason:''});};
+ const run=async steps=>{
+  windows.length=0;delays.length=0;requests.length=0;
+  reader.http.json=async(...args)=>{
+   const response=await respond(...args);
+   if(!args[1].includes('/sync?'))return response;
+   const params=new URL(args[1],reader.base).searchParams;
+   windows.push({token:params.get('scan'),known:params.getAll('known'),remaining:args[7]});
+   const next=steps.shift();
+   return typeof next==='function'?next():next??structuredClone(response);
+  };
+  return reader.refresh(prior);
+ };
+ return {reader,run,windows,delays,a,b,fail,tokens:()=>windows.map(w=>w.token),tick:ms=>{now+=ms;}};
+}
+test('DSH sync uses the original delta scope through continuation and explicit reset',async()=>{
+ const f=await fixture();
+ try{
+  const {a,b,run,windows,tokens}=await dshScanFixture(f);
+  const control=await run([]);assert(control.page,JSON.stringify({message:control.message,windows}));
+  const page=await run([{pending:true,scan:a},{pending:true,scanReset:true},{pending:true,scan:b}]);
+  assert(page.page);assert.deepEqual(tokens(),[null,a,null,b]);
+  assert.equal(windows[0].known.length,2);
+  for(const entry of windows){assert.deepEqual(entry.known,windows[0].known);}
+  const denied=await run([{pending:true,readable:false,scan:a}]);
+  assert(denied.denied);assert.deepEqual(tokens(),[null]);
+ }finally{f.close();}
+});
+test('DSH sync bounds a consumed continuation lost to 503 or preparation without replaying the token',async()=>{
+ const f=await fixture();
+ try{
+  const {a,b,run,tokens,delays,fail}=await dshScanFixture(f);
+  for(const response of [fail(503),{pending:true},{loadingHistory:true}]){
+   const page=await run([{pending:true,scan:a},response,{pending:true,scan:b}]);
+   assert(page.page);assert.deepEqual(tokens(),[null,a,null,b]);assert.deepEqual(delays,[250]);
+  }
+  const duplicate=await run([{pending:true,scan:a},fail(503),{pending:true,scan:a}]);
+  assert(!duplicate.page&&!duplicate.retryRecent);assert.deepEqual(tokens(),[null,a,null]);
+  const failed=await run([{pending:true,scan:a},fail(503),{pending:true,scan:b},fail(503)]);
+  assert(!failed.page&&!failed.retryRecent);assert.deepEqual(tokens(),[null,a,null,b]);
+  assert.deepEqual(delays,[250]);
+ }finally{f.close();}
+});
+test('DSH sync stops on a single 429 before or after the first token with no automatic retry',async()=>{
+ const f=await fixture();
+ try{
+  const {a,run,tokens,delays,fail}=await dshScanFixture(f);
+  for(const steps of [[fail(429)],[{pending:true,scan:a},fail(429)]]){
+   const expected=steps.length===1?[null]:[null,a];
+   const throttled=await run(steps);
+   assert(!throttled.page&&!throttled.retryRecent&&!throttled.denied);
+   assert.deepEqual(tokens(),expected);assert.deepEqual(delays,[]);
+  }
+ }finally{f.close();}
+});
+test('DSH sync cannot renew a spent scan budget, retry a denial or send a stale continuation',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,a,b,run,tokens,windows,delays,fail,tick}=await dshScanFixture(f);
+  const more=n=>({pending:true,scan:n.toString(16).padStart(32,'0')});
+  const spent=await run([...Array.from({length:31},(_,i)=>more(i)),fail(503)]);
+  assert(!spent.page&&!spent.retryRecent);assert.equal(windows.length,32);assert.deepEqual(delays,[]);
+  const slow=await run([{pending:true,scan:a},()=>{tick(44751);return fail(503)();}]);
+  assert(!slow.page&&!slow.retryRecent);assert.deepEqual(tokens(),[null,a]);assert.deepEqual(delays,[]);
+  const late=await run([{pending:true,scan:a},()=>{tick(42000);return fail(503)();},{pending:true,scan:b}]);
+  assert(late.page);assert.equal(windows[2].remaining,2750);assert.equal(windows[3].remaining,2750);
+  for(const status of [401,403]){
+   const rejected=await run([{pending:true,scan:a},fail(status)]);
+   assert(rejected.denied&&rejected.identityRejected);assert.deepEqual(tokens(),[null,a]);assert.deepEqual(delays,[]);
+  }
+  reader.waitForCatalog=async()=>reader.cancel();
+  assert.equal(await run([{pending:true,scan:a},fail(503)]),null);
+  assert.deepEqual(tokens(),[null,a]);
+ }finally{f.close();}
+});
+test('DSH accepts an authenticated ordinary session from either gateway shape and only grants text delivery',async()=>{
+ const f=await fixture();
+ try{
+  const {snapshot,account,gateway}=await nativeDraftFixture(f);
+  const {reader,auth,wire,catalog,target}=snapshot;
+  const id='session-42',entry='deepseek',session=target(entry,'local',id);
+  Object.assign(auth,{enabledClients:[entry],draftIdentity:gateway,csrf:'s'.repeat(43)});
+  const caps={send:true,queue:true,steer:true,skills:true,models:true,permissions:true,tasks:true,plan:true,attachments:true};
+  const meta={id,cwd:'/project',status:'idle',connectionState:'ready',requests:[]};
+  const owner={capabilities:caps,draftAccountIdentity:account,connected:true};
+  catalog.sessions=[{id,cwd:meta.cwd}];
+  Object.assign(wire,{session:meta,...owner});
+  const ordinary=await reader.recent(session);
+  assert.equal(ordinary.draftAccount,account);
+  assert(ordinary.canCompose);
+  assert.deepEqual(Array.from(ordinary.modes),['send']);
+  for(const key of ['webVersion','canConnectDesktop','canPlan','canSelectSkills','terminal',
+    'uploadVersion','modelVersion','permissionMode','stopVersion','composerVersion','sideChats']) assert(!ordinary[key],key);
+  for(const change of [{readOnly:true},{connected:false},{draftAccountIdentity:'1'.repeat(64)},
+    {capabilities:{send:false}},{capabilities:{...caps,optimisticLock:true}},{requests:[{id:'pending'}]},{queued:[{id:'waiting'}]}]){
+   wire.session={...meta,...owner,...change};
+   const denied=await reader.recent(session);
+   assert.equal(denied.modes.length,0,JSON.stringify(change));
+  }
+  for(const k of Object.keys(owner))delete wire[k];
+  wire.session={...meta,...owner,capabilities:{send:true,optimisticLock:false}};
+  assert((await reader.recent(session)).canCompose);
+  for(const change of [{connectionState:'detached'},{connectionState:'closed'},{connectionState:'unknown'},
+    {runtimeKnown:false},{connected:false},{draftAccountIdentity:''},{access:{readOnly:true}},{preview:true},
+    {web:null},{web:false},{web:{}},{web:{live:true,version:'invalid'}},{capabilities:{attachments:true}},
+    {capabilities:{send:true,optimisticLock:'false'}},{capabilities:{send:true,optimisticLock:true}}]){
+   wire.session={...meta,...owner,...change};
+   const denied=await reader.recent(session);
+   assert(!denied.canCompose && !denied.canConnectDesktop && !denied.modes.length,JSON.stringify(change));
+  }
+  wire.session={...meta,...owner,historyComplete:true};
+  Object.assign(wire,{index:[],rows:[],version:'e'.repeat(24),sourceVersion:'f'.repeat(24)});
+  assert((await reader.recent(session)).canCompose);
+  catalog.sessions[0].readOnly=true;
+  assert(!(await reader.recent(session)).canCompose);
+  catalog.sessions[0]={id,cwd:meta.cwd,webProfile:true};
+  assert(!(await reader.recent(session)).canCompose);
+ }finally{f.close();}
+});
+
+test('DSH project creation requires an explicit create capability on the selected local app',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,auth,apps}=directoryFixture(f);
+  const entry={id:'deepseek',enabled:true,connected:true,capabilities:{create:true}};
+  auth.enabledClients.push(entry.id);apps.clients.push(entry);
+  const canCreate=async()=> (await reader.directory()).clients.find(row=>row.id===entry.id).create;
+  assert.equal(await canCreate(),true);
+  entry.connected=false;
+  assert.equal(await canCreate(),false);
+  entry.connected=true;entry.webProfile=true;
+  for(const create of [false,'true',undefined]){
+   entry.capabilities={create};
+   assert.equal(await canCreate(),false);
+  }
+  f.context.util.generateRandomUUID=crypto.randomUUID;
+  auth.draftIdentity='e'.repeat(64);auth.csrf='f'.repeat(48);
+  const posts=[];
+  reader.http.json=async(_base,path,_cookie,body,headers)=>{
+   if(path==='/api/auth')return auth;
+   if(path==='/api/clients')return apps;
+   if(path==='/api/desktop-sessions/deepseek/projects')return {projects:[{key:'work',name:'Work',cwd:'/work'}]};
+   assert.equal(path,'/api/desktop-sessions/deepseek/create');
+   assert.equal(headers['X-CSRF-Token'],auth.csrf);
+   const request=JSON.parse(body);
+   posts.push(request);
+   return {status:'ready',result:{id:'session-'+request.id}};
+  };
+  const submit=()=>reader.createConversation('deepseek','local','work','example');
+  await assert.rejects(submit());
+  assert.equal(posts.length,0);
+  entry.capabilities.create=true;
+  const created=await submit();
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].projectKey,'work');
+  assert.equal(created,JSON.stringify(['deepseek','local','session-'+posts[0].id]));
+ }finally{f.close();}
+});
+
 test('DSH Web keeps native turn, queue, approvals and permission presets scoped to the exact draft account',async()=>{
  const f=await fixture();
  try{
@@ -7181,6 +8523,11 @@ test('DSH Web keeps native turn, queue, approvals and permission presets scoped 
   const idle=await reader.recent(session);
   assert.equal(idle.permissionRuntime,'dsh');assert.equal(idle.modelVersion,version);
   assert.equal(idle.webContinue,true);assert.deepEqual(Array.from(idle.modes),['send']);
+  caps.optimisticLock=true;
+  assert.equal((await reader.recent(session)).webVersion,version);
+  delete meta.web.version;
+  assert(!(await reader.recent(session)).canCompose);
+  meta.web.version=version;
   const Permission=vm.runInContext('PermissionCatalog',f.context);
   const presets=new Permission({mode:'workspace-write',options:[{value:'restricted',label:'仅查看',description:'只读'}]},'workspace-write',true);
   assert.equal(presets.allows('restricted'),true);assert.equal(presets.allows('full-access'),false);
@@ -7198,6 +8545,16 @@ test('stream catalog is independent of a chat, owns back and keeps captures on t
   directoryFixture(f);
   const page=directoryPage(f,{projectReader:()=>{created++;return {cancel(){canceled++;}};}});
   page.foreground=true;page.drawer=true;page.focus=()=>{};
+  f.context.deviceInfo={deviceType:'phone'};page.catalog.windowStream=true;page.widthVp=1400;
+  assert.equal(page.streamVisible(),false);page.openStream();assert.equal(created,0);
+  f.context.deviceInfo.deviceType='tablet';page.widthVp=335;page.catalog.windowStream=false;
+  assert.equal(page.streamVisible(),false);page.openStream();assert.equal(created,0);
+  page.catalog.windowReason='hostUnavailable';
+  assert.equal(page.streamVisible(),true);assert.match(page.streamReason(),/组件/);
+  page.openStream();assert.equal(created,0);
+  page.catalog.windowStream=true;page.catalog.windowReason='';page.awaitingConnection=true;
+  assert.equal(page.streamVisible(),true);assert.match(page.streamReason(),/离线/);
+  page.openStream();assert.equal(created,0);page.awaitingConnection=false;
   page.openStream();page.openStream();
   assert.equal(created,1);assert.equal(page.viewing,true);assert.equal(page.selection,'');
   page.leaveStream=()=>page.closeStream();
@@ -7283,7 +8640,7 @@ test('launch editor keeps preview text separate from pending sends and conflicti
  }
 });
 
-test('interrupted reader preserves the same rows, defers new questions and revokes live controls synchronously',async()=>{
+test('interrupted reader preserves the same rows, holds approvals and revokes live controls synchronously',async()=>{
  const f=await fixture();let page;
  try{
   const {reader,target}=snapshotFixture(f),proof=await reader.recent(target());
@@ -7292,7 +8649,7 @@ test('interrupted reader preserves the same rows, defers new questions and revok
   page.stopVersion='old';page.signal(false);
   assert.equal(page.currentInput(),null);assert.equal(page.stopVersion,'');assert.equal(page.source.getData(0),old);
   assert.equal(page.source.getData(0).renderId,renderId);assert(page.interrupted);
-  proof.approvals=[{version:'approval',id:'question',questions:[{}]}];proof.questionCount=1;
+  proof.approvals=[{version:'approval',id:'permission',questions:[]}];
   page.interrupted=false;page.setComposer(proof,true);assert(page.pendingReview);
   assert.equal(page.questionVersion,'');assert(page.postponed.has('approval'));
   assert.equal(page.source.getData(0),old);assert.equal(page.currentInput(),proof);
@@ -7389,7 +8746,7 @@ test('gateway denial on side reads revokes the identity, scope denial and late r
   const {root,panel,read}=await sideFixture(f);
   const [thread]=(await panel.sideDirectory(root)).items;
   const child=panel.sideReader(root,thread);
-  for(const mode of ['gateway','malformed','scope','unavailable','stale']){
+  for(const mode of ['gateway','malformed','scope','revoked','unavailable','stale']){
    const gate=Promise.withResolvers();
    const dispatch=async(...args)=>{
     if(args[1]==='/api/auth'){
@@ -7399,6 +8756,7 @@ test('gateway denial on side reads revokes the identity, scope denial and late r
      if(mode==='stale'){await gate.promise;throw Error('HTTP 403');}
     }
     if(mode==='scope'&&args[1].includes('/side-chat?'))throw Error('HTTP 403');
+    if(mode==='revoked'&&args[1].includes('/side-chat?'))throw f.context.GatewayHttp.failure({status:403,reason:'revoked'});
     return read(...args);
    };
    child.http.json=panel.http.json=dispatch;
@@ -7406,7 +8764,7 @@ test('gateway denial on side reads revokes the identity, scope denial and late r
    if(mode==='stale'){await new Promise(setImmediate);child.cancel();panel.cancel();gate.resolve();}
    for(const proof of await results){
     if(mode==='stale'){assert(!proof?.identityRejected);continue;}
-    assert.equal(proof.identityRejected,['gateway','malformed'].includes(mode),mode);
+    assert.equal(proof.identityRejected,['gateway','malformed','revoked'].includes(mode),mode);
     assert.equal(proof.denied,mode!=='unavailable',mode);
    }
   }
@@ -7415,7 +8773,7 @@ test('gateway denial on side reads revokes the identity, scope denial and late r
 
 test('T02 a control result arriving in history cannot navigate to the latest page',async()=>{
  const text=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ReadingPage.ets','utf8');
- const callback=text.slice(text.indexOf('refresh: () =>',text.indexOf('ConversationInput({')),text.indexOf('manage: () =>',text.indexOf('ConversationInput({')));
+ const callback=text.slice(text.indexOf('refresh: () =>',text.indexOf('ConversationInput({')),text.indexOf('registerOutbox:',text.indexOf('ConversationInput({')));
  const bind=vm.runInNewContext('function binding(){return ({'+callback+'}).refresh;} binding');
  const calls=[],host={historyOpen:false,hint:()=>calls.push('verify'),refreshRecent:jump=>calls.push(jump?'jump':'verify')};
  const completed=bind.call(host);
@@ -7875,6 +9233,32 @@ test('P2 Harmony one explicit desktop tap survives an equivalent live proof but 
  }finally{page?.aboutToDisappear();f.close();}
 });
 
+test('P2 local history reconnect accepts only the same desktop owner and preserves mounted rows',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,wire,auth,target,catalog}=snapshotFixture(f);
+  auth.draftIdentity='a'.repeat(64);catalog.sessions[0].cwd='/work';
+  Object.assign(wire.meta,{cwd:'/work',provider:'local',owner:'original',auth:{kind:'local'},status:'notLoaded',
+    requests:[],connected:false,draftAccountIdentity:'b'.repeat(64),
+    access:{source:'desktop',runtime:null,canSend:true,canReconnect:true,readOnly:false},
+    actions:{read:true,send:false,attach:true,epoch:'1'.repeat(64)}});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+  page.editable=()=>true;page.setComposer(proof);page.liveRead=reader;page.following=()=>true;
+  assert(page.connectAvailable);assert(!page.currentInput());
+  const id=page.source.getData(1).renderId;
+  wire.meta.connected=true;wire.meta.status='idle';wire.meta.access.runtime='desktop';
+  wire.meta.actions={read:true,send:true};
+  assert(proof.acceptsDesktop(await reader.recent(target())));
+  await page.refreshRecent('control');
+  assert(page.currentInput());assert.equal(page.source.getData(1).renderId,id);
+  for(const key of ['owner','provider','auth']){
+    const prior=wire.meta[key];wire.meta[key]='different';
+    assert(!proof.acceptsDesktop(await reader.recent(target())));wire.meta[key]=prior;
+  }
+  wire.meta.access.source='cli';assert(!proof.acceptsDesktop(await reader.recent(target())));
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
 test('P2 passive Desktop gap keeps the mounted reading window and never inserts a recent-page action row',async()=>{
  const f=await fixture();let page;
  try{
@@ -8063,7 +9447,7 @@ test('A07 negotiated commentary is a stable body row and folded tools make no di
   const {reader,wire,target,auth,requests}=snapshotFixture(f);
   auth.sessionProse=1;
   const version='c'.repeat(24),key='process-'+version;
-  const group={role:'activity',kind:'processPage',key,processCursor:key,turnId:'t',version,turnStatus:'inProgress',processCount:90};
+  const group={role:'activity',kind:'processPage',key,processCursor:key,turnId:'t',version,turnStatus:'inProgress',processCount:90,processStats:{files:2,commands:71}};
   const progress={...wire.rows[1],role:'assistant',kind:'agentMessage',turnStatus:'inProgress',phase:'commentary',status:'completed',text:'完整说明'};
   wire.rows=[wire.rows[0],progress,group];wire.index=structuredClone(wire.rows);wire.sourceVersion=version;wire.separateProse=1;
   const root=await reader.recent(target());page=nativeLivePage(f,reader,root);
@@ -8073,6 +9457,7 @@ test('A07 negotiated commentary is a stable body row and folded tools make no di
   const Segment=processComponent(f),seg=new Segment();
   Object.assign(seg,{item,session:target(),visible:true,online:true,read:async()=>{reads++;return [];}});
   seg.aboutToAppear();await seg.load();assert.equal(reads,0);
+  assert.equal(seg.summary(),'已编辑 2 个文件，已运行 71 条命令');
   seg.turnOpen=true;await seg.load();assert.equal(reads,0);
   const route=vm.runInContext('new ReadingRoute("process","session","process-"+"a".repeat(24),"v")',f.context);
   const query=vm.runInContext('queryFor',f.context);
@@ -8179,4 +9564,537 @@ print(json.dumps(pages))
     assert.equal(window.rows()[0].turn,'before',change);
   }
  }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('A07 main reader reflows at 600 vp with its existing row, offset and editor; keyboard height and side windows stay independent',async()=>{
+ const f=await fixture();let page;
+ try{
+  const {reader,target}=snapshotFixture(f);
+  page=nativeLivePage(f,reader,await reader.recent(target()));
+  page.first=1;const row=page.source.getData(1),editor=page.updateInput;
+  page.measureReading(599,930);assert.equal(page.gutter,16);
+  page.measureReading(600,930);assert.equal(page.gutter,40);
+  assert.equal(page.route.anchorKey,row.key);assert.equal(page.route.offset,8);
+  const timer=page.restoreTimer;
+  page.measureReading(600,452);assert.equal(page.gutter,40);assert.equal(page.restoreTimer,timer);
+  page.measureReading(599,452);assert.equal(page.gutter,16);
+  assert.equal(page.source.getData(1),row);assert.equal(page.updateInput,editor);
+  assert.equal(page.route.anchorKey,row.key);assert.equal(page.route.offset,8);
+  page.auxiliary=true;page.measureReading(650,900);assert.equal(page.gutter,24);
+  page.side=true;page.auxiliary=false;page.measureReading(660,900);assert.equal(page.gutter,0);
+  page.measureReading(360,720);assert.equal(page.gutter,0);
+ }finally{page?.aboutToDisappear();f.close();}
+});
+
+test('A08 stopping a verified task with a second draft keeps its quote and selection and never submits the draft',async()=>{
+ const f=await fixture();let page,panel;
+ try{
+  const {snapshot,take,mount,state}=await transferFixture(f),{reader,wire,target}=snapshot;
+  Object.assign(wire.meta,{requests:[],stopVersion:'1'.repeat(24),liveActivity:{turnId:'t',phase:'tool'},
+   access:{canSend:true,canInterrupt:true}});
+  const proof=await reader.recent(target());page=nativeLivePage(f,reader,proof);
+  page.editable=()=>true;page.setComposer(proof);
+  const editor=await take();panel=mount(editor);panel.inline=true;
+  panel.type('还没有写完');panel.insert('请保留引用','answer');editor.fields.select(1,3);
+  const before=JSON.stringify(editor.fields.value());
+  let stops=0,confirmation=0;
+  page.getUIContext=()=>({getPromptAction:()=>({showDialog:async()=>({index:confirmation})})});
+  page.stopTask=async current=>{stops++;assert.equal(current.activeTurn,'t');return 'requested';};
+  panel.stop=()=>page.confirmStop();
+  await panel.stop();assert.equal(stops,0);
+  confirmation=1;await panel.stop();await panel.stop();assert.equal(stops,1);
+  assert.equal(panel.text,'还没有写完');assert.equal(panel.quotes.length,1);
+  assert.equal(JSON.stringify(editor.fields.value()),before);
+  assert.equal(state.posts.length,0);
+ }finally{panel?.aboutToDisappear();page?.aboutToDisappear();f.close();}
+});
+
+test('A06 only a complete session denial retires one root; cursor and temporary codes do not revoke its login',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,wire,target,respond}=snapshotFixture(f);
+  wire.sourceVersion='d'.repeat(24);
+  const proof=await reader.recent(target());
+  const Route=vm.runInContext('ReadingRoute',f.context);
+  for(const [status,reason,retry,identity,denied] of [
+   [403,'session_denied',false,false,true],[403,'',false,true,true],[403,'revoked',false,true,true],
+   [401,'',false,true,true],[409,'desktop_unavailable',true,false,false],[409,'background_unavailable',true,false,false],
+   [409,'sync_cursor_changed',false,false,false],[409,'',false,false,false],
+   [429,'',true,false,false],[500,'',true,false,false],[503,'',true,false,false],[501,'',false,false,false]
+  ]){
+   reader.http.json=async(...args)=>{
+    if(args[1].includes('/sync?'))throw f.context.GatewayHttp.failure({status,reason});
+    return respond(...args);
+   };
+   for(const result of [await reader.refresh(proof),await reader.read(new Route('recent',target(),'','','a'.repeat(24)+'-0'),proof)]){
+    assert.equal(result.denied,denied,reason);assert.equal(result.identityRejected,identity,reason);
+    assert.equal(result.retryRecent,retry,reason);
+    assert(!result.page&&!result.canCompose);
+   }
+   reader.http.json=async()=>{throw f.context.GatewayHttp.failure({status:403,reason:'session_denied'});};
+   assert.equal((await reader.refresh(proof)).identityRejected,true);
+  }
+ }finally{f.close();}
+});
+
+test('A06 passive startup reads recover during an open, without replaying a creation or replacing the chosen session',async()=>{
+ for(const phase of ['directory','recent','interruption','abandon']){
+  const f=await fixture();
+  try{
+   const {reader,target,read}=directoryFixture(f),page=directoryPage(f,reader);
+   page.foreground=true;page.sessionsVisible=()=>false;
+   const gate=Promise.withResolvers();
+   let reads=0,rejected=0,created=0;
+   page.reject=()=>rejected++;page.createChat=async()=>created++;
+   reader.http.json=async(...args)=>{
+    if(phase==='directory'?args[1]==='/api/clients':args[1].includes('/sync?')){
+     const attempt=++reads;
+     if(['interruption','abandon'].includes(phase)&&attempt===1)return gate.promise;
+     if(['directory','recent'].includes(phase)&&attempt===1)throw Error('HTTP 503');
+    }
+    return read(...args);
+   };
+   await page.load('codex','local');
+   assert(page.model.contains(target()));
+   const task=page.read(target());
+   if(phase==='interruption'||phase==='abandon'){
+    await new Promise(setImmediate);assert.equal(reads,1);
+    page.railActive(false);assert.equal(page.selection,target());
+    if(phase==='abandon')page.aboutToDisappear();
+    gate.reject(Error('HTTP 403'));await task;
+    assert.equal(reads,1);assert.equal(rejected,0);
+    if(phase==='abandon'){assert.equal(page.pausedRead,null);continue;}
+    page.readingOnly=true;page.railActive(true);
+    await new Promise(setImmediate);assert.equal(reads,1);
+    page.readingOnly=false;page.syncRail();await new Promise(setImmediate);
+   }else await task;
+   assert.equal(reads,2,phase);assert.equal(page.selection,target());
+   assert.equal(page.proof?.page?.session,target(),phase);
+   assert.equal(rejected+created,0);
+   page.aboutToDisappear();
+  }finally{f.close();}
+ }
+});
+
+
+test('A06 a live session handles complete and ambiguous stream refusals, ignoring a replaced login',async()=>{
+ const f=await fixture();
+ try{
+  const {reader,target,auth,respond}=snapshotFixture(f);
+  Object.assign(auth,{csrf:'s'.repeat(32),updateTopics:['session'],draftIdentity:'a'.repeat(64)});
+  const proof=await reader.recent(target());
+  const monitor=reader.projectReader();monitor.http.json=respond;
+  const dial=request=>monitor.watchSession(proof,{request},()=>{},()=>{});
+  for(const [status,reason,expected] of [[403,'session_denied',403],[403,'',401],[403,'revoked',401],
+    [401,'',401],[409,'desktop_unavailable',0],[409,'background_unavailable',0]]){
+   assert.equal(await dial(async()=>({status,reason})),expected,reason);
+  }
+  auth.authStatus='revoked';
+  assert.equal(await dial(async()=>({status:200})),401);
+  delete auth.authStatus;
+  assert.equal(await dial(async()=>{
+   f.context.DeviceBinding.revision=9;
+   return {status:401,reason:'revoked'};
+  }),0);
+ }finally{f.close();}
+});
+
+
+test('A06 a recovered connection cannot release a management action from the prior foreground',async()=>{
+ for (const mode of ['interrupted','same-cookie','confirmed','issued']){
+  const f=await fixture();
+  try{
+   const s=menuFixture(f),{reader,action,id,posts}=s;
+   const child=reader.projectReader(),gateway=reader.http.json;
+   const gate=Promise.withResolvers(),entered=Promise.withResolvers();
+   const rename=action('rename');rename.input='New';
+   s.receipt=()=>({id,host:'local',title:'New'});
+   child.http.json=async(...args)=>{
+    if(mode==='issued'&&args[3]){
+     const result=await gateway(...args);entered.resolve();await gate.promise;return result;
+    }
+    if(mode!=='issued'&&args[1].startsWith('/api/sessions?')){entered.resolve();await gate.promise;}
+    return gateway(...args);
+   };
+   const result=child.sessionAction(rename,()=>true);
+   await entered.promise;
+   if(mode==='same-cookie')f.context.DeviceBinding.revision=10;
+   if(mode==='interrupted'||mode==='issued')reader.interruptActions();
+   gate.resolve();
+   if(mode==='confirmed')await result;
+   else await assert.rejects(result,mode==='issued'?/不会自动重试/:/变化/);
+   assert.equal(posts.length,['confirmed','issued'].includes(mode)?1:0);
+   if(mode==='interrupted'){
+    await child.sessionAction(rename,()=>true);assert.equal(posts.length,1);
+   }
+  }finally{f.close();}
+ }
+});
+
+
+test('A06 a child interruption retires only that writer, a workspace interruption retires both',async()=>{
+ const f=await fixture();
+ try{
+  const {root,panel}=await sideFixture(f);
+  const [thread]=(await panel.sideDirectory(root)).items;
+  const child=panel.sideReader(root,thread);
+  const sibling=panel.projectReader(),leaf=child.projectReader();
+  const before=panel.actionEpoch,side=leaf.actionEpoch;
+  child.interruptActions();
+  assert.equal(sibling.actionEpoch,before);assert.notEqual(leaf.actionEpoch,side);
+  const next=leaf.actionEpoch;
+  panel.interruptActions();
+  assert.notEqual(sibling.actionEpoch,before);assert.notEqual(leaf.actionEpoch,next);
+ }finally{f.close();}
+});
+
+test('title opens the passive workspace, validates live ownership and never auto-resumes a terminal',async()=>{
+ const f=await fixture();
+ try {
+  const {reader,target}=directoryFixture(f),page=directoryPage(f,reader);
+  await page.load('codex','local');await page.read(target());
+  const proof=page.proof,opened=[];
+  page.readerSnapshot=()=>proof;
+  page.changeTool=(tool,task)=>opened.push([tool,task]);
+  page.reveal();
+  assert(page.panelIndex && page.panelOpen && !page.toolMounted);
+  page.bookmark.active='terminal';
+  page.workspaceAction('wrong','files');assert(!page.toolMounted);
+  page.workspaceAction(page.selection,'files');
+  assert(page.toolMounted && !page.panelIndex);assert.equal(page.firstTool,'files');
+  page.hideProject();page.reveal();assert(page.panelIndex);assert.deepEqual(opened,[]);
+  page.readerSnapshot=()=>({...proof,draftAccount:'changed'});
+  page.workspaceAction(page.selection,'side');assert.deepEqual(opened,[]);
+  page.readerSnapshot=()=>proof;page.workspaceAction(page.selection,'records');
+  assert(page.showRecords);page.back();assert(!page.showRecords && page.panelOpen);
+  page.workspaceAction(page.selection,'git-status');assert.deepEqual(opened,[['git-status','']]);
+  page.hideProject();page.reveal();
+  page.paneLocked=()=>true;page.workspaceAction(page.selection,'files');assert.equal(opened.length,1);
+  page.paneLocked=()=>false;page.back();assert(!page.panelOpen);assert.equal(page.proof,proof);
+  page.disposePanel();assert(!page.toolMounted && !page.workspaceProof());
+ } finally {f.close();}
+});
+
+test('P2 92 clearing one launch preview retains drafts, snapshots for other routes, archive and notification state',async()=>{
+ const f=await fixture();try{
+  const Options=nativeOptions(f),{id,epoch,revision}=f.account;
+  const origin='https://gateway.example.ts.net',other='https://second.example.ts.net';
+  const run=(sql,...params)=>f.sql.prepare(sql).run(...params);
+  const rows=table=>f.sql.prepare('SELECT * FROM '+table+' ORDER BY rowid').all();
+  await f.merge({turns:[{id:'turn',questionTime:1,messages:[message('answer','保留正文',1)]}]});
+  run('INSERT INTO composer VALUES(?,?,?,?,?,?,?,?)',id,f.session,4,'{"draft":{"text":"保留"}}',1,1,'local',2);
+  run('INSERT INTO appearance VALUES(?,?)',id,'{"nativeUnread":["a"],"nativeHidden":["b"]}');
+  run('INSERT INTO routes VALUES(?,?)',other,id);
+  for(const route of [origin,other]){
+   await f.archive.startupMode(f.account,route,'recent',true);
+   run('INSERT INTO launch_pages VALUES(?,?,?,?,?,?)',route,id,epoch,revision,42,'{}');
+   run('INSERT INTO startup_candidates VALUES(?,?,?,?,?,?,?,?,?)',route,id,epoch,revision,1,f.session,'answer','v1',42);
+  }
+  const untouched=['sessions','composer','appearance','startup_preferences','routes','accounts'].map(rows);
+  let current=false;
+  const options=new Options(origin,f.account,()=>current,f.archive,()=>{});
+  assert.equal(await options.clearLaunchPreview(),'blocked');
+  current=true;
+  const stale=new Options(origin,{...f.account,revision:'obsolete'},()=>true,f.archive,()=>{});
+  await assert.rejects(stale.clearLaunchPreview());
+  assert.equal(rows('launch_pages').length,2);
+  const runDb=f.archive.db.run;
+  f.archive.db.run=async(sql,p)=>{if(sql.startsWith('DELETE FROM startup_candidates'))throw Error('simulated');await runDb(sql,p);};
+  await assert.rejects(options.clearLaunchPreview(),/simulated/);
+  assert.equal(rows('launch_pages').length,2);
+  f.archive.db.run=runDb;
+  assert.equal(await options.clearLaunchPreview(),'applied');
+  for(const table of ['startup_candidates','launch_pages'])assert.deepEqual(rows(table).map(r=>r.address),[other]);
+  assert.deepEqual(['sessions','composer','appearance','startup_preferences','routes','accounts'].map(rows),untouched);
+  assert.equal((await f.archive.page(f.account,f.session,{})).rows[0].text,'保留正文');
+ }finally{f.close();}
+});
+
+test('P2 92/93 verified native toggles and local archive typography preserve foreign settings and stop after an unknown save',async()=>{
+ const f=await fixture();try{
+  const Options=nativeOptions(f),Style=vm.runInContext('ReadingStyle',f.context);
+  const origin='https://gateway.example.ts.net',state={background:'off',connect:false,preview:false},pending=new Set(),writes=[];
+  const native={enabled:k=>state[k],recoveryUnconfirmed:k=>pending.has(k),backgroundMode:()=>state.background,
+   async setBackgroundMode(expected,v){assert.equal(expected,state.background);state.background=v;writes.push('background');},
+   async setEnabled(k,expected,v){assert.equal(expected,state[k]);state[k]=v;writes.push(k);
+    if(k==='preview'&&writes.length===2){pending.add(k);throw Error('no receipt');}}};
+  const options=new Options(origin,f.account,()=>true,f.archive,()=>{},native);
+  const foreign={nativeUnread:['a'],nativeHidden:['b'],owner:'unchanged',gateway:'keep',nativeDisplay:{ext:1,background:'always'}};
+  f.sql.prepare('INSERT INTO appearance VALUES(?,?)').run(f.account.id,JSON.stringify(foreign));
+  assert.equal(Options.allowed('wrapBlocks','true'),false);
+  assert.equal(await options.change('preview','on','off'),'blocked');
+  assert.equal(await options.change('startup','recent','empty'),'applied');
+  for(const k of ['wrapBlocks','expandActivities'])assert.equal(await options.change(k,'off','on'),'applied');
+  assert.equal(await options.change('theme','system','dark'),'applied');
+  assert.equal(await options.change('fontSize','17','20'),'applied');
+  const current=await options.read();
+  assert.equal(current.background,'off');assert.equal(current.preview,'off');
+  const projected=Style.archived(await f.archive.appearance(f.account));
+  for(const v of [projected,current])for(const wide of [true,false]){
+   const style=new Style(v,wide);
+   assert.deepEqual([style.wrap,style.processDefault,style.body],[true,'open',20]);
+  }
+  assert.equal(await options.resetDisplay({...current,theme:'light'}),'blocked');
+  assert.equal((await options.read()).theme,'dark');assert.deepEqual(writes,[]);
+  assert.equal(await options.resetDisplay(current),'partial');
+  assert.deepEqual(writes,['background','preview']);assert.equal(state.connect,false);
+  const uncertain=await options.read();assert.equal(uncertain.preview,'');
+  assert.equal(await options.change('preview','','on'),'blocked');
+  assert.equal(await options.resetDisplay(uncertain),'blocked');assert.deepEqual(writes,['background','preview']);
+  pending.clear();
+  assert.equal(await options.resetDisplay(await options.read()),'applied');
+  assert.deepEqual(writes,['background','preview','connect']);
+  assert.deepEqual({...await options.read()},{theme:'system',startup:'recent',fontSize:'17',background:'smart',
+   connect:'on',preview:'on',wrapBlocks:'off',expandActivities:'off'});
+  assert.deepEqual(JSON.parse(JSON.stringify(await f.archive.appearance(f.account))),{...foreign,nativeDisplay:{
+   ...foreign.nativeDisplay,theme:'system',fontSize:'17',wrapBlocks:'off',expandActivities:'off'}});
+ }finally{f.close();}
+});
+
+test('P2 92 clear/reset confirmation cannot apply after leaving settings, changing computer or losing foreground',async()=>{
+ const f=await fixture();try{
+  const {reader}=directoryFixture(f),page=directoryPage(f,reader);
+  f.context.$r=key=>key;
+  const writes=[],notifications=[];
+  const service={clearLaunchPreview:async()=>{writes.push('clear');return 'applied';},
+   resetDisplay:async()=>{writes.push('reset');return 'partial';},read:async()=>initialOptions()};
+  const enter=()=>Object.assign(page,{foreground:true,displayOptions:service,settings:true,category:0,values:initialOptions()});
+  let confirmed;
+  page.getUIContext=()=>({getPromptAction:()=>({showDialog:()=>new Promise(r=>confirmed=r),showToast:obj=>notifications.push(obj.message)})});
+  for(const invalidate of [()=>page.foreground=false,()=>page.category=-1,()=>page.displayOptions={...service},
+    ()=>page.settingsRevision++,()=>page.values=initialOptions(),()=>page.awaitingConnection=true]){
+   enter();const request=page.manageDisplay(false);invalidate();confirmed({index:1});await request;
+   assert.deepEqual(writes,[]);
+  }
+  page.awaitingConnection=false;enter();
+  let op=page.manageDisplay(false);confirmed({index:0});await op;assert.deepEqual(writes,[]);
+  op=page.manageDisplay(false);confirmed({index:1});await op;assert.deepEqual(writes,['clear']);
+  assert.deepEqual(notifications,['已清除启动预览']);
+  op=page.manageDisplay(true);confirmed({index:1});await op;assert.deepEqual(writes,['clear','reset']);
+  assert.match(page.preferenceMessage,/未全部确认/);assert.deepEqual(notifications,['已清除启动预览']);
+ }finally{f.close();}
+});
+
+test('P3 10 archived Codex lists use a bounded read and reconfirm owner, host and write access before restoring',async()=>{
+ const f=await fixture();try{
+  const s=menuFixture(f),{reader,row,catalog,posts,id,run,url,action}=s;
+  Object.assign(row,{archived:1,status:'idle',owner:'same',auth:'one',provider:'codex',access:{readOnly:false}});
+  const get=reader.http.json,paths=[];
+  reader.http.json=(...args)=>{paths.push(args[1]);return get(...args)};
+  const load=(host='local',offset=0)=>reader.archived('codex',host,offset,()=>true);
+  catalog.sessions.push({...row,id:crypto.randomUUID(),archived:0},{...row,id:crypto.randomUUID(),sideChat:true},
+   {...row,id:crypto.randomUUID(),host:'other'},{...row,id:crypto.randomUUID(),readOnly:true});
+  const listing=await load(),item=listing.items[0];
+  assert.deepEqual(paths,['/api/auth','/api/sessions?scope=host&host=local&source=all&archived=true&offset=0']);
+  assert.equal(listing.items.length,2);assert(item.writable);assert(!listing.items[1].writable);
+  await assert.rejects(run(action('unarchive')));await assert.rejects(run(listing.items[1]));
+  for(const patch of [{cwd:'other'},{title:'renamed'},{auth:'other'},{owner:'other'},{provider:'other'},
+    {archived:false},{access:{readOnly:true}},{access:{}},{capabilities:{unarchive:false}},
+    {running:true},{requests:[{}]},{host:'foreign'}]){
+   const before={...row};Object.assign(row,patch);await assert.rejects(run(item));
+   for(const key of Object.keys(patch))row[key]=before[key];
+  }
+  await assert.rejects(load('missing-ssh'));await assert.rejects(load('local',1));
+  await assert.rejects(run(item,()=>false));await assert.rejects(reader.archived('codex','local',0,()=>false));
+  assert.equal(posts.length,0);
+  s.receipt=()=>({id,status:'confirmed',archived:false,host:'local'});
+  const first=run(item);await assert.rejects(run(item));await first;
+  assert.equal(posts.length,1);assert.equal(posts[0].path,url('archive'));assert.equal(posts[0].data.archived,false);
+  assert.match(posts[0].data.id,/^[a-f0-9-]{36}$/);
+  catalog.sessions=Array.from({length:101},()=>({...row,id:crypto.randomUUID()}));
+  const firstPage=await load(),second=await load('local',100);
+  assert(firstPage.more);assert.equal(firstPage.items.length,100);assert(!second.more);assert.equal(second.items.length,101);
+  s.auth.authenticated=false;assert((await load()).rejected);
+ }finally{f.close();}
+});
+
+test('P3 10 DSH archive keeps the exact instance, original membership and confirmed-only receipts',async()=>{
+ const f=await fixture();try{
+  const s=menuFixture(f),{reader,dsh,row,catalog,id,posts,run}=s;
+  Object.assign(row,{archived:true,status:'idle',backend:'deepseek',runtimeKnown:true,requests:[],
+   connectionState:'detached',capabilities:{archive:true,unarchive:true}});
+  catalog.sessions.push({...row,id:'live',archived:false});
+  const load=()=>reader.archived(dsh,'local',0,()=>true);
+  const listing=await load(),item=listing.items[0];assert.equal(listing.items.length,1);assert(item.writable);
+  assert.equal(item.session,JSON.stringify([dsh,'local',id]));
+  await assert.rejects(reader.archived(dsh,'other',0,()=>true));
+  row.capabilities.unarchive=false;assert(!(await load()).items[0].writable);await assert.rejects(run(item));
+  row.capabilities.unarchive=true;row.runtimeKnown=false;await assert.rejects(run(item));
+  row.runtimeKnown=true;s.auth.enabledClients=['codex'];await assert.rejects(run(item));assert.equal(posts.length,0);
+  s.auth.enabledClients=[dsh];s.receipt=()=>({id:'different',status:'confirmed',archived:false});
+  await assert.rejects(run(item),/不会自动重试/);assert.equal(posts.length,1);
+  assert.equal(posts[0].data.sessionId,id);assert.equal(posts[0].data.archived,false);
+  assert.equal(posts[0].path,'/api/desktop-sessions/deepseek/archive?sessionId='+id+'&entry='+encodeURIComponent(dsh));
+ }finally{f.close();}
+});
+
+test('P3 10 archives keep search state isolated, disallow a stale filter and never cancel the main reader',async()=>{
+ const f=await fixture();try{
+  const {reader}=directoryFixture(f),page=directoryPage(f,reader);
+  await page.load('codex','local');
+  page.foreground=true;page.sessionsVisible=()=>true;page.canNavigate=()=>true;
+  page.openFilter();const old=page.directoryFilter,filter=new f.context.workspace.DirectoryFilter();
+  page.directoryEpoch++;page.applyFilter(filter,'local');assert.equal(page.directoryFilter,old);
+  let cancelled=0,child=0,refresh=0;
+  reader.cancel=()=>cancelled++;reader.projectReader=()=>({cancel:()=>child++});
+  page.load=()=>refresh++;
+  page.openArchives();assert(page.archiveCurrent());page.archiveDirty=true;page.archiveBusy=true;
+  page.back();assert(page.archivesOpen);page.archiveBusy=false;page.back();assert(!page.archivesOpen);
+  assert.equal(refresh,1);assert.equal(child,1);assert.equal(cancelled,0);
+  page.openArchives();page.archiveDirty=true;page.foreground=false;page.syncRail();
+  assert(!page.archivesOpen);assert.equal(refresh,1);assert.equal(child,2);assert.equal(cancelled,0);
+ }finally{f.close();}
+});
+
+test('P3 10 archive sheet abandons stale confirmations and keeps unknown outcomes locked across refresh and reopen',async()=>{
+ const src=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ArchivedPanel.ets','utf8')
+  .split('  @Builder')[0].split('@Component')[1].replace('export struct ArchivedPanel','class Sheet')
+  .replace(/@(State|Prop) /g,'')+'}';
+ const Sheet=vm.runInNewContext(stripTypeScriptTypes(src)+'\nSheet',{$r:()=>''}),pending=new Set();
+ let current=true,posts=0,dirty=0,dialog=Promise.withResolvers();
+ const row={session:'one',title:'Archived',writable:true},reader={
+  archived:async()=>({items:[row],more:false}),cancel(){},
+  sessionAction:async()=>{posts++;throw Error('操作结果待核对，请先查看电脑端。不会自动重试。')}};
+ const make=()=>Object.assign(new Sheet(),{pending,current:()=>current,reader,mounted:true,changed:()=>dirty++,
+  getUIContext:()=>({getPromptAction:()=>({showDialog:()=>dialog.promise})})});
+ const stale=make();await stale.refresh();const waiting=stale.restore(row);
+ current=false;dialog.resolve({index:1});await waiting;assert.equal(posts,0);stale.aboutToDisappear();
+ current=true;const fresh=make();await fresh.refresh();const first=fresh.restore(row);await fresh.restore(row);await first;
+ assert.equal(posts,1);assert.equal(dirty,1);assert.match(fresh.message,/不会自动重试/);
+ await fresh.refresh();await fresh.restore(row);assert.equal(posts,1);fresh.aboutToDisappear();
+ const reopened=make();await reopened.refresh();await reopened.restore(row);assert.equal(posts,1);
+});
+
+test('P3 176 original desktop draft conflicts keep the current input and the newer stored draft intact',async()=>{
+ for(const variant of ['before','after','save','owner','receipt']){
+  const f=await fixture();try{
+   const {snapshot,transfer,session,state,read,write,mount}=await transferFixture(f,'/work');
+   const {wire,reader}=snapshot,epoch='e'.repeat(64);
+   Object.assign(wire.meta,{connected:false,status:'notLoaded',requests:[],
+    access:{source:'desktop',runtime:null,canSend:true,canReconnect:true,readOnly:false},
+    actions:{read:true,attach:true,send:false,epoch}});
+   const proof=await reader.recent(session);
+   const editor=await transfer.open(f.archive,f.account,proof,true);
+   const update=async()=>{
+    const {value}=await read();
+    value.writerScope=variant==='owner'?'other':proof.desktopComparison;
+    if(variant==='receipt')value.context={usage:52};else value.draft.text='newer';
+    await write(value);
+   };
+   const send=f.context.GatewayHttp.prototype.json;let attempts=0;
+   f.context.GatewayHttp.prototype.json=async function(...args){
+    if(!args[1].includes('/reconnect?'))return send.apply(this,args);
+    attempts++;await update();
+    Object.assign(wire.meta,{connected:true,status:'idle',actions:{read:true,attach:false,send:true,epoch}});
+    wire.meta.access.runtime='desktop';return {ok:true,connected:true};
+   };
+   if(variant!=='after')await update();
+   if(variant==='save'){
+    const panel=mount(editor);panel.type('unsaved');
+    assert.equal(await panel.flush(),false);assert.match(panel.error,/已有桌面草稿.*尚未保存/);
+    assert.equal(editor.fields.text,'unsaved');panel.discarded=true;panel.aboutToDisappear();
+   }else{
+    const status=await transfer.submit('send');assert(['blocked','connection'].includes(status));
+    assert.equal(editor.fields.text,'A');
+   }
+   assert.equal(editor.desktopConflict,['owner','receipt'].includes(variant)?'':'已有桌面草稿',variant);
+   const original=(await read()).value;assert.equal(original.draft.text,variant==='receipt'?'A':'newer');
+   assert.equal(original.outbox.length,0);assert.equal(attempts,variant==='after'?1:0);assert.equal(state.posts.length,0);
+   await transfer.release();
+  }finally{f.close();}
+ }
+});
+
+test('P3 176 rechecking the original desktop is a passive read and never invokes another send',async()=>{
+ const ui=fs.readFileSync('mobile/harmony/entry/src/main/ets/pages/ConversationInput.ets','utf8');
+ const methods=ui.slice(ui.indexOf('  private recheckDesktop('),ui.indexOf('  @State pendingPreview:'))+
+  ui.slice(ui.indexOf('  private async submitEditor('),ui.indexOf('  @Builder',ui.indexOf('  private async submitEditor(')));
+ const Editor=vm.runInNewContext(stripTypeScriptTypes('class Editor {'+methods+'}\nEditor'),{GatewayHttp:{begin:()=>undefined}});
+ for(const conflict of [true,false]){
+  let reads=0,sends=0;
+  const host=Object.assign(new Editor(),{active:true,current:()=>({prepareDesktop:true}),workspaceCurrent:()=>true,
+   editingDraft:{desktopConflict:conflict?'已有桌面草稿':'',fields:{text:'untouched'}},
+   transferDraft:{submit(){sends++;return conflict?'blocked':'connection';}},flushEditor:async()=>true,
+   update(){},checkInput(){},toast(){},refresh(){reads++;}});
+  await host.submitEditor('send');assert.equal(sends,1);
+  assert.match(host.desktopReview,conflict?/已有桌面草稿，未发送/:/连接未确认，消息未发送/);
+  host.recheckDesktop();assert.equal(reads,2);assert.equal(sends,1);
+  host.paused=true;host.recheckDesktop();assert.equal(reads,2);
+  assert.equal(host.editingDraft.fields.text,'untouched');
+ }
+});
+
+test('P3 10 restoring an archived WSL entry requires the exact endpoint, CLI runtime, and explicit permission when advertised',async()=>{
+ const f=await fixture();try{
+  const s=menuFixture(f),{reader,wsl,row,posts,run,id}=s;
+  const access={source:'cli',runtime:'wsl',readOnly:false,canUnarchive:true};
+  Object.assign(row,{archived:1,host:wsl,endpointId:wsl,access,status:'idle',capabilities:{unarchive:true}});
+  const list=()=>reader.archived(wsl,wsl,0,()=>true);
+  const item=(await list()).items[0];assert(item?.writable);
+  for(const patch of [{endpointId:'foreign'},{access:{...access,source:'desktop'}},{access:{...access,runtime:'desktop'}},
+   {access:{...access,canUnarchive:false}},{access:{...access,canUnarchive:null}},
+   {capabilities:'untrusted'},{capabilities:{unarchive:'true'}},{capabilities:[]},{pending:true},
+   {sideChat:0},{attachedParentId:''},{running:0},{queued:{}}]){
+   const saved={...row};Object.assign(row,patch);assert(!(await list()).items[0]?.writable);
+   await assert.rejects(run(item));for(const key of Object.keys(patch))row[key]=saved[key];
+  }
+  assert.equal(posts.length,0);s.receipt=()=>({id,status:'confirmed',archived:false,host:wsl});
+  await run(item);assert.equal(posts.length,1);
+  assert.equal(posts[0].path,'/api/sessions/'+id+'/archive?host='+encodeURIComponent(wsl));
+ }finally{f.close();}
+});
+
+test('P3 162 only a complete same-owner older chain fills a disjoint live window and keeps the exact reader position',async()=>{
+ for(const mode of ['one','two','stale-owner','stale-account','stale-watch','stale-row','missing-right','detached','moved','bounded']){
+  const f=await fixture();let page;try{
+   const {reader,auth,catalog,wire,target,respond}=snapshotFixture(f);
+   auth.draftIdentity='a'.repeat(64);
+   Object.assign(wire.meta,{owner:'same',draftAccountIdentity:'c'.repeat(64),cwd:'/work',connected:true,status:'idle',liveActivity:null});
+   catalog.sessions[0].cwd='/work';
+   const key=i=>i.toString(16).padStart(24,'0')+'-0';
+   const row=i=>({key:key(i),version:'f'.repeat(24),order:i,role:'user',kind:'userMessage',turnId:'t'+i,
+     turnStatus:'completed',originalQuestion:true,text:'row'+i});
+   const stamp='d'.repeat(24);
+   const frame=(ids,more=false)=>{const rows=ids.map(row);return {rows,index:structuredClone(rows),
+    sourceVersion:stamp,version:'b'.repeat(24),meta:{...wire.meta},hasMore:more,before:more?rows[0].key:null}};
+   Object.assign(wire,frame([1,2]),{sourceVersion:'c'.repeat(24)});
+   const proof=await reader.recent(target());
+   Object.assign(wire,frame([5,6],true));
+   const tail=await reader.recent(target());
+   page=nativeLivePage(f,reader,proof);
+   page.listReady();page.protectSelection();page.first=0;page.remember();
+   page.detachedTail=tail;page.notice='有新消息';page.setComposer(null);
+   const old=page.source.getData(0),window=page.timeline,route=page.route,reads=[];
+   assert(page.canFillGap(),mode);
+   const respondGap=async(...args)=>{
+    if(!args[1].includes('/sync?'))return respond(...args);
+    assertPlainRead(args);const q=new URL(args[1],'https://fixture.invalid').searchParams;
+    if(q.get('mode')==='watch')return {version:mode==='stale-watch'?'1'.repeat(24):stamp};
+    assert.equal(q.get('mode'),'older');reads.push(q.get('before'));
+    const partial=mode==='two'||mode==='bounded';
+    const next=partial&&reads.length===1?frame([4],true):mode==='bounded'?frame([3],true):
+     frame(mode==='two'?[1,2,3]:mode==='missing-right'?[1,3,4]:[1,2,3,4]);
+    if(mode==='stale-owner')next.meta.owner='foreign';
+    if(mode==='stale-account')next.meta.draftAccountIdentity='e'.repeat(64);
+    if(mode==='stale-row'){next.rows[1].version='1'.repeat(24);next.index[1].version='1'.repeat(24);}
+    if(mode==='moved')page.movement++;
+    if(mode==='detached'){page.presented=false;page.presentationChanged();}
+    return next;
+   };
+   const project=reader.projectReader.bind(reader);
+   reader.projectReader=()=>{const child=project();child.http.json=respondGap;return child};
+   const work=page.fillGap();assert(page.gapBusy);await page.fillGap();await work;
+   assert(!page.gapBusy);assert.equal(page.gapReader,null);
+   assert.deepEqual(reads,mode==='two'||mode==='bounded'?[key(5),key(4)]:[key(5)],mode);
+   if(mode==='one'||mode==='two'){
+    assert.equal(page.source.totalCount(),6,mode+': '+page.notice);assert.equal(page.proof,tail);
+    assert.equal(page.route.anchorKey,key(1));assert.equal(page.route.offset,8);assert(page.historyOpen);
+    assert(!page.canFillGap());assert(!page.currentInput());assert.equal(page.detachedTail,null);
+    assert.deepEqual(Array.from({length:6},(_,i)=>page.source.getData(i).text),[1,2,3,4,5,6].map(i=>'row'+i));
+   }else{
+    assert.equal(page.source.totalCount(),2,mode);assert.equal(page.source.getData(0),old);assert.equal(page.timeline,window);
+    assert.equal(page.route,route);assert.equal(page.proof,proof);assert.equal(page.route.anchorKey,key(1));
+   }
+  }finally{page?.aboutToDisappear();f.close();}
+ }
 });

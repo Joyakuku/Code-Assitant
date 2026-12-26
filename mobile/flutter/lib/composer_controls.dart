@@ -1,5 +1,8 @@
+import 'file_controls.dart';
+import 'sketch_board.dart';
+import 'input_choices.dart';
+import 'attachments.dart';
 import 'session_action.dart';
-import 'outbox_page.dart';
 import 'session_menu.dart';
 import 'workspace_drawer.dart';
 import 'slash_input.dart';
@@ -7,6 +10,7 @@ import 'queue_page.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'composer.dart';
+import 'composer_goal.dart';
 import 'dialogs.dart';
 import 'gateway.dart';
 import 'transport.dart';
@@ -46,7 +50,7 @@ class ComposerControls {
       if (s.canPermissions) 'permissions',
       if (s.canGoal || s.goal.isNotEmpty) 'goal',
       if (s.commands.contains('compact')) 'compact',
-      if (s.contextSummary.isNotEmpty) 'context',
+      if (s.contextUsage != null) 'context',
       'status',
       if (s.chat.entry.create && w.recovery.compose) 'new',
       if (WorkspaceTarget(w).allows(WorkspaceTool.side)) 'side',
@@ -131,7 +135,7 @@ class ComposerControls {
           await w.edit(input.argument);
         }
       default:
-        await run(context, op);
+        await run(context, op, commandText: input.text);
         await consume();
     }
   }
@@ -148,101 +152,138 @@ class ComposerControls {
   }
 
   Future<void> menu(BuildContext context) async {
+    final upload = canUpload(s), reference = canReferenceProject(s);
+    final attach =
+        !s.cards.any(w.questionForms.manual) && (upload || reference);
     final plan = choices.plan(s);
+    final permit = w.writePermit;
+    bool available() =>
+        current &&
+        valid &&
+        !w.onlineActionsPaused &&
+        !w.busy &&
+        !w.projectBusy &&
+        w.pending.isEmpty &&
+        !w.pickerPaused &&
+        !w.suspended &&
+        permit != null &&
+        w.writePermit == permit;
+    if (!available()) return;
     final op = await showModalBottomSheet<String>(
       context: context,
       useSafeArea: true,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) {
-        Widget item(String key, IconData icon, [String? detail]) => ListTile(
-          leading: Icon(icon),
-          title: Text(commands[key]!),
-          subtitle: detail == null
-              ? null
-              : Text(detail, maxLines: 2, overflow: TextOverflow.ellipsis),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => Navigator.pop(ctx, key),
-        );
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(ctx).height * .76,
+        Widget item(String key, IconData icon, [String? detail]) =>
+            sheetChoice(ctx, key, icon, commands[key]!, detail: detail);
+        return ActionSheet('添加附件与工具', [
+          if (s.supportsPlan)
+            sheetChoice(
+              ctx,
+              'mode',
+              Icons.tune_rounded,
+              plan ? '工作模式 · 计划' : '工作模式 · 默认',
             ),
-            child: ListView(
-              shrinkWrap: true,
-              padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                  child: Text(
-                    '对话工具',
-                    style: Theme.of(ctx).textTheme.titleLarge,
-                  ),
-                ),
-                if (s.supportsPlan)
-                  SwitchListTile(
-                    secondary: const Icon(Icons.checklist_outlined),
-                    title: const Text('计划模式'),
-                    subtitle: const Text('先讨论方案，确认后再执行'),
-                    value: plan,
-                    onChanged: (value) =>
-                        Navigator.pop(ctx, value ? 'plan' : 'default'),
-                  ),
-                if (s.supportsSkills)
-                  item(
-                    'skills',
-                    Icons.auto_awesome_outlined,
-                    choices.skills.isEmpty
-                        ? '可为这条消息选择最多 8 个技能'
-                        : choices.skills.map((v) => v.name).join('、'),
-                  ),
-                if (s.rootWriter) item('queue', Icons.playlist_play_rounded),
-                if (s.writable || w.outbox.occupied)
-                  ListTile(
-                    leading: const Icon(Icons.outbox_outlined),
-                    title: const Text('本机待发'),
-                    subtitle: Text(
-                      w.outbox.occupied
-                          ? '${w.outbox.items.length} 条 · 手动发送'
-                          : '存入草稿，稍后手动发送',
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => Navigator.pop(ctx, 'outbox'),
-                  ),
-                if (s.canPermissions)
-                  item(
-                    'permissions',
-                    Icons.shield_outlined,
-                    s.deep
-                        ? str(
-                            s.meta['permissionLabel'] ??
-                                s.meta['permissionMode'],
-                          )
-                        : permissionNames[s.meta['permissionMode']],
-                  ),
-                if (commands.containsKey('goal'))
-                  item(
-                    'goal',
-                    Icons.flag_outlined,
-                    goalNames[s.goalState] ?? '尚未设置',
-                  ),
-                if (commands.containsKey('compact'))
-                  item(
-                    'compact',
-                    Icons.compress,
-                    s.contextSummary.isEmpty ? null : s.contextSummary,
-                  ),
-                item('status', Icons.info_outline, s.chat.project),
-              ],
+          if (attach && upload)
+            sheetChoice(
+              ctx,
+              s.deep ? 'image' : 'upload',
+              Icons.attach_file_rounded,
+              s.deep ? '选择图片' : '上传本机文件',
             ),
-          ),
-        );
+          if (attach && upload)
+            sheetChoice(ctx, 'sketch', Icons.draw_outlined, '草图绘制'),
+          if (attach && reference)
+            sheetChoice(ctx, 'project', Icons.folder_open_outlined, '引用项目文件'),
+          if (s.supportsSkills)
+            item(
+              'skills',
+              Icons.grid_view_rounded,
+              choices.skills.isEmpty
+                  ? null
+                  : choices.skills.map((v) => v.name).join('、'),
+            ),
+          if (s.rootWriter)
+            sheetChoice(ctx, 'queue', Icons.forum_outlined, '消息管理'),
+          if (s.writable || w.outbox.occupied)
+            sheetChoice(
+              ctx,
+              'outbox',
+              Icons.outbox_outlined,
+              '本机待发',
+              detail: w.outbox.damaged
+                  ? '待发记录异常'
+                  : w.outbox.occupied
+                  ? '${w.outbox.items.length} 条 · 手动发送'
+                  : null,
+            ),
+          if (commands.containsKey('context'))
+            item('context', Icons.data_usage_rounded),
+          if (s.canPermissions)
+            item(
+              'permissions',
+              Icons.shield_outlined,
+              s.deep
+                  ? str(s.meta['permissionLabel'] ?? s.meta['permissionMode'])
+                  : permissionNames[s.meta['permissionMode']],
+            ),
+          if (commands.containsKey('goal'))
+            item('goal', Icons.flag_outlined, goalNames[s.goalState] ?? '尚未设置'),
+          if (commands.containsKey('compact')) item('compact', Icons.compress),
+          item('status', Icons.info_outline),
+        ]);
       },
     );
-    if (op == 'outbox' && context.mounted && current) {
-      await showOutbox(context, w);
-    } else if (op != null && context.mounted && current) {
+    if (!context.mounted || !available()) return;
+    if (op == 'mode') {
+      final mode = await showModalBottomSheet<String>(
+        context: context,
+        useSafeArea: true,
+        showDragHandle: true,
+        builder: (ctx) => ActionSheet('工作模式', [
+          for (final key in const ['default', 'plan'])
+            sheetChoice(
+              ctx,
+              key,
+              (key == 'plan') == plan
+                  ? Icons.check_rounded
+                  : Icons.circle_outlined,
+              commands[key]!,
+              detail: key == 'plan' ? '先讨论方案，确认后再执行' : null,
+            ),
+        ]),
+      );
+      if (mode != null &&
+          context.mounted &&
+          available() &&
+          (mode == 'plan') != plan) {
+        await run(context, mode);
+      }
+    } else if (op == 'sketch') {
+      if (attach &&
+          upload &&
+          canUpload(w.view!) &&
+          !w.view!.cards.any(w.questionForms.manual)) {
+        await drawSketch(context, w, s);
+      }
+    } else if (op == 'upload' || op == 'image' || op == 'project') {
+      if (attach && !w.view!.cards.any(w.questionForms.manual)) {
+        if (op == 'upload') {
+          await chooseLocalAttachment(context, w);
+        } else {
+          await chooseAttachment(context, w, op!);
+        }
+      }
+    } else if (op == 'outbox') {
+      await showMessageManager(
+        context,
+        w,
+        s,
+        ticket,
+        section: MessageSection.local,
+      );
+    } else if (op != null) {
       await run(context, op);
     }
   }
@@ -254,7 +295,7 @@ class ComposerControls {
     String? commandText,
   }) async {
     if (!valid || !commands.containsKey(op)) return;
-    FocusScope.of(context).unfocus();
+    if (op != 'goal') FocusScope.of(context).unfocus();
     switch (op) {
       case 'plan':
       case 'default':
@@ -272,10 +313,7 @@ class ComposerControls {
           if (updated && current && commandText == w.draft) await w.edit('');
         }
       case 'queue':
-        await Navigator.push<void>(
-          context,
-          MaterialPageRoute(builder: (_) => QueuePage(w, s, ticket)),
-        );
+        await showMessageManager(context, w, s, ticket);
       case 'permissions':
         await _permissions(context);
       case 'model':
@@ -284,12 +322,22 @@ class ComposerControls {
       case 'compact':
         await _command(context, 'compact', '', commandText);
       case 'goal':
-        if (argument.isNotEmpty && s.commands.contains('create')) {
-          await _command(context, 'create', argument, commandText);
-        } else {
-          await _goal(context, commandText);
+        final starting = argument.isNotEmpty && s.commands.contains('create');
+        if (starting && !supportsGoalText(w)) {
+          _notice(context, goalPlainText);
+          return;
         }
+        final choice = await goalPanel(
+          context,
+          w,
+          s,
+          () => valid,
+          argument: starting ? argument : '',
+        );
+        if (choice == null || !context.mounted || !valid) return;
+        await _command(context, choice.action, choice.text, commandText);
       case 'context':
+        await _usage(context, commandText);
       case 'status':
         await showDialog<void>(
           context: context,
@@ -298,19 +346,17 @@ class ComposerControls {
             scrollable: true,
             content: SelectableText(
               [
-                if (op == 'status') ...[
-                  s.chat.title,
-                  s.chat.entry.name,
-                  [
-                    str(s.meta['model']),
-                    str(s.meta['effort']),
-                  ].where((e) => e.isNotEmpty).join(' · '),
-                  if (s.supportsPlan)
-                    s.meta['collaborationMode'] == 'plan' ? '计划模式' : '默认模式',
-                  if (permissionNames.containsKey(s.meta['permissionMode']))
-                    permissionNames[s.meta['permissionMode']]!,
-                  str(s.meta['cwd'] ?? s.chat.row['cwd']),
-                ],
+                s.chat.title,
+                s.chat.entry.name,
+                [
+                  str(s.meta['model']),
+                  str(s.meta['effort']),
+                ].where((e) => e.isNotEmpty).join(' · '),
+                if (s.supportsPlan)
+                  s.meta['collaborationMode'] == 'plan' ? '计划模式' : '默认模式',
+                if (permissionNames.containsKey(s.meta['permissionMode']))
+                  permissionNames[s.meta['permissionMode']]!,
+                str(s.meta['cwd'] ?? s.chat.row['cwd']),
                 if (s.contextSummary.isNotEmpty) s.contextSummary,
               ].where((v) => v.isNotEmpty).join('\n\n'),
             ),
@@ -322,6 +368,74 @@ class ComposerControls {
             ],
           ),
         );
+    }
+  }
+
+  Future<void> _usage(BuildContext context, String? commandText) async {
+    final permit = w.writePermit;
+    bool available() =>
+        valid &&
+        permit != null &&
+        w.writePermit == permit &&
+        w.view!.commands.contains('compact') &&
+        w.pending.isEmpty &&
+        !w.busy &&
+        !w.projectBusy &&
+        (commandText == null || w.draft == commandText);
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => ListenableBuilder(
+        listenable: w,
+        builder: (ctx, _) {
+          final usage = current ? w.view?.contextUsage : null;
+          final ratio = usage?.fraction;
+          return ActionSheet(slashLabels['context']!, [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (usage == null)
+                    const Text('会话已变化，请重新打开')
+                  else ...[
+                    if (ratio != null) ...[
+                      Text('${(ratio * 100).round()}% 已用'),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        child: LinearProgressIndicator(
+                          value: ratio.clamp(0, 1),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                      ),
+                    ],
+                    SelectableText(
+                      '${usage.cached ? '上次记录' : '当前对话'} · ${usage.count}',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (usage != null &&
+                s.commands.contains('compact') &&
+                current &&
+                w.view!.commands.contains('compact'))
+              sheetChoice(
+                ctx,
+                'compact',
+                Icons.compress_rounded,
+                commandLabels['compact']!,
+                enabled: available(),
+              ),
+          ]);
+        },
+      ),
+    );
+    if (choice == 'compact' && context.mounted && available()) {
+      await _command(context, 'compact', '', commandText);
     }
   }
 
@@ -403,91 +517,23 @@ class ComposerControls {
     }
   }
 
-  Future<void> _goal(BuildContext context, String? commandText) async {
-    final action = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        scrollable: true,
-        title: Text('目标 · ${goalNames[s.goalState] ?? '未设置'}'),
-        content: SelectableText(
-          str(s.goal['objective']).isEmpty
-              ? '设置目标后，${s.chat.entry.name} 会持续推进，直到完成或暂停。'
-              : str(s.goal['objective']),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('关闭'),
-          ),
-          for (final op in s.commands.where((e) => e != 'compact'))
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, op),
-              child: Text(commandLabels[op]!),
-            ),
-        ],
-      ),
-    );
-    if (action != null && context.mounted && valid) {
-      await _command(context, action, '', commandText);
-    }
-  }
-
   Future<void> _command(
     BuildContext context,
     String op, [
     String argument = '',
     String? commandText,
   ]) async {
-    if (!valid || !s.commands.contains(op)) return;
+    final permit = w.writePermit;
+    if (!valid || permit == null || !s.commands.contains(op)) return;
     final title = commandLabels[op]!;
     String text = '';
     if (op == 'create' || op == 'edit') {
-      if (w.quotes.items.isNotEmpty ||
-          w.files.isNotEmpty ||
-          w.composition.skills.isNotEmpty) {
-        _notice(context, '目标只支持纯文本，请先处理引用、附件和技能');
+      if (!supportsGoalText(w)) {
+        _notice(context, goalPlainText);
         return;
       }
-      text = op == 'edit' ? str(s.goal['objective']) : argument;
-      final value = await showDialog<String>(
-        context: context,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, change) => AlertDialog(
-            scrollable: true,
-            title: Text(title),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(op == 'edit' ? '保存后目标保持暂停。' : '将在当前对话中开始执行。'),
-                TextFormField(
-                  initialValue: text,
-                  autofocus: true,
-                  minLines: 2,
-                  maxLines: 7,
-                  maxLength: 4000,
-                  decoration: const InputDecoration(hintText: '输入目标'),
-                  onChanged: (v) => change(() => text = v),
-                ),
-              ],
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('取消'),
-              ),
-              FilledButton(
-                onPressed: text.trim().isEmpty || text.length > 4000
-                    ? null
-                    : () => Navigator.pop(ctx, text.trim()),
-                child: Text(op == 'edit' ? '保存' : '创建并开始'),
-              ),
-            ],
-          ),
-        ),
-      );
-      if (value == null) return;
-      text = value;
+      text = argument.trim();
+      if (text.isEmpty || text.length > 4000) return;
     } else {
       final detail = switch (op) {
         'compact' => '将请求原会话压缩上下文，部分历史细节可能不再保留。',
@@ -508,8 +554,17 @@ class ComposerControls {
       }
     }
     if (!context.mounted) return;
-    if (!valid) {
-      _notice(context, '目标或会话已变化，请重新打开');
+    if (!valid ||
+        w.writePermit != permit ||
+        w.pending.isNotEmpty ||
+        w.suspended ||
+        w.pickerPaused ||
+        w.onlineActionsPaused ||
+        w.busy ||
+        w.projectBusy ||
+        commandText != null && commandText != w.draft ||
+        !w.view!.commands.contains(op)) {
+      _notice(context, op == 'compact' ? '压缩条件已变化，请重新打开' : '目标或会话已变化，请重新打开');
       return;
     }
     final done = await w.act(s, 'composer-action', {

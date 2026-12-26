@@ -72,7 +72,7 @@ extension _DeepIntent on SessionIntent {
 
   Future<Json> _inspectDeep(Chat member) async {
     if (action == SessionAction.project) {
-      final result = await w.io.request(path);
+      final result = await _checked(w.io.request(path));
       _active();
       final projects = rows(result['projects']);
       _check(
@@ -97,8 +97,28 @@ extension _DeepIntent on SessionIntent {
         ],
       };
     }
+    if (action == SessionAction.resume &&
+        (member.row['webProfile'] == true ||
+            obj(member.row['capabilities'])['optimisticLock'] == true)) {
+      final current = await _checked(w.api.recent(member));
+      _active();
+      _check(
+        current.meta['connectionState'] == 'detached' &&
+            current.caps['resume'] == true &&
+            current.meta['readOnly'] != true &&
+            current.meta['cwd'] == member.row['cwd'] &&
+            RegExp(r'^[0-9a-f]{64}$').hasMatch(current.account) &&
+            RegExp(r'^[0-9a-f]{24}$').hasMatch(current.stateVersion) &&
+            (_binding.isEmpty || _binding == current.binding),
+      );
+      _binding = current.binding;
+      return {
+        'webAccount': current.account,
+        'webVersion': current.stateVersion,
+      };
+    }
     if (action != SessionAction.fork) return {};
-    final s = await w.api.recent(member);
+    final s = await _checked(w.api.recent(member));
     _active();
     _check(
       s.meta['status'] == 'idle' &&
@@ -123,10 +143,9 @@ extension _DeepIntent on SessionIntent {
 
   Future<Json> _sendDeep(Json body) async {
     final op = action == SessionAction.fork ? 'fork' : action.route;
-    final result = await w.io.request(chat.entry.base(op), {
-      'sessionId': chat.id,
-      ...body,
-    });
+    final result = await _checked(
+      w.io.request(chat.entry.base(op), {'sessionId': chat.id, ...body}),
+    );
     _active();
     switch (action) {
       case SessionAction.pin:
@@ -160,7 +179,10 @@ extension _DeepIntent on SessionIntent {
         final enabled = await w.api.authenticate();
         _active();
         _check(enabled.contains(chat.entry.id));
-        final target = await w.api.member(chat.entry, id);
+        final target = await _checked(
+          w.api.member(chat.entry, id),
+          memberId: id,
+        );
         _active();
         _check(
           target != null &&

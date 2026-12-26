@@ -128,12 +128,14 @@ class DocumentReader extends StatefulWidget {
     required this.source,
     required this.fontSize,
     this.onLink,
+    this.onReload,
     this.initialFilter = '',
     this.initialRendered = 0,
     this.initialPlain = 0,
     this.initialFiltered = 0,
     this.onPosition,
     this.diff = false,
+    this.compactDiff = false,
     this.line = 0,
   });
   final String text;
@@ -141,10 +143,11 @@ class DocumentReader extends StatefulWidget {
   final double initialRendered, initialPlain, initialFiltered;
   final void Function(DocumentMode mode, double offset, String filter)?
   onPosition;
-  final bool source, diff;
+  final bool source, diff, compactDiff;
   final int line;
   final double fontSize;
   final ValueChanged<String>? onLink;
+  final VoidCallback? onReload;
   @override
   State<DocumentReader> createState() => _DocumentReaderState();
 }
@@ -296,6 +299,21 @@ class _DocumentReaderState extends State<DocumentReader> {
     );
   }
 
+  // Open a compact review at its first actual change. The preamble and
+  // context remain reachable by scrolling back, with no synthetic selection.
+  int _firstChange(SourceIndex lines) {
+    bool hunk = false;
+    for (final (index, start) in lines.starts.indexed) {
+      if (lines.text.startsWith('@@', start)) hunk = true;
+      if (hunk &&
+          (lines.text.startsWith('-', start) ||
+              lines.text.startsWith('+', start))) {
+        return index;
+      }
+    }
+    return 0;
+  }
+
   Widget source(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final lines = index ??= SourceIndex(widget.text);
@@ -306,6 +324,8 @@ class _DocumentReaderState extends State<DocumentReader> {
     final selected = widget.line;
     final pivot = matches == null && selected > 0 && selected <= lines.length
         ? rows.firstRow(selected - 1)
+        : widget.compactDiff && widget.diff
+        ? rows.firstRow(_firstChange(lines))
         : 0;
     const center = ValueKey('line');
     final style = TextStyle(
@@ -390,6 +410,7 @@ class _DocumentReaderState extends State<DocumentReader> {
         ),
       ],
     );
+    if (widget.compactDiff && widget.diff) return scroll;
     return Column(
       children: [
         Padding(
@@ -431,7 +452,20 @@ class _DocumentReaderState extends State<DocumentReader> {
             ],
           ),
         ),
-        if (selected > 0 && matches == null)
+        if (selected > lines.length &&
+            matches == null &&
+            widget.onReload != null)
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                '文件中已没有第 $selected 行',
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
+              TextButton(onPressed: widget.onReload, child: const Text('重新读取')),
+            ],
+          )
+        else if (selected > 0 && matches == null)
           Text(
             selected > lines.length ? '第 $selected 行超出文件范围' : '第 $selected 行',
             style: Theme.of(context).textTheme.labelLarge,

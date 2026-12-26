@@ -40,6 +40,7 @@ async function fixture(expected, scenario, selection = '') {
     { host, id: family.temporary, parentId: id, temporary: true, cwd: '/temporary' }
   ] : [] };
   let topic = expected;
+  const catalog = { sessions: [meta], complete: true, remoteHosts: [] };
   const row = { key: 'a'.repeat(24) + '-0', role: 'user', turnId: 'turn', version: 'b'.repeat(24), text: 'fixture' };
   const reads = [], calls = [], events = [], endings = [], timers = new Map(), errors = [], open = new Set();
   const checks = [];
@@ -80,7 +81,7 @@ async function fixture(expected, scenario, selection = '') {
             }
             else {
               assert(url.pathname === '/api/sessions' || url.pathname === '/api/desktop-sessions/' + provider + '/list');
-              data = { sessions: [meta], complete: true, remoteHosts: [] };
+              data = catalog;
             }
             const chunk = new TextEncoder().encode(JSON.stringify(data));
             assert.equal(consume(chunk.buffer), chunk.length);
@@ -166,7 +167,7 @@ async function fixture(expected, scenario, selection = '') {
       assert.equal(consume(chunk.buffer), chunk.length);
     }
   }
-  return { checks, events, calls, endings, timers, reads, auth, directory, scopes, select, get stream() { return stream; }, settle, deliver, open, observed: () => observed,
+  return { checks, events, calls, endings, timers, reads, auth, directory, catalog, scopes, select, get stream() { return stream; }, settle, deliver, open, observed: () => observed,
     async retry(delay=250) {
       assert.equal(timers.size, 1);
       const [key, task] = [...timers][0];
@@ -220,6 +221,45 @@ test('A06 Python peer disconnect and immediate EOF recheck membership, refresh a
   assert.equal(f.checks[2].client, f.checks[3].client);
   assert.notEqual(f.checks[0].client, f.checks[2].client);
   assert.equal(f.open.size + f.timers.size, 0);
+});
+
+test('A06 transient GET failures may recheck a quiet chat while refusals and invalid data fail closed', async () => {
+  const f = await fixture(codex, 'disconnect');
+  f.stream.cancel();
+  const { reader, proof } = f.scopes.root;
+  for (const [status, retry, denied] of [[503, true, false], [401, false, true], [403, false, true], [400, false, false]]) {
+    reader.http.json = async () => { throw Error('HTTP ' + status); };
+    const result = await reader.refresh(proof);
+    assert.equal(result.denied, denied);
+    assert.equal(result.retryRecent, retry);
+    assert(!result.canCompose && !result.page);
+  }
+});
+
+test('A06 a temporarily incomplete catalog defers a reconnect until membership is reverified', async () => {
+  for (const name of ['root', 'attached']) {
+    const f = await fixture(codex, 'disconnect', name);
+    f.deliver(0, 2);
+    f.calls[0].end();
+    await f.settle();
+    f.catalog.complete = false;
+    await f.retry();
+    assert.deepEqual(f.endings, []);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.events, [false]);
+    f.catalog.complete = true;
+    await f.retry(500);
+    assert.equal(f.calls.length, 2);
+    f.deliver(1, 2);
+    assert.deepEqual(f.events, [false, true]);
+    f.calls[1].end();
+    await f.settle();
+    f.catalog.sessions = [];
+    await f.retry(1000);
+    assert.deepEqual(f.endings, [true]);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.open.size + f.timers.size, 0);
+  }
 });
 
 test('A06 A13 server revocation ends the stream and a subsequent identity change prevents a second POST', async () => {

@@ -1,5 +1,6 @@
 import 'reply_layout.dart';
 import 'reply_badge.dart';
+import 'reference_inline.dart';
 export 'reply_layout.dart' show messagePaths;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -76,16 +77,24 @@ class _PathsState extends State<MessagePaths> {
   void open(String href) {
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     if (widget.preview != null || widget.local != null) return;
+    final reader = widget.reading;
+    if (reader != null &&
+        (!reader.current ||
+            reader.w.suspended ||
+            reader.w.pickerPaused ||
+            reader.w.removingComputer)) {
+      return;
+    }
     final file = links?.lookup(href);
     if (file != null) {
       openReplyFile(context, widget.reading!, file, body: widget.pages?[file]);
       return;
     }
     final path = displayReference(href);
-    if (paths.contains(path)) show([path]);
+    if (paths.contains(path)) show(path);
   }
 
-  void show(List<String> values) {
+  void show(String path) {
     if (!mounted ||
         widget.local != null ||
         widget.preview != null ||
@@ -147,7 +156,7 @@ class _PathsState extends State<MessagePaths> {
       useSafeArea: true,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (_) => _PathSheet(w, values, valid, verify, stored != null),
+      builder: (_) => _PathSheet(w, path, valid, verify, stored != null),
     );
   }
 
@@ -159,10 +168,8 @@ class _PathsState extends State<MessagePaths> {
     final online = links = r == null || preview != null
         ? null
         : ReplyLinks(r.replyFiles, row, widget.text, widget.pages);
-    final missing = online?.missing ?? paths.toList();
-    final layout =
-        preview ?? online?.display(row) ?? ReplyLayout([], missing.length, {});
-    final body = widget.stored != null
+    final layout = preview ?? online?.display(row) ?? ReplyLayout.none;
+    Widget body = widget.stored != null
         ? widget.child
         : ReplyMedia(
             reading: preview == null ? r : null,
@@ -171,42 +178,62 @@ class _PathsState extends State<MessagePaths> {
             pages: widget.pages,
             child: widget.child,
           );
-    final count = layout.missing;
+    if (widget.stored == null && (paths.isNotEmpty || preview != null)) {
+      var requested = false;
+      body = InlineReferenceFrame((icon) {
+        if (requested) return;
+        requested = true;
+        final id = (str(row['key']), str(row['version']), false, -1);
+        final scale = MediaQuery.textScalerOf(context).scale(14);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!icon.mounted ||
+              !mounted ||
+              row['key'] != id.$1 ||
+              row['version'] != id.$2) {
+            return;
+          }
+          final box = icon.findRenderObject();
+          if (box is RenderBox && box.attached && box.hasSize) {
+            ReferencePainted(id, box, scale).dispatch(icon);
+          }
+        });
+      }, child: body);
+    }
+    // Inline text owns all document links. Keep original media controls
+    // only for image attachments which have independent preview actions.
+    if (!layout.buttons.any((label) => label.image)) return body;
     final user = row['role'] == 'user';
     final align = user ? CrossAxisAlignment.end : CrossAxisAlignment.start;
     final controls = Column(
       crossAxisAlignment: align,
       children: [
-        if (count > 0)
-          TextButton.icon(
-            style: TextButton.styleFrom(
-              disabledForegroundColor: Theme.of(context).colorScheme.primary,
-            ),
-            onPressed: preview != null ? null : () => show(missing),
-            icon: const Icon(Icons.link_rounded, size: 19),
-            label: Text(count == 1 ? '查看引用路径' : '查看 $count 条引用路径'),
-          ),
         for (final (i, label) in layout.buttons.indexed)
-          ReplyBadge(
-            row,
-            i,
-            label,
-            key: ValueKey(('reply', i)),
-            onTap: online == null || r == null
-                ? null
-                : () {
-                    if (!mounted ||
-                        !identical(online, links) ||
-                        !r.current ||
-                        r.w.suspended ||
-                        r.w.pickerPaused ||
-                        ModalRoute.of(context)?.isCurrent != true) {
-                      return;
-                    }
-                    final file = online.buttons[i];
-                    openReplyFile(context, r, file, body: widget.pages?[file]);
-                  },
-          ),
+          if (label.image)
+            ReplyBadge(
+              row,
+              i,
+              label,
+              key: ValueKey(('reply', i)),
+              onTap: online == null || r == null
+                  ? null
+                  : () {
+                      if (!mounted ||
+                          !identical(online, links) ||
+                          !r.current ||
+                          r.w.suspended ||
+                          r.w.pickerPaused ||
+                          ModalRoute.of(context)?.isCurrent != true) {
+                        return;
+                      }
+                      final file = online.buttons[i];
+                      openReplyFile(
+                        context,
+                        r,
+                        file,
+                        body: widget.pages?[file],
+                      );
+                    },
+            ),
       ],
     );
     return Column(
@@ -228,9 +255,9 @@ class _PathsState extends State<MessagePaths> {
 }
 
 class _PathSheet extends StatefulWidget {
-  const _PathSheet(this.w, this.paths, this.valid, this.verify, this.offline);
+  const _PathSheet(this.w, this.path, this.valid, this.verify, this.offline);
   final Workbench w;
-  final List<String> paths;
+  final String path;
   final bool Function() valid;
   final Future<bool> Function() verify;
   final bool offline;
@@ -240,7 +267,7 @@ class _PathSheet extends StatefulWidget {
 
 class _PathSheetState extends State<_PathSheet> with WidgetsBindingObserver {
   bool expired = false, busy = false;
-  String? copied;
+  bool copied = false;
   String? error;
   @override
   void initState() {
@@ -266,11 +293,12 @@ class _PathSheetState extends State<_PathSheet> with WidgetsBindingObserver {
       !expired &&
       ModalRoute.of(context)?.isCurrent == true &&
       widget.valid();
-  Future<void> copy(String path) async {
+  Future<void> copy() async {
     if (busy || !current) return;
     setState(() {
       busy = true;
-      copied = error = null;
+      copied = false;
+      error = null;
     });
     try {
       if (!await widget.verify() || !current) {
@@ -278,8 +306,8 @@ class _PathSheetState extends State<_PathSheet> with WidgetsBindingObserver {
         return;
       }
       try {
-        await Clipboard.setData(ClipboardData(text: path));
-        copied = path;
+        await Clipboard.setData(ClipboardData(text: widget.path));
+        copied = true;
       } catch (_) {
         error = '无法访问剪贴板';
       }
@@ -304,56 +332,37 @@ class _PathSheetState extends State<_PathSheet> with WidgetsBindingObserver {
                 padding: EdgeInsets.all(24),
                 child: Text('原消息已失效，请返回重新查看。'),
               )
-            : ListView.builder(
+            : ListView(
                 shrinkWrap: true,
                 padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-                itemCount: widget.paths.length + 1,
-                itemBuilder: (context, i) {
-                  if (i == 0) {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '引用路径',
-                          style: Theme.of(context).textTheme.titleLarge,
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          widget.offline
-                              ? '离线副本仅保留路径，无法从这里预览文件。'
-                              : '当前消息没有对应的文件授权，仅显示原文路径。',
-                        ),
-                        if (error != null) Text(error!),
-                        const SizedBox(height: 10),
-                      ],
-                    );
-                  }
-                  final path = widget.paths[i - 1];
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Divider(),
-                      Text(
-                        path,
-                        textDirection: TextDirection.ltr,
-                        style: const TextStyle(fontFamily: 'monospace'),
+                children: [
+                  Text('引用路径', style: Theme.of(context).textTheme.titleLarge),
+                  const SizedBox(height: 8),
+                  Text(
+                    widget.offline
+                        ? '离线副本仅保留路径，无法从这里预览文件。'
+                        : '当前消息没有对应的文件授权，仅显示原文路径。',
+                  ),
+                  if (error != null) Text(error!),
+                  const SizedBox(height: 10),
+                  const Divider(),
+                  Text(
+                    widget.path,
+                    textDirection: TextDirection.ltr,
+                    style: const TextStyle(fontFamily: 'monospace'),
+                  ),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton.icon(
+                      onPressed: busy ? null : copy,
+                      icon: Icon(
+                        copied ? Icons.check_rounded : Icons.copy_rounded,
+                        size: 18,
                       ),
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: TextButton.icon(
-                          onPressed: busy ? null : () => copy(path),
-                          icon: Icon(
-                            copied == path
-                                ? Icons.check_rounded
-                                : Icons.copy_rounded,
-                            size: 18,
-                          ),
-                          label: Text(copied == path ? '已复制路径' : '复制路径'),
-                        ),
-                      ),
-                    ],
-                  );
-                },
+                      label: Text(copied ? '已复制路径' : '复制路径'),
+                    ),
+                  ),
+                ],
               ),
       ),
     ),

@@ -250,6 +250,42 @@ void main() {
     }
   }
 
+  widget('model labels stay local to the verified active editor', (t) async {
+    io.selections.first['displayName'] = '校验目录名称';
+    final source = w.view!;
+    expect(w.modelLabel(source), 'GPT-5');
+    await open(t);
+    expect(w.modelLabel(source), '校验目录名称');
+    source.meta['status'] = 'active';
+    source.meta['effort'] = 'persistent';
+    expect(w.modelLabel(source), '校验目录名称');
+    expect(effortLabels[source.meta['effort']], '持续');
+    expect(source.canModel, isFalse);
+    source.meta['model'] = 'atlas-2';
+    expect(w.modelLabel(source), 'Atlas 2');
+    source.meta['model'] = 'unlisted';
+    expect(w.modelLabel(source), 'unlisted');
+    source.meta['model'] = 'GPT-5';
+    source.meta['owner'] = 'different-owner';
+    expect(w.modelLabel(source), 'GPT-5');
+    expect(io.writes, isEmpty);
+    expect(io.catalogReads, hasLength(1));
+  });
+
+  test('display-only effort labels do not extend Codex write options', () {
+    expect(
+      () => parse({
+        'models': [
+          {
+            'id': 'main',
+            'efforts': ['persistent'],
+          },
+        ],
+      }),
+      throwsFormatException,
+    );
+  });
+
   widget('paging, ID search, back, filter and clear', (t) async {
     await open(t);
     expect(find.text('1 / 3'), findsOneWidget);

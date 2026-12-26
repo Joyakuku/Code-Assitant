@@ -3,12 +3,17 @@ part of 'workbench.dart';
 extension DraftFiles on Workbench {
   bool get canSubmit =>
       connected &&
+      !onlineActionsPaused &&
       !suspended &&
       !pickerPaused &&
       !outbox.occupied &&
       !SlashInput(draft).reserved &&
       recovery.compose &&
-      view?.canSend == true &&
+      (view?.canSend == true ||
+          view?.connectOnSend == true &&
+              plainDesktopDraft &&
+              !reading &&
+              !picking) &&
       composition.available(view!) &&
       !projectBusy &&
       !busy &&
@@ -47,6 +52,7 @@ extension DraftFiles on Workbench {
     Snapshot expected,
     int ticket, {
     bool writable = true,
+    bool allowAttachedDesktop = false,
     bool Function()? active,
     void Function(Set<String>)? updateSupport,
   }) async {
@@ -76,7 +82,12 @@ extension DraftFiles on Workbench {
           member.row['cwd'] == chat.row['cwd'],
     );
     final fresh = await api.recent(member!);
-    verify(fresh.binding == expected.binding && (!writable || fresh.writable));
+    verify(
+      fresh.binding == expected.binding && (!writable || fresh.writable) ||
+          allowAttachedDesktop &&
+              !writable &&
+              fresh.attachedDesktopOf(expected),
+    );
     return fresh;
   }
 
@@ -150,6 +161,7 @@ extension DraftFiles on Workbench {
         }
         final path = intent.route(fresh, post: true);
         await _saveFiles([...files, intent], ticket, key);
+        if (!projectWriteCurrent) throw StateError('提交前会话已变化');
         try {
           final result = await (io as BinaryTransport).upload(path, bytes);
           await _confirmFile(intent, result, ticket, key);

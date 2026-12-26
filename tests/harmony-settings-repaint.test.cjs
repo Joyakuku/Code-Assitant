@@ -51,14 +51,19 @@ test('A13 local alerts and appearance rows update their visible, spoken and enab
   page.savingDelivery = true;
   assert.equal(alerts.call(page).label, '关闭任务提醒');
   assert.equal(alerts.call(page).available, false);
-  const option = workspace.slice(workspace.indexOf('private option('), workspace.indexOf('private subheading('));
-  assert.doesNotMatch(workspace, /listDensity|listHeaderGap|layoutSuffix|对话与输入|代码字号|正文行距|自动换行|显示文件缩略图/);
-  const appearance = workspace.slice(workspace.indexOf('this.pageIndex() === 1)'), workspace.indexOf('this.pageIndex() === 2)'));
-  const fields = Array.from(appearance.matchAll(/this\.option\('[^']+', '([^']+)', '([^']+)'/g), m => m.slice(1));
-  assert.deepEqual(fields, [['fontSize','15'],['fontSize','17'],['fontSize','20'],['theme','system'],['theme','light'],['theme','dark']]);
-  assert.match(option, /enabled\(!this.writing && !this.loadingOptions\)/);
-  assert.match(option, /accessibilityText\(group .*this.values\[key\] === value .*已选/);
-  assert.match(option, /backgroundColor\(this.values\[key\] === value/);
+  const option = read('pages/DisplayPreference');
+  assert.doesNotMatch(workspace, /listDensity|listHeaderGap|layoutSuffix|对话与输入|代码字号|正文行距|显示文件缩略图/);
+  const panel = workspace.slice(workspace.indexOf('private groupContents()'));
+  const appearance = panel.slice(panel.indexOf('this.pageIndex() === 1)'), panel.indexOf('this.pageIndex() === 2)'));
+  assert.deepEqual(Array.from(appearance.matchAll(/this\.modify\('([^']+)', v\)/g), m => m[1]),
+    ['theme','fontSize','wrapBlocks','expandActivities']);
+  assert.match(appearance, /choices: \['system', 'light', 'dark'\], labels: \['跟随系统', '浅色', '深色'\]/);
+  assert.match(appearance, /choices: \['15', '17', '20'\], labels: \['小', '标准', '大'\]/);
+  assert.match(appearance, /切换分支时，保留当前的滚动位置。'\).fontSize\(Number\(this.values\['fontSize'\]/);
+  assert.match(option, /enabled\(this.available\)/);
+  assert.match(option, /accessibilityText\(this.labels\[index\] .*this.value === value .*已选/);
+  assert.match(option, /accessibilitySelected\(this.value === value\)/);
+  assert.match(option, /select\(this.value === 'on'\)/);
 });
 
 test('A13 gateway pause and resume update a retained channel and recover from a failed read', async () => {
@@ -147,13 +152,16 @@ test('A14 diagnostics expose one active sheet and Back restores the exact source
   const back = method('  onBackPress(): boolean {', '    if (this.privatePage)') + '    return false;\n  }';
   const page = vm.runInNewContext(stripTypeScriptTypes('class Page {' + close + back + '} new Page()'));
   for (const [connected, choosingComputer] of [[false, false], [false, true], [true, true]]) {
-    Object.assign(page, { connected, choosingComputer, diagnostics: 'sample', recoverySaving: true });
+    const cancellations = [];
+    Object.assign(page, { connected, choosingComputer, diagnostics: 'sample', recoverySaving: true,
+      windowTicket: 7, runtime: { cancelPendingFocus: (ticket, dismiss) => cancellations.push([ticket, dismiss]) } });
     const shown = () => guards.map(guard => Boolean(guard.call(page)));
     assert.deepEqual(shown(), [false, false, true]);
     assert(page.onBackPress());
     assert.deepEqual(shown(), [false, false, true]);
     page.recoverySaving = false;
     assert(page.onBackPress());
+    assert.deepEqual(cancellations, [[7, true], [7, true]]);
     assert.deepEqual(shown(), [!choosingComputer, choosingComputer, false]);
     assert.equal(page.choosingComputer, choosingComputer);
     assert.equal(page.connected, connected);
@@ -161,12 +169,28 @@ test('A14 diagnostics expose one active sheet and Back restores the exact source
 });
 
 test('General shows all three native modes separately from the last restricted result and notification choice',()=>{
-  const general=workspace.slice(workspace.indexOf('this.pageIndex() === 0)'),workspace.indexOf('this.pageIndex() === 1)'));
-  const options=Array.from(general.matchAll(/this\.option\('后台保持', 'background', '([^']+)', '([^']+)'\)/g),m=>m.slice(1));
-  assert.deepEqual(options,[['off','关闭'],['smart','智能保持'],['always','持久在线']]);
+  const panel=workspace.slice(workspace.indexOf('private groupContents()'));
+  const general=panel.slice(panel.indexOf('this.pageIndex() === 0)'),panel.indexOf('this.pageIndex() === 1)'));
+  assert.match(general,/choices: \['off', 'smart', 'always'\], labels: \['关闭', '智能保持', '持久在线'\]/);
+  assert.deepEqual(Array.from(general.matchAll(/this\.modify\('([^']+)', v\)/g),m=>m[1]),['connect','preview','startup','background']);
   assert.match(general,/上次退到后台：' \+ this\.backgroundResult/);
   assert.match(workspace,/@Prop backgroundResult: string/);
   assert.match(general,/当前系统限制后台联网/);
   const alerts=inputs('toggleAlerts');
   assert.match(alerts.call({permission:()=>true}).detail,/独立于后台保持/);
+});
+
+test('P2 92/93 pickers use the fresh value, ignore stale sheets and consume one explicit choice', () => {
+  const source=read('pages/DisplayPreference').split('  @Builder')[0].replace(/^import .*;$/gm,'')
+    .replace('@Component','').replace('export struct DisplayOption','class DisplayOption').replace(/@(State|Prop) /g,'')+'}';
+  const option=vm.runInNewContext(stripTypeScriptTypes(source)+'\nnew DisplayOption()'),events=[];
+  Object.assign(option,{value:'18',expected:'18',opened:true,choices:['15','17','20'],labels:['小','标准','大'],changed:v=>events.push(v)});
+  assert.equal(option.detail(),'18 fp');
+  option.choose('20');option.choose('17');
+  assert.deepEqual(events,['20']);assert.equal(option.value,'18');
+  option.opened=true;option.value='15';option.choose('17');assert.deepEqual(events,['20']);
+  assert.equal(option.detail(),'小');
+  option.opened=true;option.expected='15';option.choose('24');assert.deepEqual(events,['20']);
+  option.opened=true;option.available=false;option.choose('20');assert.deepEqual(events,['20']);
+  option.value='';assert.equal(option.detail(),'待核对');
 });

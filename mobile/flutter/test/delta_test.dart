@@ -394,9 +394,13 @@ void main() {
       await t.pumpAndSettle();
     }
 
+    await t.tap(find.byTooltip('电脑操作').first);
+    await t.pumpAndSettle();
     await click('重置授权');
     await click('取消');
     expect(io.resets, 0);
+    await t.tap(find.byTooltip('电脑操作').first);
+    await t.pumpAndSettle();
     await click('重置授权');
     await click('重置授权');
     expect(io.resets, 1);

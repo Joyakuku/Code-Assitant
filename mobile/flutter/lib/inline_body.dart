@@ -1,4 +1,6 @@
 import 'message_paths.dart';
+import 'quote_reading.dart';
+import 'quote_selection.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -14,7 +16,8 @@ part 'body_window.dart';
 class BodyComplete extends Notification {}
 
 class InlineBody extends StatefulWidget {
-  const InlineBody(this.source, this.render, {super.key});
+  const InlineBody(this.source, this.render, {this.quote, super.key});
+  final ReadingQuote? quote;
   final Reading source;
   final Widget Function(String) render;
   @override
@@ -269,7 +272,11 @@ class _InlineBodyState extends State<InlineBody> with WidgetsBindingObserver {
             MessagePaths.online(
               source,
               text,
-              widget.render(text),
+              shown?.complete == true &&
+                      retained == null &&
+                      widget.quote != null
+                  ? widget.quote!.wrap(widget.render(text), text)
+                  : widget.render(text),
               pages: files,
               preview: retained?.layout,
             ),

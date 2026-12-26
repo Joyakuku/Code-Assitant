@@ -4,6 +4,7 @@ import { ArchiveObject } from '../services/OfflineArchive';
 import { DirectoryItem } from '../services/WorkspaceCatalog';
 import { OnlineReader, SessionTarget } from '../services/OnlineReader';
 import { SessionAction, BranchPoint } from '../services/SessionAction';
+import { AnswerBranch } from '../services/AnswerBranch';
 import { SessionWindow } from '../services/SessionWindow';
 import { ActionButton } from './ActionButton';
 import { PageMetrics, TypeScale } from './TypeScale';
@@ -11,6 +12,7 @@ import { PageMetrics, TypeScale } from './TypeScale';
 @Component
 export struct SessionMenu {
   item: DirectoryItem = new DirectoryItem('', '', false);
+  answerBranch: AnswerBranch | null = null;
   listOffset: number = 0;
   reader: OnlineReader | null = null;
   display: Record<string, string> = {};
@@ -34,17 +36,31 @@ export struct SessionMenu {
   private preview: ArchiveObject | null = null;
   private epoch: number = 0;
   private target(): SessionTarget { return new SessionTarget(this.item.key); }
-  aboutToAppear(): void { this.register(() => this.back()); }
+  aboutToAppear(): void {
+    this.register(() => this.back());
+    if (this.answerBranch) {
+      this.view = 'message-action';
+      if (this.current() && this.reader) { this.open('message-action'); }
+      else { this.message = '这条答复已不可用，请返回原对话核对。'; }
+    }
+  }
   aboutToDisappear(): void { this.epoch++; this.reader?.cancel(); this.register(() => {}); }
   private back(): void {
     if (this.writing) { return; }
     this.epoch++; this.reader?.cancel();
-    if (!this.view) { this.finish('', ''); return; }
+    if (!this.view || this.answerBranch) { this.finish('', ''); return; }
     this.view = ''; this.message = ''; this.loading = false; this.preview = null;
     this.projects = []; this.affected = []; this.points = [];
   }
   private action(kind: string): SessionAction {
     return new SessionAction(this.item.key, this.listOffset, this.item.path, this.item.title, this.item.pinned, kind);
+  }
+  private async branchChoices(target: AnswerBranch | null): Promise<BranchPoint[]> {
+    if (!this.reader || !this.current() || !this.item.fork || (target && target.session !== this.item.key)) { return []; }
+    if (!target) { return this.reader.branchPoints(this.item.key, this.listOffset); }
+    const points = await this.reader.branchPoints(this.item.key, this.listOffset, proof => target.matchesOwner(proof));
+    const matches = points.filter((point: BranchPoint) => target.matches(point));
+    return matches.length === 1 ? matches : [];
   }
   private async open(view: string): Promise<void> {
     if (!this.current() || this.writing || this.loading || !this.reader) { return; }
@@ -55,10 +71,13 @@ export struct SessionMenu {
     this.loading = true;
     try {
       if (view === 'message-action') {
-        const points = await this.reader.branchPoints(this.item.key, this.listOffset);
+        const points = await this.branchChoices(this.answerBranch);
         if (!active()) { return; }
         this.points = points;
-        if (!this.points.length) { this.message = '最近的对话中还没有可创建分支的完整回复。'; }
+        if (!this.points.length) {
+          this.message = this.answerBranch ? '这条答复已更新或不在可用的分支点中，请返回原对话核对。' :
+            '最近的对话中还没有可创建分支的完整回复。';
+        }
       } else if (view === 'window') {
         const reader = this.reader.projectReader();
         const proof = await reader.recent(this.item.key, this.listOffset);
@@ -83,15 +102,30 @@ export struct SessionMenu {
       }
     } catch (error) {
       if (active()) { this.message = (error as Error).message; }
-    } finally { if (active()) { this.loading = false; } }
+    } finally {
+      if (epoch === this.epoch) {
+        this.loading = false;
+        if (this.answerBranch && !this.current()) { this.points = []; this.message = '会话已变化，请返回原对话核对。'; }
+      }
+    }
   }
   private async apply(kind: string, input: string = '', point: BranchPoint | null = null): Promise<void> {
     if (!this.current() || this.writing || this.loading || !this.reader) { return; }
+    const target = this.answerBranch;
+    if (target && (kind !== 'message-action' || !point || !target.matches(point) || this.view !== kind)) { return; }
     if ((kind === 'delete' || kind === 'organization') && !this.preview) { return; }
     const epoch = ++this.epoch;
     const active = (): boolean => this.current() && epoch === this.epoch;
     this.writing = true; this.message = '';
     try {
+      if (target && point) {
+        const fresh = await this.branchChoices(target);
+        if (!active() || target !== this.answerBranch) { return; }
+        if (fresh.length !== 1 || fresh[0].nativeEnd !== point.nativeEnd) {
+          this.points = []; this.message = '答复或分支点已变化，请返回原对话核对。'; return;
+        }
+        point = fresh[0];
+      }
       const command = this.action(kind);
       command.input = input; command.branch = point; command.preview = this.preview;
       const wire = await this.reader.sessionAction(command, active);
@@ -100,7 +134,14 @@ export struct SessionMenu {
       }
     } catch (error) {
       if (active()) { this.message = (error as Error).message; this.view = 'error'; }
-    } finally { if (active()) { this.writing = false; } }
+    } finally {
+      if (epoch === this.epoch) {
+        this.writing = false;
+        if (target && !this.current()) {
+          this.points = []; this.view = 'error'; this.message = '请返回原会话核对分支状态，不会自动重试。';
+        }
+      }
+    }
   }
   private async copy(text: string): Promise<void> {
     if (!text || this.writing || !this.current()) { return; }
@@ -225,9 +266,11 @@ export struct SessionMenu {
         this.choice(String(row['name'] || row['title']), row['id'] === this.project, () => this.apply('organization', String(row['id'])))
       }, (row: ArchiveObject) => String(row['id']))
     } else if (this.view === 'message-action' && this.points.length) {
-      this.note('选择一条回复，从这轮结束处创建分支。新会话沿用原工作目录。')
+      this.note(this.answerBranch ? '将从这条答复创建独立对话，原对话和工作目录会保留。' :
+        '选择一条回复，从这轮结束处创建分支。新会话沿用原工作目录。')
       ForEach(this.points, (point: BranchPoint, index: number) => {
-        this.choice((index === 0 ? '最近一轮 · ' : '') + point.title, false, () => this.apply('message-action', '', point))
+        this.choice((this.answerBranch ? '从本轮答复开始 · ' : index === 0 ? '最近一轮 · ' : '') + point.title,
+          false, () => this.apply('message-action', '', point))
       }, (point: BranchPoint) => point.key)
     } else if (this.view === 'archive') {
       this.note(this.item.title)

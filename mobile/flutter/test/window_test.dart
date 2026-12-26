@@ -31,6 +31,21 @@ void main() {
     store.dispose();
     await io.events.close();
   });
+  test('unassigned groups never expose the directory in the subtitle', () {
+    final groups = catalog([
+      for (final cwd in ['/work/alpha', '/other/beta'])
+        Chat(w.entry!, {
+          'cwd': cwd,
+          'projectName': '未归类',
+          'projectKey': 'local|unassigned',
+        }),
+    ], (_) => Activity.none);
+    expect(groups, hasLength(2));
+    expect(
+      groups.every((group) => group.name == '未归类' && group.subtitle.isEmpty),
+      isTrue,
+    );
+  });
   test(
     'full paths, backend, explicit project, unassigned and pinned identities',
     () {
@@ -278,7 +293,20 @@ void main() {
     );
     await tap(t, find.text('读取更早消息'));
     expect(find.text('较早的消息'), findsOneWidget);
-    await tap(t, find.text('检查了草稿存储逻辑'));
+    await tap(
+      t,
+      find.descendant(
+        of: find.byType(SessionWindow),
+        matching: find.byTooltip('展开过程预览'),
+      ),
+    );
+    await tap(
+      t,
+      find.descendant(
+        of: find.byType(SessionWindow),
+        matching: find.text('完整详情'),
+      ),
+    );
     expect(find.text('flutter test'), findsOneWidget);
     await t.binding.handlePopRoute();
     await t.pumpAndSettle();
@@ -294,7 +322,20 @@ void main() {
     await drawer(t);
     await menu(t);
     await tap(t, find.text('在只读窗口中打开'));
-    await tap(t, find.text('检查了草稿存储逻辑'));
+    await tap(
+      t,
+      find.descendant(
+        of: find.byType(SessionWindow),
+        matching: find.byTooltip('展开过程预览'),
+      ),
+    );
+    await tap(
+      t,
+      find.descendant(
+        of: find.byType(SessionWindow),
+        matching: find.text('完整详情'),
+      ),
+    );
     await w.disconnect(pause: true);
     await t.pumpAndSettle();
     expect(find.text('flutter test'), findsNothing);
@@ -512,7 +553,7 @@ void main() {
         ),
       );
       await t.pumpAndSettle();
-      await tap(t, find.text('故障排查'));
+      await tap(t, find.byTooltip('故障排查'));
       await tap(t, find.text('本次运行耗时'));
       expect(find.text('操作失败'), findsOneWidget);
       await tap(t, find.byTooltip('清除耗时'));

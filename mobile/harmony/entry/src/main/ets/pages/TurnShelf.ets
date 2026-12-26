@@ -1,6 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { OnlineReader, ReaderSnapshot } from '../services/OnlineReader';
-import { ReadingChange } from '../services/ArchiveReader';
+import { ReadingChange, ReadingRow } from '../services/ArchiveReader';
 import { PatchLine, TurnPatch, TurnReview, TurnStep } from '../services/TurnReview';
 import { ActionButton, ReadingAction } from './ActionButton';
 import { PageMetrics, TypeScale } from './TypeScale';
@@ -12,6 +12,7 @@ export struct TurnShelf {
   current: () => ReaderSnapshot | null = () => null;
   online: OnlineReader | null = null;
   open: () => void = () => {};
+  inlineChange: (item: ReadingRow) => boolean = () => false;
   @State private review: TurnReview = new TurnReview(null);
   @State private tasks: TurnStep[] = [];
   @State private expanded: boolean = false;
@@ -68,13 +69,16 @@ export struct TurnShelf {
     } finally { if (this.reader === reader) { this.reader = null; this.pending = ''; } }
   }
   private done(): number { return this.tasks.filter((item: TurnStep) => item.status === 'completed').length; }
+  private needsChangeButton(): boolean {
+    return !!this.review.change && !this.inlineChange(this.review.change);
+  }
   private showChanges(): void {
     const proof = this.current();
-    if (this.presented && proof && proof.binding === this.identity && this.review.patchKey &&
+    if (this.presented && proof && proof.binding === this.identity && this.needsChangeButton() && this.review.patchKey &&
         new TurnReview(proof).patchKey === this.review.patchKey) { this.open(); }
   }
   build() {
-    if (this.tasks.length || this.review.change) {
+    if (this.tasks.length || this.needsChangeButton()) {
       Column() {
         Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween,
           space: { main: LengthMetrics.vp(PageMetrics.pair) } }) {
@@ -93,7 +97,7 @@ export struct TurnShelf {
               .accessibilityText((this.expanded ? '收起' : '展开') + '本轮任务，已完成 ' + this.done() + ' 项，共 ' + this.tasks.length + ' 项')
               .onClick(() => { this.expanded = !this.expanded; })
           }
-          if (this.review.change) {
+          if (this.needsChangeButton()) {
             Button({ type: ButtonType.Normal }) {
               Text() {
                 Span(this.review.files.length + ' 个文件  ').fontColor($r('app.color.ink'))
@@ -206,15 +210,21 @@ export struct TurnDiffPanel {
     try {
       const wire = await reader.turnPatch(proof, row.key, row.version, index, this.patch.next);
       if (this.generation !== ticket || !this.valid(this.current())) { return; }
-      if (!this.patch.accept(wire, row, index)) { this.error = '无法核对文件差异，请重试'; return; }
-      this.rows.update(this.patch.lines);
+      const accepted = this.patch.accept(wire, row, index);
+      if (!accepted && !this.patch.limited) { this.error = '无法核对文件差异，请重试'; return; }
+      if (accepted) { this.rows.update(this.patch.lines); }
       this.more = this.patch.next >= 0;
-      if (!this.more && !this.patch.lines.length) { this.error = '本轮未保存此文件的文本差异'; }
+      if (this.patch.limited) { this.error = '补丁超过阅读上限，完整差异请在电脑上查看'; }
+      else if (!this.more && !this.patch.lines.length) { this.error = '本轮未保存此文件的文本差异'; }
     } catch {
       if (ticket === this.generation) { this.error = '暂时无法读取差异，请重试'; }
     } finally {
       if (ticket === this.generation) { this.busy = false; this.reader = null; }
     }
+  }
+  private showSummary(index: number): void {
+    if (this.busy || !this.error || this.patch.next >= 0 || this.selected !== index || !this.valid(this.current())) { return; }
+    this.toggle(index); this.scroller.scrollToIndex(0, false, ScrollAlign.START);
   }
   @Builder
   private file(file: ReadingChange, index: number) {
@@ -281,7 +291,9 @@ export struct TurnDiffPanel {
                   if (this.error) {
                     Text(this.error).fontColor($r('app.color.subtle')).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).padding(PageMetrics.pair)
                   }
-                  if (this.more || (this.error && this.patch.next >= 0)) {
+                  if (this.error && this.patch.next < 0) {
+                    ActionButton({ label: '查看变更摘要', secondary: true, action: () => this.showSummary(index) })
+                  } else if (this.more || (this.error && this.patch.next >= 0)) {
                     ActionButton({ label: this.error ? '重试' : '继续读取差异', secondary: true, action: () => { this.load(); } })
                   }
                 }

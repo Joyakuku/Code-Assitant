@@ -1,6 +1,10 @@
 import 'dart:async';
 
 import 'quota_page.dart';
+import 'local_records_page.dart';
+import 'connection_tools.dart';
+import 'retained_page.dart' show RetainedPage;
+import 'transport.dart' show DeviceVerification, GatewayHttpFailure;
 import 'release_page.dart';
 import 'ui_timing.dart';
 import 'draft_usage.dart';
@@ -17,7 +21,17 @@ import 'background.dart';
 import 'workbench.dart';
 
 Future<void> notices(BuildContext context) async {
-  final text = await rootBundle.loadString('THIRD_PARTY_NOTICES.md');
+  late String text;
+  try {
+    text = await rootBundle.loadString('THIRD_PARTY_NOTICES.md');
+  } catch (_) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('开源许可暂时无法读取，请重试')));
+    }
+    return;
+  }
   if (context.mounted) {
     showLicensePage(
       context: context,
@@ -27,13 +41,18 @@ Future<void> notices(BuildContext context) async {
   }
 }
 
-void settings(BuildContext context, Workbench w, {bool quota = false}) {
+void settings(
+  BuildContext context,
+  Workbench w, {
+  bool quota = false,
+  bool apps = false,
+}) {
   w.timing.ui.start(Surface.settings);
   final ticket = w.connection;
   Navigator.push(
     context,
     MaterialPageRoute<void>(
-      builder: (_) => SettingsPage(w, ticket, openQuota: quota),
+      builder: (_) => SettingsPage(w, ticket, openQuota: quota, openApps: apps),
     ),
   );
 }
@@ -49,90 +68,6 @@ class StartupSwitch extends StatelessWidget {
     ),
     value: w.connectOnLaunch,
     onChanged: w.savingStartup ? null : w.setConnectOnLaunch,
-  );
-}
-
-class _NetworkProbeTile extends StatefulWidget {
-  const _NetworkProbeTile(this.w, {super.key});
-  final Workbench w;
-  @override
-  State<_NetworkProbeTile> createState() => _NetworkProbeTileState();
-}
-
-class _NetworkProbeTileState extends State<_NetworkProbeTile> {
-  late final probe = NetworkProbeController(widget.w);
-  @override
-  void dispose() {
-    probe.dispose();
-    super.dispose();
-  }
-
-  String milliseconds(double? value) =>
-      value == null ? '—' : '${value.round()} ms';
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: probe,
-    builder: (context, _) {
-      final result = probe.result;
-      const count = NetworkProbeResult.count;
-      final theme = Theme.of(context);
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            OutlinedButton.icon(
-              onPressed: probe.busy ? null : probe.start,
-              icon: const Icon(Icons.speed_rounded),
-              label: Text(
-                probe.busy ? '测试中 · ${probe.completed}/$count' : '测试当前网络',
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              '测试手机到这台电脑的私网往返延迟，不代表 Wi-Fi 信号格数或带宽。',
-              style: theme.textTheme.bodySmall,
-            ),
-            if (probe.busy)
-              LinearProgressIndicator(
-                value: probe.completed / count,
-                semanticsLabel: '网络测试进度',
-              ),
-            if (result != null || probe.issue.isNotEmpty)
-              Semantics(
-                liveRegion: true,
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: result == null
-                      ? Text(
-                          probe.issue,
-                          style: TextStyle(color: theme.colorScheme.error),
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              result.quality,
-                              style: theme.textTheme.titleSmall,
-                            ),
-                            Wrap(
-                              spacing: 16,
-                              runSpacing: 4,
-                              children: [
-                                Text('平均延迟 ${milliseconds(result.average)}'),
-                                Text('波动 ${milliseconds(result.variation)}'),
-                                Text('成功 ${result.successes}/$count'),
-                              ],
-                            ),
-                          ],
-                        ),
-                ),
-              ),
-          ],
-        ),
-      );
-    },
   );
 }
 
@@ -152,8 +87,14 @@ enum Section {
 }
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage(this.w, this.ticket, {super.key, this.openQuota = false});
-  final bool openQuota;
+  const SettingsPage(
+    this.w,
+    this.ticket, {
+    super.key,
+    this.openQuota = false,
+    this.openApps = false,
+  });
+  final bool openQuota, openApps;
   final Workbench w;
   final int ticket;
   @override
@@ -173,6 +114,12 @@ class _SettingsPageState extends State<SettingsPage> {
     originalScope = w.scope;
     w.addListener(resumeSettings);
     if (widget.openQuota) section = Section.quota;
+    if (widget.openApps) {
+      section = Section.apps;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) loadApps();
+      });
+    }
   }
 
   void resumeSettings() {
@@ -339,7 +286,12 @@ class _SettingsPageState extends State<SettingsPage> {
       });
     } catch (error) {
       if (!mounted || !valid || token != deliveryRevision) return;
-      final message = error is StateError ? error.message : '$error';
+      final message = error is StateError
+          ? error.message
+          : error is GatewayHttpFailure &&
+                const {404, 405, 501}.contains(error.status)
+          ? '当前网关未提供通知渠道设置'
+          : '暂时无法读取通知设置';
       setState(() {
         delivery = null;
         deliveryIssue =
@@ -398,7 +350,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final data = delivery;
     return [
       if (w.alerts != null) ...[
-        heading('这台手机'),
+        heading('这台设备'),
         SwitchListTile(
           title: const Text('任务提醒'),
           subtitle: Text(
@@ -538,10 +490,65 @@ class _SettingsPageState extends State<SettingsPage> {
     ]);
   }
 
-  Future<void> manageOffline() async {
+  Future<void> openDisconnected({OfflineSection? section}) async {
+    final ticket = connectionTicket, host = w.host, binding = w.view?.binding;
+    bool safe() =>
+        mounted &&
+        valid &&
+        ticket == connectionTicket &&
+        w.host == host &&
+        w.view?.binding == binding &&
+        !w.busy &&
+        !w.projectBusy &&
+        !w.picking &&
+        !w.savingPreferences &&
+        !w.savingScreen &&
+        !w.suspended &&
+        w.pending.isEmpty &&
+        w.session.editor.next.text.isEmpty;
+    if (!safe()) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('请先核对当前操作并保留下一条草稿。')));
+      return;
+    }
+    final navigator = Navigator.of(context);
+    if (!await confirm(
+          context,
+          '转到离线记录？',
+          '需要断开当前电脑。原对话和已保存的草稿会保留，电脑上的任务继续运行。不会自动清理或发送消息。',
+          '断开后继续',
+        ) ||
+        !safe()) {
+      return;
+    }
+    navigator.popUntil((route) => route.isFirst);
+    await w.disconnect();
+    if (!navigator.mounted ||
+        w.connected ||
+        w.phase.isNotEmpty ||
+        w.removingComputer ||
+        !w.computers.contains(host)) {
+      return;
+    }
+    final page = section == null
+        ? RetainedPage(w, w.connection)
+        : OfflinePage(w, host, null, w.connection, section: section);
+    await navigator.push<void>(MaterialPageRoute(builder: (_) => page));
+  }
+
+  Future<void> manageOffline({bool cleanup = false}) async {
     if (!valid || !w.archiveAvailable || section != Section.storage) return;
     setState(clearUsage);
-    await offlinePage(context, w, w.host);
+    await offlinePage(
+      context,
+      w,
+      w.host,
+      section: cleanup ? OfflineSection.cleanup : OfflineSection.records,
+      localCleanup: cleanup
+          ? () => openDisconnected(section: OfflineSection.cleanup)
+          : null,
+    );
     if (mounted && valid && section == Section.storage) await refresh();
   }
 
@@ -587,37 +594,114 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
     ),
   );
-  Widget options<T>(
+  Widget options<T extends Object>(
     String label,
     Map<T, String> choices,
     T current,
     void Function(T value) choose,
   ) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        heading(label),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 4,
-            children: [
-              for (final option in choices.entries)
-                ChoiceChip(
-                  label: Text(option.value),
-                  selected: current == option.key,
-                  onSelected: w.savingPreferences
-                      ? null
-                      : (yes) {
-                          if (yes) choose(option.key);
-                        },
+    return ListTile(
+      title: Text(label),
+      subtitle: Text(choices[current]!),
+      leading: Icon(switch (label) {
+        '后台保持' => Icons.bedtime_outlined,
+        '启动时' => Icons.history,
+        '对话字号' => Icons.chat_bubble_outline,
+        _ => Icons.brightness_6_outlined,
+      }),
+      trailing: const Icon(Icons.chevron_right),
+      enabled: !w.savingPreferences,
+      onTap: w.savingPreferences
+          ? null
+          : () async {
+              final ticket = connectionTicket, original = w.preferences;
+              final selected = await showModalBottomSheet<T>(
+                context: context,
+                useSafeArea: true,
+                isScrollControlled: true,
+                builder: (context) => SafeArea(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        ListTile(
+                          title: Text(
+                            label,
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          trailing: IconButton(
+                            tooltip: '关闭选择',
+                            icon: const Icon(Icons.close),
+                            onPressed: () => Navigator.pop(context),
+                          ),
+                        ),
+                        for (final choice in choices.entries)
+                          ListTile(
+                            selected: choice.key == current,
+                            title: Text(choice.value),
+                            trailing: choice.key == current
+                                ? const Icon(Icons.check)
+                                : null,
+                            onTap: () => Navigator.pop(context, choice.key),
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
-            ],
-          ),
-        ),
-      ],
+              );
+              if (selected != null &&
+                  selected != current &&
+                  mounted &&
+                  valid &&
+                  ticket == connectionTicket &&
+                  identical(original, w.preferences) &&
+                  !w.savingPreferences) {
+                choose(selected);
+              }
+            },
     );
+  }
+
+  Future<void> resetDisplay(DisplayPreferences p) async {
+    final ticket = connectionTicket;
+    if (!await confirm(
+          context,
+          '重置本机偏好？',
+          '将恢复当前账号的启动目标、后台保持、主题、字号和阅读选项。通知、离线记录、应用显示、未读标记和草稿都会保留。',
+          '重置',
+        ) ||
+        !mounted ||
+        !valid ||
+        ticket != connectionTicket ||
+        !identical(w.preferences, p)) {
+      return;
+    }
+    const defaults = DisplayPreferences();
+    await save(
+      p,
+      p.change(
+        startup: defaults.startup,
+        background: defaults.background,
+        theme: defaults.theme,
+        fontSize: defaults.fontSize,
+        wrapCode: defaults.wrapCode,
+        expandGroups: defaults.expandGroups,
+        expandInput: defaults.expandInput,
+        expandOutput: defaults.expandOutput,
+      ),
+    );
+  }
+
+  Future<void> openLocalRecords() async {
+    if (!valid || section != Section.storage) return;
+    final page = LocalRecordsPage(w);
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(builder: (_) => page),
+    );
+    if (mounted && valid && section == Section.storage && !checking) {
+      await refresh();
+    }
   }
 
   List<Widget> content(Section page) {
@@ -659,11 +743,56 @@ class _SettingsPageState extends State<SettingsPage> {
       case Section.general:
         return [
           StartupSwitch(w),
+          SwitchListTile(
+            title: const Text('启动时显示最近一屏'),
+            subtitle: const Text(
+              '每台电脑仅保留上次主聊的加密正文和阅读位置，最多 8 MiB，总计最多 32 MiB。发送前需要联网核验。关闭后清除。',
+            ),
+            value: w.localLaunchEnabled,
+            onChanged: w.savingScreen || w.recoveryError.isNotEmpty
+                ? null
+                : (v) => screenAction(() => w.setLaunchReading(v)),
+          ),
+          options(
+            '启动时',
+            startupNames,
+            p.startup,
+            (v) => save(p, p.change(startup: v)),
+          ),
           options(
             '后台保持',
             backgroundModes,
             p.background,
             (value) => save(p, p.change(background: value)),
+          ),
+          ListTile(
+            title: const Text('清除当前电脑的启动预览'),
+            leading: const Icon(Icons.delete_outline),
+            onTap: w.savingScreen
+                ? null
+                : () async {
+                    final ticket = connectionTicket;
+                    if (await confirm(
+                          context,
+                          '清除启动预览？',
+                          '仅清除当前电脑的启动预览，保留本机草稿和离线记录。',
+                          '清除',
+                        ) &&
+                        mounted &&
+                        valid &&
+                        ticket == connectionTicket &&
+                        !w.savingScreen) {
+                      await screenAction(
+                        () => w.clearLaunchReading(),
+                        cleared: true,
+                      );
+                    }
+                  },
+          ),
+          ListTile(
+            title: const Text('重置本机偏好'),
+            leading: const Icon(Icons.restart_alt_outlined),
+            onTap: w.savingPreferences ? null : () => resetDisplay(p),
           ),
           ListTile(
             subtitle: Text(
@@ -682,32 +811,7 @@ class _SettingsPageState extends State<SettingsPage> {
               ].join('\n'),
             ),
           ),
-          SwitchListTile(
-            title: const Text('启动时显示最近一屏'),
-            subtitle: const Text(
-              '每台电脑仅保留上次主聊的加密正文和阅读位置，最多 8 MiB，总计最多 32 MiB。发送前需要联网核验。关闭后清除。',
-            ),
-            value: w.localLaunchEnabled,
-            onChanged: w.savingScreen || w.recoveryError.isNotEmpty
-                ? null
-                : (v) => screenAction(() => w.setLaunchReading(v)),
-          ),
-          ListTile(
-            title: const Text('清除当前电脑的启动预览'),
-            trailing: const Icon(Icons.delete_outline),
-            onTap: w.savingScreen
-                ? null
-                : () =>
-                      screenAction(() => w.clearLaunchReading(), cleared: true),
-          ),
-
-          options(
-            '启动时',
-            startupNames,
-            p.startup,
-            (v) => save(p, p.change(startup: v)),
-          ),
-          const ListTile(subtitle: Text('重新连接这台电脑时生效。返回前台会优先恢复刚才的对话。')),
+          const ListTile(subtitle: Text('启动目标在重新连接这台电脑时生效。返回前台会优先恢复刚才的对话。')),
         ];
       case Section.appearance:
         return [
@@ -722,6 +826,33 @@ class _SettingsPageState extends State<SettingsPage> {
             sizeNames,
             p.fontSize,
             (v) => save(p, p.change(fontSize: v)),
+          ),
+          heading('阅读预览'),
+          Card(
+            margin: const EdgeInsets.symmetric(horizontal: 16),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '切换分支时，保留当前的滚动位置。',
+                    style: TextStyle(
+                      height: 1.6,
+                      fontSize: p.fontSize.toDouble(),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    'final index = 42;',
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: p.fontSize - 2.0,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
           SwitchListTile(
             title: const Text('代码块自动换行'),
@@ -753,62 +884,22 @@ class _SettingsPageState extends State<SettingsPage> {
                 ? null
                 : (v) => save(p, p.change(expandOutput: v)),
           ),
-          heading('阅读预览'),
-          Card(
-            margin: const EdgeInsets.symmetric(horizontal: 16),
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '切换分支时，保留当前的滚动位置。',
-                    style: TextStyle(
-                      height: 1.6,
-                      fontSize: p.fontSize.toDouble(),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    'final index = 42;',
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      fontSize: p.fontSize - 2.0,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
           const ListTile(subtitle: Text('字号会继续跟随 Android 系统的字体缩放。')),
         ];
       case Section.computers:
         return [
-          heading('当前电脑'),
           ListTile(
-            leading: const Icon(Icons.lock_outline_rounded),
-            title: SelectableText(w.host),
-            subtitle: const Text('内嵌 Tailscale · HTTPS 443'),
+            title: Text(w.computerLabel(w.host)),
+            subtitle: SelectableText(w.host),
           ),
-          _NetworkProbeTile(w, key: ValueKey((w, connectionTicket))),
-          heading('已保存的电脑'),
-          for (final name in w.computers)
-            ListTile(
-              title: Text(w.alias(name).isEmpty ? name : w.alias(name)),
-              subtitle: w.alias(name).isEmpty ? null : Text(name),
-              trailing: IconButton(
-                tooltip: '重命名电脑',
-                onPressed: w.namingComputer
-                    ? null
-                    : () => renameComputer(context, w, name),
-                icon: const Icon(Icons.edit_outlined),
-              ),
-              leading: Icon(
-                name == w.host
-                    ? Icons.check_circle_outline
-                    : Icons.computer_outlined,
-              ),
-            ),
+          ListTile(
+            leading: const Icon(Icons.edit_outlined),
+            title: const Text('重命名电脑'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: w.namingComputer
+                ? null
+                : () => renameComputer(context, w, w.host),
+          ),
           ListTile(
             leading: const Icon(Icons.swap_horiz),
             title: const Text('切换或管理电脑'),
@@ -831,6 +922,29 @@ class _SettingsPageState extends State<SettingsPage> {
               }
             },
           ),
+          ConnectionTools(w),
+          ConnectionDiagnosticTile(w.timing),
+          ConnectionTools(w, privateDetails: true),
+          if (w.computers.any((name) => name != w.host)) ...[
+            heading('已保存的电脑'),
+            for (final name in w.computers.where((name) => name != w.host))
+              ListTile(
+                title: Text(w.alias(name).isEmpty ? name : w.alias(name)),
+                subtitle: w.alias(name).isEmpty ? null : Text(name),
+                trailing: IconButton(
+                  tooltip: '重命名电脑',
+                  onPressed: w.namingComputer
+                      ? null
+                      : () => renameComputer(context, w, name),
+                  icon: const Icon(Icons.edit_outlined),
+                ),
+                leading: Icon(
+                  name == w.host
+                      ? Icons.check_circle_outline
+                      : Icons.computer_outlined,
+                ),
+              ),
+          ],
         ];
       case Section.apps:
         return [
@@ -897,11 +1011,46 @@ class _SettingsPageState extends State<SettingsPage> {
         return deliveryContent();
       case Section.storage:
         return [
-          heading('本机数据'),
+          if (w.library.supported)
+            ListTile(
+              leading: const Icon(Icons.archive_outlined),
+              title: const Text('管理离线记录'),
+              subtitle: Text(
+                w.archiveAvailable ? '本机加密归档 · $archiveLabel' : '本机归档不可用，请重新连接',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              enabled: w.archiveAvailable,
+              onTap: manageOffline,
+            ),
+          if (w.io is DraftUsagePort || w.view != null)
+            ListTile(
+              title: const Text('草稿与本机待发'),
+              leading: const Icon(Icons.description_outlined),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: openLocalRecords,
+              subtitle: Text(w.io is DraftUsagePort ? draftLabel : '当前对话的本机记录'),
+            ),
+          if (w.library.supported && w.io is DeviceVerification)
+            ListTile(
+              leading: const Icon(Icons.lock_outline),
+              title: const Text('保留的离线记录'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: openDisconnected,
+            ),
+          if (w.archiveAvailable && w.io is DraftDirectoryPort)
+            ListTile(
+              leading: const Icon(Icons.history),
+              title: const Text('查找旧版草稿'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => openDisconnected(section: OfflineSection.previous),
+            ),
           if (w.archiveAvailable)
-            ListTile(title: const Text('本机加密归档'), subtitle: Text(archiveLabel)),
-          if (w.io is DraftUsagePort)
-            ListTile(title: const Text('草稿与本机待发'), subtitle: Text(draftLabel)),
+            ListTile(
+              leading: const Icon(Icons.delete_outline),
+              title: const Text('清理本机数据'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => manageOffline(cleanup: true),
+            ),
           if (w.archiveAvailable)
             SwitchListTile(
               title: const Text('自动更新已保存的对话'),
@@ -914,16 +1063,6 @@ class _SettingsPageState extends State<SettingsPage> {
               onChanged: w.preferencesInvalid || w.savingPreferences
                   ? null
                   : (value) => save(p, p.change(syncSaved: value)),
-            ),
-          if (w.library.supported)
-            ListTile(
-              title: const Text('管理离线记录'),
-              subtitle: Text(
-                w.archiveAvailable ? '查看加密副本、本机草稿、待发消息和清理选项' : '本机归档不可用，请重新连接',
-              ),
-              trailing: const Icon(Icons.chevron_right),
-              enabled: w.archiveAvailable,
-              onTap: manageOffline,
             ),
           ListTile(
             title: const Text('显示偏好与未读标记'),
@@ -983,7 +1122,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 title: const Text('Code Assitant'),
                 subtitle: Text(
                   app == null
-                      ? 'Android · 0.5.2+9'
+                      ? 'Android · 版本待核对'
                       : 'Android · ${app.version}+${app.build}',
                 ),
               );
@@ -995,6 +1134,7 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: Text('仅通过选定电脑的 Tailscale Serve 访问会话。'),
           ),
           TimingTile(w.timing),
+          TimingTile(w.timing, details: true),
           ListTile(
             title: const Text('开源许可'),
             trailing: const Icon(Icons.chevron_right),
@@ -1031,7 +1171,8 @@ class _SettingsPageState extends State<SettingsPage> {
                   : Icon(page.icon),
               title: Text(page.label),
               subtitle: switch (page) {
-                Section.general => Text(startupNames[p.startup]!),
+                Section.general => Text(backgroundModes[p.background]!),
+                Section.about => const Text('版本更新 · 开源许可'),
                 Section.appearance => Text(
                   '${themeNames[p.theme]} · ${sizeNames[p.fontSize]}',
                 ),
@@ -1077,7 +1218,8 @@ class _SettingsPageState extends State<SettingsPage> {
       final nested =
           !wide &&
           current != null &&
-          !(widget.openQuota && current == Section.quota);
+          !(widget.openQuota && current == Section.quota) &&
+          !(widget.openApps && current == Section.apps);
       return PopScope(
         canPop: !nested,
         onPopInvokedWithResult: (didPop, result) {

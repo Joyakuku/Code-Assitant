@@ -61,7 +61,8 @@ export class LocalReceipt {
     if (this.result === 'ignored') { return '网关已忽略'; }
     if (this.result === 'notFound') { return '未找到回执，消息仍可能已送达'; }
     if (this.result === 'unknown') { return '发送结果仍待确认'; }
-    if (this.result === 'failed' || this.result === 'rejected') { return '网关报告发送失败'; }
+    if (this.result === 'rejected') { return '网关已拒绝'; }
+    if (this.result === 'failed') { return '网关报告发送失败'; }
     return '';
   }
 }
@@ -237,8 +238,11 @@ export class MessageQueue {
   cancelObservation(): void { this.observer?.cancel(); this.observer = null; }
   canEdit(): boolean {
     const editor = this.editor;
-    return !!this.journal && !!this.page?.edit && !!editor && editor['status'] === 'editing' &&
-      this.page.queued.some((row: QueuedMessage) => row.id === editor['sourceId'] && row.text === editor['originalText']);
+    if (!this.journal || !this.page?.edit || !editor || editor['status'] !== 'editing') { return false; }
+    const files = (editor['body'] as ArchiveObject)?.['attachments'] as string[];
+    return this.page.queued.some((row: QueuedMessage) => row.id === editor['sourceId'] && row.text === editor['originalText'] &&
+      (files === undefined ? !row.attachments.length : Array.isArray(files) && row.attachments.length === files.length &&
+        row.attachments.every((name: string, index: number) => files[index] === name)));
   }
   async begin(row: QueuedMessage): Promise<void> {
     if (!this.page?.edit || this.editor || this.locked || !this.page.queued.includes(row)) { throw new Error('请核对队列'); }

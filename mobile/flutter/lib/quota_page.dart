@@ -118,13 +118,6 @@ class _QuotaDetailsState extends State<QuotaDetails> {
                     ],
                   ),
                 ),
-                IconButton(
-                  tooltip: '刷新额度',
-                  icon: const Icon(Icons.refresh_rounded),
-                  onPressed: w.busy || !w.available
-                      ? null
-                      : () => w.load(refresh: true),
-                ),
               ],
             ),
             if (w.busy) ...[
@@ -153,73 +146,20 @@ class _QuotaDetailsState extends State<QuotaDetails> {
                     color: c.onSurfaceVariant,
                   ),
                 ),
-              if (view.percent case final value?)
-                Center(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    child: SizedBox.square(
-                      dimension: 144,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          Positioned.fill(
-                            child: CircularProgressIndicator(
-                              value: value / 100,
-                              strokeWidth: 10,
-                              strokeCap: StrokeCap.round,
-                              strokeAlign: -1,
-                              backgroundColor: c.surfaceContainerHighest,
-                              color: value == 0 ? c.error : c.primary,
-                              semanticsLabel:
-                                  view.windows
-                                          .where((v) => v.unit == '%')
-                                          .length >
-                                      1
-                                  ? '最低剩余'
-                                  : '剩余',
-                              semanticsValue: '$value',
-                            ),
-                          ),
-                          ExcludeSemantics(
-                            child: SizedBox(
-                              width: 110,
-                              height: 86,
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      view.shortLabel,
-                                      style: theme.textTheme.headlineLarge
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.w600,
-                                            fontFeatures: const [
-                                              FontFeature.tabularFigures(),
-                                            ],
-                                          ),
-                                    ),
-                                    Text(
-                                      view.windows
-                                                  .where((v) => v.unit == '%')
-                                                  .length >
-                                              1
-                                          ? '最低剩余'
-                                          : '剩余',
-                                      style: note,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+              if (view.percent case final value? when value > 0 && value < 1)
+                Text(view.shortLabel, style: note),
               for (final window in view.windows) _window(context, window),
             ],
+            Tooltip(
+              message: '刷新额度',
+              child: TextButton.icon(
+                onPressed: w.busy || !w.available
+                    ? null
+                    : () => w.load(refresh: true),
+                icon: const Icon(Icons.refresh_rounded),
+                label: const Text('刷新额度'),
+              ),
+            ),
           ],
         ),
       );
@@ -231,7 +171,7 @@ class _QuotaDetailsState extends State<QuotaDetails> {
     final percent = window.unit == '%';
     final tone = window.remaining == 0 ? c.error : c.primary;
     return Padding(
-      padding: const EdgeInsets.only(top: 22, bottom: 4),
+      padding: const EdgeInsets.only(top: 14, bottom: 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -256,7 +196,7 @@ class _QuotaDetailsState extends State<QuotaDetails> {
           ),
           if (percent)
             Padding(
-              padding: const EdgeInsets.only(top: 12),
+              padding: const EdgeInsets.only(top: 8),
               child: LinearProgressIndicator(
                 value: window.remaining / 100,
                 color: tone,

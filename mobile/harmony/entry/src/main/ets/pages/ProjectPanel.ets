@@ -12,9 +12,9 @@ import { ProjectFile, ProjectUpload } from '../services/ProjectUpload';
 import { image } from '@kit.ImageKit';
 import { PicturePreview } from '../services/PicturePreview';
 import { LengthMetrics } from '@kit.ArkUI';
-import { OnlineReader, ReaderSnapshot } from '../services/OnlineReader';
+import { OnlineReader, ReaderSnapshot, ReadingHint, SessionTarget } from '../services/OnlineReader';
 import { projectDestination, ProjectDownload, ProjectBookmark, ProjectRequest, ProjectView, ProjectItem } from '../services/ProjectTools';
-import { DocumentLines, ReadingDocument } from './ReadingDocument';
+import { DocumentLines, ReadingDocument, ProjectFileActions } from './ReadingDocument';
 import { ReadingPicture } from './ReadingPicture';
 import { ReadingMessage } from './ReadingMessage';
 import { ReadingRow } from '../services/ArchiveReader';
@@ -78,7 +78,7 @@ export struct ProjectPanel {
   sideLifecycle: (proof: ReaderSnapshot, action: string, child: string, closeVersion: string,
     visible: () => boolean) => Promise<string> = async () => 'blocked';
   sideTransfer: (reader: OnlineReader, proof: ReaderSnapshot) => SideTransfer | null = () => null;
-  followSide: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot,
+  followSide: (session: string, changed: ReadingHint, proof: ReaderSnapshot,
     reader: OnlineReader, unavailable: () => void, latest: () => ReaderSnapshot | null) => () => void = () => () => {};
   private sideBack: () => void = () => {};
   @State private directoryRevision: number = 0;
@@ -142,14 +142,18 @@ export struct ProjectPanel {
   @State sideMounted: boolean = false;
   download: (proof: ReaderSnapshot, file: ProjectDownload) => void = () => {};
   visible: () => boolean = () => false;
-  @State preparing: boolean = false;
+  @State @Watch('syncLock') preparing: boolean = false;
+  @State @Watch('syncLock') attachingReference: boolean = false;
+  attachReference?: (proof: ReaderSnapshot, path: string, directory: boolean, active: () => boolean) => Promise<boolean>;
   registerSuspend: (callback: () => void) => void = () => {};
-  registerLock: (locked: () => boolean) => void = () => {};
+  registerLock: (reader: OnlineReader | null, locked: () => boolean) => (retire: boolean) => void = () => () => {};
+  private updateLock: (retire: boolean) => void = () => {};
+  private syncLock(): void { this.updateLock(false); }
   private uploadReader: OnlineReader | null = null;
   private upload: ProjectUpload | null = null;
   private file: ProjectFile | null = null;
-  @State picking: boolean = false;
-  @State uploadOpen: boolean = false;
+  @State @Watch('syncLock') picking: boolean = false;
+  @State @Watch('syncLock') uploadOpen: boolean = false;
   @State uploading: boolean = false;
   @State uncertain: boolean = false;
   @State verifying: boolean = false;
@@ -158,13 +162,14 @@ export struct ProjectPanel {
   @State fileLimit: number = 0;
   @State uploadError: string = '';
   @State percent: number = 0;
-  @State gitAction: string = '';
+  @State @Watch('syncLock') gitAction: string = '';
   @State gitChoices: string[] = [];
   @State gitMenu: boolean = false;
   private gitVersion: string = '';
   private gitTask: ProjectGit | null = null;
   private downloadReader: OnlineReader | null = null;
   choose: (path: string, directory: boolean) => void = () => {};
+  returnMain: () => void = () => {};
   proof: ReaderSnapshot | null = null;
   close: () => void = () => {};
   reject: () => void = () => {};
@@ -197,16 +202,45 @@ export struct ProjectPanel {
   @State canBack: boolean = false;
   @State code: boolean = false;
   private documentBack: () => boolean = () => false;
+  private documentRoot: () => number = () => -1;
   @State document: DocumentLines | null = null;
   @State picture: image.PixelMap | null = null;
   private releasePicture(): void {
     const previous = this.picture;
     this.picture = null; previous?.release().catch(() => {});
   }
+  initialTool: string = '';
+  initialTask: string = '';
+  registerTool: (show: (tool: string, task: string) => void) => void = () => {};
+  private openTool(tool: string, task: string): void {
+    if (this.choosing || !this.reader || !this.proof || this.proof.denied || this.gitTask ||
+        this.uploadOpen || this.picking || this.preparing || (tool === 'agents' && !this.proof.tasks)) { return; }
+    if (tool === 'agents') {
+      if (this.active !== 'agents' && this.active !== 'side' && this.active !== 'terminal' &&
+          (this.pending || this.heading || this.source.totalCount() || this.error)) {
+        this.remember(); this.bookmark.remember(this.active, this.trail, this.route);
+      }
+      // Task detail always goes through OnlineReader's current root and list check.
+      const next = new ProjectRequest('agents'); next.task = task;
+      this.trail = task ? [new ProjectRequest('agents')] : [];
+      this.active = tool; this.load(next);
+    } else {
+      this.switchTool(tool);
+    }
+    if (this.active === tool) { this.selectedTool = true; this.keepExpanded = false; this.adaptTools(); }
+  }
   aboutToAppear(): void {
+    this.registerTool((tool: string, task: string) => this.openTool(tool, task));
     this.registerBack(() => this.back());
-    this.registerLock(() => this.choosing || this.uploadOpen || this.picking || this.preparing || !!this.gitTask);
+    this.updateLock = this.registerLock(this.reader,
+      () => this.choosing || this.uploadOpen || this.picking || this.preparing || this.attachingReference || !!this.gitTask);
     this.registerSuspend(() => { this.stopPreparing(); this.stopUpload(); this.stopGit(); });
+    if (!this.choosing && this.initialTool) {
+      this.compact = this.bookmark.compact;
+      this.active = '';
+      this.openTool(this.initialTool, this.initialTask);
+      return;
+    }
     if (this.choosing) { this.bookmark.active = 'files'; }
     if (!this.proof?.tasks && this.bookmark.active === 'agents') { this.bookmark.active = 'files'; }
     if (this.bookmark.active === 'terminal') {
@@ -230,11 +264,13 @@ export struct ProjectPanel {
   }
   aboutToDisappear(): void {
     clearTimeout(this.blurTimer);
+    this.registerTool(() => {});
+    this.updateLock(true); this.updateLock = () => {};
     this.bookmark.active = this.active; this.bookmark.compact = this.compact;
     if (!this.choosing) { this.bookmark.selectedTool = this.selectedTool; }
     if (this.active !== 'side' && this.active !== 'terminal') { this.remember(); this.bookmark.remember(this.active, this.trail, this.route); }
     this.sideReader?.cancel(); this.sideReader = null; this.sideMounted = false;
-    this.stopGit(); this.stopUpload(); this.registerSuspend(() => {}); this.registerLock(() => false);
+    this.stopGit(); this.stopUpload(); this.registerSuspend(() => {});
     this.generation++; this.stopPreparing(); this.releasePicture(); clearTimeout(this.restoreTimer); this.reader?.cancel(); this.registerBack(() => {});
   }
   private remember(): void {
@@ -460,14 +496,47 @@ export struct ProjectPanel {
   private stopPreparing(): void {
     this.downloadReader?.cancel(); this.downloadReader = null; this.preparing = false;
   }
+  private previewFile(): boolean {
+    return !this.choosing && this.active === 'files' && !!this.proof?.directory &&
+      this.route.action === 'preview' && !!this.route.path && !this.loading;
+  }
+  private mayReference(): boolean {
+    const proof = this.proof;
+    if (!this.attachReference || this.choosing || this.active !== 'files' || this.readingOnly ||
+        !this.presented || this.error || this.loading || !proof?.canCompose || proof.denied ||
+        !proof.directory || proof.sideParent || proof.temporary || !this.route.path) { return false; }
+    try { return !!proof.webVersion || new SessionTarget(proof.verifiedSession).provider === 'codex'; }
+    catch { return false; }
+  }
+  private async useReference(directory: boolean): Promise<void> {
+    const proof = this.proof, attach = this.attachReference, path = this.route.path;
+    if (!proof || !attach || this.preparing || this.attachingReference) { return; }
+    const ticket = this.generation, root = this.document ? this.documentRoot() : 0;
+    const current = (): boolean => this.generation === ticket && this.proof === proof && this.visible() &&
+      this.mayReference() && !this.uploadOpen && !this.gitTask && this.route.path === path && root >= 0 &&
+      (!this.document || this.documentRoot() === root) && (directory ?
+        this.route.action === 'files' && this.pathInput === path : this.previewFile());
+    if (!current()) { return; }
+    this.attachingReference = true;
+    try {
+      const added = await attach(proof, path, directory, current);
+      if (!added && current()) {
+        this.getUIContext().getPromptAction().showToast({ message: '请核对当前对话的草稿、附件和项目目录，避免重复引用' });
+      }
+    } catch { /* The native toast may outlive its window. Never retry a reference automatically. */ }
+    finally { this.attachingReference = false; }
+  }
   private async prepareDownload(): Promise<void> {
-    if (this.preparing || this.choosing || !this.visible() || !this.reader || !this.proof || this.loading ||
+    if (this.preparing || this.attachingReference || this.choosing || !this.visible() || !this.reader || !this.proof || this.loading ||
         !this.proof.directory || !this.route.path || !['files', 'preview'].includes(this.route.action)) { return; }
     const request = this.route.copy(), proof = this.proof, generation = this.generation;
+    const root = this.document ? this.documentRoot() : 0;
+    if (root < 0) { return; }
     const reader = this.reader.projectReader();
     this.downloadReader = reader; this.preparing = true;
     const current = (): boolean => this.visible() && this.generation === generation && this.downloadReader === reader &&
-      this.proof === proof && request.path === this.route.path && request.action === this.route.action;
+      this.proof === proof && request.path === this.route.path && request.action === this.route.action &&
+      (!this.document || this.documentRoot() === root);
     const prompt = this.getUIContext().getPromptAction();
     const inspect = async (): Promise<ProjectDownload | null> => {
       const result = await reader.project(proof, new ProjectRequest('download-info', request.path));
@@ -615,8 +684,13 @@ export struct ProjectPanel {
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
         ActionButton({ label: '前往', secondary: true, action: () => this.directory(this.pathInput) })
         if (!this.choosing && this.proof?.directory && this.route.path && !this.error) {
+          if (this.route.action === 'files' && this.mayReference()) {
+            ActionButton({ label: this.attachingReference ? '正在核对引用' : '引用此文件夹', secondary: true,
+              available: !this.attachingReference && !this.preparing && this.pathInput === this.route.path,
+              action: () => { this.useReference(true); } })
+          }
           ActionButton({ label: this.preparing ? '正在核对' : '下载当前文件夹', secondary: true,
-            available: !this.loading && !this.preparing && this.pathInput === this.route.path,
+            available: !this.loading && !this.preparing && !this.attachingReference && this.pathInput === this.route.path,
             action: () => { this.prepareDownload(); } })
         }
         ActionButton({ label: '项目根目录', secondary: true, action: () => this.directory('') })
@@ -663,10 +737,6 @@ export struct ProjectPanel {
         }
         if (this.active !== 'side' && this.active !== 'terminal') {
           ReadingAction({ label: '刷新', icon: $r('sys.symbol.arrow_clockwise'), available: !this.loading, action: () => this.refresh() })
-        }
-        if (this.active !== 'side' && this.active !== 'terminal' && !this.choosing && this.proof?.directory && this.route.path && this.route.action === 'preview') {
-          ActionButton({ label: this.preparing ? '正在核对' : '下载', available: !this.preparing && !this.loading,
-            secondary: true, action: () => { this.prepareDownload(); } })
         }
         if (this.choosing) {
           ActionButton({ label: '取消', quiet: true, secondary: true, action: () => this.close() })
@@ -902,6 +972,7 @@ export struct ProjectPanel {
           display: this.display,
           visible: () => this.active === 'side' && this.visible(), close: this.close, reject: this.reject,
           directoryAction: (mode, command) => this.setDirectoryAction(mode, command),
+            returnMain: this.returnMain,
           registerBack: (callback: () => void) => { this.sideBack = callback; } })
           .layoutWeight(1).width('100%').visibility(this.active === 'side' ? Visibility.Visible : Visibility.None)
           .enabled(this.active === 'side').accessibilityLevel(this.active === 'side' ? 'auto' : 'no-hide-descendants')
@@ -915,7 +986,10 @@ export struct ProjectPanel {
       if (this.document) {
         ReadingDocument({ content: this.document, reader: () => this.reader?.projectReader() || null,
           access: () => this.presented && !this.loading && this.active === 'files' ? this.proof : null,
-          register: (back: () => boolean) => { this.documentBack = back; } }).width('100%').layoutWeight(1)
+          projectFile: this.previewFile(), projectWritable: this.mayReference(), checkingFile: this.preparing,
+          attachingFile: this.attachingReference, referenceFile: () => { this.useReference(false); },
+          downloadFile: () => { this.prepareDownload(); },
+          register: (back, root) => { this.documentBack = back; this.documentRoot = root; } }).width('100%').layoutWeight(1)
       } else if (this.picture) {
         ReadingPicture({ picture: this.picture, label: '项目图片 ' + this.heading })
           .width('100%').layoutWeight(1)
@@ -955,6 +1029,11 @@ export struct ProjectPanel {
               if (this.code) { event.stopPropagation(); }
             }
           })
+      }
+      if (!this.document && this.previewFile()) {
+        ProjectFileActions({ writable: this.mayReference(), checking: this.preparing, attaching: this.attachingReference,
+          reference: () => { this.useReference(false); }, download: () => { this.prepareDownload(); } })
+          .enabled(!this.readingOnly)
       }
   }
 }

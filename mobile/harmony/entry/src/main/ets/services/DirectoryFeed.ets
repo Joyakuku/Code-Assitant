@@ -83,7 +83,9 @@ export class DirectoryFeed {
           if (!current()) { return; }
           this.model.updateActivity(host, groups[index][host] as string[], rows); this.update();
         }
-      } catch (error) { failed(/ 401$/.test((error as Error).message) ? 401 : 0); }
+      } catch (error) {
+        failed(/ 401$/.test((error as Error).message) || GatewayHttp.reason(error as Error) === 'revoked' ? 401 : 0);
+      }
       finally { reading = false; }
     };
     let received = false, overflow = 2;
@@ -108,9 +110,15 @@ export class DirectoryFeed {
       clearTimeout(this.flush); this.flush = setTimeout(() => { drain(); }, 100);
     });
     watch();
-    reader.watchDirectory(entry, specs, (bytes: ArrayBuffer) => frames.feed(bytes),
+    // RCP may deliver JSON for an HTTP refusal before returning its status.
+    // Do not turn it into a transport failure or renew the frame watchdog.
+    let invalid = false;
+    reader.watchDirectory(entry, specs, (bytes: ArrayBuffer) => {
+      if (!current() || invalid) { return; }
+      try { frames.feed(bytes); } catch { invalid = true; }
+    },
       (fetch: (hosts: ArchiveObject) => Promise<ArchiveObject[]>) => { read = fetch; })
       .then(failed).catch((error: Error) => failed(error.message === GatewayHttp.UPGRADE ? 426 :
-        / 401$/.test(error.message) ? 401 : / 403$/.test(error.message) ? 403 : 0));
+        GatewayHttp.reason(error) === 'revoked' || / 401$/.test(error.message) ? 401 : / 403$/.test(error.message) ? 403 : 0));
   }
 }

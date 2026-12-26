@@ -47,6 +47,23 @@ export function patchRows<T>(current: T[], next: T[], listeners: DataChangeListe
   }
   const retain = new Set<string>();
   for (let i = tails[tails.length - 1]; i >= 0; i = links[i]) { retain.add(shared[i]); }
+  // A head insertion can move the entire reading window while process
+  // keys change between stable messages. Pair only equal, closed gaps in
+  // unchanged shared order. Both cursors advance across disjoint ranges.
+  if (replaceSlots && retain.size === shared.length && shared.length > 1 &&
+      shared.length < keys.length && shared.length < targets.length) {
+    let prior = 0, fresh = 0;
+    for (const boundary of shared) {
+      const end = keys.indexOf(boundary, prior), nextEnd = targets.indexOf(boundary, fresh);
+      if (prior > 0 && end - prior === nextEnd - fresh) {
+        for (let offset = 0; offset < end - prior; offset++) {
+          retain.add(keys[prior + offset]);
+          retain.add(targets[fresh + offset]);
+        }
+      }
+      prior = end + 1; fresh = nextEnd + 1;
+    }
+  }
   for (let i = keys.length - 1; i >= 0; i--) {
     if (retain.has(keys[i])) { continue; }
     current.splice(i, 1);
@@ -58,7 +75,9 @@ export function patchRows<T>(current: T[], next: T[], listeners: DataChangeListe
       listeners.forEach((l: DataChangeListener) => l.onDataAdd(i));
     } else {
       current[i] = next[i];
-      if (changed[i]) { listeners.forEach((l: DataChangeListener) => l.onDataChange(i)); }
+      if (changed[i] || (replaceSlots && !old.has(targets[i]))) {
+        listeners.forEach((l: DataChangeListener) => l.onDataChange(i));
+      }
     }
   }
 }

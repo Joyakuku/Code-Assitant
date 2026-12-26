@@ -13,6 +13,7 @@ import { ActionButton } from './ActionButton';
 import { DraftPanel } from './DraftPanel';
 import { ProjectPanel } from './ProjectPanel';
 import { SideComposer } from './SideComposer';
+import { ComposerSheetTitle } from './ComposerControls';
 import { PageMetrics, TypeScale } from './TypeScale';
 
 // Lives in the reader, including while the keyboard is closed. Session changes
@@ -23,16 +24,19 @@ export struct ConversationInput {
   reader: () => OnlineReader | null = () => null;
   @State previewOwner: string = '';
   @Prop previewNote: string = '';
-  private adoptPreview: (model: NativeDraft, take: (text: string) => boolean) => void = () => {};
+  private adoptPreview: (model: NativeDraft, take: (text: string) => boolean, sameOwner: boolean) => void = () => {};
   metrics: ReadingMetrics | null = null;
   current: () => ReaderSnapshot | null = () => null;
   workspaceCurrent: () => boolean = () => false;
   openComposer: (proof: ReaderSnapshot) => Promise<DraftTransfer | null> = async () => null;
   openSide: (proof: ReaderSnapshot) => Promise<SideTransfer | null> = async () => null;
   registerInstall: (flush: () => Promise<boolean>) => void = () => {};
-  register: (update: () => void, quote: (text: string, key: string) => void, back: () => boolean) => void = () => {};
+  registerProjectReference: (use: (proof: ReaderSnapshot, path: string, directory: boolean,
+    active: () => boolean) => Promise<boolean>) => void = () => {};
+  register: (update: () => void, quote: (text: string, key: string) => boolean, back: () => boolean) => void = () => {};
   writing: (active: boolean) => void = () => {};
-  manage: () => void = () => {};
+  manage: (section?: string) => void = () => {};
+  registerOutbox: (open: () => boolean) => void = () => {};
   stop: () => void = () => {};
   refresh: () => void = () => {};
   reject: () => void = () => {};
@@ -40,12 +44,35 @@ export struct ConversationInput {
   private resumeChanged(): void { if (!this.paused && this.active) { this.update(); } }
   @Prop resumeAction: string = '';
   @Prop pendingReview: boolean = false;
+  @Prop sideQuestions: boolean = false;
+  @Prop sideApprovals: boolean = false;
+  sideAction: (action: string) => void = () => {};
+  returnMain: () => void = () => {};
+  @State receiptSheet: boolean = false;
+  private receiptOwner: ReaderSnapshot | null = null;
+  private showReceipt(): void {
+    const live = this.current();
+    if (!this.side || !this.canManage || !this.active || !this.workspaceCurrent() || this.paused ||
+        !live?.sideParent || !live.sideEditable || !live.queueVersion || live.denied) { return; }
+    this.receiptOwner = live; this.receiptSheet = true;
+  }
+  private resolveReceipt(review: boolean): void {
+    const owner = this.receiptOwner, live = this.current();
+    this.receiptOwner = null; this.receiptSheet = false;
+    if (!owner || !live || !this.active || !this.side || !this.workspaceCurrent() || this.paused ||
+        !sameWriter(owner, live) || !live.sideParent || live.denied) { return; }
+    if (!review) { this.returnMain(); return; }
+    if (this.canManage && live.sideEditable && live.queueVersion && owner.queueVersion === live.queueVersion) {
+      this.manage('review');
+    } else { this.toast('侧聊已变化，请重新核对'); }
+  }
   reviewReturned: () => void = () => {};
   resumeTap: () => void = () => {};
   @Prop ready: boolean = false;
   @Prop connecting: boolean = false;
   @Prop connectAvailable: boolean = false;
   recover: () => void = () => {};
+  @Prop shortViewport: boolean = false;
   @Prop canManage: boolean = false;
   @Prop canStop: boolean = false;
   private generation: number = 0;
@@ -54,7 +81,7 @@ export struct ConversationInput {
   private editorAttempt: string = '';
   private filesChanged: (dirty: boolean) => void = () => {};
   private flushEditor: () => Promise<boolean> = async () => true;
-  private quote: (text: string, key: string) => void = () => {};
+  private quote: (text: string, key: string) => boolean = () => false;
   private back: () => boolean = () => false;
   @State editingDraft: NativeDraft | null = null;
   @State sideEditor: SideTransfer | null = null;
@@ -62,6 +89,15 @@ export struct ConversationInput {
   @State choosingReference: boolean = false;
   @State fileProgress: string = '';
   @State submitStatus: string = '';
+  @State desktopReview: string = '';
+  private recheckDesktop(): void {
+    const model = this.editingDraft, proof = this.current();
+    if (!this.desktopReview || !this.active || this.side || this.paused || this.openingDraft || !model ||
+        !this.transferDraft || !this.workspaceCurrent() || !proof || proof.denied) { return; }
+    // A status read must neither re-activate the desktop nor send the input.
+    this.refresh();
+    if (model === this.editingDraft && model.desktopConflict) { this.toast('请先复制当前输入，再打开原对话核对草稿。'); }
+  }
   @State pendingPreview: string = '';
   @State checkingPreview: string = '';
   private checkingOwner: ReaderSnapshot | null = null;
@@ -83,12 +119,20 @@ export struct ConversationInput {
     this.checkingPreview = parts.join(' · ');
   }
   @State following: string = '';
+  @State followingOpen: boolean = false;
+  @State followingRoom: boolean = true;
+  private followingStart: number = -1;
+  private followingEnd: number = -1;
+  private adoptFollowing: (take: () => boolean) => boolean = () => false;
   private followingOwner: ReaderSnapshot | null = null;
   private prefilled: boolean = false;
   private showPending(proof: ReaderSnapshot | null, preview: string, count: number): void {
     const live = this.current();
     if (!this.active || !proof || !live || !this.workspaceCurrent() || !sameWriter(proof, live)) { return; }
-    if (this.followingOwner && !sameWriter(this.followingOwner, live)) { this.following = ''; }
+    if (this.followingOwner && !sameWriter(this.followingOwner, live)) {
+      this.following = ''; this.followingStart = -1; this.followingEnd = -1;
+    }
+    this.followingOpen = true;
     this.followingOwner = proof; this.checkingPreview = ''; this.checkingOwner = null;
     this.pendingPreview = preview.replace(/[\ud800-\udbff]$/, '') + (count ? ' · 附件 ' + count : '') || '正在提交';
   }
@@ -96,17 +140,63 @@ export struct ConversationInput {
     const live = this.current();
     if (!this.followingOwner || !this.following) { return false; }
     if (!live || !sameWriter(this.followingOwner, proof) || !sameWriter(proof, live)) {
-      this.followingOwner = null; this.following = ''; return false;
+      this.followingOwner = null; this.following = ''; this.followingOpen = false; return false;
     }
     // Never overwrite an existing draft, its attachments or a conflicting edit.
     if (editor.fields.text || editor.fields.quotes.length || editor.files.length ||
-        (editor instanceof NativeDraft && (editor.needsReview() || editor.skillIds.length || editor.extras()))) { return false; }
+        (editor instanceof NativeDraft && (editor.needsReview() ||
+          editor.skillIds.length || editor.plan || editor.extras()))) { return false; }
     editor.fields.text = this.following;
-    editor.fields.select(this.following.length, this.following.length);
-    this.followingOwner = null; this.following = '';
+    editor.fields.select(this.followingStart >= 0 ? this.followingStart : this.following.length,
+      this.followingEnd >= 0 ? this.followingEnd : this.following.length);
+    this.followingOwner = null; this.following = ''; this.followingOpen = false;
+    this.followingStart = -1; this.followingEnd = -1;
     return true;
   }
   @State error: string = '';
+  private followingActive(): boolean {
+    const live = this.current();
+    return this.active && !this.paused && this.ready && this.workspaceCurrent() && !!live && !live.denied &&
+      !!this.followingOwner && sameWriter(this.followingOwner, live);
+  }
+  private startFollowing(): void {
+    const live = this.current();
+    if (!live || live.denied || !this.active || !this.workspaceCurrent() || !this.ready || this.paused ||
+        this.openingDraft || this.checkingPreview || this.choosingReference || this.side ||
+        !this.editingDraft || !this.transferDraft?.refresh(live) ||
+        this.followingOwner && !sameWriter(this.followingOwner, live)) { return; }
+    this.followingOwner = live; this.followingOpen = true;
+  }
+  private mergeAvailable(): boolean {
+    const editor = this.side ? this.sideEditor : this.editingDraft;
+    return !!this.following.trim() && this.followingRoom && this.followingActive() &&
+      !this.openingDraft && !this.pendingPreview && !this.checkingPreview && !this.choosingReference &&
+      !!editor && !editor.fields.text && !editor.fields.quotes.length && !editor.files.length &&
+      (!(editor instanceof NativeDraft) || !editor.needsReview() && !editor.pending().length &&
+        !editor.skillIds.length && !editor.plan && !editor.extras());
+  }
+  private mergeFollowing(): void {
+    const live = this.current(), editor = this.side ? this.sideEditor : this.editingDraft;
+    if (!live || !editor || !this.mergeAvailable()) { return; }
+    if (!(this.side ? this.sideEditor?.refresh(live) : this.transferDraft?.refresh(live)) ||
+        !this.adoptFollowing(() => this.mergeAvailable() && this.takeFollowing(live, editor))) {
+      this.toast('当前草稿会保留，请先处理输入框内容');
+    }
+  }
+  private async discardFollowing(): Promise<void> {
+    const owner = this.followingOwner, text = this.following, ticket = this.generation;
+    if (!text || !owner || !this.followingActive()) { return; }
+    try {
+      const result = await this.getUIContext().getPromptAction().showDialog({
+        title: '丢弃下一条？', message: '当前草稿会保留。',
+        buttons: [{ text: '取消', color: $r('app.color.accent') }, { text: '丢弃', color: $r('app.color.danger') }]
+      });
+      if (result.index !== 1 || owner !== this.followingOwner || ticket !== this.generation ||
+          text !== this.following || !this.followingActive()) { return; }
+      this.following = ''; this.followingOpen = false; this.followingStart = -1; this.followingEnd = -1;
+      if (!this.pendingPreview) { this.followingOwner = null; }
+    } catch { /* Dismissal preserves both editors. */ }
+  }
   acceptFrame: (use: (data: ArrayBuffer) => Promise<boolean>) => void = () => {};
   acceptPng: (use: (data: ArrayBuffer) => Promise<boolean>) => void = () => {};
   private referenceReader: OnlineReader | null = null;
@@ -121,8 +211,17 @@ export struct ConversationInput {
       return await this.flushEditor() && this.active && !this.openingDraft && !this.following;
     });
     if (!this.side) { this.acceptFrame(data => this.draftUpload('', data)); this.acceptPng(data => this.draftUpload('', data)); }
+    if (!this.side) {
+      this.registerProjectReference((proof, path, directory, active) =>
+        this.attachReference(proof, path, directory, active));
+    }
     this.register(() => this.update(), (text, key) => {
-      if (this.active && this.workspaceCurrent() && !this.openingDraft) { this.quote(text, key); }
+      const proof = this.current();
+      if (!this.active || this.paused || !this.ready || !this.workspaceCurrent() || this.openingDraft ||
+          this.pendingPreview || this.checkingPreview || !proof || proof.denied) { return false; }
+      if (this.side ? !proof.sideEditable || !this.sideEditor?.refresh(proof) :
+          !proof.canCompose || !this.editingDraft || !this.transferDraft?.refresh(proof)) { return false; }
+      return this.quote(text, key);
     }, () => {
       if (this.choosingReference) { this.referenceBack(); return true; }
       return this.openingDraft || this.back();
@@ -131,24 +230,38 @@ export struct ConversationInput {
   }
   aboutToDisappear(): void {
     this.active = false;
-    this.register(() => {}, () => {}, () => false);
+    if (!this.side) { this.registerProjectReference(async () => false); }
+    this.register(() => {}, () => false, () => false);
     this.reset();
   }
   private toast(message: string): void {
-    if (this.active && message) { this.getUIContext().getPromptAction().showToast({ message, duration: 2200 }); }
+    if (!this.active || !message) { return; }
+    try { this.getUIContext().getPromptAction().showToast({ message, duration: 2200 }); }
+    catch { /* The window can disappear while saving a draft. */ }
   }
   private reset(preserveFollowing: boolean = false): void {
+    this.receiptSheet = false; this.receiptOwner = null;
+    this.clearSettingsReview();
     this.checkingPreview = ''; this.checkingOwner = null; this.pendingPreview = ''; this.prefilled = false;
-    if (!preserveFollowing || !this.following) { this.following = ''; this.followingOwner = null; }
+    if (!preserveFollowing || !this.following) {
+      this.following = ''; this.followingOwner = null; this.followingOpen = false;
+      this.followingStart = -1; this.followingEnd = -1;
+    }
+    this.followingRoom = true; this.adoptFollowing = () => false;
     this.previewOwner = ''; this.adoptPreview = () => {};
-    this.generation++; this.hideReferences(); this.fileProgress = ''; this.submitStatus = '';
+    this.generation++; this.hideReferences(); this.fileProgress = ''; this.submitStatus = ''; this.desktopReview = '';
     this.transferDraft?.release(); this.sideEditor?.release();
     this.transferDraft = null; this.editingDraft = null; this.sideEditor = null; this.openingDraft = false;
-    this.quote = () => {}; this.back = () => false; this.flushEditor = async () => true; this.filesChanged = () => {};
+    this.quote = () => false; this.back = () => false; this.flushEditor = async () => true; this.filesChanged = () => {};
     if (this.active) { this.writing(false); }
   }
   private update(): void {
     const proof = this.current();
+    if (this.settingsOwner && proof && !this.paused) { this.inspectSettings(proof); }
+    if (this.receiptOwner && (!proof || !this.workspaceCurrent() || !sameWriter(this.receiptOwner, proof) ||
+        proof.denied || this.receiptOwner.queueVersion !== proof.queueVersion)) {
+      this.receiptSheet = false; this.receiptOwner = null;
+    }
     if (this.checkingOwner && (!proof || !this.workspaceCurrent() || !sameWriter(this.checkingOwner, proof))) {
       this.checkingPreview = ''; this.checkingOwner = null;
     }
@@ -158,7 +271,8 @@ export struct ConversationInput {
          proof.draftGateway !== this.followingOwner.draftGateway ||
          proof.draftAccount !== this.followingOwner.draftAccount || proof.parentAccount !== this.followingOwner.parentAccount ||
          proof.sideParent !== this.followingOwner.sideParent || proof.temporary !== this.followingOwner.temporary || proof.denied)) {
-      this.following = ''; this.followingOwner = null; this.pendingPreview = '';
+      this.following = ''; this.followingOwner = null; this.pendingPreview = ''; this.followingOpen = false;
+      this.followingStart = -1; this.followingEnd = -1;
     }
     if (!this.active || this.openingDraft) { return; }
     if (!proof || this.paused) { this.hideReferences(); return; }
@@ -168,6 +282,7 @@ export struct ConversationInput {
       return;
     }
     if (this.transferDraft?.refresh(proof) || this.sideEditor?.refresh(proof)) {
+      if (this.desktopReview && proof.canCompose && !this.editingDraft?.desktopConflict) { this.desktopReview = ''; }
       this.filesChanged(false);
     } else {
       this.reset(); this.error = '会话已变化，请重新核对';
@@ -201,11 +316,13 @@ export struct ConversationInput {
           // Keep a conflicting preview in the existing follow-up editor.
           // Only an empty draft can accept it. A pending receipt owns its
           // original outbox entry independently of the next draft.
+          const sameOwner = !!owner && owner === this.previewOwner;
           this.adoptPreview(model, (text: string): boolean => {
-            if (!text || !owner || owner !== this.previewOwner) { return false; }
-            this.followingOwner = proof; this.following = text;
+            if (!text || !sameOwner) { return false; }
+            this.followingOwner = proof; this.following = text; this.followingOpen = true;
+            this.followingStart = -1; this.followingEnd = -1;
             return this.takeFollowing(proof, model);
-          });
+          }, sameOwner);
           this.previewOwner = ''; this.adoptPreview = () => {};
         } else { this.prefilled = !!model && this.takeFollowing(proof, model); }
         this.transferDraft = session;
@@ -214,7 +331,10 @@ export struct ConversationInput {
       }
     } catch (error) {
       if (ticket === this.generation) {
-        this.error = (error as Error).message.includes('消息管理') ? '请在消息管理中核对上次发送结果' : '无法打开输入框';
+        const message = (error as Error).message || '';
+        this.error = proof.prepareDesktop && message === '草稿已变化' ? '原桌面草稿已变化，请重新核对原会话' :
+          message.includes('本机待发') ? '本机待发记录无法读取，已保留原记录并暂停发送。' :
+          message.includes('消息管理') ? (this.side ? '侧聊发送结果待核对' : '请在消息管理中核对上次发送结果') : '无法打开输入框';
       }
     } finally {
       if (ticket === this.generation) {
@@ -231,10 +351,11 @@ export struct ConversationInput {
       this.metrics?.mark('原生草稿允许发送', attempt);
     }
   }
-  private async draftUpload(id: string, png: ArrayBuffer | null = null): Promise<boolean> {
+  private async draftUpload(id: string, png: ArrayBuffer | null = null, imageOnly: boolean = false): Promise<boolean> {
     const session = this.transferDraft, editor = this.editingDraft;
     if (this.paused || !session || !editor?.canUpload || this.openingDraft || this.choosingReference || !this.workspaceCurrent()) { return false; }
-    const current = (): boolean => session === this.transferDraft && this.workspaceCurrent() && !!session.projectProof();
+    const current = (): boolean => this.active && !this.paused && session === this.transferDraft && editor === this.editingDraft &&
+      this.workspaceCurrent() && !!session.projectProof();
     this.openingDraft = true;
     try {
       if (!await this.flushEditor() || !current()) { return false; }
@@ -243,11 +364,22 @@ export struct ConversationInput {
         if (editor.files.length >= 10 || editor.remainingBytes() < 1) {
           this.toast('附件已达上限，请先移除部分附件'); return false;
         }
-        const file = png ? SelectedAttachment.sketch(png) : await SelectedAttachment.pick(getContext(this) as common.UIAbilityContext,
-          editor.remainingBytes(), current, () => { this.fileProgress = '正在读取文件'; });
-        if (!file) { return false; }
-        if (!file.data) { this.toast('单个文件需为 1 字节至 20 MB，附件合计不超过 100 MB'); return false; }
-        name = file.name; data = file.data;
+        while (current()) {
+          const file = png ? SelectedAttachment.sketch(png) : await SelectedAttachment.pick(getContext(this) as common.UIAbilityContext,
+            editor.remainingBytes(), current, () => { this.fileProgress = '正在读取文件'; }, imageOnly);
+          if (!file || !current()) { return false; }
+          if (file.data) { name = file.name; data = file.data; break; }
+          this.fileProgress = '';
+          const type = file.issue === 'type';
+          const choice = await this.getUIContext().getPromptAction().showDialog({
+            title: type ? '文件类型错误' : '附件超过限制',
+            message: type ? '请选择 PNG、JPEG、GIF 或 WebP 图片。' :
+              '单个文件需为 1 字节至 20 MiB。每条消息最多 10 个附件，合计不超过 100 MiB。',
+            buttons: [{ text: '返回', color: $r('app.color.subtle') },
+              { text: type ? '重新选择' : '检查附件', color: $r('app.color.accent') }] });
+          if (choice.index !== 1 || !type || png || !current()) { return false; }
+        }
+        if (!data) { return false; }
       }
       if (!current()) { return false; }
       this.fileProgress = id ? '正在核对上传结果' : '正在上传 ' + name;
@@ -255,7 +387,7 @@ export struct ConversationInput {
       if (!current()) { return false; }
       this.filesChanged(status === 'unsaved');
       if (status === 'checkExisting') { this.toast('此文件已有待确认的上传，请先核对原记录'); }
-      if (status === 'unknown') { this.toast('上传结果待确认，稍后可按原编号核对'); }
+      if (status === 'unknown') { this.toast('附件结果待核对，请点按附件查询。不会自动重传。'); }
       if (status === 'blocked') { this.toast('未能处理附件，请核对文件与当前会话'); }
       if (status === 'unsaved') { await this.flushEditor(); }
       return status === 'ready' || (status === 'unsaved' || status === 'unknown') && !!data && editor.files.some(file => file.preview === data);
@@ -283,43 +415,96 @@ export struct ConversationInput {
     this.referenceBack = () => {};
   }
   private async addReference(path: string, directory: boolean): Promise<void> {
-    const session = this.transferDraft;
-    if (!session || !this.workspaceCurrent() || !this.choosingReference || this.openingDraft || !this.editingDraft) { return; }
+    const proof = this.transferDraft?.projectProof();
+    if (!proof || !this.workspaceCurrent() || !this.choosingReference) { return; }
+    if (await this.attachReference(proof, path, directory, () => this.choosingReference && this.workspaceCurrent())) {
+      this.hideReferences();
+    }
+  }
+  private async attachReference(proof: ReaderSnapshot, path: string, directory: boolean,
+    active: () => boolean): Promise<boolean> {
+    const session = this.transferDraft, editor = this.editingDraft, opened = session?.projectProof();
+    if (!session || !editor || !opened || !sameWriter(proof, opened) || this.side || this.openingDraft ||
+        !editor.canAttach || editor.needsReview() || editor.pending().length || editor.extras()) { return false; }
+    const current = (): boolean => {
+      const live = this.current();
+      return this.active && !this.paused && this.ready && active() && !!live && sameWriter(proof, live) &&
+        this.transferDraft === session && this.editingDraft === editor && !this.pendingPreview && !this.checkingPreview;
+    };
+    if (!current()) { return false; }
     this.openingDraft = true;
     try {
-      await session.attachProject(path, directory);
-      if (session !== this.transferDraft) { return; }
-      this.hideReferences(); this.filesChanged(true); await this.flushEditor();
+      if (!await this.flushEditor() || !current()) { return false; }
+      await session.attachProject(path, directory, current);
+      if (session !== this.transferDraft || editor !== this.editingDraft) { return false; }
+      this.filesChanged(true);
+      if (!await this.flushEditor()) { this.toast('已放入原对话，草稿尚未确认保存'); }
+      return current();
     } catch (error) {
-      if (session === this.transferDraft) {
+      if (session === this.transferDraft && this.choosingReference) {
         this.toast((error as Error).message === '已经添加了此附件' ? '已经添加了此附件' : '无法引用，请核对项目、文件和连接');
       }
+      return false;
+    } finally { if (session === this.transferDraft) { this.openingDraft = false; this.update(); } }
+  }
+  @State settingsReview: string = '';
+  private settingsOwner: ReaderSnapshot | null = null;
+  private settingsPermission: boolean = false;
+  private settingsTarget: string = '';
+  private settingsEffort: string = '';
+  private settingsChecked: ReaderSnapshot | null = null;
+  private clearSettingsReview(): void {
+    this.settingsReview = ''; this.settingsOwner = null; this.settingsChecked = null;
+    this.settingsTarget = ''; this.settingsEffort = ''; this.settingsPermission = false;
+  }
+  private inspectSettings(live: ReaderSnapshot): void {
+    const owner = this.settingsOwner;
+    if (!owner || !sameWriter(owner, live)) { this.clearSettingsReview(); return; }
+    if (owner === live) { return; }
+    const permission = this.settingsPermission, value = permission ? live.permissionMode || live.displayedPermission : live.model;
+    if (!value || !permission && this.settingsEffort && !live.effort) { return; }
+    const reached = this.settingsTarget === value && (permission || !this.settingsEffort || this.settingsEffort === live.effort);
+    if (reached || (this.settingsChecked && this.settingsChecked !== live)) {
+      this.clearSettingsReview();
+      this.toast(reached ? (permission ? '已核对当前权限' : '已核对当前模型') : '当前设置与上次请求不同，请核对原会话');
+    }
+  }
+  private recheckSettings(): void {
+    const proof = this.current();
+    if (this.paused || !this.active || !proof || !this.workspaceCurrent() || this.openingDraft ||
+        !this.settingsOwner || !sameWriter(this.settingsOwner, proof)) { return; }
+    this.settingsChecked = proof;
+    this.refresh();
+  }
+  private async changeSetting(permission: boolean, target: string, effort: string,
+    apply: (session: DraftTransfer) => Promise<string>): Promise<void> {
+    const session = this.transferDraft, proof = this.current();
+    if (!session || !proof || !this.active || this.openingDraft || this.paused || !this.workspaceCurrent()) { return; }
+    if (this.settingsOwner) { this.recheckSettings(); return; }
+    this.openingDraft = true;
+    try {
+      let status = 'unknown';
+      try { status = await apply(session); } catch { /* Never repeat a setting change after a lost response. */ }
+      if (!this.active || session !== this.transferDraft) { return; }
+      const current = this.current();
+      if (current && !sameWriter(proof, current)) { return; }
+      if (status === 'applied') {
+        this.toast(permission ? '已更新对话权限' : '已更新模型');
+      } else if (status === 'blocked') {
+        this.toast(permission ? '权限或会话已变化，请重新核对' : '当前无法更改模型，请重新选择');
+      } else {
+        this.settingsOwner = proof; this.settingsPermission = permission; this.settingsTarget = target;
+        this.settingsEffort = effort; this.settingsChecked = null;
+        this.settingsReview = permission ? '权限结果待核对' : '模型结果待核对';
+      }
+      this.refresh();
     } finally { if (session === this.transferDraft) { this.openingDraft = false; this.update(); } }
   }
   private async changePermission(catalog: PermissionCatalog, preset: string, confirmed: boolean): Promise<void> {
-    const session = this.transferDraft;
-    if (!session || this.openingDraft || !this.workspaceCurrent()) { return; }
-    this.openingDraft = true;
-    try {
-      const status = await session.applyPermission(catalog, preset, confirmed);
-      if (session !== this.transferDraft) { return; }
-      this.toast(status === 'applied' ? '已更新对话权限' : status === 'blocked' ?
-        '权限或会话已变化，请重新核对' : '权限修改结果待确认，请核对当前设置');
-      this.refresh();
-    } finally { if (session === this.transferDraft) { this.openingDraft = false; this.update(); } }
+    await this.changeSetting(true, preset, '', (session: DraftTransfer) => session.applyPermission(catalog, preset, confirmed));
   }
   private async changeEditorModel(catalog: ModelCatalog, model: string, effort: string): Promise<void> {
-    const session = this.transferDraft;
-    if (!session || this.openingDraft || !this.workspaceCurrent()) { return; }
-    this.openingDraft = true;
-    try {
-      const status = await session.applyModel(catalog, model, effort);
-      if (session !== this.transferDraft) { return; }
-      if (status !== 'applied') {
-        this.toast(status === 'blocked' ? '当前无法更改模型，请重新选择' : '模型设置待确认，请查看会话');
-      }
-      this.refresh();
-    } finally { if (session === this.transferDraft) { this.openingDraft = false; this.update(); } }
+    await this.changeSetting(false, model, effort, (session: DraftTransfer) => session.applyModel(catalog, model, effort));
   }
   private completed(message: string): void {
     if (!this.active) { return; }
@@ -347,10 +532,12 @@ export struct ConversationInput {
   private async submitEditor(mode: string): Promise<void> {
     const session = this.transferDraft;
     if (!session || this.openingDraft || !this.editingDraft || !this.workspaceCurrent()) { return; }
+    if (this.settingsOwner && mode !== 'check') { this.recheckSettings(); return; }
     const operation = GatewayHttp.begin(mode === 'check' ? 'check' : 'main');
     this.openingDraft = true;
+    this.desktopReview = '';
     this.submitStatus = mode === 'check' ? '正在核对回执' : mode === 'queue' ? '正在核对排队条件' :
-      mode === 'steer' ? '正在核对补充条件' : '正在核对发送条件';
+      mode === 'steer' ? '正在核对补充条件' : this.current()?.prepareDesktop ? '正在连接原桌面会话' : '正在核对发送条件';
     this.checkInput(this.editingDraft, mode);
     operation?.mark('feedback');
     try {
@@ -366,6 +553,11 @@ export struct ConversationInput {
       }, operation);
       operation?.mark(status);
       if (session !== this.transferDraft) { return; }
+      if (status === 'connection' || (status === 'blocked' && this.editingDraft?.desktopConflict)) {
+        const conflict = this.editingDraft?.desktopConflict;
+        this.desktopReview = conflict ? conflict + '，未发送，请核对当前输入。' : '原桌面连接未确认，消息未发送，输入已保留。';
+        this.refresh(); return;
+      }
       if (status === 'blocked' || status === 'waiting') {
         this.toast(status === 'waiting' ? '会话暂时无法接收新消息。输入已保留，请稍后再发' :
           '未能核实发送条件，输入已保留');
@@ -391,11 +583,71 @@ export struct ConversationInput {
         .enabled(!this.openingDraft)
     }
   }
+  @Builder
+  private nextAction(label: string, available: boolean, danger: boolean, action: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Text(label).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+        .fontColor(danger ? $r('app.color.danger') : $r('app.color.link'))
+    }.constraintSize({ minHeight: PageMetrics.touch, minWidth: PageMetrics.touch })
+      .backgroundColor(Color.Transparent).accessibilityText(label).enabled(available)
+      .onClick(() => { if (available) { action(); } })
+  }
+  @Builder
+  private nextDraft() {
+    Scroll() {
+      Column() {
+        Row() {
+          Text(!this.followingOpen && this.following ? '已保留下一条草稿' : '可先写下一条')
+            .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).layoutWeight(1)
+          this.nextAction(this.followingOpen ? '收起' : '继续撰写', true, false, () => {
+            this.getUIContext().animateTo(Motion.timing(Motion.selection), () => { this.followingOpen = !this.followingOpen; });
+          })
+        }.width('100%')
+        if (this.followingOpen) {
+          TextArea({ text: this.following, placeholder: '撰写下一条' }).width('100%').maxLength(100000)
+            .constraintSize({ minHeight: 60, maxHeight: PageMetrics.editorLimit })
+            .fontSize(TypeScale.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.composer'))
+            .accessibilityText('撰写下一条，等待确认期间不会发送').enterKeyType(EnterKeyType.NEW_LINE)
+            .enabled(this.ready && !this.paused)
+            .onChange((text: string) => {
+              if (this.followingActive()) {
+                this.following = text; this.followingStart = -1; this.followingEnd = -1;
+              }
+            }).onTextSelectionChange((start: number, end: number) => {
+              if (this.followingActive() && start >= 0 && end >= 0 && start <= this.following.length &&
+                  end <= this.following.length) { this.followingStart = start; this.followingEnd = end; }
+            })
+          Flex({ wrap: FlexWrap.Wrap }) {
+            this.nextAction('放入空白输入框', this.mergeAvailable(), false, () => this.mergeFollowing())
+            this.nextAction('丢弃下一条', !!this.following && this.followingActive(), true, () => { this.discardFollowing(); })
+          }.width('100%')
+        }
+      }.padding({ left: PageMetrics.control, right: PageMetrics.control }).width('100%').alignItems(HorizontalAlign.Start)
+    }.width('100%').constraintSize({ maxHeight: this.pendingPreview ? 208 : 168 })
+      .backgroundColor($r('app.color.panel')).borderRadius(PageMetrics.inset)
+  }
+  @Builder
+  private receiptReview() {
+    Column() {
+      ComposerSheetTitle({ title: '查询侧聊发送回执', close: () => { this.receiptSheet = false; this.receiptOwner = null; } })
+      Scroll() {
+        Column({ space: PageMetrics.control }) {
+          Text(this.error ? '仍未确认送达，请稍后再查或在电脑上核对。' : '核对原侧聊的送达记录，不会重复发送。')
+            .fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.ink')).width('100%')
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ActionButton({ label: '核对上次侧聊操作', secondary: true, available: this.canManage && !this.paused,
+              action: () => this.resolveReceipt(true) })
+            ActionButton({ label: '返回主聊', quiet: true, action: () => this.resolveReceipt(false) })
+          }.width('100%')
+        }.width('100%')
+      }.width('100%').layoutWeight(1).align(Alignment.TopStart)
+    }.width('100%').height('100%').padding({ left: PageMetrics.group, right: PageMetrics.group })
+  }
   build() {
     Column({ space: PageMetrics.pair }) {
       if (!this.editingDraft && !this.sideEditor && !this.previewOwner && (!this.ready || this.openingDraft || this.paused)) {
         Row({ space: PageMetrics.pair }) {
-          Text(this.previewNote || (this.connecting ? '正在连接电脑端会话…' : this.ready ? '正在准备输入框…' :
+          Text(this.previewNote || (this.paused ? '只读' : this.connecting ? '正在连接电脑端会话…' : this.ready ? '正在准备输入框…' :
             this.connectAvailable ? '已载入历史，尚未连接原会话' : '正在核对发送权限'))
             .fontSize(TypeScale.note).fontColor($r('app.color.subtle')).layoutWeight(1)
           if (this.paused && this.resumeAction) {
@@ -404,7 +656,7 @@ export struct ConversationInput {
             ActionButton({ label: this.connectAvailable ? '连接原会话' : '重新核对', quiet: true, secondary: true,
               action: this.recover })
           }
-        }.width('100%').constraintSize({ minHeight: this.side ? PageMetrics.touch : PageMetrics.composerRest })
+        }.width('100%').constraintSize({ minHeight: this.side ? PageMetrics.touch : PageMetrics.composerRest(this.shortViewport) })
           .padding({ left: PageMetrics.group, right: PageMetrics.pair })
           .backgroundColor($r('app.color.composer')).borderRadius(PageMetrics.inset)
           .borderWidth(1).borderColor($r('app.color.separator'))
@@ -412,10 +664,30 @@ export struct ConversationInput {
         Row({ space: PageMetrics.pair }) {
           Text(this.error).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).layoutWeight(1)
           if (this.canManage) {
-            ActionButton({ label: '消息管理', quiet: true, secondary: true, action: this.manage })
+            if (this.side) {
+              ActionButton({ label: '查询侧聊发送回执', quiet: true, secondary: true, action: () => this.showReceipt() })
+            } else {
+              ActionButton({ label: '消息管理', quiet: true, secondary: true, action: this.manage })
+            }
           }
           ActionButton({ label: '重试', quiet: true, secondary: true,
             action: () => { this.error = ''; this.update(); } })
+        }.width('100%')
+      }
+      if (this.desktopReview && !this.paused && !this.side && this.editingDraft) {
+        Row({ space: PageMetrics.pair }) {
+          Text(this.desktopReview).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+            .fontColor($r('app.color.subtle')).layoutWeight(1)
+          ActionButton({ label: '核对原桌面会话', quiet: true, compact: true, available: !this.openingDraft,
+            action: () => this.recheckDesktop() })
+        }.width('100%')
+      }
+      if (this.settingsReview && !this.paused && this.ready && !this.side) {
+        Row({ space: PageMetrics.pair }) {
+          Text(this.settingsReview).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+            .fontColor($r('app.color.subtle')).layoutWeight(1)
+          ActionButton({ label: '核对设置', quiet: true, secondary: true, available: !this.openingDraft,
+            action: () => this.recheckSettings() })
         }.width('100%')
       }
       if (this.submitStatus) {
@@ -428,19 +700,8 @@ export struct ConversationInput {
           .fontColor($r('app.color.ink')).fontSize(TypeScale.note).padding(PageMetrics.control)
           .backgroundColor($r('app.color.composer')).borderRadius(PageMetrics.inset)
       }
-      if (this.pendingPreview || (this.following && !this.openingDraft && !this.checkingPreview)) {
-        if (!this.pendingPreview) {
-          Text('下一条尚未合并，请先核对原稿。可在这里复制文字。')
-            .fontSize(TypeScale.note).fontColor($r('app.color.ink'))
-        }
-        TextArea({ text: this.following, placeholder: '撰写下一条' }).width('100%').maxLength(100000)
-          .constraintSize({ minHeight: PageMetrics.touch, maxHeight: PageMetrics.editorLimit })
-          .fontSize(TypeScale.body).fontColor($r('app.color.ink')).backgroundColor($r('app.color.composer'))
-          .accessibilityText('撰写下一条，等待确认期间不会发送').enterKeyType(EnterKeyType.NEW_LINE)
-          .onChange((text: string) => {
-            const live = this.current();
-            if (this.active && this.followingOwner && live && sameWriter(this.followingOwner, live)) { this.following = text; }
-          })
+      if (this.pendingPreview || (this.following || this.followingOpen) && !this.openingDraft && !this.checkingPreview) {
+        this.nextDraft()
       }
       if (this.fileProgress) {
           LoadingProgress().width(18).height(18).color($r('app.color.accent')).accessibilityLevel('no')
@@ -449,25 +710,40 @@ export struct ConversationInput {
       }
       if (this.editingDraft || this.previewOwner) {
         Scroll() {
-          DraftPanel({ paused: this.paused || !this.ready || !this.editingDraft,
-            registerPreview: adopt => { this.adoptPreview = adopt; }, resumeAction: this.resumeAction || (this.paused ? '核对' : '重试'),
+          DraftPanel({ paused: this.paused || !this.ready || !this.editingDraft, settingsPending: !!this.settingsReview, shortViewport: this.shortViewport,
+            registerPreview: adopt => { this.adoptPreview = adopt; }, resumeAction: this.paused ? this.resumeAction : '重试',
+            beginFollowing: () => this.startFollowing(), registerFollowing: adopt => { this.adoptFollowing = adopt; },
+            followingRoom: empty => { if (this.followingRoom !== empty) { this.followingRoom = empty; } },
             resumeTap: () => { if (this.resumeAction) { this.resumeTap(); } else if (!this.paused) { this.recover(); } },
             pendingReview: this.pendingReview, reviewReturned: this.reviewReturned, model: this.editingDraft, inline: true, prefilled: this.prefilled, writing: this.writing, newChat: this.newChat,
             canManage: this.canManage, canStop: this.canStop, manage: this.manage, stop: this.stop,
             measureSend: (model, visible) => { this.measureEditor(model, visible); },
             uploadSketch: data => this.draftUpload('', data),
-            chooseProject: () => { this.chooseReference(); }, upload: (id: string) => { this.draftUpload(id); },
+            registerOutbox: open => this.registerOutbox(() => this.active && !this.paused && !this.openingDraft &&
+              !this.choosingReference && !!this.editingDraft && this.workspaceCurrent() && open()),
+            chooseProject: () => { this.chooseReference(); },
+            upload: (id: string, imageOnly: boolean = false) => { this.draftUpload(id, null, imageOnly); },
             registerFiles: (changed) => { this.filesChanged = changed; },
             registerBack: (back) => { this.back = back; },
             applyPermission: (catalog, preset, confirmed) => { this.changePermission(catalog, preset, confirmed); },
             applyModel: (catalog, model, effort) => { this.changeEditorModel(catalog, model, effort); },
             composerAction: (version, action, objective) => this.composerAction(version, action, objective),
+            recheckGoal: () => {
+              if (this.active && !this.openingDraft && !this.paused && this.workspaceCurrent() && this.editingDraft?.unconfirmedGoal) {
+                this.refresh();
+              }
+            },
             submit: (mode: string) => { this.submitEditor(mode); },
             register: (_save, quote, flush) => { this.quote = quote; this.flushEditor = flush; } })
         }.width('100%').constraintSize({ maxHeight: '48%' }).enabled(!!this.previewOwner || !this.openingDraft)
           .visibility(this.pendingPreview || this.checkingPreview ? Visibility.None : Visibility.Visible)
       } else if (this.sideEditor) {
-        SideComposer({ paused: this.paused || !this.ready, resumeAction: this.resumeAction || (this.paused ? '核对' : '重试'),
+        SideComposer({ paused: this.paused || !this.ready, resumeAction: this.paused ? this.resumeAction : '重试',
+            registerFlush: flush => { this.flushEditor = flush; },
+            questions: this.sideQuestions, approvals: this.sideApprovals, sideAction: this.sideAction,
+            queryReceipt: () => this.showReceipt(),
+            registerFollowing: adopt => { this.adoptFollowing = adopt; },
+            followingRoom: empty => { if (this.followingRoom !== empty) { this.followingRoom = empty; } },
             resumeTap: () => { if (this.resumeAction) { this.resumeTap(); } else if (!this.paused) { this.recover(); } },
             pendingReview: this.pendingReview, reviewReturned: this.reviewReturned, model: this.sideEditor, acceptPng: this.acceptPng, visible: this.workspaceCurrent, writing: this.writing,
           canManage: this.canManage, canStop: this.canStop, manage: this.manage, stop: this.stop,
@@ -487,6 +763,10 @@ export struct ConversationInput {
       .bindContentCover(this.choosingReference, this.projectPicker(), {
         enableSafeArea: true, backgroundColor: $r('app.color.paper'), transition: Motion.enter(Motion.cover, 0, 18),
         onDisappear: () => { if (this.choosingReference) { this.hideReferences(); } }
+      })
+      .bindSheet(this.receiptSheet, this.receiptReview(), {
+        height: 224, showClose: false, dragBar: false, backgroundColor: $r('app.color.paper'),
+        onWillDismiss: (request: DismissSheetAction) => { this.receiptOwner = null; this.receiptSheet = false; request.dismiss(); }
       })
   }
 }

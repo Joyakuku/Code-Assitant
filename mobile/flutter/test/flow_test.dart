@@ -16,6 +16,57 @@ import 'fixture.dart';
 import 'flow_fixture.dart';
 
 void main() {
+  test('tool request and result do not count as two invocations', () {
+    final items = TimelineSegment.split([
+      {'role': 'activity', 'kind': 'toolCall', 'turnId': 't'},
+      {'role': 'activity', 'kind': 'toolResult', 'turnId': 't'},
+    ]);
+    expect(items.single.summary, '工具活动');
+  });
+  test(
+    'adjacent operations share one summary up to prose, compaction or a different turn',
+    () {
+      Json step(String kind, {String turn = 't'}) => {
+        'kind': kind,
+        'role': 'activity',
+        'turnId': turn,
+      };
+      final patch = {
+        ...step('fileChange'),
+        'activityFiles': [
+          {'path': 'a'},
+          {'path': 'b'},
+        ],
+      };
+      final run = [
+        step('commandExecution'),
+        step('reasoning'),
+        patch,
+        patch,
+        step('webSearch'),
+        step('commandExecution'),
+        step('imageView'),
+      ];
+      final parts = TimelineSegment.split([
+        ...run,
+        step('contextCompaction'),
+        step('reasoning'),
+        {'role': 'assistant', 'phase': 'commentary', 'turnId': 't'},
+        step('commandExecution'),
+        step('commandExecution', turn: 'other'),
+      ]);
+      expect(parts.first.summary, '已编辑 2 个文件，已运行 2 条命令，已搜索网页 1 次，已查看 1 张图像');
+      expect(parts.first.items, run);
+      expect(parts.map((part) => part.kind), [
+        TimelineKind.activities,
+        TimelineKind.compaction,
+        TimelineKind.activities,
+        TimelineKind.commentary,
+        TimelineKind.activities,
+        TimelineKind.activities,
+      ]);
+    },
+  );
   late FlowFixture io;
   late Workbench w;
   late ProviderContainer container;
@@ -221,6 +272,13 @@ void main() {
       io.approval = true;
       await w.refresh();
       await t.pumpAndSettle();
+      expect(find.text('查看待审批操作'), findsOneWidget);
+      expect(find.text('等待你的确认'), findsNothing);
+      io.withholdApproval = true;
+      await w.refresh();
+      await t.pumpAndSettle();
+      expect(w.view!.cards, isEmpty);
+      expect(find.text('查看待审批操作'), findsNothing);
       expect(find.text('等待你的确认'), findsOneWidget);
       io.approval = false;
       io.stage(done: true, failure: true);
@@ -228,8 +286,9 @@ void main() {
       await t.pumpAndSettle();
       expect(find.byType(TimelineStatus), findsNothing);
       expect(find.byTooltip('复制完整答复'), findsOneWidget);
-      expect(find.byTooltip('引用完整答复'), findsOneWidget);
-      expect(find.textContaining('展开思考与执行'), findsOneWidget);
+      expect(find.byTooltip('引用完整答复'), findsNothing);
+      expect(find.byTooltip('更多答复操作'), findsOneWidget);
+      expect(find.byKey(const ValueKey('展开思考与执行')), findsOneWidget);
       await t.pumpWidget(const SizedBox.shrink());
     },
   );

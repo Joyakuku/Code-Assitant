@@ -13,6 +13,7 @@ class FlowFixture extends Fixture {
   List<Json> steps = [];
   int pages = 0;
   bool corrupt = false;
+  bool withholdApproval = false;
   Completer<void>? processGate;
   void stage({
     int count = 28,
@@ -148,6 +149,7 @@ class FlowFixture extends Fixture {
     }
     final wire = await super.request(path, body);
     if (q['mode'] == 'recent' && active && wire['meta'] != null) {
+      if (withholdApproval) obj(wire['meta'])['approvalVersions'] = [];
       obj(wire['meta'])['liveActivity'] = {'turnId': 't', 'phase': phase};
     }
     return wire;

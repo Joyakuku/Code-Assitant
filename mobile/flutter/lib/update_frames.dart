@@ -101,6 +101,8 @@ Stream<Set<int>> watchUpdates(
   Future<Stream<List<int>>> Function() open,
   bool Function() current, {
   bool includeUnavailable = false,
+  void Function()? cancelOpening,
+  void Function(Set<int>)? unavailable,
   void Function()? observed,
 }) {
   StreamSubscription<UpdateFrame>? input;
@@ -122,6 +124,10 @@ Stream<Set<int>> watchUpdates(
               if (cancelled || !current()) return;
               observed?.call();
               if (cancelled) return;
+              if (frame.unavailable.isNotEmpty) {
+                unavailable?.call(frame.unavailable);
+                if (cancelled || !current()) return;
+              }
               if (includeUnavailable && frame.unavailable.isNotEmpty) {
                 output.add({...frame.changed, ...frame.unavailable});
               } else if (frame.changed.isNotEmpty) {
@@ -153,6 +159,7 @@ Stream<Set<int>> watchUpdates(
     onResume: () => input?.resume(),
     onCancel: () async {
       cancelled = true;
+      if (input == null) cancelOpening?.call();
       await input?.cancel();
     },
   );

@@ -15,7 +15,7 @@ final class NodeSession {
     private final Engine engine;
     private final Supplier<String> network;
     private final LongSupplier clock;
-    private String host = "", route = "";
+    private String host = "", route = "", changedHost = "";
     private long loginDeadline;
 
     NodeSession(Engine engine, Supplier<String> network, LongSupplier clock) {
@@ -36,14 +36,24 @@ final class NodeSession {
 
     void started(String target, String snapshot) {
         if (!idle() || target.isEmpty() || snapshot.isEmpty()) throw new IllegalStateException();
+        changedHost = "";
         host = target;
         route = snapshot;
     }
 
     void close() {
         loginDeadline = 0;
-        host = route = "";
+        host = route = changedHost = "";
         engine.stop();
+    }
+
+    // Service callbacks can see a route loss before the foreground status
+    // probe. Keep only its target until the next explicit close or start.
+    void routeLost() {
+        if (idle()) return;
+        String previous = host;
+        close();
+        changedHost = previous;
     }
 
     long login(String target) {
@@ -103,10 +113,11 @@ final class NodeSession {
     }
 
     String status(String target, boolean foreground) {
+        if (idle() && !changedHost.isEmpty() && changedHost.equals(target)) return "changed";
         if (idle() || !host.equals(target)) throw new IllegalStateException();
         if (!foreground) return "parked";
         if (!sameRoute() || (loginDeadline != 0 && !authorizedInterval())) {
-            close();
+            routeLost();
             return "changed";
         }
         String phase = engine.phase();

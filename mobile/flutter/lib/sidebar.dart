@@ -1,4 +1,5 @@
 import 'release_page.dart';
+import 'dialogs.dart' show newChat;
 import 'session_menu.dart';
 import 'settings_page.dart';
 import 'quota_page.dart';
@@ -72,9 +73,20 @@ class _SidebarState extends State<Sidebar> {
                 ),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Text(
-                    '筛选对话',
-                    style: Theme.of(ctx).textTheme.titleLarge,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '筛选对话',
+                          style: Theme.of(ctx).textTheme.titleLarge,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '关闭筛选',
+                        onPressed: () => Navigator.pop(ctx, false),
+                        icon: const Icon(Icons.close_rounded, size: 20),
+                      ),
+                    ],
                   ),
                 ),
                 Expanded(
@@ -124,6 +136,11 @@ class _SidebarState extends State<Sidebar> {
                           spacing: 8,
                           runSpacing: 4,
                           children: [
+                            ChoiceChip(
+                              label: const Text('全部'),
+                              selected: selected.isEmpty,
+                              onSelected: (_) => change(() => selected = ''),
+                            ),
                             for (final name in sources)
                               ChoiceChip(
                                 label: Text(name),
@@ -270,6 +287,158 @@ class _SidebarState extends State<Sidebar> {
     if (loading) {
       delay = Timer(const Duration(milliseconds: 300), () => fetch(0));
     }
+  }
+
+  void _openCreation() {
+    final w = widget.w, page = Scaffold.of(context);
+    if (!w.canOpenCreation ||
+        w.writePermit == null ||
+        ModalRoute.isCurrentOf(page.context) != true) {
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    if (!widget.wide && page.hasDrawer) {
+      if (!page.isDrawerOpen) return;
+      page.closeDrawer();
+    }
+    // A narrow drawer unmounts its contents while the project picker is
+    // open. Its permission checks must be owned by the underlying page.
+    unawaited(newChat(page.context, w));
+  }
+
+  Widget _conversationSearch(ColorScheme colors) => Padding(
+    padding: const EdgeInsets.only(top: 6, bottom: 4),
+    child: Material(
+      key: const ValueKey('conversation-search'),
+      color: colors.brightness == Brightness.dark
+          ? colors.surfaceContainerHigh
+          : colors.surface,
+      shape: const StadiumBorder(),
+      clipBehavior: Clip.antiAlias,
+      child: Row(
+        children: [
+          Expanded(
+            child: TextField(
+              controller: search,
+              maxLength: 200,
+              onChanged: changeQuery,
+              textInputAction: TextInputAction.search,
+              decoration: InputDecoration(
+                hintText: '搜索对话',
+                hintMaxLines: 1,
+                hintStyle: TextStyle(color: colors.onSurfaceVariant),
+                counterText: '',
+                border: InputBorder.none,
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                prefixIcon: const Icon(Icons.search_rounded, size: 21),
+                prefixIconColor: colors.onSurfaceVariant,
+                prefixIconConstraints: const BoxConstraints(
+                  minWidth: 44,
+                  minHeight: 48,
+                ),
+                suffixIcon: search.text.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: '清除搜索',
+                        icon: const Icon(Icons.clear_rounded, size: 20),
+                        onPressed: () {
+                          search.clear();
+                          changeQuery('');
+                        },
+                      ),
+              ),
+            ),
+          ),
+          SizedBox(
+            height: 20,
+            child: VerticalDivider(
+              width: 1,
+              thickness: 1,
+              color: colors.outlineVariant,
+            ),
+          ),
+          IconButton(
+            tooltip: '新建对话',
+            style: IconButton.styleFrom(
+              minimumSize: const Size.square(48),
+              foregroundColor: colors.primary,
+            ),
+            onPressed: widget.w.canOpenCreation ? _openCreation : null,
+            icon: const Icon(Icons.edit_square, size: 22),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget applicationPicker(Workbench w) {
+    final ticket = w.connection;
+    bool available() =>
+        mounted &&
+        w.connected &&
+        w.connection == ticket &&
+        !w.busy &&
+        !w.projectBusy &&
+        !w.recovering &&
+        !w.suspended &&
+        !w.pickerPaused;
+    final colors = Theme.of(context).colorScheme;
+    Widget button(Entry app) {
+      final selected = app == w.entry;
+      final label = app.deep && app.name == 'DeepSeek Harness'
+          ? 'DSH'
+          : app.name;
+      return Semantics(
+        selected: selected,
+        child: TextButton.icon(
+          key: ValueKey('application-${app.id}'),
+          onPressed: available()
+              ? () {
+                  if (available() &&
+                      app != w.entry &&
+                      w.visibleEntries.contains(app)) {
+                    w.choose(app);
+                  }
+                }
+              : null,
+          style: TextButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            shape: const StadiumBorder(),
+            backgroundColor: selected ? colors.surface : Colors.transparent,
+            foregroundColor: selected ? colors.primary : colors.onSurface,
+            side: selected
+                ? BorderSide(color: colors.primary)
+                : BorderSide.none,
+          ),
+          icon: app.wsl || app.name.contains('CLI')
+              ? const Icon(Icons.terminal_rounded, size: 20)
+              : Image.asset(
+                  'assets/${app.family}.png',
+                  width: 20,
+                  height: 20,
+                  excludeFromSemantics: true,
+                ),
+          label: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 196),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontWeight: selected ? FontWeight.w600 : FontWeight.normal,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(children: [for (final app in w.visibleEntries) button(app)]),
+    );
   }
 
   Future<void> fetch(int next) async {
@@ -473,59 +642,17 @@ class _SidebarState extends State<Sidebar> {
                                     setState(
                                       () => observe(observed, force: true),
                                     );
+                                    unawaited(
+                                      w.requestDirectory(refreshApps: true),
+                                    );
                                     w.refreshOnline();
                                   },
                                   icon: const Icon(Icons.refresh_rounded),
                                 ),
                               ],
                             ),
-                            DropdownButtonHideUnderline(
-                              child: DropdownButton<Entry>(
-                                value: w.entry,
-                                isExpanded: true,
-                                items: [
-                                  for (final e in w.visibleEntries)
-                                    DropdownMenuItem(
-                                      value: e,
-                                      child: Text(
-                                        e.name,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                ],
-                                onChanged: w.busy
-                                    ? null
-                                    : (e) {
-                                        if (e != null) w.choose(e);
-                                      },
-                              ),
-                            ),
-                            TextField(
-                              controller: search,
-                              maxLength: 200,
-                              onChanged: changeQuery,
-                              decoration: InputDecoration(
-                                hintText: '搜索项目或对话',
-                                counterText: '',
-                                suffixIcon: !searching
-                                    ? null
-                                    : IconButton(
-                                        tooltip: '清除搜索',
-                                        icon: const Icon(Icons.clear),
-                                        onPressed: () {
-                                          search.clear();
-                                          changeQuery('');
-                                        },
-                                      ),
-                                prefixIcon: const Icon(Icons.search, size: 21),
-                                filled: true,
-                                fillColor: c.surface,
-                                border: OutlineInputBorder(
-                                  borderSide: BorderSide.none,
-                                  borderRadius: BorderRadius.circular(18),
-                                ),
-                              ),
-                            ),
+                            applicationPicker(w),
+                            _conversationSearch(c),
                           ],
                         ),
                         SliverList.builder(
@@ -627,10 +754,14 @@ class _SidebarState extends State<Sidebar> {
                                     if (unread.contains(chat.key))
                                       Semantics(
                                         label: '未读',
-                                        child: Icon(
-                                          Icons.mark_email_unread_outlined,
-                                          size: 17,
-                                          color: c.primary,
+                                        child: DecoratedBox(
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            color: c.primary,
+                                          ),
+                                          child: const SizedBox.square(
+                                            dimension: 8,
+                                          ),
                                         ),
                                       ),
                                     if (stateFor(chat) != Activity.none)
@@ -638,17 +769,71 @@ class _SidebarState extends State<Sidebar> {
                                         padding: const EdgeInsets.only(left: 5),
                                         child:
                                             stateFor(chat) == Activity.awaiting
-                                            ? Icon(
-                                                Icons.mark_chat_unread_outlined,
-                                                semanticLabel: '待回应',
-                                                size: 19,
-                                                color: c.tertiary,
+                                            ? Container(
+                                                constraints:
+                                                    const BoxConstraints(
+                                                      maxWidth: 78,
+                                                    ),
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      vertical: 2,
+                                                      horizontal: 6,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color: c.tertiaryContainer
+                                                      .withValues(alpha: .55),
+                                                  borderRadius:
+                                                      BorderRadius.circular(14),
+                                                ),
+                                                child: Text(
+                                                  '待回应',
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontSize: 12,
+                                                    color:
+                                                        c.onTertiaryContainer,
+                                                  ),
+                                                ),
                                               )
-                                            : Icon(
-                                                Icons.play_circle_outline,
-                                                semanticLabel: '运行中',
-                                                size: 19,
-                                                color: c.primary,
+                                            : Semantics(
+                                                label: '运行中',
+                                                excludeSemantics: true,
+                                                child: SizedBox.square(
+                                                  dimension: 15,
+                                                  child: TweenAnimationBuilder<double>(
+                                                    duration:
+                                                        MediaQuery.disableAnimationsOf(
+                                                          context,
+                                                        )
+                                                        ? Duration.zero
+                                                        : const Duration(
+                                                            milliseconds: 760,
+                                                          ),
+                                                    tween: Tween(
+                                                      begin: 0,
+                                                      end: 1,
+                                                    ),
+                                                    child:
+                                                        CircularProgressIndicator(
+                                                          value: .58,
+                                                          strokeWidth: 2,
+                                                          color: c.primary,
+                                                          backgroundColor: c
+                                                              .primary
+                                                              .withValues(
+                                                                alpha: .19,
+                                                              ),
+                                                        ),
+                                                    builder: (_, turn, ring) =>
+                                                        Transform.rotate(
+                                                          angle:
+                                                              turn * 6.283185,
+                                                          child: ring,
+                                                        ),
+                                                  ),
+                                                ),
                                               ),
                                       ),
                                     IconButton(
@@ -691,12 +876,18 @@ class _SidebarState extends State<Sidebar> {
                                       : '加载更多对话',
                                 ),
                               ),
-                            if (groups.isEmpty && !waiting && failure.isEmpty)
-                              const Padding(
-                                padding: EdgeInsets.all(20),
-                                child: Text('没有匹配的对话'),
+                            if (groups.isEmpty &&
+                                !waiting &&
+                                failure.isEmpty &&
+                                w.directoryError.isEmpty)
+                              Padding(
+                                padding: const EdgeInsets.all(20),
+                                child: Text(
+                                  searching || filtered ? '没有匹配的对话' : '暂无对话',
+                                ),
                               ),
-                            if (w.entry?.deep == true && !searching)
+                            if (!searching &&
+                                (w.entry?.deep == true || w.entry?.codex == true))
                               ListTile(
                                 key: const ValueKey('archived-directory'),
                                 leading: const Icon(Icons.archive_outlined),

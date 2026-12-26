@@ -8,8 +8,22 @@ import { DeviceBinding } from './DeviceBinding';
 import { GatewayUrl } from './GatewayUrl';
 import { Digest } from './Digest';
 
+class DeliveryNote {
+  label: string;
+  result: string = '投递未确认';
+  constructor(kind: string) {
+    this.label = kind === 'request' ? '请求处理' : kind === 'completion' ? '运行完成' :
+      kind === 'attention' ? '运行异常' : kind === 'security' ? '安全提醒' : kind === 'address' ? '入口通知' : '任务提醒';
+  }
+}
+
 /** A foreground-only receiver. It never registers a cloud push or starts a task. */
 export class TaskNotifications {
+  private journal: DeliveryNote[] = [];
+  private preparing: Set<string> = new Set();
+  report(): string {
+    return this.journal.map((item: DeliveryNote) => item.label + ' · ' + item.result).join('\n');
+  }
   permission(): boolean | null {
     try { return notificationManager.isNotificationEnabledSync(); } catch { return null; }
   }
@@ -40,7 +54,13 @@ export class TaskNotifications {
     const current = (): boolean => revision === this.settingRevision && !!this.base && this.key() === key &&
       cookie === this.cookie && DeviceBinding.cookies(this.base) === cookie;
     if (!current()) { throw new Error('通知账号已变化'); }
-    if (value) { await notificationManager.requestEnableNotification(this.context); }
+    if (value) {
+      await notificationManager.requestEnableNotification(this.context);
+      if (!current()) { throw new Error('通知账号已变化'); }
+      const allowed = await notificationManager.isNotificationEnabled();
+      if (!current()) { throw new Error('通知账号已变化'); }
+      if (allowed !== true) { throw new Error('系统通知权限已关闭'); }
+    }
     if (!current()) { throw new Error('通知账号已变化'); }
     this.prefs.putSync('enabled:' + key, value);
     await this.prefs.flush();
@@ -50,6 +70,8 @@ export class TaskNotifications {
     if (this.base === base && this.cookie === cookie && this.identity === account.identity &&
       this.archiveGateway === account.gateway && this.gateway === gateway && this.account?.epoch === account.epoch) { return; }
     this.settingRevision++;
+    if (this.identity !== account.identity || this.archiveGateway !== account.gateway ||
+        this.account?.epoch !== account.epoch) { this.journal = []; }
     this.account = account;
     const key = 'direct:' + account.gateway + ':' + account.identity;
     if (this.prefs?.getSync('enabled:' + key, '') === '') {
@@ -62,7 +84,7 @@ export class TaskNotifications {
     if (!/^[a-f0-9]{64}$/.test(key)) { return null; }
     try { return JSON.parse(this.prefs?.getSync('route:' + key, '') as string) as ArchiveObject; } catch { return null; }
   }
-  detach(): void { this.settingRevision++; this.stop(); this.base = ''; this.cookie = ''; this.identity = ''; this.account = null; }
+  detach(): void { this.journal = []; this.settingRevision++; this.stop(); this.base = ''; this.cookie = ''; this.identity = ''; this.account = null; }
   visibility(foreground: boolean): void { if (this.foreground !== foreground) { this.foreground = foreground; this.restart(); } }
   private stop(): void { this.generation++; clearTimeout(this.watchdog); this.watchdog = -1; clearTimeout(this.timer); this.timer = -1; this.http.cancel(); this.changes.cancel(); }
   private current(generation: number): boolean {
@@ -91,23 +113,51 @@ export class TaskNotifications {
     if (event['kind'] === 'appUpdate') { return; }
     const messageId = await Digest.sha256(new util.TextEncoder().encodeInto(JSON.stringify([this.gateway, this.identity, stream, event['sequence']])));
     if (!this.current(generation)) { return; }
+    // A rejected acknowledgement or a lost checkpoint must never publish
+    // the same opaque event twice. The route is already bounded and scoped.
+    if (this.preparing.has(messageId)) { throw new Error('通知记录正在核对'); }
+    if (this.route(messageId)?.['attempted'] === true) { return; }
     const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
     const thread = typeof event['threadId'] === 'string' ? event['threadId'] as string : '';
     const host = typeof event['host'] === 'string' ? event['host'] as string : 'local';
     if (thread) { GatewayUrl.chat(this.base, thread, host); }
-    this.prefs?.putSync('route:' + messageId, JSON.stringify({ 'base': this.base, 'gateway': this.archiveGateway, 'identity': this.identity, 'thread': thread, 'host': host }));
-    const keys = JSON.parse(this.prefs?.getSync('routes', '[]') as string) as string[];
-    const next = [messageId, ...keys.filter(key => key !== messageId)];
-    for (const key of next.slice(64)) { this.prefs?.deleteSync('route:' + key); }
-    this.prefs?.putSync('routes', JSON.stringify(next.slice(0, 64))); await this.prefs?.flush();
-    if (!this.current(generation)) { return; }
     const agent = await wantAgent.getWantAgent({ wants: [{ bundleName: info.name, abilityName: 'EntryAbility', parameters: { 'bridgeNotification': messageId } }],
       operationType: wantAgent.OperationType.START_ABILITY, requestCode: parseInt(messageId.slice(0, 7), 16), wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG] });
-    if (!this.current(generation)) { throw new Error('通知连接已变化'); }
-    await notificationManager.publish({ id: parseInt(messageId.slice(0, 7), 16), label: messageId, appMessageId: messageId,
-      notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION, tapDismissed: true, isAlertOnce: true, wantAgent: agent,
-      content: { notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
-        normal: { title: String(event['title'] || '任务提醒').slice(0, 160), text: String(event['body'] || '电脑任务有新进展').slice(0, 600) } } });
+    if (!this.current(generation)) { return; }
+    if (this.preparing.has(messageId)) { throw new Error('通知记录正在核对'); }
+    if (this.route(messageId)?.['attempted'] === true) { return; }
+    const prefs = this.prefs;
+    if (!prefs) { throw new Error('通知记录暂时无法保存'); }
+    this.preparing.add(messageId);
+    try {
+      const keys = JSON.parse(prefs.getSync('routes', '[]') as string) as string[];
+      const next = [messageId, ...keys.filter(key => key !== messageId)];
+      for (const key of next.slice(64)) { prefs.deleteSync('route:' + key); }
+      prefs.putSync('routes', JSON.stringify(next.slice(0, 64)));
+      prefs.putSync('route:' + messageId, JSON.stringify({ 'base': this.base, 'gateway': this.archiveGateway,
+        'epoch': this.account?.epoch, 'identity': this.identity, 'thread': thread, 'host': host, 'attempted': true }));
+      await prefs.flush();
+      if (!this.current(generation)) {
+        // No call was made. Leave a still-unseen event available on resume.
+        prefs.deleteSync('route:' + messageId); await prefs.flush(); return;
+      }
+    } catch {
+      prefs.deleteSync('route:' + messageId); throw new Error('通知记录暂时无法保存');
+    } finally { this.preparing.delete(messageId); }
+    const note = new DeliveryNote(String(event['kind'] || ''));
+    this.journal.unshift(note); if (this.journal.length > 64) { this.journal.pop(); }
+    if (this.permission() === false) { note.result = '系统未接受'; return; }
+    try {
+      await notificationManager.publish({ id: parseInt(messageId.slice(0, 7), 16), label: messageId, appMessageId: messageId,
+        notificationSlotType: notificationManager.SlotType.SOCIAL_COMMUNICATION, tapDismissed: true, isAlertOnce: true, wantAgent: agent,
+        content: { notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+          normal: { title: String(event['title'] || '任务提醒').slice(0, 160), text: String(event['body'] || '电脑任务有新进展').slice(0, 600) } } });
+      note.result = '已提交系统';
+    } catch {
+      // An exception alone cannot distinguish a refused publication from a
+      // missing acknowledgement. Only explicit permission denial is final.
+      if (this.permission() === false) { note.result = '系统未接受'; }
+    }
   }
   private async subscribe(generation: number, backoff: number): Promise<void> {
     if (!this.current(generation)) { return; }

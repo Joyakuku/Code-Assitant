@@ -5,13 +5,47 @@ const { stripTypeScriptTypes } = require('node:module');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = file => fs.readFileSync('mobile/harmony/entry/src/main/ets/' + file + '.ets', 'utf8');
-const message = source('pages/ReadingMessage');
+const message = source('pages/ReadingMessage').replaceAll('\r\n', '\n');
 const reader = source('services/ArchiveReader').replace(/^import .*;$/gm, '').replaceAll('export ', '');
 const component = message.slice(message.indexOf('export struct ReadingMessage'), message.indexOf('  @Builder')) +
   message.slice(message.indexOf('  item: ReadingRow'), message.indexOf('  @Builder\n  private executionText')) + '}';
-const { ReadingMarkup, readingBlocks, ReadingRow, ReadingMessage } = vm.runInNewContext(
-  stripTypeScriptTypes(source('services/ReadingCode').replaceAll('export ', '') + '\n' + reader + '\n' + component.replace('export struct', 'class').replace(/@(State|Prop) /g, '')) +
-  '\n({ReadingMarkup,readingBlocks,ReadingRow,ReadingMessage})', {setTimeout,clearTimeout,reducedMotion:()=>false});
+const { ReadingMarkup, readingBlocks, readingWebsite, ReadingRow, ReadingMessage, ReadingFile, fileReferenceLabel } = vm.runInNewContext(
+  stripTypeScriptTypes(source('pages/TypeScale').replaceAll('export ', '') + '\n' + source('services/ReadingCode').replaceAll('export ', '') +
+    '\n' + reader + '\n' + component.replace('export struct', 'class').replace(/@(State|Prop) /g, '')) +
+  '\n({ReadingMarkup,readingBlocks,readingWebsite,ReadingRow,ReadingMessage,ReadingFile,fileReferenceLabel})',
+  {setTimeout,clearTimeout,FontWeight:{Medium:500},reducedMotion:()=>false,url:{URL:{parseURL:value=>new URL(value)}},
+    TextMenuItemId:{of:id=>({id,equals:value=>value.id===id})}});
+
+function quoteSelection(view, block, start, end) {
+  const text = view.selectionText(block);
+  let selected = '';
+  view.mounted = true;
+  view.quoteGuard = () => () => true;
+  view.quote = (row, value) => { assert.equal(row, view.item); selected = value; return true; };
+  view.selection(text, start, end);
+  assert.equal(view.selecting, true);
+  const menu = view.selectionMenu(text, '', view.selectionIcons(block));
+  const [quote] = menu.onCreateMenu([]);
+  if (quote) menu.onMenuItemClick(quote, {start, end});
+  return selected;
+}
+
+test('A07 only the last visible part of a personal user message has a signature', () => {
+  const view = new ReadingMessage();
+  view.item = {role:'user',text:'原文',kind:'userMessage'};
+  assert.equal(view.signedMessage(),true);
+  for (const fields of [{response:true},{kind:'functionCallOutput'},{text:'  '},{role:'assistant'},{prefixContinues:true}]) {
+    view.item = {role:'user',text:'原文',kind:'userMessage',...fields};
+    assert.equal(view.signedMessage(),false);
+  }
+});
+
+test('A07 default prose shares the 17/28 fp reading scale and other sizes retain proportional leading',()=>{
+  const view = new ReadingMessage(), [prose] = readingBlocks('正文');
+  assert.equal(view.bodySize,17); assert.equal(view.proseLine(prose),'28fp');
+  view.bodySize=20; assert.equal(view.proseLine(prose),'33fp');
+  view.bodySize=15; assert.equal(view.proseLine(prose),'24.8fp');
+});
 
 test('A07 A10 A15 native tables keep inline code, bold, escaped separators and Unicode selections', () => {
   const raw = ['## 接口 ##', '', '| **字段** | 例子 |', '| :--- | ---: |',
@@ -26,9 +60,9 @@ test('A07 A10 A15 native tables keep inline code, bold, escaped separators and U
   assert.equal(cell.visible, '读 x|y 😀');
   assert.equal(cell.spans[1].kind, 'code');
   const view = new ReadingMessage();
-  view.allowQuote = true; view.item = sourceRow;
-  view.selection(cell.visible, 2, 5); assert.equal(view.selected, 'x|y');
-  view.selection(cell.visible, 6, 8); assert.equal(view.selected, '😀');
+  view.allowQuote = true; view.item = sourceRow; sourceRow.key = 'table';
+  assert.equal(quoteSelection(view, cell, 2, 5), 'x|y');
+  assert.equal(quoteSelection(view, cell, 6, 8), '😀');
   assert.equal(sourceRow.text, raw);
   const stream = new ReadingMarkup();
   for (let i = 0; i <= raw.length; i++) {
@@ -61,8 +95,13 @@ test('A07 A13 narrow text uses a line box large enough for inline code and reser
   assert.equal(view.proseLine(heading), '53.7fp');
   assert.match(message, /\.lineHeight\(this\.proseLine\(block\)\)/);
   assert.match(message, /\.lineHeight\(this\.proseLine\(cell\)\)/);
-  assert.match(message, /this\.selection\(cell\.visible, start, end\)/);
-  const header = message.slice(message.indexOf("Text(languageName(block.label))"), message.indexOf('ForEach(block.tokens()'));
+  assert.match(message, /this\.selection\(this\.selectionText\(cell\), start, end\)/);
+  const start = message.indexOf("Text(languageName(block.label))");
+  const header = message.slice(start, message.indexOf('if (this.codeWrap)', start));
+  assert.match(message.slice(start), /if \(this\.codeWrap\)[\s\S]*?Column\(\) \{ this\.codeText\(block\) \}[\s\S]*?else \{[\s\S]*?Scroll\(\) \{ this\.codeText\(block\) \}[\s\S]*?scrollable\(ScrollDirection\.Horizontal\)/);
+  const tokens = message.slice(message.indexOf('private codeText('),message.indexOf('private markupBlock('));
+  assert.match(tokens, /ForEach\(block\.tokens\(\)/);
+  assert.match(tokens, /editMenuOptions\(this.selectionMenu\(block.text\)\)/);
   assert.match(header, /\.layoutWeight\(1\)[\s\S]*\.wordBreak\(WordBreak.BREAK_ALL\)/);
   assert.match(header, /ReadingAction\(\{ label: '复制代码', icon:[\s\S]*this\.copy\(block\.text\)/);
   assert.doesNotMatch(header, /\.flexGrow\(/);
@@ -97,7 +136,7 @@ test('A07 A10 continuous Markdown keeps task states, typography and rules stable
     assert.deepEqual(stream.update(prefix, false), readingBlocks(prefix), 'offset ' + i);
   }
   assert.deepEqual(stream.update(text, true), blocks);
-  for (const raw of ['3 * 2 * 4', 'a*b*c', '**未结束', '*状态**', '~~未结束', '*嵌套 **强调** *', '[原文](https://example.invalid)']) {
+  for (const raw of ['3 * 2 * 4', 'a*b*c', '**未结束', '*状态**', '~~未结束', '*嵌套 **强调** *', '[原文](ftp://example.invalid)']) {
     assert.equal(readingBlocks(raw)[0].visible, raw);
   }
 });
@@ -107,21 +146,23 @@ test('A07 A12 file captions preserve visible selections, mixed emphasis, code an
     ':codex-file-citation{path="notes/test.md" purpose="复核"}';
   const row = new ReadingRow({ role: 'assistant', text: raw, turnStatus: 'completed' });
   const [line, image, citation] = row.presentation();
-  assert.equal(line.visible, '参见 样例 说明 与 x。');
+  assert.equal(line.visible, '参见 样例 说明 (line 12) 与 x。');
+  assert.equal(line.selectable, '参见 样例 \uFFFC说明 (line 12) 与 x。');
   assert.equal(line.spans.find(s => s.kind === 'link').reference, 'docs/说明 1.md#L12');
   assert.equal(image.spans[0].kind, 'image');
   assert.equal(image.spans[0].reference, 'visual/a.png');
   assert.equal(citation.visible, 'test.md');
   const view = new ReadingMessage();
   view.allowQuote = true; view.item = row;
-  view.selection(line.visible, 6, 8); assert.equal(view.selected, '说明');
+  row.key = 'file';
+  assert.equal(quoteSelection(view, line, 6, 9), '说明');
   assert.equal(row.text, raw);
   const stream = new ReadingMarkup();
   for (let i = 0; i <= raw.length; i++) {
     const prefix = raw.slice(0, i);
     assert.deepEqual(stream.update(prefix, false), readingBlocks(prefix));
   }
-  for (const text of ['[网页](https://example.invalid/a.png)', '![图片](//example.invalid/a.png)',
+  for (const text of ['![网页](https://example.invalid/a.png)', '![图片](//example.invalid/a.png)',
     '[内容](data:image/png;base64,abc)', '![图片](file://server/a)', '[未完成](a.png', '\\[示例](doc.md)']) {
     assert.equal(readingBlocks(text)[0].visible, text);
   }
@@ -129,7 +170,162 @@ test('A07 A12 file captions preserve visible selections, mixed emphasis, code an
   assert.equal(inline.spans.filter(s => s.reference).length, 1);
   assert.equal(inline.spans[0].kind, 'code'); assert.equal(fenced.spans.length, 0);
   const user = new ReadingRow({role: 'user', text: '**原文** [引用](note.md:17)'});
-  assert.equal(user.presentation()[0].visible, '**原文** 引用');
+  assert.equal(user.presentation()[0].visible, '**原文** 引用 (line 17)');
+  assert.equal(user.text, '**原文** [引用](note.md:17)');
+});
+
+test('A07 A12 chat websites preserve balanced punctuation, file ownership, selections and streaming boundaries', () => {
+  const path = 'https://example.invalid/wiki/Foo_(bar)?a=1&b=2#view';
+  const raw = '参见（' + path + '），再看 (www.example.invalid/说明)。😀 [原文]( https://example.invalid/a_(b) )！' +
+    '\n[附件](docs/a.md#L7) 和 http://example.invalid:8080/search?q=abc.';
+  const expected = [path, 'https://www.example.invalid/说明', 'https://example.invalid/a_(b)', 'http://example.invalid:8080/search?q=abc'];
+  for (const role of ['assistant', 'user']) {
+    const row = new ReadingRow({role, text:raw, turnStatus:'completed'});
+    const [block] = row.presentation();
+    const links = block.spans.filter(s => s.website);
+    assert.deepEqual(Array.from(links,s=>s.website), expected);
+    assert(links.every(s => !s.reference));
+    assert.deepEqual(Array.from(block.spans.filter(s=>s.reference),s=>s.reference), ['docs/a.md#L7']);
+    assert.equal(block.visible,role==='user'?raw:raw.replace('[原文]( https://example.invalid/a_(b) )','原文').replace('[附件](docs/a.md#L7)','附件 (line 7)'));
+    assert.equal(row.text,raw);
+    const view = Object.assign(new ReadingMessage(), {item:row, websites:true, allowQuote:true});
+    view.aboutToAppear();
+    assert(view.userWebsite());
+    const at = block.visible.indexOf('😀');
+    row.key = 'web';
+    assert.equal(quoteSelection(view, block, at, at+5), role==='assistant'?'😀 原文':'');
+    assert.equal(row.text,raw);
+  }
+  const stream = new ReadingMarkup();
+  for(let i=0;i<=raw.length;i++){
+    const part=raw.slice(0,i);
+    assert.deepEqual(stream.update(part,false),readingBlocks(part),'split '+i);
+  }
+  const [table] = readingBlocks('站点 | 代码\n--- | ---\n[文档](<www.example.invalid/指南>) | `https://example.invalid`');
+  assert.equal(table.cellBlocks[1][0].spans[0].website,'https://www.example.invalid/指南');
+  assert.equal(table.cellBlocks[1][1].spans[0].kind,'code');
+});
+
+test('P3 109–111 the original file target owns its line; captions and emphasis cannot change the grant', () => {
+  const labels = ['说明', '说明 #L3', '说明:4', '说明 (line 5)', '说明 (L6)', '说明（7）', '说明 第 8 行',
+    '说明 第9行', '说明:4 (line 5)', '说明 line 10', '说明#L2-L4'];
+  for (const label of labels) {
+    assert.equal(fileReferenceLabel(label,'src/check.ts#L17-L21'),'说明 (line 17)',label);
+    assert.equal(fileReferenceLabel(label,'src/check.ts'),label);
+  }
+  for (const label of ['29','第 29 行','(line 29)','L29','src/check.ts:17','check.ts:17']) {
+    assert.equal(fileReferenceLabel(label,'src/check.ts:17'),'check.ts (line 17)',label);
+  }
+  assert.equal(fileReferenceLabel('方案 2026','src/file.md#L3'),'方案 2026 (line 3)');
+  const long='说明 (123'+' '.repeat(12000)+'x';
+  assert.equal(fileReferenceLabel(long,'src/file.md#L3'),long+' (line 3)');
+  assert.equal(fileReferenceLabel('第 7 行','docs/a.md#L0'),'第 7 行');
+  for (const [delimiter, emphasis] of [['**','bold'],['*','italic'],['~~','strike']]) {
+    for (const raw of [delimiter+'[说明:2](src/check.ts:17)'+delimiter,
+      '['+delimiter+'说明:2'+delimiter+'](src/check.ts:17)']) {
+      const [block] = readingBlocks(raw);
+      assert.equal(block.visible, '说明 (line 17)');
+      assert.equal(block.spans.length,1); assert.equal(block.spans[0].emphasis,emphasis);
+      assert.equal(block.spans[0].reference,'src/check.ts:17');
+      assert.equal(block.selectable,'\uFFFC说明 (line 17)');assert.deepEqual([...block.fileIcons],[0]);
+      const stream = new ReadingMarkup();
+      for(let end=0;end<=raw.length;end++) {
+        assert.deepEqual(stream.update(raw.slice(0,end),false),readingBlocks(raw.slice(0,end)));
+      }
+    }
+  }
+  assert.equal((message.match(/span\.emphasis === 'bold' \? FontWeight\.Bold/g)||[]).length,2);
+});
+test('P3 109–111 matching names remain independent, URL and literal paths are never promoted to file grants', () => {
+  const left='a/same.md#L12', right='b/same.md#L12';
+  const raw='**[same.md]('+left+')** 和 [same.md]('+right+') [站点](https://example.invalid/notes#L12) '+
+    '\x60[代码](docs/forged.md#L13)\x60\n\n~~~txt\n[示例](docs/forged.md#L13)\n~~~';
+  const row=new ReadingRow({role:'assistant',key:'row',version:'v',turnId:'turn',text:raw});
+  const [block,code]=row.presentation(),files=block.spans.filter(s=>!!s.reference);
+  assert.equal(files.length,2);assert.equal(files[0].text,files[1].text);
+  assert.equal(files[0].reference,left);assert.equal(files[1].reference,right);
+  row.files.push(new ReadingFile(left,'same.md','a'.repeat(64),false,'s','v'));
+  assert.equal(row.file(files[0].reference).id,'a'.repeat(64));assert.equal(row.file(files[1].reference),undefined);
+  row.files.push(new ReadingFile(right,'same.md','b'.repeat(64),false,'s','v'));
+  assert.equal(row.file(files[1].reference).id,'b'.repeat(64));
+  assert.equal(block.spans.find(s=>s.website).website,'https://example.invalid/notes#L12');
+  assert.equal(block.spans.find(s=>s.kind==='code').text,'[代码](docs/forged.md#L13)');
+  assert.equal(code.kind,'code');assert.equal(code.spans.length,0);assert(!code.fileIcons);
+  assert.equal(row.text,raw);assert.equal(block.fileIcons.length,2);
+  const [table]=readingBlocks('路径 | 站点\n--- | ---\n**[说明](src/a.md:3)** | https://example.invalid');
+  assert.deepEqual([...table.cellBlocks[1][0].fileIcons],[0]);assert(!table.cellBlocks[1][1].fileIcons);
+  assert.equal(table.cellBlocks[1][0].spans[0].emphasis,'bold');
+  for (const bad of ['**[拒绝](javascript:alert)**','[拒绝](//host/path)','[拒绝](#L42)','[拒绝](data:text/plain,x)']) {
+    assert(!readingBlocks(bad).some(b=>b.spans.some(s=>s.reference)),bad);
+  }
+});
+test('P3 107 and 109 file links have one active document icon, no legacy path shortcut and only authorized answer files', () => {
+  const page=source('pages/ReadingPage'),doc=source('pages/ReadingDocument');
+  assert.doesNotMatch([message,page,doc].join('\n'),/查看引用路径|查看引用文件|查看引用链接/);
+  assert.equal((message.match(/ImageSpan\(\$r\('app\.media\.reference_document'\)\)/g)||[]).length,2);
+  const prose=message.slice(message.indexOf('private prose('),message.indexOf('private tableWidth('));
+  const table=message.slice(message.indexOf('private table('),message.indexOf('  item: ReadingRow'));
+  for(const section of [prose,table]){
+    assert.equal((section.match(/ImageSpan\(/g)||[]).length,1);
+    assert.match(section,/span\.kind === 'link'/);
+    assert.match(section,/\.onClick\(\(\) => this\.reference\(this\.item, span\)\)/);
+    assert.doesNotMatch(section,/rail_file|查看引用路径|Text\('文档'\)/);
+  }
+  assert.match(message,/if \(this.paths.length\)[\s\S]*?this\.answerChoice\('答复文件'/);
+  const row=new ReadingRow({role:'assistant',key:'k',turnId:'t',version:'v',text:'文字'});
+  row.answer=row.text;
+  const first={file:{id:1},current:()=>true},second={file:{id:2},current:()=>true},unverified={file:null};
+  const view=Object.assign(new ReadingMessage(),{item:row,mounted:true,answerPaths:()=>[unverified]});
+  view.openAnswer();assert.equal(view.paths.length,0);view.closeAnswer();
+  view.answerPaths=()=>[first,unverified,second];view.openAnswer();assert.equal(view.paths.length,2);
+  view.answerAction('files');assert(view.showingFiles);assert.equal(view.paths[1],second);
+  let opened=false;view.showPath=()=>{opened=true;};view.openPath(unverified);
+  assert.equal(opened,false);assert.equal(view.answerOpen,false);
+});
+
+test('A07 A12 code, malformed and non-web destinations cannot become browser targets', () => {
+  for (const target of ['http:///empty','https://','https://@example.invalid','https://a:b@example.invalid/path',
+    'https://example.invalid:65536','https://ex ample.invalid','https://example.invalid\\@other.invalid',
+    'https://example.invalid/\u202ehost','https://example.invalid/\nline','javascript:alert(1)','file:///demo/a.md',
+    'https://example.invalid/%0aok','https://example.invalid/%5C','https://example.invalid/%invalid','http://example.invalid:0',
+    'data:text/html,1','//example.invalid','ftp://www.example.invalid','www.file','https://example.invalid/'+'a'.repeat(8192)]) {
+    assert.equal(readingWebsite(target),'',target);
+  }
+  for (const raw of ['`www.example.invalid`','~~~text\nhttps://example.invalid\n~~~','[未完](https://example.invalid',
+    '[本地](file:///demo/a.md)','[文档](C:\\www.example.invalid\\note.md)','/docs/www.example.invalid',
+    'abc@www.example.invalid','ftp://www.example.invalid','javascript:https://example.invalid',
+    '[脚本](javascript:alert(1))','![示例](https://example.invalid/img.png)','\\[示例](https://example.invalid)',
+    'https://alice:secret@example.invalid/path','https://example.invalid/\u202ehost']) {
+    assert(!readingBlocks(raw).some(block=>block.spans.some(s=>s.website)),raw);
+  }
+  const [mixed] = readingBlocks('`https://example.invalid/code` 与 https://example.invalid/view');
+  assert.deepEqual(Array.from(mixed.spans,s=>s.kind), ['code','text','website']);
+});
+
+test('A07 a tap asks the system browser only for a current conversation link outside selection or preview', async () => {
+  const wants=[],errors=[];
+  const context={startAbility:async want=>{wants.push(want);}};
+  const view=Object.assign(new ReadingMessage(), {websites:true, getUIContext:()=>({
+    getHostContext:()=>context, getPromptAction:()=>({showToast:m=>errors.push(m.message)})
+  })});
+  const [span]=readingBlocks('www.example.invalid/path')[0].spans;
+  for (const flag of ['selecting','previewOnly','inlineStep']) {
+    view[flag]=true; await view.openWebsite(span); view[flag]=false;
+  }
+  view.ownsRow=()=>false; await view.openWebsite(span);
+  view.ownsRow=()=>true;
+  await view.openWebsite({website:'file:///local'});
+  await view.openWebsite({website:'https://secret@other.invalid'});
+  assert.equal(wants.length,0);
+  await view.openWebsite(span);
+  assert.deepEqual(JSON.parse(JSON.stringify(wants)),[{action:'ohos.want.action.viewData',
+    entities:['entity.system.browsable'],uri:'https://www.example.invalid/path'}]);
+  context.startAbility=async()=>{throw Error('no handler')};
+  await view.openWebsite(span);
+  assert.equal(errors.length,1);
+  assert.match(source('pages/ReadingPage'),/ReadingMessage\(\{ ownsRow: .*websites: true/);
+  assert.match(message,/\.onClick\(\(\) => this\.openWebsite\(span\)\)/);
+  assert.doesNotMatch(message,/\bWeb\(/);
 });
 
 test('A12 text preview preserves Unicode and highlights only the requested source line',()=>{
@@ -188,7 +384,7 @@ test('A12 padded comparison links and images trim Markdown padding without rewri
   assert.deepEqual(Array.from(links.spans.filter(s=>s.reference),s=>s.reference),['/demo/evidence/live/index.html','docs/说明 1.md']);
   assert.equal(image.spans[0].kind,'image');assert.equal(image.spans[0].reference,'/demo/before after.png');
   assert.equal(row.text,raw);
-  for(const value of ['[网页]( https://example.invalid )','![外链]( //example.invalid/a.png )','[空](   )','[残缺]( /demo/a','[路径]( a\tb )']){
+  for(const value of ['[网页]( javascript:alert(1) )','![外链]( //example.invalid/a.png )','[空](   )','[残缺]( /demo/a','[路径]( a\tb )']){
     assert.equal(readingBlocks(value)[0].visible,value);
   }
 });

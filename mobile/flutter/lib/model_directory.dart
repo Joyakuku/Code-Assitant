@@ -7,6 +7,7 @@ const effortLabels = {
   'medium': '中',
   'high': '高',
   'xhigh': '极高',
+  'persistent': '持续',
   'max': 'Max',
   'ultra': 'Ultra',
 };
@@ -28,7 +29,7 @@ class ModelOption {
               v is! String ||
               (deep
                   ? !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(v)
-                  : !effortLabels.containsKey(v)),
+                  : v == 'persistent' || !effortLabels.containsKey(v)),
         )) {
       throw const FormatException('无法核对模型');
     }

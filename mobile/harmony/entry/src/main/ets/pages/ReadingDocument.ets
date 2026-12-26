@@ -13,7 +13,10 @@ import { TypeScale, PageMetrics } from './TypeScale';
 class DocumentPart {
   text: string;
   highlight: boolean;
-  constructor(text: string, highlight: boolean) { this.text = text; this.highlight = highlight; }
+  numberLabel: string;
+  constructor(text: string, highlight: boolean, numberLabel: string = '') {
+    this.text = text; this.highlight = highlight; this.numberLabel = numberLabel;
+  }
 }
 
 // Keep HTML as text. Keep the selected line in its own block
@@ -28,9 +31,11 @@ export class DocumentLines {
   rendered: boolean;
   top: number = 0;
   sourceTop: number = 0;
+  line: number = 0;
+  sourceVisited: boolean = false;
   text: string;
   constructor(text: string, line: number, name: string = '', path: string = '') {
-    this.text = text; this.path = path; this.name = name;
+    this.text = text; this.path = path; this.name = name; this.line = line;
     this.markdown = /\.md$/i.test(name); this.rendered = this.markdown && !line;
     if (!text) { this.note = '空文件'; return; }
     let first = 0, n = 1, chunk = '';
@@ -54,6 +59,49 @@ export class DocumentLines {
     }
     this.sourceTop = this.start;
     if (line) { this.note = line < n ? '第 ' + line + ' 行' : '文件中已没有第 ' + line + ' 行'; }
+  }
+}
+
+// Index only the matching lines. Build text for visible rows on demand.
+// Numbers live in a separate Text so they never enter a source selection.
+class SourceLines implements IDataSource {
+  private listeners: DataChangeListener[] = [];
+  private offsets: number[] = [];
+  private numbers: number[] = [];
+  private text: string = '';
+  private line: number = 0;
+  start: number = 0;
+  revision: number = 0;
+  totalCount(): number { return this.offsets.length; }
+  registerDataChangeListener(listener: DataChangeListener): void { this.listeners.push(listener); }
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    this.listeners = this.listeners.filter((item: DataChangeListener) => item !== listener);
+  }
+  replace(page: DocumentLines, query: string): void {
+    this.offsets = []; this.numbers = []; this.text = page.text; this.line = page.line;
+    this.start = 0; this.revision++;
+    let first = 0, n = 1;
+    while (first < this.text.length) {
+      const lf = this.text.indexOf('\n', first);
+      const end = lf < 0 ? this.text.length : lf;
+      if (!query || this.text.slice(first, end).includes(query)) {
+        if (n === this.line) { this.start = this.offsets.length; }
+        let at = first;
+        do {
+          this.offsets.push(at); this.numbers.push(at === first ? n : -n);
+          at += /[\ud800-\udbff]/.test(this.text.charAt(at + 2047)) ? 2047 : 2048;
+        } while (at < end);
+      }
+      n++; first = end + 1;
+    }
+    this.listeners.forEach((listener: DataChangeListener) => listener.onDataReloaded());
+  }
+  getData(index: number): DocumentPart {
+    const start = this.offsets[index], n = this.numbers[index];
+    const buffer = this.text.slice(start, start + 2048);
+    const lf = buffer.indexOf('\n');
+    const value = lf < 0 ? buffer.replace(/[\ud800-\udbff]$/, '') : buffer.slice(0, lf);
+    return new DocumentPart(value.replace(/\r$/, ''), Math.abs(n) === this.line, n > 0 ? String(n) : '');
   }
 }
 
@@ -101,7 +149,21 @@ export struct ReadingDocument {
   @Prop leading: number = 1.65;
   reader: () => OnlineReader | null = () => null;
   access: () => ReaderSnapshot | null = () => null;
-  register: (back: () => boolean) => void = () => {};
+  register: (back: () => boolean, root: () => number) => void = () => {};
+  @Prop projectFile: boolean = false;
+  @Prop projectWritable: boolean = false;
+  @Prop checkingFile: boolean = false;
+  @Prop attachingFile: boolean = false;
+  referenceFile: () => void = () => {};
+  downloadFile: () => void = () => {};
+  @Prop path: string = '';
+  @Prop saveAvailable: boolean = false;
+  @Prop retryAvailable: boolean = false;
+  retryAnswer: () => void = () => {};
+  @Prop saving: boolean = false;
+  saveAnswer: () => void = () => {};
+  copyPath: () => void = () => {};
+  more: () => MenuElement[] = () => [];
   @State private page: DocumentLines = new DocumentLines('', 0);
   @State private rendered: boolean = false;
   @State private preview: ReadingBlock | null = null;
@@ -110,22 +172,31 @@ export struct ReadingDocument {
   @State private status: string = '';
   private history: DocumentLines[] = [];
   private blocks: MarkdownSource = new MarkdownSource();
+  private source: SourceLines = new SourceLines();
+  private sourceScroll: Scroller = new Scroller();
+  @State private filter: string = '';
+  @State private emptyFilter: boolean = false;
+  private filterTimer: number = -1;
+  private indexed: boolean = false;
   private stream: OnlineReader | null = null;
   private epoch: number = 0;
   private restore: number = -1;
   private scroll: Scroller = new Scroller();
   private row: ReadingRow = new ReadingRow({ 'role': 'assistant' });
   aboutToAppear(): void {
-    this.register(() => this.back()); this.show(this.content);
+    this.register(() => this.back(), () => !this.history.length && !this.picture && !this.preview && !this.status ? this.epoch : -1);
+    this.show(this.content);
   }
-  aboutToDisappear(): void { this.reset(); this.register(() => false); }
+  aboutToDisappear(): void { this.reset(); this.register(() => false, () => -1); }
   private reset(): void {
-    clearTimeout(this.restore);
+    clearTimeout(this.restore); clearTimeout(this.filterTimer);
     this.epoch++; this.stream?.cancel(); this.stream = null; this.status = ''; this.preview = null;
     const image = this.picture; this.picture = null; image?.release().catch(() => {});
   }
   private show(page: DocumentLines): void {
     this.reset(); this.page = page; this.rendered = page.rendered; this.label = page.name;
+    this.indexed = false; this.filter = ''; this.emptyFilter = false;
+    if (!this.rendered) { this.indexSource(); }
     const epoch = this.epoch, top = page.top;
     if (page.rendered) {
       this.restore = setTimeout(() => {
@@ -141,9 +212,26 @@ export struct ReadingDocument {
   }
   private switchMode(rendered: boolean): void {
     if (this.rendered === rendered) { return; }
+    if (!rendered && !this.indexed) { this.indexSource(); }
     this.getUIContext().animateTo({ duration: reducedMotion() ? 0 : 150, curve: Curve.EaseOut }, () => {
       this.page.rendered = rendered; this.rendered = rendered;
     });
+  }
+  private indexSource(): void {
+    this.source.replace(this.page, this.filter); this.indexed = true;
+    this.emptyFilter = !!this.filter && !this.source.totalCount();
+    if (!this.page.sourceVisited) { this.page.sourceTop = this.source.start; this.page.sourceVisited = true; }
+  }
+  private filterLines(value: string): void {
+    clearTimeout(this.filterTimer); this.filter = value;
+    const epoch = this.epoch, original = this.page, top = original.sourceTop;
+    this.filterTimer = setTimeout(() => {
+      if (this.epoch !== epoch || this.page !== original || this.filter !== value) { return; }
+      this.indexSource();
+      if (!this.rendered && this.source.totalCount()) {
+        this.sourceScroll.scrollToIndex(value ? 0 : top, false, ScrollAlign.START);
+      }
+    }, value ? 120 : 0);
   }
   private async visit(span: ReadingSpan): Promise<void> {
     if (this.stream) { return; }
@@ -179,6 +267,29 @@ export struct ReadingDocument {
     } catch { if (epoch === this.epoch) { this.status = '无法预览，请检查文件位置和访问权限'; } }
     finally { if (epoch === this.epoch) { this.stream = null; } }
   }
+  @Builder
+  private fileAction(label: string, icon: Resource, run: () => void, menu: MenuElement[] = []) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: PageMetrics.control }) {
+        SymbolGlyph(icon).fontSize(TypeScale.inlineIcon).fontColor([$r('app.color.subtle')]).accessibilityLevel('no')
+        Text(label).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.ink')).layoutWeight(1)
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(TypeScale.caption)
+          .fontColor([$r('app.color.subtle')]).accessibilityLevel('no')
+      }.width('100%')
+    }.width('100%').constraintSize({ minHeight: PageMetrics.touch }).backgroundColor(Color.Transparent)
+      .enabled(!this.saving).accessibilityText(label).onClick(run).bindMenu(menu)
+  }
+  @Builder
+  private mode(label: string, rendered: boolean) {
+    Button({ type: ButtonType.Normal }) {
+      Text(label).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+        .fontWeight(this.rendered === rendered ? TypeScale.bodyWeight : FontWeight.Regular)
+        .fontColor(this.rendered === rendered ? $r('app.color.link') : $r('app.color.ink'))
+    }.layoutWeight(1).constraintSize({ minHeight: 40 }).borderRadius(20)
+      .backgroundColor(this.rendered === rendered ? $r('app.color.paper') : Color.Transparent)
+      .accessibilityText(label + (this.rendered === rendered ? '，已选择' : ''))
+      .onClick(() => this.switchMode(rendered))
+  }
   build() {
     Column({ space: PageMetrics.pair }) {
       if (this.preview) {
@@ -188,19 +299,30 @@ export struct ReadingDocument {
         Text(this.label).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).maxLines(2)
         ReadingPicture({ picture: this.picture, label: this.label }).layoutWeight(1).width('100%')
       } else {
+        if (this.path && !this.history.length) {
+          Text(this.path).fontSize(TypeScale.caption).lineHeight(TypeScale.captionLine)
+            .fontColor($r('app.color.subtle')).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
+            .padding({ left: PageMetrics.group, right: PageMetrics.group })
+        }
         if (this.page.markdown) {
-          Row({ space: PageMetrics.small }) {
-            ActionButton({ label: '渲染', quiet: this.rendered === false, secondary: true, action: () => this.switchMode(true) })
-            ActionButton({ label: '源码', quiet: this.rendered, secondary: true, action: () => this.switchMode(false) })
-            if (this.history.length) {
-              Text(this.label).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).layoutWeight(1)
-                .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-          }.width('100%').padding({ left: PageMetrics.control, right: PageMetrics.control })
+          if (this.history.length) {
+            Text(this.label).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).padding({ left: PageMetrics.group, right: PageMetrics.group })
+          }
+          Row() {
+            this.mode('预览文档', true)
+            this.mode('查看源码', false)
+          }.padding(PageMetrics.small).backgroundColor($r('app.color.panel')).borderRadius(PageMetrics.inset)
+            .margin({ left: PageMetrics.group, right: PageMetrics.group })
         }
         if (this.status || this.page.note && (!this.rendered || !this.page.text)) {
           Text(this.status || this.page.note).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
             .padding({ left: PageMetrics.group, right: PageMetrics.group })
+          if (this.retryAvailable && !this.status && !this.history.length) {
+            ActionButton({ label: '重新读取', secondary: true, available: !this.saving, action: this.retryAnswer })
+              .margin({ left: PageMetrics.group })
+          }
         }
         if (this.rendered) {
           List({ initialIndex: this.page.top, scroller: this.scroll }) {
@@ -215,20 +337,85 @@ export struct ReadingDocument {
             .onScrollIndex((first: number) => { this.page.top = Math.max(first, 0); })
             .transition(TransitionEffect.OPACITY)
         } else {
-          List({ initialIndex: this.page.sourceTop }) {
-            ForEach(this.page.parts, (part: DocumentPart) => {
+          Search({ value: this.filter, placeholder: '筛选行' }).height(PageMetrics.touch)
+            .fontColor($r('app.color.ink')).backgroundColor($r('app.color.panel')).borderRadius(PageMetrics.corner)
+            .margin({ left: PageMetrics.group, right: PageMetrics.group }).onChange((query: string) => this.filterLines(query))
+          if (this.emptyFilter) {
+            Text('没有匹配的行').fontSize(TypeScale.note).fontColor($r('app.color.subtle')).padding({ left: PageMetrics.group })
+          }
+          List({ initialIndex: this.filter ? 0 : this.page.sourceTop, scroller: this.sourceScroll }) {
+            LazyForEach(this.source, (part: DocumentPart) => {
               ListItem() {
-                Text(part.text || ' ').width('100%').fontFamily('monospace').fontSize(this.codeSize)
-                  .lineHeight(String(this.codeSize * 1.55) + 'fp').fontColor($r('app.color.ink'))
-                  .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
+                Row({ space: PageMetrics.pair }) {
+                  Text(part.numberLabel).fontFamily('monospace').fontSize(this.codeSize)
+                    .lineHeight(String(this.codeSize * 1.55) + 'fp').fontColor($r('app.color.subtle'))
+                    .constraintSize({ minWidth: 28, maxWidth: '25%' }).textAlign(TextAlign.End)
+                  Text(part.text || ' ').layoutWeight(1).fontFamily('monospace').fontSize(this.codeSize)
+                    .lineHeight(String(this.codeSize * 1.55) + 'fp').fontColor($r('app.color.ink'))
+                    .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
+                }.width('100%').alignItems(VerticalAlign.Top)
                   .backgroundColor(part.highlight ? $r('app.color.search_match') : Color.Transparent)
               }
-            }, (_part: DocumentPart, i: number) => this.page.path + ':' + i)
-          }.width('100%').layoutWeight(1).padding({ left: PageMetrics.group, right: PageMetrics.group })
-            .onScrollIndex((first: number) => { this.page.sourceTop = Math.max(first, 0); })
+            }, (_part: DocumentPart, i: number) => String(this.source.revision) + ':' + i)
+          }.layoutWeight(1).padding(PageMetrics.pair).backgroundColor($r('app.color.panel')).borderRadius(PageMetrics.corner)
+            .margin({ left: PageMetrics.group, right: PageMetrics.group }).cachedCount(4)
+            .onScrollIndex((first: number) => { if (!this.filter) { this.page.sourceTop = Math.max(first, 0); } })
             .transition(TransitionEffect.OPACITY)
+          ActionButton({ label: '清除行筛选', secondary: true, quiet: true, action: () => this.filterLines('') })
+            .margin({ left: PageMetrics.group })
+        }
+        if (this.projectFile && !this.history.length && !this.status) {
+          ProjectFileActions({ writable: this.projectWritable, checking: this.checkingFile, attaching: this.attachingFile,
+            reference: this.referenceFile, download: this.downloadFile })
+        } else if (this.path && !this.history.length) {
+          Scroll() {
+            Column() {
+              Divider().color($r('app.color.separator'))
+              if (this.saveAvailable) {
+                this.fileAction(this.saving ? '正在另存' : '另存答复文件', $r('sys.symbol.arrow_down'), this.saveAnswer)
+              }
+              this.fileAction('复制路径', $r('sys.symbol.doc_text_on_doc_text'), this.copyPath)
+              if (this.more().length) {
+                this.fileAction('更多答复操作', $r('sys.symbol.ellipsis_bubble'), () => {}, this.more())
+              }
+            }.width('100%')
+          }.width('100%').constraintSize({ maxHeight: '34%' }).padding({ left: PageMetrics.group, right: PageMetrics.group })
         }
       }
     }.width('100%').height('100%').alignItems(HorizontalAlign.Start)
+  }
+}
+
+@Component
+export struct ProjectFileActions {
+  @Prop writable: boolean = false;
+  @Prop checking: boolean = false;
+  @Prop attaching: boolean = false;
+  reference: () => void = () => {};
+  download: () => void = () => {};
+  @Builder
+  private action(label: string, quote: boolean) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: PageMetrics.control }) {
+        if (quote) {
+          Text('❞').fontSize(TypeScale.inlineIcon).fontColor($r('app.color.subtle')).accessibilityLevel('no')
+        } else {
+          SymbolGlyph($r('sys.symbol.arrow_down')).fontSize(TypeScale.inlineIcon)
+            .fontColor([$r('app.color.subtle')]).accessibilityLevel('no')
+        }
+        Text(label).layoutWeight(1).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.ink'))
+        SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(TypeScale.caption)
+          .fontColor([$r('app.color.subtle')]).accessibilityLevel('no')
+      }.width('100%')
+    }.width('100%').constraintSize({ minHeight: PageMetrics.touch }).backgroundColor(Color.Transparent)
+      .accessibilityText(label).enabled(!this.checking && !this.attaching).onClick(quote ? this.reference : this.download)
+  }
+  build() {
+    Scroll() {
+      Column() {
+        if (this.writable) { this.action(this.attaching ? '正在核对引用' : '引用到对话', true) }
+        this.action(this.checking ? '正在核对' : '下载文件', false)
+      }.width('100%')
+    }.width('100%').constraintSize({ maxHeight: '34%' }).padding({ left: PageMetrics.group, right: PageMetrics.group })
   }
 }

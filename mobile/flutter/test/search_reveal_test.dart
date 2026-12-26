@@ -72,7 +72,12 @@ void main() {
       }
       await t.pumpWidget(MaterialApp(home: home));
       await t.pumpAndSettle();
-      await tap(t, find.byTooltip(mode == 'window' ? '搜索窗口内容' : '搜索侧聊内容'));
+      if (mode == 'window') {
+        await tap(t, find.byTooltip('搜索窗口内容'));
+      } else {
+        await tap(t, find.text('侧聊操作'));
+        await tap(t, find.text('搜索侧聊内容'));
+      }
       await t.enterText(find.byType(TextField).last, '定位标记');
       await t.pumpAndSettle();
       await tap(t, find.text('回复'));

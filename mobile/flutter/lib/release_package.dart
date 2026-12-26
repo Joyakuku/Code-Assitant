@@ -7,20 +7,37 @@ import 'package:flutter/foundation.dart' show compute;
 import 'transport.dart';
 
 const _trustedKey = 'kErkXJSNnqbPSO30gFpBhWiJTowzxqcLc91OcTLq8QI=';
+const _officialPackage = 'io.github.try2love.code_assistant.preview';
+const _previousPackage = 'io.github.try2love.code_assistant';
+const _officialSigner =
+    'bfc9633b56bdca566bab462b73e265eabe7fa919195329da0f350c819d8eef44';
 const _publicSigner =
     '673fe0b48847a15c9d20fb6d4fd442a9f7f191e09af6decf1f106e5fcab991df';
 const _maxApk = 512 * 1024 * 1024;
 final _digest = RegExp(r'^[0-9a-f]{64}$');
 
 class InstalledApp {
-  const InstalledApp(this.version, this.build, this.signer, this.cache);
+  const InstalledApp(
+    this.version,
+    this.build,
+    this.signer,
+    this.cache, {
+    this.package = _previousPackage,
+  });
+  final String package;
   final String version, signer, cache;
   final int build;
-  String get channel => signer == _publicSigner ? 'public' : 'local';
+  bool get official => package == _officialPackage && signer == _officialSigner;
+  String get channel =>
+      official || (package == _previousPackage && signer == _publicSigner)
+      ? 'public'
+      : 'local';
   static Future<InstalledApp> read() async {
     final info = (await PrivateTransport.channel
         .invokeMapMethod<String, dynamic>('releaseInfo'))!;
-    if (!_digest.hasMatch(str(info['signer'])) || str(info['cache']).isEmpty) {
+    if (!const {_officialPackage, _previousPackage}.contains(info['package']) ||
+        !_digest.hasMatch(str(info['signer'])) ||
+        str(info['cache']).isEmpty) {
       throw const FormatException();
     }
     return InstalledApp(
@@ -28,6 +45,7 @@ class InstalledApp {
       info['build'],
       info['signer'],
       info['cache'],
+      package: info['package'],
     );
   }
 }
@@ -108,8 +126,12 @@ class Release {
                 channel != 'public' ||
                 data['gatewayBuild'] is! int ||
                 data['gatewayBuild'] < 0) ||
-        item['package'] !=
-            (android ? 'io.github.try2love.code_assistant' : 'Code-Assitant') ||
+        (android
+            ? !const {
+                _officialPackage,
+                _previousPackage,
+              }.contains(item['package'])
+            : item['package'] != 'Code-Assitant') ||
         item['build'] is! int ||
         item['size'] is! int ||
         item['targets'] is! List ||
@@ -131,6 +153,7 @@ class Release {
         !const {'public', 'local'}.contains(channel)) {
       throw const FormatException();
     }
+    package = item['package'];
     compatible =
         data['compatible'] == true &&
         item['minProtocol'] <= 1 &&
@@ -138,6 +161,7 @@ class Release {
   }
   final Json data;
   final String channel, platform;
+  late final String package;
   late final bool compatible;
   String get version => str(data['version']);
   int get seq => data['seq'];

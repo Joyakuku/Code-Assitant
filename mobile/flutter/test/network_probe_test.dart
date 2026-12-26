@@ -78,6 +78,7 @@ void main() {
       expect(io.count, 0);
       await t.tap(find.text('测试当前网络'));
       await t.pump();
+      await t.pump();
       expect(io.count, 1);
       expect(find.textContaining('测试中'), findsOneWidget);
       for (var i = 1; i < 5; i++) {
@@ -98,6 +99,39 @@ void main() {
       await work.disconnect();
     },
   );
+  testWidgets('degraded route retests explicitly and stops on back', (t) async {
+    await connect();
+    io.responses.add(const SocketException('secret'));
+    await t.pumpWidget(MaterialApp(home: SettingsPage(work, work.connection)));
+    await t.tap(find.text('电脑与连接'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('私网连接'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('系统 Serve'), findsOneWidget);
+    expect(io.count, 0);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    await t.tap(find.text('测试当前网络'));
+    await t.pump();
+    for (var i = 0; i < 5; i++) {
+      await t.pump(const Duration(milliseconds: 150));
+    }
+    await t.pumpAndSettle();
+    expect(find.text('网络测试异常'), findsOneWidget);
+    expect(find.textContaining('secret'), findsNothing);
+    expect(io.count, 5);
+    await t.tap(find.text('重新测试'));
+    await t.pump();
+    expect(io.count, 6);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 2));
+    expect(io.count, 6);
+    expect(io.writes, isEmpty);
+    await t.pumpWidget(const SizedBox());
+    await work.disconnect();
+  });
+
   testWidgets('timeouts and packet loss are bounded and distinguishable', (
     t,
   ) async {

@@ -8,6 +8,13 @@ import { TypeScale, PageMetrics } from './TypeScale';
 export struct ReadingPicture {
   picture: image.PixelMap | null = null;
   @Prop label: string = '';
+  @Prop tools: boolean = false;
+  @Prop canMark: boolean = false;
+  @Prop canSave: boolean = false;
+  @Prop saving: boolean = false;
+  @Prop interrupted: boolean = false;
+  markPhoto: () => void = () => {};
+  savePhoto: () => void = () => {};
   @State zoom: number = 1;
   @State failed: boolean = false;
   private scroller: Scroller = new Scroller();
@@ -37,7 +44,44 @@ export struct ReadingPicture {
       this.scroller.scrollTo({ xOffset: this.targetX, yOffset: this.targetY, animation: false });
     }
   }
+  private adjust(scale: number): void {
+    this.positioning = false;
+    this.zoom = Math.max(1, Math.min(5, scale));
+  }
   build() {
+    if (this.tools) {
+      Column() {
+        Stack() {
+          this.viewport()
+        }.width('100%').aspectRatio(1.18).constraintSize({ maxHeight: '78%' })
+          .backgroundColor($r('app.color.panel')).borderRadius(PageMetrics.group).clip(true)
+        Scroll() {
+          Row() {
+            this.tool('缩小', this.zoom > 1, () => this.adjust(this.zoom - 0.5))
+            this.tool('适配', true, () => this.adjust(1))
+            this.tool('放大', this.zoom < 5, () => this.adjust(this.zoom + 0.5))
+            if (this.canMark) {
+              this.tool('标注', !this.saving && !this.interrupted, this.markPhoto)
+            }
+            if (this.canSave) {
+              this.tool(this.saving ? '正在另存' : '另存图片', !this.saving && !this.interrupted, this.savePhoto)
+            }
+          }
+        }.width('100%').align(Alignment.Start).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+      }.width('100%').height('100%').padding({ left: PageMetrics.group, right: PageMetrics.group })
+    } else {
+      this.viewport()
+    }
+  }
+  @Builder
+  private tool(label: string, available: boolean, run: () => void) {
+    Button(label, { type: ButtonType.Normal }).fontSize(TypeScale.note).fontWeight(FontWeight.Normal)
+      .fontColor($r('app.color.link')).backgroundColor(Color.Transparent).enabled(available)
+      .constraintSize({ minWidth: PageMetrics.touch, minHeight: PageMetrics.touch })
+      .padding({ left: PageMetrics.control, right: PageMetrics.control }).onClick(() => { if (available) { run(); } })
+  }
+  @Builder
+  private viewport() {
     if (this.failed) {
       Scroll() {
         Text('无法显示图片，请返回后重新打开。').fontColor($r('app.color.subtle'))

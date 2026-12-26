@@ -58,6 +58,7 @@ void main() {
       ),
     );
     await tap(t, find.text('进入侧聊'));
+    if (temporary) await tap(t, find.text('临时侧聊'));
     await tap(t, find.text(temporary ? '临时验证方案' : io.title));
     await t.enterText(find.byType(TextField), '侧聊草稿');
     await t.pumpAndSettle();

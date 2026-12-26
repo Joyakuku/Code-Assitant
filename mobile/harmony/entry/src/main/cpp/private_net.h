@@ -23,11 +23,14 @@ static napi_value PrivateNet(napi_env env, napi_callback_info info) {
     } else {
         static auto input = reinterpret_cast<char *(*)(const char *)>(dlsym(library, "BridgeInput"));
         static auto start = reinterpret_cast<int (*)(const char *, uint8_t *)>(dlsym(library, "BridgeStart"));
-        static auto forget = reinterpret_cast<int (*)(const char *)>(dlsym(library, "BridgeForget"));
         static auto stop = reinterpret_cast<void (*)()>(dlsym(library, "BridgeStop"));
         static auto suspendNode = reinterpret_cast<int (*)()>(dlsym(library, "BridgeSuspend"));
         static auto resumeNode = reinterpret_cast<int (*)(const char *)>(dlsym(library, "BridgeResume"));
         static auto status = reinterpret_cast<char *(*)(int)>(dlsym(library, "BridgeStatus"));
+        // A recovery request is bound to the exact failed start, never a caller-supplied path.
+        static std::mutex identityLock;
+        static std::string identityPath;
+        static struct stat identityInfo {};
         if (start && stop && status) {
             if (command == "revision") {
                 static auto revision = reinterpret_cast<long long (*)()>(dlsym(library, "BridgePhaseRevision"));
@@ -45,12 +48,37 @@ static napi_value PrivateNet(napi_env env, napi_callback_info info) {
             } else if (command == "status" || command == "login") {
                 char *value = status(command == "login");
                 if (value) { reply = value; free(value); }
-            } else if (forget && command.rfind("forget|/", 0) == 0) {
-                if (forget(command.c_str() + 7)) { reply = "forgotten"; }
+            } else if (command.rfind("backup|", 0) == 0) {
+                std::lock_guard<std::mutex> lock(identityLock);
+                auto revision = reinterpret_cast<long long (*)()>(dlsym(library, "BridgePhaseRevision"));
+                char *phase = status(0);
+                const bool failed = phase && std::strcmp(phase, "storage") == 0;
+                free(phase);
+                struct stat current {};
+                if (failed && revision && command == "backup|" + std::to_string(revision()) &&
+                    !identityPath.empty() && lstat(identityPath.c_str(), &current) == 0 &&
+                    S_ISREG(current.st_mode) && current.st_size > 0 && current.st_nlink == 1 &&
+                    current.st_dev == identityInfo.st_dev && current.st_ino == identityInfo.st_ino &&
+                    current.st_size == identityInfo.st_size && current.st_mtim.tv_sec == identityInfo.st_mtim.tv_sec &&
+                    current.st_mtim.tv_nsec == identityInfo.st_mtim.tv_nsec) {
+                    const std::string backup = identityPath + ".backup";
+                    if (renameat2(AT_FDCWD, identityPath.c_str(), AT_FDCWD, backup.c_str(), RENAME_NOREPLACE) == 0) {
+                        identityPath.clear();
+                        reply = "retained";
+                    } else {
+                        reply = errno == EEXIST ? "exists" : "failed";
+                    }
+                }
             } else if (!command.empty() && command.front() == '/') {
                 std::array<uint8_t, 32> key {};
-                if (!VaultKey(key, "bridge-tsnet-key-v1")) { reply = "storage"; }
-                else if (start(command.c_str(), key.data())) { reply = "starting"; }
+                std::lock_guard<std::mutex> lock(identityLock);
+                const std::string path = command.substr(0, command.find('|')) + "/private-net/identity.bin";
+                struct stat info {};
+                reply = VaultKey(key, path, info);
+                if (reply.empty()) {
+                    reply = start(command.c_str(), key.data()) ? "starting" : "failed";
+                    if (reply == "starting") { identityPath = path; identityInfo = info; }
+                }
                 volatile uint8_t *secret = key.data();
                 for (size_t i = 0; i < key.size(); ++i) { secret[i] = 0; }
             }

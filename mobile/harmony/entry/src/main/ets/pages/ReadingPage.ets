@@ -1,3 +1,5 @@
+import { ReadRecovery } from '../services/ReadRecovery';
+import { SideHeader } from './SideChoice';
 import { ReadingFrames } from '../services/ReadingProbe';
 import { patchRows } from '../services/RowUpdates';
 import { Motion } from './Motion';
@@ -11,6 +13,12 @@ import { PicturePreview } from '../services/PicturePreview';
 import { ApprovalPanel } from './ApprovalPanel';
 import { Approval, ApprovalQuestion } from '../services/Approval';
 import { DraftPanel } from './DraftPanel';
+import { sameWriter } from '../services/NativeCommands';
+import { AnswerBranch } from '../services/AnswerBranch';
+import { AnswerReference, answerReferences } from '../services/AnswerReferences';
+import { AnswerFile } from '../services/AnswerFile';
+import { HistoryImageGrant } from '../services/HistoryImageGrant';
+import { common } from '@kit.AbilityKit';
 import { ConversationInput } from './ConversationInput';
 import { DraftTransfer } from '../services/DraftTransfer';
 import { SideTransfer } from '../services/SideTransfer';
@@ -18,18 +26,25 @@ import { NativeDraft } from '../services/NativeDraft';
 import { SketchBoard } from './SketchBoard';
 import { image } from '@kit.ImageKit';
 import { HistoryTransfer } from '../services/HistoryTransfer';
+import { OfflineSelection } from '../services/OfflineCapture';
+import { OfflineCleanup } from '../services/OfflineCleanup';
+import { OfflineAttachments } from './OfflineAttachments';
 import { ReadingMetrics } from '../services/ReadingMetrics';
-import { OnlineReader, ReaderSnapshot, SessionTarget } from '../services/OnlineReader';
+import { OnlineReader, ReaderSnapshot, ReadingHint, SessionTarget } from '../services/OnlineReader';
+import { AgentCapsule } from './AgentCapsule';
+import { AgentNotice, AgentNoticeTracker } from '../services/AgentNotice';
 import { TypeScale, PageMetrics } from './TypeScale';
 import { LengthMetrics } from '@kit.ArkUI';
 import { ArchiveAccount, ArchiveObject, OfflineArchive } from '../services/OfflineArchive';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { ReadingPreview } from './ReadingPreview';
-import { groupProcessSteps, processSummary, foldReadingTurns, ReadingBlock, ReadingSpan, readingLine, ReadingStyle, readingClock, activityText, ProcessChoices, ArchiveReader, ReadingPage, ReadingRoute, ReadingRow, ReadingWindow } from '../services/ArchiveReader';
+import { groupProcessSteps, processSummary, foldReadingTurns, ReadingBlock, ReadingSpan, readingLine, ReadingStyle, readingClock, ProcessChoices, ArchiveReader, ReadingPage, ReadingRoute, ReadingRow, ReadingWindow } from '../services/ArchiveReader';
 import { ActionButton, ReadingAction } from './ActionButton';
 import { ReadingMessage } from './ReadingMessage';
 import { ReadingPicture } from './ReadingPicture';
-import { ReadingProcess, TurnDisclosure, ReadingFileSummary } from './ReadingProcess';
+import { ReadingProcess, ReadingProcessDetail, ProcessInspection, TurnDisclosure, ReadingFileSummary } from './ReadingProcess';
+import { CommandRead } from '../services/CommandWindow';
+import { TurnReview } from '../services/TurnReview';
 import { TurnShelf, TurnDiffPanel } from './TurnShelf';
 
 class ReadingSource implements IDataSource {
@@ -215,7 +230,16 @@ class ReadingSource implements IDataSource {
       if (prior) { row.retainProcess(prior); }
     }
   }
+  indexOf(item: ReadingRow): number { return this.items.indexOf(item); }
   containsKey(key: string): boolean { return this.rendered.has(key); }
+  hasChangeCard(item: ReadingRow): boolean {
+    // A refresh can retain the displayed row even when the proof was replaced.
+    // Match the whole loaded list, never the viewport or mounted LazyForEach cells.
+    return this.items.some((row: ReadingRow) => row.role === 'event' && row.kind === 'fileChanges' &&
+      row.key === item.key && row.version === item.version && row.turn === item.turn &&
+      row.completed && row.changes.length > 0);
+  }
+  answerPaths(end: ReadingRow): AnswerReference[] { return answerReferences(this.items, end); }
   contains(item: ReadingRow): boolean {
     return this.items.includes(item) || this.items.some((group: ReadingRow) => group.sections?.includes(item));
   }
@@ -260,6 +284,22 @@ class ReadingSource implements IDataSource {
   }
 }
 
+// Stable coordinates only. Evicting a page does not retain its text, proof
+// or a display-list index which could silently point to another message.
+class SearchMark {
+  key: string;
+  version: string;
+  part: string;
+  cursor: string;
+  constructor(row: ReadingRow, cursor: string = '') {
+    this.key = row.original?.key || row.key; this.version = row.version;
+    this.part = row.key; this.cursor = cursor;
+  }
+  matches(row: ReadingRow): boolean {
+    return row.key === this.part && row.version === this.version && (row.original?.key || row.key) === this.key;
+  }
+}
+
 interface ReadingParent {
   route: ReadingRoute;
   proof: ReaderSnapshot;
@@ -269,12 +309,19 @@ interface ReadingParent {
   previous: string;
 }
 
+interface FoldPosition {
+  index: number;
+  offset: number;
+  current: () => boolean;
+}
+
 @Component
 export struct NativeReadingPage {
   @Prop resumeAction: string = '';
   resumeTap: () => void = () => {};
-  @Prop readingOnly: boolean = false;
+  @Prop @Watch('readingAccessChanged') readingOnly: boolean = false;
   @Prop auxiliary: boolean = false;
+  windowCurrent: () => boolean = () => false;
   @Prop connectionNote: string = '';
   @Prop connectionAction: string = '';
   connectionTap: () => void = () => {};
@@ -365,12 +412,15 @@ export struct NativeReadingPage {
     if (width === this.readingWidth && height === this.readingHeight) { return; }
     const measured = this.readingWidth > 0;
     this.readingWidth = width; this.readingHeight = height;
-    this.gutter = this.side ? 0 : width >= 600 ? 24 : 16;
+    // Use the reader's width, so opening the keyboard never switches margins.
+    const main = !this.auxiliary && !!(this.initialProof || this.initialPage);
+    const gutter = this.side ? 0 : width < 600 ? 16 : main ? 40 : 24;
+    const reflow = this.gutter !== gutter;
     const wide = width > 720;
     const pinned = measured && this.canKeepEnd();
-    if (wide !== this.wide) {
+    if (wide !== this.wide || reflow) {
       this.wide = wide;
-      this.applyStyle(measured && !pinned && !this.scrolling && !this.finding && !this.approvals.length);
+      this.applyStyle(measured && !pinned && !this.scrolling && !this.finding && !this.approvals.length, gutter);
     }
     if (pinned) { this.keepEnd(); }
   }
@@ -383,18 +433,21 @@ export struct NativeReadingPage {
     this.fontScale = scale;
   }
   private styleChanged(): void {
-    const body = this.bodySize;
+    const body = this.bodySize, wrap = this.codeWrap, disclosure = this.processDefault;
     const pinned = this.canKeepEnd();
     this.applyStyle(!pinned);
-    if (pinned && body !== this.bodySize) { this.keepEnd(true); }
+    if (pinned && (body !== this.bodySize || wrap !== this.codeWrap || disclosure !== this.processDefault)) {
+      this.keepEnd(true);
+    }
   }
-  private applyStyle(preserve: boolean): void {
+  private applyStyle(preserve: boolean, gutter: number = this.gutter): void {
     const style = new ReadingStyle(this.display, this.wide);
     const anchor = preserve && !this.loading && !this.catalog && !this.empty && !this.failed &&
-      (this.bodySize !== style.body || this.codeSize !== style.code || this.leading !== style.leading ||
+      (this.gutter !== gutter || this.bodySize !== style.body || this.codeSize !== style.code || this.leading !== style.leading ||
         this.processPercent !== style.percent || this.inputOpen !== style.inputOpen || this.outputOpen !== style.outputOpen ||
         this.processDefault !== style.processDefault || this.codeWrap !== style.wrap);
     if (anchor) { this.remember(); }
+    this.gutter = gutter;
     this.bodySize = style.body; this.codeSize = style.code; this.leading = style.leading;
     this.inputOpen = style.inputOpen; this.outputOpen = style.outputOpen;
     this.processDefault = style.processDefault; this.codeWrap = style.wrap;
@@ -402,12 +455,17 @@ export struct NativeReadingPage {
     if (anchor) { this.restore(this.revision); }
   }
   allowDraft: boolean = false;
-  registerResume: (flush: () => Promise<boolean>, check: () => Promise<boolean>) => void = () => {};
+  allowCopyDraft: boolean = false;
+  registerResume: (flush: () => Promise<boolean>, check: () => Promise<boolean>, copy?: () => boolean) => void = () => {};
+  localAllowed: () => boolean = () => false;
+  @State private copyStamp: number = 0;
+  @State private savedFilesOpen: boolean = false;
+  private savedFilesBack: () => void = () => {};
   private flushDraft: () => Promise<boolean> = async () => true;
   @State draft: NativeDraft | null = null;
   @State draftFailure: boolean = false;
   private saveDraft: () => Promise<boolean> = async () => true;
-  private quoteDraft: (text: string, key: string) => void = () => {};
+  private quoteDraft: (text: string, key: string) => boolean = () => false;
   private leaving: boolean = false;
   private async leaveDraft(next: () => void): Promise<void> {
     if (!this.draft) { next(); return; }
@@ -419,10 +477,13 @@ export struct NativeReadingPage {
     } finally { this.leaving = false; }
   }
   private async openDraft(route: ReadingRoute, revision: number): Promise<void> {
-    if (!this.allowDraft || !this.archive || this.account.status !== 'valid' || this.initialPage || this.initialProof ||
+    if ((!this.allowDraft && !this.allowCopyDraft) || !this.archive || this.account.status !== 'valid' || this.initialPage || this.initialProof ||
         this.snapshot || route.mode !== 'recent' || this.draft || revision !== this.revision) { return; }
     try {
-      const editor = new NativeDraft(this.archive, this.account, route.session, this.title);
+      const archive = this.archive;
+      const owner = await archive.serial(() => archive.copyOwner(this.account, route.session)) as string;
+      if (owner ? !this.allowCopyDraft : !this.allowDraft) { return; }
+      const editor = new NativeDraft(archive, this.account, route.session, this.title, false, owner);
       await editor.open();
       if (revision === this.revision && !this.snapshot && !this.checking) {
         this.draft = editor;
@@ -434,7 +495,11 @@ export struct NativeReadingPage {
   verifiedProof: () => ReaderSnapshot | null = () => null;
   verifiedOnline: () => OnlineReader | null = () => null;
   verifiedAttempt: () => string = () => '';
-  canCreate: () => boolean = () => true;
+  @Prop canCreate: boolean = false;
+  @Prop canForkAnswer: boolean = false;
+  forkAnswer: (target: AnswerBranch) => void = () => {};
+  @Prop directorySubtitle: string = '';
+  @State private atStart: boolean = false;
   cachePage: (proof: ReaderSnapshot, visible: ReadingRow[]) => void = () => {};
   @State initialProof: ReaderSnapshot | null = null;
   side: boolean = false;
@@ -479,8 +544,13 @@ export struct NativeReadingPage {
     }
   }
   private updateInput: () => void = () => {};
-  private quoteInput: (text: string, key: string) => void = () => {};
+  private quoteInput: (text: string, key: string) => boolean = () => false;
   private inputBack: () => boolean = () => false;
+  private draftInput(): ReaderSnapshot | null {
+    if (this.connectAvailable && this.attached && !this.interrupted && !this.historyOpen &&
+        this.proof?.prepareDesktop) { return this.proof; }
+    return this.currentInput();
+  }
   private currentInput(): ReaderSnapshot | null {
     return this.attached && (this.composeReady || this.sideReady) && !this.interrupted ? this.proof : null;
   }
@@ -501,20 +571,35 @@ export struct NativeReadingPage {
   }
   private postponed: Set<string> = new Set();
   private showQuestion(card: Approval): void {
-    if (this.readingOnly || !card.questions.length || this.turnDiff || this.composing || !this.presented || this.interrupted || this.responding || this.stopping || this.queueOpen || this.imageName ||
+    if (this.readingOnly || !card.questions.length || this.turnDiff || !this.presented || this.interrupted || this.responding || this.stopping || this.queueOpen || this.imageName ||
         this.previewBlock || this.finding || this.historyOpen || !this.canPrepend ||
         !this.approvals.some((entry: Approval) => entry.version === card.version && entry.id === card.id)) { return; }
+    this.pendingReview = false;
     this.questionVersion = card.version;
+    // Only an explicit tap can reach this point while editing.
+    if (this.composing) {
+      try { this.getUIContext().getFocusController().clearFocus(); } catch { /* Editor already detached. */ }
+    }
   }
   private deferQuestion(): void {
     if (this.responding) { return; }
     this.postponed.add(this.questionVersion); this.questionVersion = '';
+    if (!this.side && this.questionCards().length) { this.pendingReview = true; }
+  }
+  private readingAccessChanged(): void {
+    if (this.readingOnly) { this.clearAgentNotices(); }
+    if (!this.attached || this.readingOnly || this.interrupted || this.streamPaused) { return; }
+    this.syncQuestion();
+    if (this.presented && this.questionCount > this.questionCards().length && !this.liveBusy) {
+      this.hint(true, 'control');
+    }
   }
   private syncQuestion(): void {
     if (this.questionVersion && !this.approvals.some((item: Approval) => item.version === this.questionVersion)) {
       this.questionVersion = '';
     }
-    if (this.questionVersion || !this.following() || this.loading || this.paging || this.checking) { return; }
+    if (this.composing || !this.presented || this.questionVersion || !this.following() ||
+        this.loading || this.paging || this.checking) { return; }
     const question = this.approvals.find((item: Approval) => item.questions.length > 0 && !this.postponed.has(item.version));
     if (question) { this.showQuestion(question); }
   }
@@ -541,6 +626,60 @@ export struct NativeReadingPage {
     }
   }
   private formScope: string = '';
+  private reviewScope(proof: ReaderSnapshot): string {
+    return JSON.stringify([proof.verifiedSession, proof.directory, proof.draftGateway, proof.draftAccount,
+      proof.sideParent, proof.parentAccount, proof.temporary, proof.writerScope]);
+  }
+  private sameControl(proof: ReaderSnapshot): boolean {
+    const current = this.currentInput();
+    return !!current && !current.denied && !!proof.binding && proof.binding === current.binding &&
+      this.reviewScope(proof) === this.reviewScope(current) && this.formScope === this.reviewScope(proof) &&
+      proof.attachEpoch === current.attachEpoch && proof.activeTurn === current.activeTurn;
+  }
+  private reviewTitle(): string {
+    const questions = this.questionCards();
+    if (questions.length) {
+      const card = questions.find((item: Approval) => !this.postponed.has(item.version)) || questions[0];
+      return card.sketch ? '有待标注的草图' : '有待回答的问题';
+    }
+    return this.approvals.some((item: Approval) => !!item.plan) ? '计划已就绪' : '有待处理的审批';
+  }
+  private visibleReviewTurn(proof: ReaderSnapshot): string {
+    const page = proof.page;
+    if (proof.denied || proof.sideParent || !page || page.session !== proof.verifiedSession ||
+        page.cursor || page.gaps || !page.rows.length) { return ''; }
+    const last = page.rows[page.rows.length - 1], turn = last.turn || last.responseTurn;
+    return !turn || turn === 'history' || proof.activeTurn && proof.activeTurn !== turn ? '' : turn;
+  }
+  private confirmedReviews: ArchiveObject[] = [];
+  private rememberReview(proof: ReaderSnapshot, card: Approval, reply: ArchiveObject): void {
+    const current = this.currentInput(), turn = this.visibleReviewTurn(proof);
+    if (!current || !turn || this.visibleReviewTurn(current) !== turn ||
+        (card.requestTurn || proof.activeTurn) !== turn || card.questions.length ||
+        this.confirmedReviews.some((row: ArchiveObject) => row['version'] === card.version)) { return; }
+    let title = '', text = '';
+    if (card.plan && card.planTurn === turn) {
+      title = reply['action'] === 'implement' ? '已提交执行计划' : '已提交修改意见';
+      text = (reply['planContent'] || reply['text'] || card.plan) as string;
+    } else if (!card.plan && card.decisions.includes(reply['decision'] as string)) {
+      title = reply['decision'] === 'accept' ? '已提交 · 仅本次允许' :
+        reply['decision'] === 'decline' ? '已提交 · 拒绝' : '已提交 · 取消请求';
+      text = card.details.find(item => item.label === '命令')?.text || card.title;
+    }
+    if (!title) { return; }
+    this.confirmedReviews.push({ 'turn': turn, 'version': card.version, 'title': title, 'text': text });
+    if (this.confirmedReviews.length > 32) { this.confirmedReviews.shift(); }
+    current.confirmedReviews = this.confirmedReviews.slice();
+  }
+  @State responsePending: boolean = false;
+  private pendingReplyTurn: string = '';
+  private replyRecheck: boolean = false;
+  private recheckControl(reply: boolean): void {
+    if (this.readingOnly || this.interrupted || this.responding || this.stopping || !this.presented ||
+        !this.currentInput() || this.historyOpen || this.finding || !this.canPrepend) { return; }
+    if (reply) { this.replyRecheck = true; }
+    this.hint(true, 'control');
+  }
   private formBinding: Object | null = null;
   private skippedForm: Approval | null = null;
   private skippedId: string = '';
@@ -568,8 +707,9 @@ export struct NativeReadingPage {
   private async confirmReply(card: Approval, response: ArchiveObject): Promise<void> {
     const proof = this.proof, generation = this.liveGeneration;
     const current = (): boolean => !this.readingOnly && this.attached && this.presented && (this.composeReady || this.sideReady) && this.canPrepend &&
-      !this.finding && !this.historyOpen && this.liveGeneration === generation &&
-      this.approvals.some((row: Approval) => row.version === card.version && row.id === card.id);
+      !this.finding && !this.historyOpen && !this.queueOpen && !this.turnDiff && this.liveGeneration === generation &&
+      !!proof && this.sameControl(proof) && this.approvals.some((row: Approval) =>
+      row.version === card.version && row.id === card.id && (!card.sketch || card.sameSketch(row)));
     if (!proof || this.responding || this.stopping || !current() || this.submitted.has(card.version)) { return; }
     this.responding = card.version;
     try {
@@ -589,11 +729,13 @@ export struct NativeReadingPage {
       if (skip) { this.liveGeneration++; this.liveRead?.cancel(); }
       let outcome = 'unknown';
       try { outcome = await this.respond(proof, card, response); } catch { /* No receipt. */ }
-      if (!this.attached || scope !== this.formScope || proof.binding !== this.formBinding) { return; }
+      if (!this.attached || scope !== this.formScope || proof.binding !== this.formBinding || !this.sameControl(proof)) { return; }
+      this.responsePending = !['requested', 'blocked'].includes(outcome);
+      this.pendingReplyTurn = this.responsePending ? this.visibleReviewTurn(proof) : ''; this.replyRecheck = false;
       if (outcome === 'blocked') {
         this.submitted.delete(card.version);
         this.responseNotice = card.uploading && response['sketch'] ?
-          '回答尚未发出。再次点击发送回答将先核对原图。若上传未完成，可继续标注后重新确认。' : '未发出，请核对最新请求';
+          '回答尚未发出。再次点击发送回答将先核对原图。若上传未完成，可继续标注后重新确认。' : '请求已变化或过期，本次未发出，请核对最新请求';
       } else {
         if (card.questions.length && this.approvals.some((row: Approval) => row.version === card.version)) {
           this.questionCount = Math.max(0, this.questionCount - 1);
@@ -601,7 +743,10 @@ export struct NativeReadingPage {
         if (card.sketch) { card.clearSketch(); }
         this.approvals = this.approvals.filter((row: Approval) => row.version !== card.version);
         if (this.questionVersion === card.version) { this.questionVersion = ''; }
-        this.responseNotice = outcome === 'requested' ? (skip ? '已跳过此题' : '已提交回应，等待确认') : '回应结果待确认，请核对原请求';
+        const action = card.plan ? '计划操作' : card.questions.length ? (skip ? '跳过问题' : '回答') : '审批';
+        this.responseNotice = outcome === 'requested' ? (skip ? '已跳过此题' : '已提交回应，等待确认') :
+          action + (outcome === 'mismatch' ? '回执不匹配，请核对原请求' : '结果待确认，请核对原请求');
+        if (outcome === 'requested') { this.rememberReview(proof, card, response); }
         if (outcome === 'requested' && skip) {
           this.skippedForm = card; this.skippedId = String(response['questionId']);
         }
@@ -656,7 +801,8 @@ export struct NativeReadingPage {
   private async confirmStop(): Promise<void> {
     const proof = this.proof, version = this.stopVersion, generation = this.liveGeneration;
     if (this.stopping || this.responding || !version || !proof || version !== proof.stopVersion || !(this.composeReady || this.sideReady) ||
-        !this.attached || this.attemptedStop === version) { return; }
+        !this.attached || this.readingOnly || !this.presented || !this.sameControl(proof) ||
+        this.attemptedStop === version) { return; }
     this.stopping = true;
     try {
       const choice = await this.getUIContext().getPromptAction().showDialog({
@@ -664,10 +810,11 @@ export struct NativeReadingPage {
           '\n只停止本轮。队列中的 ' + proof.webQueue.length.toString() + ' 条消息仍会继续执行。' : ''),
         buttons: [{ text: '取消', color: $r('app.color.accent') }, { text: '停止任务', color: $r('app.color.danger') }] });
       if (generation !== this.liveGeneration || this.readingOnly || choice.index !== 1 || !this.attached || !(this.composeReady || this.sideReady) || this.historyOpen || this.stopVersion !== version ||
-          this.proof?.activeTurn !== proof.activeTurn || !this.canPrepend || this.finding) { return; }
+          !this.sameControl(proof) || !this.presented || this.queueOpen || this.turnDiff || !this.canPrepend || this.finding) { return; }
       this.attemptedStop = version;
-      const outcome = await this.stopTask(proof);
-      if (!this.attached || this.proof?.activeTurn !== proof.activeTurn) { return; }
+      let outcome = 'unknown';
+      try { outcome = await this.stopTask(proof); } catch { /* No receipt after confirmation. */ }
+      if (!this.attached || !this.sameControl(proof)) { return; }
       this.stopVersion = '';
       this.stopNotice = outcome === 'requested' ? '已请求停止，等待任务状态更新' :
         outcome === 'blocked' ? '任务或连接已变化，请刷新核对' : '停止结果待确认，请核对最新任务';
@@ -677,11 +824,13 @@ export struct NativeReadingPage {
   }
   @State sideReady: boolean = false;
   @State composeReady: boolean = false;
+  private localOutbox: () => boolean = () => false;
+  @State queueSection: string = 'gateway';
   @State queueOpen: boolean = false;
   @State queueAvailable: boolean = false;
   private queueOwner: ReaderSnapshot | null = null;
   private queueBack: () => void = () => {};
-  private closeQueue(): void { this.queueOpen = false; this.queueOwner = null; }
+  private closeQueue(): void { this.queueOpen = false; this.queueOwner = null; this.syncQuestion(); }
   private ownsQueue(): boolean {
     const owner = this.queueOwner;
     return !this.readingOnly && !this.interrupted && !!owner && this.queueOpen && this.attached && this.queueAvailable &&
@@ -689,7 +838,8 @@ export struct NativeReadingPage {
       this.proof.sideParent === owner.sideParent && this.proof.parentAccount === owner.parentAccount &&
       this.proof.temporary === owner.temporary && this.proof.queueVersion === owner.queueVersion &&
       this.proof.draftGateway === owner.draftGateway && this.proof.draftAccount === owner.draftAccount &&
-      this.proof.directory === owner.directory && this.proof.binding === owner.binding && !this.proof.denied;
+      this.proof.directory === owner.directory && this.proof.binding === owner.binding && !this.proof.denied &&
+      this.proof.writerScope === owner.writerScope && this.proof.attachEpoch === owner.attachEpoch;
   }
   private setComposer(proof: ReaderSnapshot | null): void {
     if (!this.side && this.attached && this.initialProof && proof && proof === this.proof) {
@@ -714,13 +864,31 @@ export struct NativeReadingPage {
       proof.page?.session === this.route.session && !!proof.sideParent === this.side ? proof.questionCount || 0 : 0;
     if (!proof) { this.turnDiff = false; }
     const next: Approval[] = [];
+    let returningForms: Approval[] | null = null;
     if ((ready || sideReady) && proof) {
-      const scope = JSON.stringify([proof.verifiedSession, proof.directory, proof.draftGateway, proof.draftAccount,
-        proof.sideParent, proof.parentAccount, proof.temporary]);
+      const scope = this.reviewScope(proof);
+      if (this.returning && !!proof.binding && new SessionTarget(proof.verifiedSession).provider === 'codex') {
+        if (scope === this.formScope && this.formBinding === proof.binding) {
+          returningForms = this.pendingForms;
+        } else if (this.previewHandoff && !this.formScope && !this.formBinding && !this.pendingForms.length) {
+          // Local text cannot establish that a verified question was seen or deferred.
+          returningForms = [];
+        }
+      }
       if (scope !== this.formScope || this.formBinding !== proof.binding) {
         this.formBinding = proof.binding;
+        this.confirmedReviews = []; this.responsePending = false; this.replyRecheck = false;
+        this.attemptedStop = ''; this.stopNotice = '';
         this.postponed.clear(); this.questionVersion = '';
         this.retainForms([]); this.approvals = []; this.skippedForm = null; this.submitted.clear(); this.responseNotice = ''; this.formScope = scope;
+      }
+      if (this.confirmedReviews.length || this.responsePending) {
+        const turn = this.visibleReviewTurn(proof);
+        if (turn && turn !== this.confirmedReviews[0]?.['turn']) { this.confirmedReviews = []; }
+        proof.confirmedReviews = turn ? this.confirmedReviews.slice() : [];
+        if (this.pendingReplyTurn && turn && turn !== this.pendingReplyTurn) {
+          this.responseNotice = ''; this.responsePending = false;
+        }
       }
       for (const card of proof.approvals) {
         if (this.submitted.has(card.version) && this.responding !== card.version) { continue; }
@@ -739,10 +907,15 @@ export struct NativeReadingPage {
         this.skippedForm = null;
       }
       this.retainForms(next);
-      if (!proof.approvals.length && proof.liveLabel !== '等待你的确认') {
-        this.responseNotice = ''; this.submitted.clear();
+      if (!proof.approvals.length && proof.liveLabel !== '等待你的确认' && !this.questionCount) {
+        if (!this.responsePending) { this.responseNotice = ''; this.submitted.clear(); }
+        else if (this.replyRecheck) {
+          this.responseNotice = '原请求已不再等待回应，请在原会话核对结果。'; this.responsePending = false;
+        }
       }
+      this.replyRecheck = false;
     } else if (proof) {
+      this.confirmedReviews = []; this.responsePending = false; this.replyRecheck = false;
       this.retainForms([]); this.skippedForm = null; this.formScope = ''; this.formBinding = null; this.responseNotice = ''; this.submitted.clear();
     }
     if (this.approvals.length !== next.length || next.some((card: Approval, i: number) => this.approvals[i].version !== card.version || this.approvals[i].sketch !== card.sketch ||
@@ -750,16 +923,26 @@ export struct NativeReadingPage {
       this.approvals = next;
     }
     if (proof) {
-      for (const key of this.postponed) {
-        if (!next.some((item: Approval) => item.version === key)) { this.postponed.delete(key); }
+      // A pending count without all the grants cannot prove that a deferred question is gone.
+      if (this.questionCount <= this.questionCards().length) {
+        for (const key of this.postponed) {
+          if (!next.some((item: Approval) => item.version === key)) { this.postponed.delete(key); }
+        }
       }
     }
     const answered = proof?.approvals.filter((card: Approval) =>
       card.questions.length > 0 && this.submitted.has(card.version)).length || 0;
     this.questionCount = Math.max(this.questionCount - answered, this.questionCards().length);
     if (proof && this.returning) {
-      this.returning = false;
-      for (const card of next) { this.postponed.add(card.version); }
+      this.returning = false; this.previewHandoff = false;
+      // Offer newly verified questions only when idle at the end.
+      // Previously shown forms and approvals stay manual.
+      for (const card of next) {
+        if (!returningForms || !card.questions.length ||
+            returningForms.some((prior: Approval) => prior.version === card.version && prior.id === card.id)) {
+          this.postponed.add(card.version);
+        }
+      }
       this.pendingReview = next.length > 0 && !this.questionVersion;
     } else if (proof && !next.length) { this.pendingReview = false; }
     this.syncQuestion();
@@ -773,12 +956,43 @@ export struct NativeReadingPage {
     this.updateInput();
   }
   private mayQuote(): boolean {
-    if (this.finding || this.interrupted || this.readingOnly || this.initialPage || (this.snapshot && !this.attached)) { return false; }
+    if (this.finding || this.interrupted || this.readingOnly || this.initialPage || this.historyOpen ||
+        (this.snapshot && (!this.attached || this.auxiliary || this.proof?.denied))) { return false; }
     if (this.side) { return this.sideReady && this.canPrepend && !!this.proof?.sideEditable; }
     if (!this.snapshot) { return !!this.draft?.quotable(); }
     if (!this.composeReady || !this.canPrepend || !this.proof?.canCompose) { return false; }
     const family = new SessionTarget(this.proof.verifiedSession).provider.split(':')[0];
     return family === 'codex' || family === 'claude' || family === 'deepseek';
+  }
+  // A native text menu may outlive its page, background epoch or draft.
+  // Renewed metadata is harmless only while the same editor owns this action.
+  private quoteGuard(): () => boolean {
+    const session = this.route.session, proof = this.currentInput(), draft = this.draft;
+    const online = this.snapshot, side = this.side, epoch = proof?.attachEpoch;
+    return (): boolean => {
+      if (session !== this.route.session || online !== this.snapshot || side !== this.side ||
+          !this.attached || !this.presented || !this.mayQuote()) { return false; }
+      if (!online) { return !!draft && draft === this.draft; }
+      const live = this.currentInput();
+      return !!proof && !!live && epoch === live.attachEpoch && sameWriter(proof, live);
+    };
+  }
+  private quoteRow(row: ReadingRow, text: string): boolean {
+    if (!this.mayQuote() || !text.trim() || !row.key) { return false; }
+    const key = row.original?.key || row.key;
+    return this.snapshot ? !!this.proof && this.quoteInput(text, key) : this.quoteDraft(text, key);
+  }
+  private mayFork(row: ReadingRow): boolean {
+    return this.canForkAnswer && this.snapshot && this.presented && !this.initialPage && this.attached &&
+      !this.side && !this.auxiliary && !this.readingOnly && !this.interrupted && !this.finding && !this.historyOpen &&
+      this.canPrepend && !!this.proof && this.proof.verifiedSession === this.route.session && !this.proof.denied &&
+      !this.proof.temporary && !this.proof.sideParent && !!row.turn && !!row.version && !!row.key &&
+      !!row.answer && row.completed && !row.truncated && !row.chunkFailure && this.source.contains(row);
+  }
+  private startFork(row: ReadingRow): void {
+    if (!this.proof || !this.mayFork(row)) { return; }
+    const target = new AnswerBranch(this.proof, row);
+    if (target.matchesOwner(this.proof)) { this.forkAnswer(target); }
   }
   initialAttempt: string = '';
   @Prop @Watch('directoryTitleChanged') directoryTitle: string = '';
@@ -787,25 +1001,139 @@ export struct NativeReadingPage {
       this.setReadingTitle(this.proof.page);
     }
   }
-  showDetails: (title: string) => void = () => {};
-  follow: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot, attempt: string,
+  registerWorkspace: (current: () => ReaderSnapshot | null, command: (action: string) => boolean) => void = () => {};
+  registerOffline: (read: () => OfflineSelection | null) => void = () => {};
+  private offlineSelection(): OfflineSelection | null {
+    const proof = this.workspaceProof(), timeline = this.timeline, revision = this.revision;
+    if (!proof || !timeline || this.route.mode !== 'recent' || this.initialPage || this.finding ||
+        this.loading || this.checking || this.paging || proof.temporary || proof.sideParent) { return null; }
+    // A mounted reader may outlive the original directory entry. Only this
+    // exact authorized window can be copied, never the startup preview.
+    const current = (): boolean => this.workspaceProof() === proof && timeline === this.timeline &&
+      this.revision === revision && !this.loading && !this.paging && !this.checking;
+    return new OfflineSelection(proof, timeline.rows(), timeline.olderCursor(), current);
+  }
+  registerProjectReference: (use: (proof: ReaderSnapshot, path: string, directory: boolean,
+    active: () => boolean) => Promise<boolean>) => void = () => {};
+  private addProjectReference: (proof: ReaderSnapshot, path: string, directory: boolean,
+    active: () => boolean) => Promise<boolean> = async () => false;
+  private async receiveReference(proof: ReaderSnapshot, path: string, directory: boolean, active: () => boolean): Promise<boolean> {
+    const current = (): boolean => {
+      const live = this.workspaceProof();
+      return !!live && active() && this.canPrepend && this.composeReady && !this.initialPage && !this.finding &&
+        !this.historyOpen && !this.turnDiff && !this.queueOpen && !this.previewBlock && !this.imageName &&
+        !this.questionVersion && !this.stopping && !this.responding && !this.checking &&
+        proof.attachEpoch === live.attachEpoch && sameWriter(proof, live);
+    };
+    return current() && await this.addProjectReference(proof, path, directory, current);
+  }
+  private workspaceProof(): ReaderSnapshot | null {
+    const proof = this.proof, root = this.initialProof;
+    return this.attached && !this.side && !this.auxiliary && !this.interrupted && !this.readingOnly &&
+      !!root?.binding && !!proof?.page && !proof.denied && !root.denied && proof.binding === root.binding &&
+      proof.verifiedSession === this.route.session && proof.page.session === this.route.session &&
+      proof.draftAccount === root.draftAccount && proof.draftGateway === root.draftGateway &&
+      proof.directory === root.directory && proof.writerScope === root.writerScope ? proof : null;
+  }
+  private canOpenSummary(item: ReadingRow, revision: number): boolean {
+    if (revision !== this.turnRevision || !this.presented || this.readingOnly || this.interrupted || this.finding ||
+        this.historyOpen || this.turnDiff || this.queueOpen || this.previewBlock || this.imageName ||
+        this.questionVersion || !this.summaryOwner(item)) { return false; }
+    const review = new TurnReview(this.proof);
+    return !!review.patchKey && review.change?.key === item.key && review.change.version === item.version;
+  }
+  private summaryOwner(item: ReadingRow): boolean {
+    const root = this.initialProof, proof = this.proof;
+    return !!this.online && this.attached && this.canPrepend && !this.auxiliary && !!root?.binding && !root.denied &&
+      !!proof?.page && !proof.denied && proof.binding === root.binding && proof.verifiedSession === this.route.session &&
+      proof.sideParent === root.sideParent && proof.parentAccount === root.parentAccount &&
+      proof.directory === root.directory && proof.draftAccount === root.draftAccount && proof.draftGateway === root.draftGateway &&
+      proof.writerScope === root.writerScope && item.kind === 'fileChanges' && !!item.turn && item.completed &&
+      proof.page.rows[proof.page.rows.length - 1]?.turn === item.turn;
+  }
+  // Only the latest verified, adjacent pair can share a footer. Neither
+  // display keys, the answer owner nor the reader's anchor moves to the card.
+  private answerBelowChange(item: ReadingRow, revision: number): ReadingRow[] {
+    const page = this.proof?.page;
+    if (revision !== this.turnRevision || !page || page.gaps || page.cursor || !this.snapshot || this.initialPage ||
+        this.route.mode !== 'recent' || this.finding || this.historyOpen || (!item.answer && !item.changes.length)) { return []; }
+    const order = this.source.indexOf(item);
+    if (order < 0) { return []; }
+    const at = item.role === 'event' ? order : order + 1;
+    if (at < 1 || at >= this.source.totalCount()) { return []; }
+    const answer = this.source.getData(at - 1), change = this.source.getData(at);
+    if (!this.summaryOwner(change) || change.role !== 'event' || !change.changes.length || change.truncated ||
+        change.chunkFailure || change.turnError || !change.completionKnown || answer.turn !== change.turn ||
+        answer.role !== 'assistant' || answer.phase !== 'final_answer' || !answer.answer ||
+        !answer.key || !answer.version || !answer.completed || !answer.completionKnown ||
+        answer.turnError || answer.truncated || answer.chunkFailure) { return []; }
+    const review = new TurnReview(this.proof);
+    if (!review.patchKey || review.change?.key !== change.key || review.change.version !== change.version) { return []; }
+    const i = page.rows.indexOf(review.change);
+    const original = answer.original || answer, source = page.rows[i - 1];
+    if (i < 1 || !source || source.key !== original.key || source.version !== original.version ||
+        source.turn !== answer.turn || source.role !== 'assistant' || source.phase !== 'final_answer' ||
+        !source.completed || source.truncated || source.chunkFailure || source.turnError || source.text !== original.text ||
+        review.change.truncated || review.change.chunkFailure) { return []; }
+    return [answer];
+  }
+  private ownsMessage(item: ReadingRow, after: ReadingRow | null): boolean {
+    return this.source.contains(item) && (!after || (this.presented && !this.interrupted && !this.readingOnly &&
+      this.answerBelowChange(after, this.turnRevision)[0] === item));
+  }
+  private workspaceCommand(action: string): boolean {
+    const proof = this.workspaceProof();
+    if (!proof || this.turnDiff || this.queueOpen || this.previewBlock || this.imageName ||
+        this.questionVersion || this.historyOpen || this.finding || !this.online) { return false; }
+    if (action === 'can-queue') { return this.queueAvailable; }
+    if (action === 'queue' && this.queueAvailable) {
+      this.queueSection = 'gateway'; this.queueOwner = proof;
+      this.queueOpen = true;
+      if (this.ownsQueue()) { return true; }
+      this.closeQueue();
+    } else if (action === 'changes' && new TurnReview(proof).patchKey) {
+      this.turnDiff = true; return true;
+    }
+    return false;
+  }
+  follow: (session: string, changed: ReadingHint, proof: ReaderSnapshot, attempt: string,
     latest: () => ReaderSnapshot | null) => () => void = () => () => {};
   private unfollow: () => void = () => {};
   private releasePressure: () => void = () => {};
   private liveRead: OnlineReader | null = null;
   private liveGeneration: number = 0;
   @State interrupted: boolean = false;
+  @State recoveryLabel: string = '';
+  private recoveryTimer: number = -1;
+  private recoveryPending: boolean = false;
+  private recentRecovery: ReadRecovery = new ReadRecovery();
+  private historyRecovery: ReadRecovery = new ReadRecovery();
   private returning: boolean = false;
+  private previewHandoff: boolean = false;
   private motion: ReadingMotion = new ReadingMotion();
   @State private paragraphPending: boolean = false;
   private listHeight: number = 0;
   @State pendingReview: boolean = false;
+  private showSideAction(action: string): void {
+    if (!this.side || !this.sideReady || !this.attached || !this.presented || !this.currentInput() ||
+        !this.canPrepend || this.historyOpen || this.queueOpen || this.questionVersion || this.turnDiff ||
+        this.finding || this.stopping || this.responding || this.imageName || this.previewBlock || this.readingOnly) { return; }
+    if (action === 'search') { this.beginFind(); return; }
+    if (action === 'questions') {
+      const questions = this.questionCards();
+      if (questions.length) { this.showQuestion(questions.find(card => !this.postponed.has(card.version)) || questions[0]); }
+      return;
+    }
+    if (action === 'approvals' && this.approvals.some(card => !card.questions.length)) {
+      this.pendingReview = false; this.followBottom();
+    }
+  }
   private reviewReturned(): void {
     if (this.interrupted || this.readingOnly || !this.pendingReview || !this.presented) { return; }
-    this.pendingReview = false;
-    const question = this.questionCards()[0];
+    const cards = this.questionCards();
+    const question = cards.find((item: Approval) => !this.postponed.has(item.version)) || cards[0];
     if (question) { this.showQuestion(question); }
-    else if (this.approvals.length) { this.followBottom(); }
+    else if (this.approvals.length) { this.pendingReview = false; this.followBottom(); }
   }
   // Only a separated reading window has a second segment. It is a
   // conditional-read base, never a source of control or file permissions.
@@ -826,16 +1154,93 @@ export struct NativeReadingPage {
   @State matchPosition: number = 0;
   @State activeResult: string = '';
   @State waitingForQuery: boolean = false;
-  private hits: number[] = [];
+  private hits: SearchMark[] = [];
+  private searchEpoch: number = 0;
+  private searchOriginMark: SearchMark | null = null;
+  private searchPath: string[] = [];
+  private searchWindow: ReadingWindow | null = null;
+  private displayedCursor: string = '';
+  @State searchCursor: string = '';
+  @State searchBusy: boolean = false;
+  @State searchNote: string = '';
+  @State searchIssue: string = '';
+  @State pageIssue: string = '';
+  private retryHit: number = -1;
+  private permitsPageRead(): boolean {
+    if (!this.auxiliary) { return !this.readingOnly; }
+    // This is an independent passive reader. A covered main window, a stale
+    // subwindow and a reader without the original binding cannot opt in.
+    const opened = this.initialProof, proof = this.proof;
+    return this.readingOnly && this.windowCurrent() && this.attached && this.presented && !this.interrupted &&
+      this.snapshot && !this.side && !this.initialPage && !!opened && !!proof && !opened.denied &&
+      !!opened.binding && proof.binding === opened.binding && this.reviewScope(proof) === this.reviewScope(opened) &&
+      this.route.session === opened.verifiedSession && !!this.online && this.online.ownsReading(proof);
+  }
+  private async refreshWindow(latest: boolean = false): Promise<void> {
+    const proof = this.proof, reader = this.online;
+    if (!this.auxiliary || !reader || !proof || !this.permitsPageRead() || !this.canPrepend ||
+        this.checking || this.paging || this.finding || this.loading || this.scrolling) { return; }
+    const revision = this.revision, movement = this.movement, route = this.route;
+    const current = (): boolean => this.revision === revision && this.proof === proof && this.route === route &&
+      this.online === reader && this.permitsPageRead();
+    this.checking = true; this.notice = '';
+    try {
+      const result = await reader.refresh(proof);
+      if (!current()) { return; }
+      if (result?.denied) { this.accepted(result, revision); return; }
+      if (!result?.page) { this.notice = '暂时无法刷新，已保留原内容'; return; }
+      if (!reader.ownsReading(result) || result.binding !== proof.binding || result.page.cursor ||
+          result.verifiedSession !== route.session || this.reviewScope(result) !== this.reviewScope(proof)) {
+        this.rejectReading(false); return;
+      }
+      if (movement !== this.movement || this.scrolling || this.finding) { return; }
+      this.remember();
+      const next = new ReadingRoute('recent', route.session);
+      const window = new ReadingWindow(result.page, next);
+      const rows = this.projectRows(window, result, true);
+      const end = latest || this.following() || !this.source.totalCount();
+      const index = end ? Math.max(0, rows.length - 1) :
+        rows.findIndex((item: ReadingRow) => item.key === route.anchorKey);
+      if (index < 0) { this.notice = '最近页有更新，已保留阅读位置'; return; }
+      if (rows.length) { next.remember(rows, index, end ? 0 : route.offset); }
+      this.historyRecovery.reset(); this.pageIssue = ''; this.historyOpen = false;
+      this.proof = result; this.timeline = window; this.route = next; this.first = index;
+      this.more = window.olderCursor(); this.newer = false; this.empty = !rows.length;
+      this.setReadingTitle(result.page); this.endRoute = end ? next : null;
+      this.source.update(rows);
+      if (rows.length && end) { this.scroll.scrollToIndex(index, false, ScrollAlign.END); }
+      else if (rows.length) { this.restore(revision); }
+    } catch {
+      if (current()) { this.notice = '暂时无法刷新，已保留原内容'; }
+    } finally { if (this.revision === revision) { this.checking = false; } }
+  }
+  private searchScope(): string {
+    if (this.auxiliary) { return '搜索窗口内容'; }
+    return this.side ? '搜索侧聊内容' : this.snapshot ? '搜索对话内容' : '查找离线内容';
+  }
+  private resetSearchPage(): void {
+    this.searchEpoch++; this.searchBusy = false; this.searchNote = ''; this.searchIssue = ''; this.retryHit = -1;
+    this.searchCursor = this.snapshot && !this.side ? this.timeline?.olderCursor() || '' : '';
+    this.searchPath = this.timeline?.searchCursors() || [];
+    if (this.searchWindow && this.timeline) {
+      this.source.update(this.projectRows(this.timeline, this.proof, true));
+    }
+    this.searchWindow = null; this.displayedCursor = '';
+  }
   private findTimer: number = -1;
   private searchOrigin: ReadingRoute | null = null;
   private queryFocusPending: boolean = false;
   private beginFind(): void {
+    if (!this.permitsPageRead()) { return; }
     if (this.loading || this.paging || this.checking || this.finding || !this.canPrepend) { return; }
+    this.onAgentNotices([]);
     this.remember();
     const origin = this.route.advance(this.route.cursor);
     origin.newer = this.route.newer.slice();
     this.source.remember(origin, this.first, this.route.offset);
+    const original = this.source.getData(this.first);
+    this.searchOriginMark = original ? new SearchMark(original) : null;
+    this.resetSearchPage();
     this.motion.stop(); this.motion.paragraphs.skip(); this.endRoute = null; this.searchOrigin = origin; this.finding = true; this.movement++;
     if (this.timeline) { this.source.update(this.projectRows(this.timeline, this.proof, true)); }
     clearTimeout(this.restoreTimer);
@@ -852,64 +1257,233 @@ export struct NativeReadingPage {
   private queryChanged(value: string): void {
     clearTimeout(this.findTimer);
     if (!this.finding) { return; }
+    this.searchEpoch++; this.searchBusy = false; this.searchNote = ''; this.searchIssue = '';
     this.phrase = value; this.matches = 0; this.matchPosition = 0;
     this.activeResult = ''; this.hits = []; this.waitingForQuery = !!value.trim();
     if (this.waitingForQuery) { this.findTimer = setTimeout(() => this.find(value), 120); }
+    else { this.resetSearchPage(); }
+  }
+  private collectHits(items: ReadingRow[], term: string, cursor: string): SearchMark[] {
+    const found: SearchMark[] = [], seen = new Set<string>();
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i], original = item.original, key = original?.key || item.key;
+      if (!key || seen.has(key) || item.role === 'process' || item.noticeOnly ||
+          !item.text.toLowerCase().includes(term)) { continue; }
+      seen.add(key);
+      let hit = item;
+      // The fragment may share the whole original text. Aim at the block
+      // which actually renders the term, and count each source just once.
+      if (original) {
+        for (let j = i; j < items.length && items[j].original === original; j++) {
+          if (items[j].presentation().some((block: ReadingBlock) => block.text.toLowerCase().includes(term))) {
+            hit = items[j]; break;
+          }
+        }
+      }
+      found.push(new SearchMark(hit, cursor));
+    }
+    return found;
   }
   private find(value: string): void {
     clearTimeout(this.findTimer);
     if (!this.finding) { return; }
-    this.waitingForQuery = false; this.activeResult = '';
+    this.resetSearchPage(); this.waitingForQuery = false; this.activeResult = '';
     this.phrase = value; this.matchPosition = 0; this.matches = 0; this.hits = [];
     const term = value.trim().toLowerCase();
     if (!term) { return; }
-    for (let i = 0; i < this.source.totalCount(); i++) {
-      const item = this.source.getData(i);
-      const original = item.original;
-      if (item.role === 'process' || (original && original.key !== item.key) ||
-          !item.text.toLowerCase().includes(term)) { continue; }
-      // Count each source once. Aim at the first block containing the
-      // term, keeping raw Markdown and cross-block matches searchable.
-      let hit = i;
-      if (original) {
-        for (let j = i; j < this.source.totalCount(); j++) {
-          const part = this.source.getData(j);
-          if (part.original !== original) { break; }
-          if (part.presentation().some((block: ReadingBlock) => block.text.toLowerCase().includes(term))) {
-            hit = j; break;
-          }
-        }
-      }
-      this.hits.push(hit);
-    }
+    const items: ReadingRow[] = [];
+    for (let i = 0; i < this.source.totalCount(); i++) { items.push(this.source.getData(i)); }
+    this.hits = this.collectHits(items, term, '');
     this.matches = this.hits.length;
     if (this.matches) { this.locateHit(1); }
   }
-  private locateHit(step: number): void {
-    if (!this.finding || !this.matches) { return; }
-    const at = (this.matchPosition - 1 + step + this.matches) % this.matches;
-    const row = this.source.getData(this.hits[at]);
-    if (!row) { return; }
-    this.activeResult = row.key;
-    this.matchPosition = at + 1;
-    this.first = this.hits[at]; this.movement++;
+  private changedHit(): void {
+    this.searchIssue = 'changed'; this.searchNote = '消息已变化，请重新搜索。'; this.activeResult = '';
+  }
+  private async repeatFind(): Promise<void> {
+    if (!this.finding || this.searchBusy || this.searchIssue !== 'changed' || !this.phrase.trim()) { return; }
+    if (!this.snapshot || this.side) { this.find(this.phrase); return; }
+    const reader = this.online, previous = this.proof, route = this.route;
+    if (!reader || !previous?.page || !this.presented || this.interrupted || !this.permitsPageRead()) { return; }
+    const epoch = ++this.searchEpoch, revision = this.revision, generation = this.liveGeneration;
+    const current = (): boolean => this.finding && epoch === this.searchEpoch && this.online === reader &&
+      this.revision === revision && this.liveGeneration === generation && this.route === route &&
+      this.proof === previous && this.presented && !this.interrupted && this.permitsPageRead();
+    this.searchBusy = true;
+    try {
+      // A rotated source invalidates all old page cursors. Recheck once only
+      // after the user asks; never infer editor authority from a search.
+      const latest = await reader.refresh(previous);
+      if (!current()) { return; }
+      if (latest?.denied) {
+        this.searchWindow = null; this.searchOrigin = null; this.searchOriginMark = null;
+        this.hits = []; this.finding = false; this.accepted(latest, revision); return;
+      }
+      if (!latest?.page || !latest.page.rows.length || latest.page.cursor || latest.page.session !== route.session ||
+          !previous.binding || latest.binding !== previous.binding || latest.verifiedSession !== route.session ||
+          latest.attachEpoch !== previous.attachEpoch || this.reviewScope(previous) !== this.reviewScope(latest)) {
+        this.searchNote = '暂时无法核对原会话，请重试。'; return;
+      }
+      const window = new ReadingWindow(latest.page, new ReadingRoute('recent', route.session));
+      const items = this.projectRows(window, latest);
+      if (!items.length) { this.searchNote = '暂时无法读取消息，请重试。'; return; }
+      this.setComposer(null); this.historyOpen = true; this.activity = ''; this.detachedTail = null;
+      this.timeline = window; this.proof = latest; this.more = window.olderCursor(); this.newer = false;
+      this.searchWindow = null; this.source.update(items); this.first = 0;
+      this.find(this.phrase);
+    } catch {
+      if (current()) { this.searchNote = '暂时无法核对原会话，请重试。'; }
+    } finally {
+      if (epoch === this.searchEpoch) { this.searchBusy = false; }
+    }
+  }
+  private showHit(at: number, window: ReadingWindow | null, rows?: ReadingRow[]): void {
+    const hit = this.hits[at];
+    if (!hit) { this.changedHit(); return; }
+    let index = -1;
+    const term = this.phrase.trim().toLowerCase();
+    for (let i = 0; i < (rows ? rows.length : this.source.totalCount()); i++) {
+      const row = rows ? rows[i] : this.source.getData(i);
+      if (hit.matches(row) && row.text.toLowerCase().includes(term)) { index = i; break; }
+    }
+    if (index < 0) { this.changedHit(); return; }
+    if (rows) { this.source.update(rows); }
+    this.searchWindow = window; this.displayedCursor = hit.cursor;
+    this.activeResult = hit.part; this.matchPosition = at + 1;
+    this.first = index; this.movement++;
     this.scroll.scrollToIndex(this.first, false, ScrollAlign.START);
   }
-  private endFind(keep: boolean): void {
+  private locateHit(step: number): void {
+    if (!this.finding || !this.matches || this.searchBusy || this.searchIssue === 'changed') { return; }
+    const at = (this.matchPosition - 1 + step + this.matches) % this.matches;
+    const hit = this.hits[at]; this.searchIssue = ''; this.searchNote = '';
+    if (hit.cursor === this.displayedCursor) { this.showHit(at, this.searchWindow); }
+    else if (!hit.cursor && this.timeline) { this.showHit(at, null, this.projectRows(this.timeline, this.proof, true)); }
+    else { this.searchOlder(at); }
+  }
+  // Search older pages only on an explicit request. Retain the original
+  // three-page reading window and at most one extra visible page. Revisiting
+  // an evicted match checks its proof, cursor, version and term again.
+  private async searchOlder(at: number = -1, returning: boolean = false): Promise<void> {
+    const timeline = this.timeline, proof = this.proof, online = this.online, route = this.route;
+    const term = this.phrase.trim().toLowerCase();
+    if (!this.finding || this.searchBusy || !this.presented || this.interrupted || !this.permitsPageRead() ||
+        !this.snapshot || this.side || !proof || !online || !timeline || !route.session ||
+        (!returning && !term) || this.waitingForQuery) { return; }
+    let cursor = at < 0 ? this.searchCursor : this.hits[at]?.cursor;
+    if (!cursor) { return; }
+    const epoch = ++this.searchEpoch, generation = this.liveGeneration, revision = this.revision, movement = this.movement;
+    const current = (): boolean => this.finding && epoch === this.searchEpoch && generation === this.liveGeneration &&
+      revision === this.revision && this.timeline === timeline && this.route === route && this.proof === proof &&
+      online === this.online && this.presented && !this.interrupted && this.permitsPageRead();
+    this.searchBusy = true; this.searchIssue = ''; this.searchNote = ''; this.retryHit = at;
+    try {
+      for (let n = 0; n < 10 && cursor; n++) {
+        const index = this.searchPath.indexOf(cursor);
+        if (at < 0 ? index >= 0 : index < 0) { this.changedHit(); return; }
+        const request = new ReadingRoute('recent', route.session, '', '', cursor);
+        const result = await online.read(request, proof);
+        if (!current()) { return; }
+        if (result?.denied) {
+          this.searchWindow = null; this.searchOrigin = null; this.searchOriginMark = null;
+          this.hits = []; this.finding = false; this.accepted(result, revision); return;
+        }
+        if (movement !== this.movement || this.scrolling) { return; }
+        if (result?.cursorChanged || result?.sourceAdvanced) { this.changedHit(); return; }
+        if (!result?.page) { throw new Error('page'); }
+        const page = result.page;
+        if (!page.rows.length || page.session !== route.session || page.cursor !== cursor ||
+            page.synced !== timeline.syncedAt() || !page.rows.every((row: ReadingRow) => !!row.key && !!row.version) ||
+            new Set(page.rows.map((row: ReadingRow) => row.key)).size !== page.rows.length ||
+            (at < 0 ? !!page.next && (page.next === cursor || this.searchPath.includes(page.next)) :
+              page.next !== (this.searchPath[index + 1] ?? this.searchCursor))) { this.changedHit(); return; }
+        request.newer = at < 0 ? this.searchPath.slice() : this.searchPath.slice(0, index);
+        const window = new ReadingWindow(page, request);
+        if (at >= 0) { this.showHit(at, window, this.projectRows(window)); return; }
+        const older = this.projectRows(window);
+        this.searchPath.push(cursor); this.searchCursor = page.next;
+        if (returning) {
+          if (this.searchOriginMark && older.some((row: ReadingRow) => this.searchOriginMark?.matches(row))) {
+            this.endFind(false, window); return;
+          }
+        } else {
+          const found = this.collectHits(older, term, cursor);
+          if (found.length) {
+            if (found.some((hit: SearchMark) => this.hits.some((item: SearchMark) => item.key === hit.key))) {
+              this.changedHit(); return;
+            }
+            this.hits = found.concat(this.hits); this.matches = this.hits.length;
+            this.showHit(0, window, older); return;
+          }
+        }
+        cursor = page.next;
+      }
+      this.searchIssue = returning ? 'origin' : '';
+      this.searchNote = returning ? '未找到上次阅读的消息。' :
+        cursor ? '每次最多读取 10 页，可继续查找。' : '已到达第一条消息';
+    } catch {
+      if (current()) {
+        this.searchIssue = returning ? 'origin' : 'retry'; this.searchNote = '较早的消息暂时无法加载';
+      }
+    } finally {
+      if (epoch === this.searchEpoch) { this.searchBusy = false; }
+    }
+  }
+  private endFind(keep: boolean, recovered: ReadingWindow | null = null): void {
+    const origin = this.searchOrigin, mark = this.searchOriginMark;
+    const window = recovered || (keep ? this.searchWindow : null) || this.timeline;
+    const chosen = keep && this.activeResult ? this.hits[this.matchPosition - 1] : null;
+    const target = chosen || (keep ? null : mark);
     this.queryFocusPending = false;
     clearTimeout(this.findTimer); clearTimeout(this.restoreTimer);
-    this.waitingForQuery = false; this.activeResult = '';
-    this.finding = false; this.phrase = ''; this.matchPosition = 0; this.matches = 0; this.hits = [];
-    if (this.timeline) { this.source.update(this.projectRows(this.timeline, this.proof, true)); }
-    if (!keep && this.searchOrigin) { this.route = this.searchOrigin; this.restore(this.revision); }
-    this.searchOrigin = null;
-    if (this.attached && !this.historyOpen) { this.hint(true); }
+    this.searchEpoch++; this.searchBusy = false; this.waitingForQuery = false;
+    this.finding = false;
+    let rows = window ? this.projectRows(window, this.proof, true) : [];
+    if (window && chosen && !rows.some((row: ReadingRow) => chosen.matches(row))) {
+      const active = this.source.getData(this.first);
+      const summary = active && rows.find((row: ReadingRow) => row.role === 'turnSummary' && row.turn === active.turn);
+      if (summary && !summary.turnOpen && !summary.timingOnly) {
+        this.disclosures.chooseTurn(this.route.session, this.snapshot, summary, true);
+        rows = this.projectRows(window, this.proof, true);
+      }
+    }
+    const index = target ? rows.findIndex((row: ReadingRow) => target.matches(row)) : -1;
+    if (target && window && index < 0 && (keep || this.searchIssue !== 'origin')) {
+      this.finding = true;
+      if (keep) { this.changedHit(); }
+      else {
+        this.searchIssue = 'origin'; this.searchNote = '未找到上次阅读的消息，每次最多读取 10 页，可继续查找。';
+      }
+      return;
+    }
+    if (window) {
+      if (window !== this.timeline) {
+        this.timeline = window; this.historyOpen = true; this.endRoute = null;
+        this.more = window.olderCursor(); this.newer = window.hasNewer(); this.activity = '';
+        clearTimeout(this.freshnessTimer); clearTimeout(this.renewalTimer);
+      }
+      this.source.update(rows);
+      if (index >= 0) {
+        const route = !keep && origin ? origin : this.route.advance(this.route.cursor);
+        route.remember(rows, index, !keep && origin ? origin.offset : 0);
+        window.bookmark(route, target?.key); this.route = route; this.first = index; this.movement++;
+        this.restore(this.revision);
+      }
+    }
+    this.activeResult = ''; this.phrase = ''; this.matchPosition = 0; this.matches = 0; this.hits = [];
+    this.searchWindow = null; this.searchPath = []; this.searchOrigin = null; this.searchOriginMark = null;
+    this.searchIssue = ''; this.searchNote = ''; this.displayedCursor = ''; this.searchCursor = '';
+    if (this.attached && !this.historyOpen && !this.auxiliary) { this.hint(true); }
   }
   private attached: boolean = false;
   @State activity: string = '';
   @State notice: string = '';
   @State refreshing: boolean = false;
   openSessions: () => void = () => {};
+  returnMain: () => void = () => {};
+  sideNavigate: (action: string) => void = () => {};
+  @Prop sideManaged: boolean = false;
+  openProject: () => void = () => {};
   archive: OfflineArchive | null = null;
   metrics: ReadingMetrics | null = null;
   private frames: ReadingFrames | null = null;
@@ -935,6 +1509,13 @@ export struct NativeReadingPage {
   @State imageFailure: boolean = false;
   @State filePath: string = '';
   @State fileNote: string = '';
+  @State fileRetry: boolean = false;
+  @State savingAnswer: boolean = false;
+  private answerFile: AnswerFile | null = null;
+  private historyImage: HistoryImageGrant | null = null;
+  private documentCurrent: () => boolean = () => false;
+  private fileSpan: ReadingSpan | null = null;
+  private reopenPaths: (() => void) | null = null;
   private documentBack: () => boolean = () => false;
   @State document: DocumentLines | null = null;
   private imageRevision: number = 0;
@@ -948,9 +1529,61 @@ export struct NativeReadingPage {
   private reader: ArchiveReader | null = null;
   private source: ReadingSource = new ReadingSource();
   private disclosures: ProcessChoices = new ProcessChoices();
+  private agentTracker: AgentNoticeTracker | null = null;
+  openAgent: (task: string) => void = () => {};
+  @State private agentItems: AgentNotice[] = [];
+  @State private agentRevision: number = 0;
+  private onAgentNotices(events: AgentNotice[]): void {
+    if (!events.length || !this.attached || !this.presented || this.interrupted || this.finding ||
+        this.turnDiff || this.queueOpen || this.previewBlock || this.questionVersion || this.imageName ||
+        this.historyOpen || !this.proof?.tasks || this.proof.webVersion) {
+      if (this.agentItems.length) { this.agentRevision++; this.agentItems = []; }
+      return;
+    }
+    const group = new Map<string, AgentNotice>();
+    this.agentItems.forEach((event: AgentNotice) => { group.set(event.id, event); });
+    let changed = false;
+    for (const event of events) {
+      if (group.get(event.id)?.version !== event.version) { changed = true; group.set(event.id, event); }
+    }
+    if (changed) { this.agentRevision++; this.agentItems = Array.from(group.values()); }
+  }
+  private visitAgents(revision: number): void {
+    if (this.agentRevision !== revision || !this.agentItems.length || !this.attached || !this.presented ||
+        !this.toolbarReady() || !this.workspaceProof()?.tasks || this.proof?.webVersion || this.finding ||
+        this.turnDiff || this.queueOpen || this.questionVersion || this.previewBlock || this.imageName) { return; }
+    const task = this.agentItems.length === 1 ? this.agentItems[0].id : '';
+    this.onAgentNotices([]); this.openAgent(task);
+  }
+  private clearAgentNotices(): void {
+    if (this.agentTracker) {
+      this.agentTracker = null;
+      this.onAgentNotices([]);
+    }
+  }
+  private acceptAgentPage(proof: ReaderSnapshot, silent: boolean): void {
+    const page = proof.page;
+    if (!page || page.gaps || page.cursor || proof.denied || !proof.binding || !proof.draftGateway ||
+        !/^[a-f0-9]{64}$/.test(proof.draftAccount) || proof.verifiedSession !== page.session ||
+        this.route.session !== page.session || this.side || proof.sideParent || proof.temporary ||
+        this.auxiliary || !this.attached || !this.presented || this.readingOnly || this.streamPaused ||
+        this.streamFocused || this.initialPage || !this.online) {
+      this.clearAgentNotices(); return;
+    }
+    const target = new SessionTarget(page.session);
+    if (target.provider !== 'codex') { this.clearAgentNotices(); return; }
+    const owner = JSON.stringify([proof.draftGateway, proof.binding, proof.draftAccount,
+      proof.verifiedSession, proof.directory, proof.writerScope]);
+    const tracker = this.agentTracker || new AgentNoticeTracker();
+    const before = page.next ? page.rows.findIndex((item: ReadingRow) => item.key === page.next) : 0;
+    const batch = tracker.accept(owner, target.id, before > 0 ? page.rows.slice(before) : page.rows, silent);
+    const wasActive = !!this.agentTracker;
+    this.agentTracker = tracker;
+    if (batch.length || (wasActive && tracker.baseline)) { this.onAgentNotices(batch); }
+  }
   private projectRows(timeline: ReadingWindow, proof: ReaderSnapshot | null = this.proof,
     continuous: boolean = false): ReadingRow[] {
-    const rows = timeline.rows();
+    const rows = timeline.rows().filter((item: ReadingRow) => !item.noticeOnly);
     if (this.metrics?.probe) {
       const groups = rows.filter((row: ReadingRow) => row.role === 'process');
       this.metrics.probe.event(16, Number(!!proof?.proseSupported), groups.length,
@@ -1001,7 +1634,8 @@ export struct NativeReadingPage {
     this.source.update(rows); this.restore(this.revision);
   }
   private displayDetail(items: ReadingRow[]): void {
-    this.source.load(items); this.empty = !items.length;
+    const visible = items.filter((item: ReadingRow) => !item.noticeOnly);
+    this.source.load(visible); this.empty = !visible.length;
   }
   @State processPercent: number = 24;
   @State readingHeight: number = 750;
@@ -1010,6 +1644,129 @@ export struct NativeReadingPage {
     const percent = Number.isInteger(this.processPercent) && this.processPercent >= 20 && this.processPercent <= 60 ?
       this.processPercent : 24;
     return Math.max(72, Math.round(this.readingHeight * percent / 100));
+  }
+  private inspection: ProcessInspection | null = null;
+  private ownsCommand(owner: ReadingRow, segment: ReadingRow): boolean {
+    return !owner.pendingSections.length && this.source.contains(owner) && this.source.processOwner(owner) === owner &&
+      !!segment.key && !!segment.turn && segment.turn === owner.turn && (owner === segment || owner.sections.includes(segment));
+  }
+  // Display continuity alone never authorizes a new read or a quote. A
+  // transient interruption can leave the already verified text on screen.
+  private commandIdentity(): () => boolean {
+    const revision = this.revision, session = this.route.session;
+    const proof = this.proof, snapshot = this.snapshot, account = this.account, reader = this.online;
+    const epoch = proof?.attachEpoch, binding = proof?.binding, writer = proof?.writerScope;
+    const owner = proof?.draftAccount, address = proof?.draftGateway, directory = proof?.directory;
+    const parent = proof?.sideParent, parentOwner = proof?.parentAccount, temporary = proof?.temporary;
+    const identity = account?.identity, gateway = account?.gateway, archiveEpoch = account?.epoch;
+    return (): boolean => {
+      if (!this.attached || !this.presented || this.initialPage || this.finding || this.streamFocused ||
+          revision !== this.revision || snapshot !== this.snapshot || session !== this.route.session ||
+          this.route.mode !== 'recent' || this.account !== account || (account && (account.identity !== identity ||
+            account.gateway !== gateway || account.epoch !== archiveEpoch ||
+            ['revoked', 'unknownRejected'].includes(account.status)))) { return false; }
+      if (!snapshot) {
+        return !!this.archive && !!account;
+      }
+      const live = this.proof;
+      return reader === this.online && !!proof && !!live && !proof.denied && !live.denied &&
+        !!binding && binding === live.binding && proof.page?.session === session && live.page?.session === session &&
+        proof.verifiedSession === session && live.verifiedSession === session && epoch === live.attachEpoch &&
+        address === live.draftGateway && owner === live.draftAccount &&
+        directory === live.directory && writer === live.writerScope &&
+        parent === live.sideParent && parentOwner === live.parentAccount && temporary === live.temporary;
+    };
+  }
+  private commandGuard(): () => boolean {
+    const identity = this.commandIdentity(), generation = this.liveGeneration;
+    return () => identity() && generation === this.liveGeneration && !this.interrupted && (!this.snapshot || !this.readingOnly);
+  }
+  // Capture this exact verified selection while its group is mounted. The
+  // list may later shrink, split or rebind. No other key, turn or version can
+  // be supplied by the detached sheet, and it cannot renew a quote grant.
+  private selectCommand(owner: ReadingRow, part: ReadingRow, step: ReadingRow): CommandRead | null {
+    const reader = this.online, proof = this.proof;
+    if (!reader || !proof || !this.snapshot || !this.ownsCommand(owner, part) || !this.commandGuard()() ||
+        step.role !== 'activity' || !step.command || !step.truncated || !step.key || !step.version || step.turn !== part.turn ||
+        step.attachments.length || step.files.length) { return null; }
+    const access = reader.commandReadAccess(proof);
+    if (!access || !access()) { return null; }
+    const original = this.route.detail(step), revision = this.revision, identity = this.commandIdentity();
+    let invalid = false;
+    const selection = new CommandRead((): boolean => !invalid && identity() && access() && step.key === original.key &&
+      step.turn === original.bodyTurn && step.version === original.version && step.kind === original.bodyKind &&
+      step.status === original.bodyStatus && step.role === original.bodyRole && step.truncated && step.command);
+    selection.read = async (cursor: string, register: (cancel: () => void) => void): Promise<ReadingPage | null> => {
+      const guard = this.commandGuard();
+      let cancelled = false;
+      const current = (): boolean => !cancelled && guard() && selection.current();
+      if (!current()) { return null; }
+      const online = reader.projectReader(), request = original.advance(cursor);
+      register(() => { cancelled = true; online.cancel(); });
+      selection.reason = '';
+      const parent = this.proof;
+      if (!parent || !current()) { return null; }
+      const result = await online.selectedCommand(request, parent);
+      if (!current() || !result) { return null; }
+      if (result.denied) { this.accepted(result, revision); return null; }
+      if (result.commandInvalid) {
+        invalid = true;
+        if (this.inspection) {
+          this.inspection.close();
+          this.getUIContext().getPromptAction().showToast({ message: '原命令或读取权限已变化，请重新选择' });
+        }
+        return null;
+      }
+      if (!result.page) {
+        selection.reason = result.cursorChanged ? '电脑正在更新执行记录，暂时未找到原命令' : result.message;
+      }
+      return result.page;
+    };
+    return selection;
+  }
+  // Only a selected command owns this independent reader. Neither a stale
+  // response nor cancellation can advance the conversation's own cursor.
+  private async readCommand(owner: ReadingRow, segment: ReadingRow, step: ReadingRow, cursor: string,
+    register: (cancel: () => void) => void): Promise<ReadingPage | null> {
+    const revision = this.revision, guard = this.commandGuard();
+    const proof = this.proof, snapshot = this.snapshot, account = this.account, reader = this.online;
+    const group = this.source.processOwner(owner), key = step.key, turn = step.turn, version = step.version;
+    const segmentKey = segment.key, segmentVersion = segment.version;
+    let cancelled = false;
+    const current = (): boolean => !cancelled && guard() && group === this.source.processOwner(owner) &&
+      this.source.contains(group) && !group.pendingSections.length && !!segmentKey &&
+      segmentKey === segment.key && segmentVersion === segment.version &&
+      (group === segment || group.sections.includes(segment)) && !!key && !!turn && !!version &&
+      step.command && step.truncated && step.role === 'activity' && step.key === key && step.version === version &&
+      step.turn === turn && turn === segment.turn && turn === group.turn;
+    if (!current()) { return null; }
+    const route = this.route.detail(step).advance(cursor);
+    const online = snapshot ? reader?.projectReader() : null;
+    const local = !snapshot && this.archive ? new ArchiveReader(this.archive, account) : null;
+    register(() => { cancelled = true; online?.cancel(); local?.cancel(); });
+    try {
+      if (online && proof) {
+        let result = await online.read(route, proof);
+        if (!current() || !result) { return null; }
+        const latest = this.proof;
+        if (!result.denied && !result.cursorChanged && result.sourceAdvanced && !result.page &&
+            latest && latest !== proof && latest.sourceVersion !== proof.sourceVersion) {
+          // The selected command and containing segment have not changed.
+          // One independent read uses the new proof and all normal guards.
+          result = await online.read(route, latest);
+          if (!current() || !result) { return null; }
+        }
+        if (result.denied) { this.accepted(result, revision); return null; }
+        if (result.cursorChanged || result.sourceAdvanced) {
+          if (this.proof === latest) { this.hint(true); }
+          return null;
+        }
+        return result.page;
+      }
+      if (!local) { return null; }
+      const page = await local.read(route);
+      return current() && page && (!page.synced || page.synced === this.timeline?.syncedAt()) ? page : null;
+    } catch { return null; }
   }
   private async readSegment(item: ReadingRow, register: (cancel: () => void) => void): Promise<ReadingRow[]> {
     const revision = this.revision, session = this.route.session, generation = this.liveGeneration;
@@ -1052,10 +1809,12 @@ export struct NativeReadingPage {
           if (!current() || !result) { return []; }
         }
         if (result.denied) {
+          this.clearAgentNotices();
           this.timeline = null; this.detachedTail = null; this.source.load([]); this.setComposer(null); this.activity = '';
           if (result.identityRejected) { this.reject(); } else { this.unavailable(); }
           return [];
         }
+        if (result.cursorChanged && this.attached && this.proof === proof) { this.hint(true); return []; }
         page = result.page; previous = result.previous;
       } else if (local) {
         page = await local.read(request);
@@ -1095,6 +1854,8 @@ export struct NativeReadingPage {
   private route: ReadingRoute = new ReadingRoute();
   private timeline: ReadingWindow | null = null;
   @State paging: boolean = false;
+  @State gapBusy: boolean = false;
+  private gapReader: OnlineReader | null = null;
   @State snapshot: boolean = false;
   private proof: ReaderSnapshot | null = null;
   private localReturn: ReadingRoute | null = null;
@@ -1121,6 +1882,7 @@ export struct NativeReadingPage {
     if (!this.presented || this.checking || this.paging || this.finding || this.scrolling) { return; }
     if (this.historyOpen || this.notice) { this.refreshRecent('latest'); return; }
     this.endRoute = this.route; this.awayFromEnd = false;
+    this.syncQuestion();
     const last = this.source.totalCount() - 1;
     if (last < 0 || this.approvals.length || reducedMotion()) { this.followBottom(); return; }
     // ArkUI cancels the native scroll animation on touch. No timed second
@@ -1218,15 +1980,66 @@ export struct NativeReadingPage {
       } catch { /* The list detached during layout. */ }
     }, 16);
   }
-  private restore(revision: number): void {
+  private listTouch: number = 0;
+  private listPressed: boolean = false;
+  // Automatic completion may remove the process at the top of the screen.
+  // Only an already visible, unchanged public paragraph can replace it for
+  // this layout pass. Signed offsets never become persistent bookmarks.
+  private foldPosition(rows: ReadingRow[], summary: number, prior: ReaderSnapshot, next: ReaderSnapshot): FoldPosition | null {
+    const height = this.listHeight, turn = rows[summary].turn, page = next.page;
+    if (this.anchorRoute !== this.route || this.anchorMovement !== this.movement || !this.presented ||
+        !this.attached || this.readingOnly || this.initialPage || this.finding || this.composing ||
+        !Number.isFinite(height) || height <= 0 || !prior.binding || !prior.draftAccount || !prior.draftGateway ||
+        !prior.verifiedSession || prior.verifiedSession !== this.route.session || !prior.writerScope ||
+        prior.writerScope !== next.writerScope || prior.attachEpoch !== next.attachEpoch ||
+        !prior.sourceVersion || !next.sourceVersion || prior.denied || next.denied ||
+        !prior.page || prior.page.gaps || !page || page.gaps || page.session !== this.route.session) { return null; }
+    const limit = Math.min(this.source.totalCount(), this.first + 13);
+    for (let i = this.first + 1; i < limit; i++) {
+      const old = this.source.getData(i);
+      if (old.turn !== turn) { break; }
+      if (old.role !== 'assistant' || old.original || old.truncated || old.chunkFailure ||
+          !old.key || !old.version || !old.text.trim() || (old.kind && old.kind !== 'agentMessage') ||
+          (old.phase !== 'final_answer' && old.phase !== 'commentary')) { continue; }
+      let offset: number;
+      try {
+        const rect = this.scroll.getItemRect(i);
+        if (!Number.isFinite(rect.y) || !Number.isFinite(rect.height) || rect.height <= 0 ||
+            rect.y >= height || rect.y + rect.height <= 0) { return null; }
+        offset = -rect.y;
+      } catch { return null; }
+      const end = Math.min(rows.length, summary + 13);
+      for (let index = summary + 1; index < end && rows[index].turn === turn; index++) {
+        const row = rows[index];
+        if (row.key !== old.key) { continue; }
+        if (row.version !== old.version || row.role !== old.role || row.phase !== old.phase || row.kind !== old.kind ||
+            row.text !== old.text || row.truncated || row.chunkFailure || row.original) { return null; }
+        const key = row.key, version = row.version, stamp = next.sourceVersion, touch = this.listTouch;
+        // Reuse the read-only detail guard. It captures the owner before
+        // the page handoff and rechecks it against the new proof at layout.
+        const sameOwner = this.commandGuard(), text = row.text, phase = row.phase;
+        const position: FoldPosition = { index: index, offset: offset, current: (): boolean => {
+          const shown = this.source.getData(index);
+          return sameOwner() && !this.listPressed && !this.composing && !this.paging && !this.checking && !this.following() &&
+            !this.questionVersion && !this.turnDiff && !this.imageName && !this.previewBlock && !this.queueOpen &&
+            this.listHeight === height && this.listTouch === touch && this.proof === next &&
+            next.page === page && next.sourceVersion === stamp && shown?.key === key && shown.turn === turn &&
+            shown.version === version && shown.role === 'assistant' && shown.text === text && shown.phase === phase;
+        } };
+        return position;
+      }
+    }
+    return null;
+  }
+  private restore(revision: number, fold: FoldPosition | null = null): void {
     clearTimeout(this.restoreTimer);
-    const index = this.source.locate(this.route);
+    const index = fold ? fold.index : this.source.locate(this.route);
     if (index < 0) { return; }
-    const offset = this.source.getData(index).key === this.route.anchorKey ? this.route.offset : 0;
+    const offset = fold ? fold.offset : this.source.getData(index).key === this.route.anchorKey ? this.route.offset : 0;
     const route = this.route, movement = this.movement;
     this.restoreTimer = setTimeout(() => {
       if (revision !== this.revision || route !== this.route || movement !== this.movement ||
-          this.scrolling || this.loading || this.empty || this.failed) { return; }
+          this.scrolling || this.loading || this.empty || this.failed || (fold && !fold.current())) { return; }
       this.scroll.scrollToIndex(index, false, ScrollAlign.START, { extraOffset: LengthMetrics.vp(offset) });
     }, 0);
   }
@@ -1238,6 +2051,10 @@ export struct NativeReadingPage {
       this.route.mode === 'recent' && page.session === this.route.session ? this.directoryTitle : '');
   }
   @State detail: string = '';
+  private subtitle(): string {
+    return this.recoveryLabel || (!this.notice ? this.detail : '') ||
+      (this.directorySubtitle && this.mainToolbar() ? this.directorySubtitle : '');
+  }
   @State more: string = '';
   @State loading: boolean = true;
   @State empty: boolean = false;
@@ -1255,12 +2072,17 @@ export struct NativeReadingPage {
     clearTimeout(this.restoreTimer); clearTimeout(this.settleEndTimer);
     const pinned = !this.movement || this.endRoute === this.route || (this.towardEnd && this.scroll.isAtEnd());
     if (!pinned) { this.remember(); }
-    this.returning = true;
+    this.returning = true; this.previewHandoff = true;
     this.initialPage = null; this.online = online; this.initialProof = proof;
     this.initialAttempt = this.verifiedAttempt();
     this.bindReading(true, pinned);
   }
   private bindReading(continuing: boolean, pinned: boolean): void {
+    if (!this.side && !this.auxiliary) {
+      this.registerWorkspace(() => this.workspaceProof(), (action: string) => this.workspaceCommand(action));
+      this.registerOffline((): OfflineSelection | null => this.offlineSelection());
+      this.registerProjectReference((proof, path, directory, active) => this.receiveReference(proof, path, directory, active));
+    }
     const proof = this.initialProof;
     if (!proof?.page) { return; }
     const page = proof.page; this.attempt = this.initialAttempt;
@@ -1303,13 +2125,15 @@ export struct NativeReadingPage {
     }
     if (this.online) {
       this.attached = true;
+      if (this.auxiliary) { return; }
+      this.acceptAgentPage(proof, true);
       this.liveRead = this.online.projectReader();
       this.releasePressure();
       this.releasePressure = this.online.onPressure(() => {
         this.detachedTail = null;
         this.cancelChunk();
       });
-      this.unfollow = this.follow(page.session, (valid: boolean) => this.hint(valid), proof, this.initialAttempt,
+      this.unfollow = this.follow(page.session, (valid: boolean, reason?: string) => this.hint(valid, 'tail', reason), proof, this.initialAttempt,
         () => this.attached && this.initialProof === proof && !this.interrupted &&
           (!this.side || this.presented) ? this.detachedTail || (!this.historyOpen ? this.proof : null) : null);
       if (this.streamFocused) { this.syncStreamFocus(); return; }
@@ -1322,6 +2146,7 @@ export struct NativeReadingPage {
   private localRows(initial: ReadingPage): ReadingRow[] {
     const items: ReadingRow[] = [];
     for (const item of new ReadingWindow(initial, this.route).rows()) {
+      if (item.noticeOnly) { continue; }
       // Keep the answer's origin independent of its preceding time label.
       if (item.previewElapsed) {
         const prior = items[items.length - 1];
@@ -1355,11 +2180,11 @@ export struct NativeReadingPage {
       this.firstLayoutIndex = Math.max(0, this.source.totalCount() - 1);
       return;
     }
-    if (this.allowDraft) {
+    if (this.allowDraft || this.allowCopyDraft) {
       this.registerResume(() => this.flushDraft(), async () => {
         const editor = this.draft;
         return !editor || (await editor.unchanged() && this.draft === editor);
-      });
+      }, () => !this.snapshot && !this.initialProof && !this.initialPage && this.draft?.copyOnly() === true);
     }
     this.reader = new ArchiveReader(this.archive!, this.account);
     this.registerBack(() => this.back());
@@ -1412,13 +2237,21 @@ export struct NativeReadingPage {
       }
     }, 15000 - age);
   }
-  private hint(valid: boolean, intent: string = 'tail'): void {
+  private hint(valid: boolean, intent: string = 'tail', reason?: string): void {
     if (!this.attached) { return; }
     if (!valid) {
+      if (this.agentTracker) { this.clearAgentNotices(); }
+      if (reason === 'hidden' || reason === 'denied') { this.inspection?.close(); }
+      else { this.inspection?.suspend(); }
+      this.liveRead?.interruptActions();
+      this.recentRecovery.reset(); this.historyRecovery.reset();
+      if (reason === 'denied') { this.rejectReading(false); return; }
+      if (reason) { this.endRecovery(reason === 'hidden' ? '' : reason); }
+      else { this.waitRecovery(); }
+      if (this.interrupted && !this.liveBusy && !this.dirty && this.liveTimer === -1) { return; }
       this.cancelBodyRecovery(); this.interrupted = true; this.returning = true;
       this.motion.stop(); this.motion.paragraphs.skip(); clearTimeout(this.restoreTimer); this.closeBlock();
       if (this.imageReader) { this.closePicture(); }
-      this.cancelCopy();
       this.liveGeneration++; this.liveRead?.cancel(); this.dirty = false; this.retryBody = null;
       this.detachedTail = null; this.latestMovement = -1; this.cancelChunk();
       clearTimeout(this.liveTimer); this.liveTimer = -1;
@@ -1430,8 +2263,37 @@ export struct NativeReadingPage {
     }
     if (this.streamPaused || this.streamFocused) { this.deferredStreamRead = true; return; }
     this.dirty = true;
-    if (this.scrolling || this.liveBusy || this.liveTimer !== -1) { return; }
+    if (this.scrolling || this.liveBusy || this.liveTimer !== -1 || this.recentRecovery.pending) { return; }
     this.liveTimer = setTimeout(() => { this.liveTimer = -1; this.refreshRecent(intent); }, 80);
+  }
+  // Presentation only. Keep one clock across subscription retries, route
+  // changes and the subsequent read. A heartbeat cannot end the interruption.
+  private waitRecovery(): void {
+    const owner = this.initialProof;
+    if (this.recoveryPending || !owner || owner.denied || !this.proof?.verifiedSession) { return; }
+    this.recoveryPending = true; this.recoveryLabel = '';
+    const timer = setTimeout(() => {
+      if (this.recoveryTimer !== timer) { return; }
+      this.recoveryTimer = -1;
+      if (this.attached && this.interrupted && owner === this.initialProof &&
+          !owner.denied && this.proof?.verifiedSession === owner.verifiedSession) {
+        this.recoveryLabel = '正在恢复连接';
+      } else { this.recoveryPending = false; }
+    }, 1000);
+    this.recoveryTimer = timer;
+  }
+  private endRecovery(label: string = ''): void {
+    clearTimeout(this.recoveryTimer); this.recoveryTimer = -1;
+    this.recoveryPending = false; this.recoveryLabel = label;
+  }
+  private retryReading(): void {
+    if (this.initialPage) { this.connectionTap(); return; }
+    if (this.resumeAction) { this.resumeTap(); return; }
+    if (this.attached && this.presented && this.interrupted && !this.readingOnly && !this.liveBusy) {
+      this.recentRecovery.reset();
+      this.waitRecovery();
+      this.hint(true, 'control');
+    }
   }
   // Process details, wrapped Markdown and images can finish measuring long
   // after the initial edge correction. Coalesce their callbacks per layout.
@@ -1485,6 +2347,10 @@ export struct NativeReadingPage {
     }, (dy: number) => { this.scroll.scrollBy(0, dy); });
   }
   private rejectReading(identity: boolean): void {
+    this.inspection?.close();
+    this.clearAgentNotices();
+    this.recentRecovery.reset(); this.historyRecovery.reset();
+    this.endRecovery();
     this.retryBody = null; this.dirty = false; this.cancelChunk(); this.motion.stop();
     this.closePicture(); this.closeBlock();
     this.activity = ''; this.source.load([]); this.motion.paragraphs.skip(); this.timeline = null; this.detachedTail = null;
@@ -1528,9 +2394,15 @@ export struct NativeReadingPage {
       row.version === previous[i].version && row.text === previous[i].text);
   }
   private async refreshRecent(intent: string): Promise<void> {
+    if (this.auxiliary) {
+      if (intent === 'latest') { await this.refreshWindow(true); }
+      return;
+    }
     const explicit = intent === 'latest', body = intent === 'repair';
     if (this.streamPaused || this.streamFocused) { this.deferredStreamRead = true; return; }
     if (!this.attached || !this.liveRead || !this.proof || !this.proof.page) { return; }
+    if (explicit) { this.recentRecovery.reset(); }
+    if (this.recentRecovery.pending) { this.dirty = true; return; }
     if (this.liveBusy) {
       if (explicit) { this.latestMovement = this.movement; }
       return;
@@ -1546,7 +2418,7 @@ export struct NativeReadingPage {
     if (this.finding || !this.canPrepend || this.paging || this.checking) {
       this.activity = ''; this.notice = '最近页可能有更新'; return;
     }
-    const generation = this.liveGeneration, movement = this.movement, proof = this.proof;
+    const generation = this.liveGeneration, movement = this.movement, proof = this.proof, touch = this.listTouch;
     this.liveBusy = true; this.refreshing = explicit; this.readingBody = body;
     try {
       const result = useTail ? tail : await this.liveRead.refresh(tail || proof);
@@ -1560,9 +2432,20 @@ export struct NativeReadingPage {
         if (result?.desktopLink) {
           // Use the interrupted editor's existing controls. A temporary
           // recent-page toolbar would resize the viewport during reconnect.
-          this.hint(false);
+          this.hint(false, 'tail', result.desktopLink);
           return;
         }
+        // The subscription can remain healthy and silent during a history
+        // outage. Pause actions but keep the document, editor and selection.
+        if (!explicit && result?.retryRecent && this.presented && !this.readingOnly) {
+          if (!this.interrupted) { this.hint(false); }
+          const stamp = this.liveGeneration;
+          const current = (): boolean => stamp === this.liveGeneration && this.attached && this.presented &&
+            !this.streamPaused && !this.readingOnly && this.proof === proof && !proof.denied;
+          if (this.recentRecovery.schedule(current, () => { this.refreshRecent('retry'); }, result.retryBusy, true)) { return; }
+          this.dirty = false;
+        }
+        if (this.interrupted && !explicit) { this.endRecovery(result?.message || '更新已中断'); return; }
         this.detachedTail = null; this.setComposer(null);
         this.activity = ''; this.detail = ''; this.notice = result?.message || '更新已中断'; return;
       }
@@ -1580,7 +2463,8 @@ export struct NativeReadingPage {
         proof.binding === result.binding && proof.directory === result.directory && proof.sideParent === result.sideParent &&
         proof.parentAccount === result.parentAccount && proof.temporary === result.temporary &&
         proof.verifiedSession === result.verifiedSession && proof.page?.session === page.session;
-      if (!sameReader || (proof.writerScope && result.writerScope && proof.writerScope !== result.writerScope)) {
+      if (!sameReader || (proof.writerScope && result.writerScope && proof.writerScope !== result.writerScope &&
+          !proof.acceptsDesktop(result))) {
         this.metrics?.probe?.event(30, sameReader ? 4 : 7, this.source.totalCount(), Number(this.following()), Number(explicit));
         this.rejectReading(false); return;
       }
@@ -1590,6 +2474,7 @@ export struct NativeReadingPage {
         this.notice = result.questionCount ? '有待回答的问题' : '消息列表正在更新';
         return;
       }
+      this.recentRecovery.reset();
       const resumed = this.interrupted;
       const visible = this.source.getData(this.first), held = this.timeline;
       const origin = visible?.original || visible;
@@ -1608,8 +2493,39 @@ export struct NativeReadingPage {
         }
       }
       const continuous = !this.historyOpen;
-      const timeline = new ReadingWindow(page, route);
-      if (continuous && !explicit && this.timeline) {
+      let timeline = new ReadingWindow(page, route);
+      // A long completed turn can still exceed the recent window. Use at
+      // most the two ordinary older pages that fit in the reading window.
+      // Never install a partial prefix or treat a carried question as proof.
+      const end = page.rows[page.rows.length - 1];
+      let joinedTurn = false;
+      if (continuous && this.following() && this.presented && !this.readingOnly && !this.composing &&
+          (resumed || proof.sourceVersion !== result.sourceVersion) &&
+          !result.liveLabel && !result.questionCount && !result.approvals.length &&
+          /^[a-f0-9]{24}$/.test(result.sourceVersion) && new SessionTarget(page.session).provider === 'codex' &&
+          page.next && !page.gaps && end?.turn && end.turn !== 'history' &&
+          page.rows.every((row: ReadingRow) => row.turn === end.turn && row.turnStatus === 'completed' &&
+            row.completionKnown && !row.originalQuestion) &&
+          page.rows.some((row: ReadingRow) => row.completed && row.phase === 'final_answer' && !row.truncated)) {
+        const candidate = new ReadingWindow(page, route);
+        for (let i = 0; i < 2 && candidate.olderCursor(); i++) {
+          const request = new ReadingRoute('recent', page.session, '', '', candidate.olderCursor());
+          const older = await this.liveRead.read(request, result);
+          if (generation !== this.liveGeneration || !this.attached || this.proof !== proof || this.timeline !== held) { return; }
+          if (older?.denied) { this.rejectReading(older.identityRejected); return; }
+          if (movement !== this.movement || !this.following() || !this.presented || this.paging || this.checking ||
+              this.composing || this.readingOnly) { this.dirty = true; return; }
+          const prefix = older?.page;
+          if (!prefix || prefix.gaps || older?.sourceVersion !== result.sourceVersion ||
+              !prefix.rows.length || prefix.rows[prefix.rows.length - 1].turn !== end.turn) { break; }
+          try { candidate.extend(prefix, true); } catch { break; }
+          if (prefix.rows.some((row: ReadingRow) => row.turn === end.turn && row.originalQuestion)) {
+            timeline = candidate; joinedTurn = true; break;
+          }
+          if (prefix.rows[0].turn !== end.turn) { break; }
+        }
+      }
+      if (!joinedTurn && continuous && !explicit && this.timeline) {
         const joined = timeline.retainBefore(this.timeline);
         if (this.metrics?.probe && page.partialTurn && (joined || page.rows[0]?.turn !== page.partialTurn ||
             proof.page?.partialTurn !== page.partialTurn)) {
@@ -1657,6 +2573,8 @@ export struct NativeReadingPage {
       }
       if (!explicit && (this.historyOpen || (!pinned && !this.empty && anchor < 0))) {
         this.detachedTail = result;
+        this.acceptAgentPage(result, resumed || body);
+        this.endRecovery();
         this.interrupted = false;
         if (!this.side && !result.liveLabel && (tail || proof).sourceVersion !== result.sourceVersion) {
           this.cachePage(result, rows);
@@ -1668,6 +2586,10 @@ export struct NativeReadingPage {
         this.notice = result.questionCount ? '有待回答的问题' : '有新消息'; return;
       }
       const jump = explicit;
+      const autoFold = folded && previous.role === 'process' && !jump && !pinned && anchor >= 0 && !rows[anchor].timingOnly;
+      const touched = autoFold && (this.listPressed || this.listTouch !== touch ||
+        (this.anchorMovement >= 0 && this.anchorMovement !== movement));
+      const heldText = autoFold && !touched ? this.foldPosition(rows, anchor, proof, result) : null;
       this.detachedTail = null;
       if (!jump && anchor >= 0) { route.remember(rows, anchor, folded ? 0 : this.route.offset); }
       if (continuous) { this.source.retainProcesses(rows); }
@@ -1675,14 +2597,16 @@ export struct NativeReadingPage {
       this.turnRevision++;
       clearTimeout(this.reflowTimer); this.reflowTimer = -1;
       this.route = route; this.endRoute = pinned || jump ? route : null; this.more = timeline.olderCursor(); this.newer = false; this.setReadingTitle(page);
-      this.anchorRoute = continuous && !pinned && !jump && anchor >= 0 && this.anchorRoute &&
+      this.anchorRoute = !heldText && !touched && continuous && !pinned && !jump && anchor >= 0 && this.anchorRoute &&
         this.anchorMovement === movement ? route : null;
       const priorActivity = this.activity, priorNotice = this.responseNotice;
       const priorForm = this.approvals[0]?.version;
       if (resumed) {
+        this.endRecovery();
         this.interrupted = false;
         this.metrics?.mark('恢复正文已合并');
       }
+      this.acceptAgentPage(result, resumed || body || explicit);
       const age = Date.now() - result.liveObservedAt;
       this.setComposer(age < 0 || age >= 15000 ? null : result);
       this.empty = rows.length === 0;
@@ -1713,10 +2637,11 @@ export struct NativeReadingPage {
       this.source.update(rows, true,
         continuous && !resumed && pinned && !jump && this.presented && !this.questionVersion &&
         !this.imageName && !this.queueOpen && !this.previewBlock);
+      this.inspection?.review();
       this.observeActivity(result);
       // The gateway version describes the upstream turn. A missing local
       // chunk can finish under that same version, even after a manual retry.
-      if (!this.side && !result.liveLabel && (proof.sourceVersion !== result.sourceVersion ||
+      if (!this.side && !result.liveLabel && (joinedTurn || proof.sourceVersion !== result.sourceVersion ||
           (sameReader && proof.page?.rows.some((old: ReadingRow) => old.truncated &&
             (old.originalQuestion || (old.role === 'assistant' && old.phase === 'final_answer')) &&
             page.rows.some((fresh: ReadingRow) => !fresh.truncated && fresh.key === old.key &&
@@ -1740,11 +2665,14 @@ export struct NativeReadingPage {
         if (jump || recovered || this.source.layoutChanged || priorActivity !== this.activity ||
             priorNotice !== this.responseNotice || priorForm !== this.approvals[0]?.version ||
             this.offBottom()) { this.followBottom(); }
-      } else if (recovered || folded || anchor !== this.first || anchor < 0) { this.restore(this.revision); }
+      } else if (recovered || folded || anchor !== this.first || anchor < 0) {
+        if (!touched) { this.restore(this.revision, heldText); }
+      }
       else if (this.anchorRoute === route) { this.correctPosition(); }
     } catch {
       if (this.proof !== proof) { this.retryBody = null; }
       else if (this.attached && generation === this.liveGeneration) {
+        if (this.interrupted && !explicit) { this.endRecovery('暂时无法更新'); return; }
         this.setComposer(null); this.activity = ''; this.detail = ''; this.notice = '暂时无法更新';
       }
     } finally {
@@ -1769,46 +2697,6 @@ export struct NativeReadingPage {
       } else if (this.dirty) { this.hint(true); }
     }
   }
-  @State copying: string = '';
-  private copyGeneration: number = 0;
-  private stopCopy: () => void = () => {};
-  private cancelCopy(): void {
-    this.copyGeneration++; this.stopCopy(); this.stopCopy = () => {}; this.copying = '';
-  }
-  private async copyActivity(row: ReadingRow, part: string): Promise<void> {
-    if (this.copying || this.checking || this.paging || this.loading || this.imageName ||
-        !this.source.contains(row) || !row.pagedActivity) { return; }
-    const route = this.route, proof = this.proof, online = this.snapshot, revision = this.revision;
-    if (online ? !proof?.page || !this.online : !this.archive) { return; }
-    const remote = online ? this.online!.projectReader() : null;
-    const local = online ? null : new ArchiveReader(this.archive!, this.account);
-    const generation = ++this.copyGeneration;
-    const current = (): boolean => generation === this.copyGeneration && this.route === route &&
-      this.revision === revision && this.proof === proof && this.source.contains(row);
-    this.stopCopy = () => { remote?.cancel(); local?.cancel(); };
-    this.copying = part === 'input' ? (row.command ? '命令' : '输入') : part === 'output' ? '输出' : '内容';
-    const prompt = this.getUIContext().getPromptAction();
-    const timeout = setTimeout(() => {
-      if (current()) { this.cancelCopy(); prompt.showToast({ message: '读取超时，可继续分段阅读' }); }
-    }, 30000);
-    try {
-      const text = await activityText(route, row, part, online, async (query: ReadingRoute): Promise<ReadingPage | null> => {
-        if (!current()) { return null; }
-        if (local) { return local.read(query); }
-        const result = await remote!.read(query, proof);
-        if (!current()) { return null; }
-        if (result?.denied) { this.cancelCopy(); this.accepted(result, revision); return null; }
-        return result?.page || null;
-      });
-      if (!current()) { return; }
-      if (!text) { prompt.showToast({ message: '无法核对完整内容，可继续分段阅读' }); return; }
-      clearTimeout(timeout);
-      const label = this.copying;
-      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text));
-      if (current()) { prompt.showToast({ message: '已复制' + label }); }
-    } catch { if (current()) { prompt.showToast({ message: '复制失败，可继续分段阅读' }); } }
-    finally { clearTimeout(timeout); if (generation === this.copyGeneration) { this.cancelCopy(); } }
-  }
   @State composing: boolean = false;
   private composerChanged(): void {
     if (!this.composing && this.presented && this.following()) { this.syncQuestion(); this.followBottom(); }
@@ -1822,7 +2710,7 @@ export struct NativeReadingPage {
       // Preserve the owner, cursor, draft, approval expiry and denial channel.
       // Only the independent read transport is cancellable here.
       this.deferredStreamRead = true;
-      this.liveGeneration++;
+      this.recentRecovery.reset(); this.historyRecovery.reset(); this.liveGeneration++;
       clearTimeout(this.liveTimer); this.liveTimer = -1;
       clearTimeout(this.renewalTimer); clearTimeout(this.freshnessTimer);
       this.cancelBodyRecovery(); this.liveRead?.cancel(); this.cancelChunk();
@@ -1842,6 +2730,14 @@ export struct NativeReadingPage {
   @State previewBlock: ReadingBlock | null = null;
   private previewRow: ReadingRow | null = null;
   private presentationChanged(): void {
+    if (!this.presented) { this.listPressed = false; }
+    if (!this.presented || this.streamFocused) {
+      this.inspection?.close(); this.gapReader?.cancel(); this.gapReader = null; this.gapBusy = false;
+    }
+    if (!this.presented || this.streamFocused) {
+      this.clearAgentNotices();
+      if (this.searchBusy) { this.searchEpoch++; this.searchBusy = false; }
+    }
     this.syncStreamFocus();
     if (!this.presented || this.streamPaused) { this.motion.stop(); this.motion.paragraphs.skip(); }
     if (this.streamPaused) { return; }
@@ -1858,6 +2754,9 @@ export struct NativeReadingPage {
     this.imageRevision++;
     this.imageReader?.cancel(); this.imageReader = null; this.imageRow = null;
     this.filePath = ''; this.fileNote = ''; this.document = null;
+    this.answerFile = null; this.fileSpan = null; this.fileRetry = false; this.savingAnswer = false; this.reopenPaths = null;
+    this.historyImage = null;
+    this.documentCurrent = () => false;
     const previous = this.picture;
     this.marking = false; this.picture = null; this.imageName = ''; this.imageFailure = false;
     previous?.release().catch(() => {});
@@ -1876,14 +2775,14 @@ export struct NativeReadingPage {
       prompt.showToast({ message: '已复制路径' });
     } catch { prompt.showToast({ message: '复制失败，请选择路径重试' }); }
   }
-  private async openReference(row: ReadingRow, span: ReadingSpan): Promise<void> {
+  private async openReference(row: ReadingRow, span: ReadingSpan, reopen: (() => void) | null = null): Promise<void> {
     if (!span.reference || this.imageName || this.previewBlock || this.queueOpen || this.initialPage || this.checking ||
         this.paging || this.loading || !this.presented || !this.source.contains(row)) { return; }
-    this.cancelCopy();
     const file = row.file(span.reference), proof = this.referenceAccess(row);
     this.imageRow = row; this.imageName = file?.name || span.text; this.filePath = span.reference;
+    this.fileSpan = span; this.reopenPaths = reopen;
     if (!file || !proof || !this.online) {
-      this.fileNote = !proof ? '当前只能查看路径。联网后请重新打开对话。' : '当前会话没有可用的文件预览。';
+      this.fileNote = !proof ? '当前只能查看路径。联网后请重新打开对话。' : '此链接没有可核验的会话文件。';
       return;
     }
     const ticket = ++this.imageRevision, revision = this.revision;
@@ -1895,27 +2794,116 @@ export struct NativeReadingPage {
       const result = await reader.currentReference(proof, row, file,
         () => current() ? this.referenceAccess(row) : null);
       if (!current()) { return; }
-      if (!result) { this.fileNote = reader.referenceIssue || '暂时无法预览文件，请确认文件仍在且可以访问。'; return; }
+      if (!result) {
+        const reason = reader.referenceIssue;
+        this.fileRetry = !reason.includes('UTF-8') && !reason.includes('超出预览大小限制');
+        this.fileNote = reason.includes('已更新') || reason.includes('已失效') ?
+          '答复已更新，请返回重新打开' : reason || '暂时无法预览文件，请确认文件仍在且可以访问。';
+        return;
+      }
       const project = result.project;
       if (!result.bytes && !project?.imageData) {
-        this.document = new DocumentLines(result.text, readingLine(span.reference), file.name, !proof.sideParent ? file.project : ''); return;
+        const stamp = file.version;
+        this.documentCurrent = (): boolean => {
+          const live = this.referenceAccess(row), linked = row.file(span.reference);
+          return !!live && !proof.denied && !!linked && file.sameTarget(linked) && linked.version === stamp &&
+            live.sourceVersion === stamp && live.binding === proof.binding && live.writerScope === proof.writerScope &&
+            live.draftGateway === proof.draftGateway && live.draftAccount === proof.draftAccount &&
+            live.directory === proof.directory && live.sideParent === proof.sideParent &&
+            live.parentAccount === proof.parentAccount && live.temporary === proof.temporary;
+        };
+        if ((result.artifactBytes || result.artifactSize) && !this.readingOnly && !this.auxiliary && !proof.temporary) {
+          const grant = await AnswerFile.capture(proof, row, file, result).catch(() => null);
+          if (!current()) { return; }
+          this.answerFile = grant;
+        }
+        if (result.previewNote || (!result.text && !project)) {
+          this.fileRetry = true;
+          this.fileNote = result.previewNote ? result.previewNote + (this.answerFile ? '，可另存到本机' : '') : '空文件';
+          return;
+        }
+        this.document = new DocumentLines(result.text, readingLine(span.reference), file.name, !proof.sideParent ? file.project : '');
+        this.fileRetry = this.document.note.startsWith('文件中已没有第 ');
+        return;
       }
       const picture = result.bytes ? await PicturePreview.decode(result.bytes, current, result.mime) :
         await PicturePreview.project(project!.imageData, project!.imageSize, project!.imageMime, current);
       if (!current()) { await picture?.release(); return; }
       if (picture) { this.picture = picture; } else { this.fileNote = '图片格式或尺寸不支持预览。'; }
-    } catch { if (current()) { this.fileNote = '文件预览失败，请返回后重试。'; } }
+    } catch { if (current()) { this.fileRetry = true; this.fileNote = '文件预览失败，请重新读取。'; } }
+    finally {
+      if (this.imageRevision === ticket && this.imageName && !this.document && !this.picture && !this.fileNote) {
+        this.fileNote = '文件授权已变化，请返回原对话核对。';
+      }
+    }
+  }
+  private retryReference(): void {
+    const row = this.imageRow, span = this.fileSpan, reopen = this.reopenPaths;
+    if (!this.fileRetry || !row || !span || !this.referenceAccess(row) || this.loading || this.paging || this.checking) { return; }
+    const changed = this.fileNote === '答复已更新，请返回重新打开';
+    this.closePicture();
+    if (changed) { this.hint(true, 'control'); return; }
+    this.openReference(row, span, reopen);
+  }
+  private async saveAnswer(): Promise<void> {
+    const row = this.imageRow, grant = this.answerFile, reader = this.imageReader, ticket = this.imageRevision;
+    if (!row || !grant || !reader || this.savingAnswer || (!this.document && !this.fileNote)) { return; }
+    const current = (): boolean => ticket === this.imageRevision && this.imageReader === reader &&
+      !this.readingOnly && !this.auxiliary && this.answerFile === grant && grant.matches(this.referenceAccess(row), row);
+    const ui = this.getUIContext();
+    this.savingAnswer = true;
+    try {
+      const message = await grant.save(ui.getHostContext() as common.UIAbilityContext, async (download: boolean) => {
+        const proof = this.referenceAccess(row), file = row.file(this.filePath);
+        if (!proof || !file || !current()) { return null; }
+        return reader.previewReference(proof, row, file, false, false, download);
+      }, current);
+      if (message && ticket === this.imageRevision) { ui.getPromptAction().showToast({ message }); }
+    } catch {
+      if (ticket === this.imageRevision) { ui.getPromptAction().showToast({ message: '未确认另存完成，请检查所选文件。' }); }
+    } finally { if (ticket === this.imageRevision) { this.savingAnswer = false; } }
+  }
+  private documentActions(): MenuElement[] {
+    const row = this.imageRow, document = this.document, ticket = this.imageRevision;
+    if (!row || !document) { return []; }
+    const current = (): boolean => this.imageRevision === ticket && this.document === document &&
+      this.imageRow === row && this.documentCurrent() && !this.savingAnswer;
+    const actions: MenuElement[] = [];
+    if (document.text) {
+      actions.push({ value: '复制完整答复', action: () => {
+        if (current()) { this.copyDocument(document.text); }
+      } });
+      if (this.mayQuote()) {
+        const owner = this.quoteGuard();
+        actions.push({ value: '引用完整答复', action: () => {
+          if (current() && owner() && this.quoteRow(row, document.text)) { this.closePicture(); }
+        } });
+      }
+    }
+    const reopen = this.reopenPaths;
+    if (reopen) {
+      actions.push({ value: '返回答复文件', action: () => {
+        if (current()) { this.closePicture(); reopen(); }
+      } });
+    }
+    return actions;
+  }
+  private async copyDocument(text: string): Promise<void> {
+    const prompt = this.getUIContext().getPromptAction();
+    try {
+      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text));
+      prompt.showToast({ message: '已复制答复' });
+    } catch { prompt.showToast({ message: '复制失败，请选择文字重试' }); }
   }
   private async preview(row: ReadingRow, index: number): Promise<void> {
     if (this.imageName || this.checking || this.paging || !this.source.contains(row) || !row.attachmentRefs[index]) { return; }
     if (this.snapshot ? !this.online || !this.proof?.page : !this.transfers || !this.archive) { return; }
-    this.cancelCopy();
     const ref = row.attachmentRefs[index], generation = ++this.imageRevision, revision = this.revision;
     const current = (): boolean => this.imageRevision === generation && this.revision === revision && this.source.contains(row);
     const event: ArchiveObject = { 'sessionId': this.route.session, 'turnId': row.turn,
       'version': ref['version'] || '', 'attachmentKey': ref['attachmentKey'] || '' };
     this.imageName = row.attachments[index]; this.imageRow = row;
-    const online = this.snapshot;
+    const online = this.snapshot, proof = this.referenceAccess(row);
     try {
       let version = '';
       let data: Uint8Array | null = null;
@@ -1940,13 +2928,40 @@ export struct NativeReadingPage {
         const retained = online ? current() : await this.transfers!.previewRetained(this.account, event, version, current);
         if (!current()) { return; }
         if (!retained) { this.imageFailure = true; return; }
+        if (online && proof && !this.readingOnly && !this.auxiliary && !proof.temporary) {
+          const grant = new HistoryImageGrant(proof, row, index);
+          if (grant.matches(this.referenceAccess(row), row)) { this.historyImage = grant; }
+        }
         this.picture = picture; handedOff = true;
       } finally {
         if (!handedOff) { await picture.release(); }
       }
     } catch { if (current()) { this.imageFailure = true; } }
   }
+  private async saveHistoryImage(): Promise<void> {
+    const row = this.imageRow, grant = this.historyImage, reader = this.imageReader, ticket = this.imageRevision;
+    if (!row || !grant || !reader || this.savingAnswer || !this.picture || this.marking) { return; }
+    const current = (): boolean => ticket === this.imageRevision && this.imageReader === reader &&
+      !this.readingOnly && !this.auxiliary && !this.marking && this.historyImage === grant &&
+      grant.matches(this.referenceAccess(row), row);
+    const ui = this.getUIContext();
+    this.savingAnswer = true;
+    try {
+      const message = await grant.save(ui.getHostContext() as common.UIAbilityContext, async () => {
+        const proof = this.referenceAccess(row);
+        if (!proof || !current()) { return null; }
+        return reader.originalImage(proof, row, grant.index);
+      }, current);
+      if (message && ticket === this.imageRevision) { ui.getPromptAction().showToast({ message }); }
+    } catch {
+      if (ticket === this.imageRevision) { ui.getPromptAction().showToast({ message: '未确认另存完成，请检查所选文件。' }); }
+    } finally { if (ticket === this.imageRevision) { this.savingAnswer = false; } }
+  }
   aboutToDisappear(): void {
+    this.gapReader?.cancel(); this.gapReader = null; this.gapBusy = false;
+    this.inspection?.close();
+    this.clearAgentNotices();
+    this.endRecovery();
     this.metrics?.probe?.event(6, this.source.totalCount());
     this.frames?.stop(); this.frames = null; this.source.onPatch = null;
     this.releasePressure(); this.motion.paragraphs.changed = () => {}; this.motion.stop(); this.motion.paragraphs.skip(); this.retainForms([]); this.formBinding = null;
@@ -1962,19 +2977,21 @@ export struct NativeReadingPage {
     this.parents = [];
     clearTimeout(this.settleEndTimer); clearTimeout(this.reflowTimer);
     this.queryFocusPending = false; clearTimeout(this.findTimer); this.finding = false;
+    this.searchEpoch++; this.searchWindow = null; this.searchPath = []; this.hits = [];
     this.detachedTail = null; this.latestMovement = -1; this.cancelChunk();
+    this.recentRecovery.reset(); this.historyRecovery.reset();
     this.anchorRoute = null; this.cancelBodyRecovery(); this.attached = false; this.retryBody = null; this.liveGeneration++; this.unfollow(); this.liveRead?.cancel();
     clearTimeout(this.liveTimer); clearTimeout(this.freshnessTimer); clearTimeout(this.renewalTimer);
-    this.cancelCopy(); this.closePicture(); this.closeBlock();
+    this.closePicture(); this.closeBlock();
     clearTimeout(this.restoreTimer); this.reader?.cancel(); if (!this.initialProof) { this.online?.cancel(); } this.revision++; this.registerBack(() => {});
   }
   private back(): void {
+    if (this.savedFilesOpen) { this.savedFilesBack(); return; }
     if (this.turnDiff) { this.turnDiff = false; this.syncQuestion(); return; }
     if (this.questionVersion) { this.deferQuestion(); return; }
-    if (this.previewRow) { this.closeBlock(); return; }
+    if (this.previewRow) { this.closeBlock(); this.syncQuestion(); return; }
     if (this.queueOpen) { this.queueBack(); return; }
-    if (this.copying) { this.cancelCopy(); return; }
-    if (this.imageName) { if (!this.documentBack()) { this.closePicture(); } return; }
+    if (this.imageName) { if (!this.documentBack()) { this.closePicture(); this.syncQuestion(); } return; }
     if (this.finding) { this.endFind(false); return; }
     if (this.inputBack()) { return; }
     if (this.snapshot) {
@@ -2043,6 +3060,7 @@ export struct NativeReadingPage {
       const page = local ? await local.savedChunk(request) : result?.page;
       if (!current()) { return; }
       if (result?.denied) { this.accepted(result, this.revision); return; }
+      if (result?.cursorChanged && this.attached) { this.hint(true); return; }
       if (!page || page.session !== route.session || page.cursor !== request.cursor || page.rows.length !== 1 ||
           !owner.acceptChunk(page.rows[0], offset, forward)) { failed(); return; }
       this.remember();
@@ -2058,7 +3076,7 @@ export struct NativeReadingPage {
     finally { if (reader === this.chunkReader) { this.chunkReader = null; } }
   }
   private open(item: ReadingRow): void {
-    if (this.finding) { this.endFind(true); }
+    if (this.finding) { this.endFind(true); if (this.finding) { return; } }
     if (this.initialPage || this.loading || this.paging || this.checking || !this.source.contains(item)) { return; }
     if (item.original?.bodyChunks.length) {
       if (item.chunkFailure) { this.fillBody(item, item.chunkFailure > 0, true); }
@@ -2075,6 +3093,10 @@ export struct NativeReadingPage {
       this.detailPage(this.route.detail(item), 'open');
       return;
     }
+    if (this.copyStamp && item.truncated && !item.bodyChunks.length &&
+        ['assistant', 'user', 'error'].includes(item.role)) {
+      this.explainPartial(item); return;
+    }
     this.leaveDraft(() => {
       if (!this.source.contains(item)) { return; }
       this.remember(); this.stack.push(this.route);
@@ -2090,6 +3112,7 @@ export struct NativeReadingPage {
   private accepted(result: ReaderSnapshot | null, revision: number): boolean {
     if (!result || revision !== this.revision) { return false; }
     if (result.denied) {
+      this.endRecovery();
       this.source.load([]); this.timeline = null; this.title = ''; this.headerTitle = ''; this.detail = '';
       this.proof = null; this.detachedTail = null; this.parents = []; this.snapshot = false;
       if (result.identityRejected) { this.reject(); return false; }
@@ -2097,6 +3120,7 @@ export struct NativeReadingPage {
       return false;
     }
     if (!result.page) {
+      if (result.cursorChanged && this.attached && this.canPrepend) { this.hint(true); return false; }
       this.getUIContext().getPromptAction().showToast({ message: result.message }); return false;
     }
     return true;
@@ -2120,7 +3144,6 @@ export struct NativeReadingPage {
     } finally { if (revision === this.revision) { this.checking = false; } }
   }
   private continueDetail(cursor: string): void {
-    this.cancelCopy();
     const current = this.route;
     const next = current.advance(cursor);
     if (this.snapshot) {
@@ -2128,24 +3151,105 @@ export struct NativeReadingPage {
     }
     this.remember(); this.stack.push(current); this.load(next);
   }
-  private async extend(older: boolean): Promise<void> {
+  private canFillGap(): boolean {
+    const previous = this.proof, tail = this.detachedTail;
+    return !!this.online && this.snapshot && this.attached && this.presented && !this.initialPage && !this.side &&
+      !this.auxiliary && this.canPrepend && !this.finding && !this.interrupted && !this.readingOnly && !this.streamPaused &&
+      !this.streamFocused && this.route.mode === 'recent' && !!previous?.page && !previous.denied && !!tail?.page &&
+      !tail.denied && !tail.sideParent && !previous.sideParent && !tail.temporary && !previous.temporary &&
+      !!tail.binding && tail.binding === previous.binding && tail.verifiedSession === previous.verifiedSession &&
+      tail.verifiedSession === this.route.session && tail.page.session === this.route.session &&
+      !!tail.writerScope && tail.writerScope === previous.writerScope && tail.directory === previous.directory &&
+      !!tail.draftAccount && tail.draftAccount === previous.draftAccount && !!tail.draftGateway &&
+      tail.draftGateway === previous.draftGateway && /^[a-f0-9]{24}$/.test(tail.sourceVersion) &&
+      !!this.timeline?.disjoint(tail.page);
+  }
+  private async fillGap(): Promise<void> {
+    const tail = this.detachedTail, held = this.timeline, proof = this.proof, online = this.online;
+    if (!tail?.page || !held || !online || this.gapBusy || this.loading || this.paging || this.checking ||
+        this.liveBusy || this.scrolling || this.responding || this.stopping || !this.canFillGap()) { return; }
+    const first = this.first, anchor = this.source.getData(first);
+    const origin = anchor?.original || anchor;
+    if (!origin?.key || !origin.version || !anchor) { return; }
+    const revision = this.revision, movement = this.movement, generation = this.liveGeneration, original = this.route;
+    const reader = online.projectReader();
+    this.gapReader = reader; this.gapBusy = true;
+    const current = (): boolean => this.gapReader === reader && this.online === online && this.revision === revision &&
+      this.movement === movement && this.liveGeneration === generation && this.timeline === held &&
+      this.detachedTail === tail && this.proof === proof && this.route === original && !this.liveBusy &&
+      !this.paging && !this.checking && !this.loading && !this.scrolling && first === this.first &&
+      this.source.getData(first) === anchor && this.canFillGap();
+    try {
+      // Only the detached snapshot and its own contiguous older pages enter
+      // this candidate. Never join the old and new sets by guessed row order.
+      const route = new ReadingRoute('recent', original.session);
+      const candidate = new ReadingWindow(tail.page, route);
+      for (let i = 0; i < 2 && candidate.olderCursor(); i++) {
+        const request = new ReadingRoute('recent', route.session, '', '', candidate.olderCursor());
+        request.bridgeGap = true;
+        const checked = await reader.read(request, tail);
+        if (!current()) { return; }
+        if (checked?.denied) { this.rejectReading(checked.identityRejected); return; }
+        if (!checked?.page || checked.page.gaps || checked.binding !== tail.binding ||
+            checked.draftGateway !== tail.draftGateway || checked.sourceVersion !== tail.sourceVersion) { break; }
+        candidate.extend(checked.page, true);
+        if (!candidate.coversFrom(held, origin.key, origin.version)) { continue; }
+        const items = this.projectRows(candidate, tail);
+        const at = items.findIndex((row: ReadingRow) => row.key === anchor.key && row.version === anchor.version &&
+          row.role === anchor.role && row.turn === anchor.turn);
+        const offset = -this.scroll.getItemRect(first).y;
+        if (at < 0 || !Number.isFinite(offset) || !current()) { break; }
+        route.remember(items, at, offset);
+        candidate.bookmark(route, origin.key);
+        this.historyOpen = true; this.endRoute = null; this.anchorRoute = null;
+        this.route = route; this.timeline = candidate; this.proof = tail; this.detachedTail = null;
+        this.more = candidate.olderCursor(); this.newer = false; this.notice = ''; this.pageIssue = '';
+        this.source.update(items); this.restore(revision); return;
+      }
+      if (current() && !tail.questionCount) { this.notice = '当前范围无法补齐，请查看最近页'; }
+    } catch {
+      if (current() && !tail.questionCount) { this.notice = '暂未补齐，请重试或查看最近页'; }
+    } finally {
+      reader.cancel();
+      if (this.gapReader === reader) { this.gapReader = null; this.gapBusy = false; }
+    }
+  }
+  private async extend(older: boolean, retry: boolean = false): Promise<void> {
     const timeline = this.timeline, revision = this.revision, movement = this.movement;
     if (!timeline || this.checking || this.paging || this.loading || (older ? !timeline.olderCursor() : !timeline.hasNewer())) { return; }
+    if (!retry) { this.historyRecovery.reset(); this.pageIssue = ''; }
     this.paging = true;
     try {
       const cursor = older ? timeline.olderCursor() : timeline.newerCursor();
       const request = new ReadingRoute('recent', this.route.session, '', '', cursor);
       let page: ReadingPage | null = null;
       if (this.snapshot) {
-        if (this.interrupted || (this.attached && this.readingOnly)) { return; }
-        const generation = this.liveGeneration;
-        const response = await this.online!.read(request, this.proof);
-        if (generation !== this.liveGeneration || !this.accepted(response, revision)) { return; }
+        if (this.interrupted || (this.attached && !this.permitsPageRead())) { return; }
+        const generation = this.liveGeneration, proof = this.proof, route = this.route;
+        const owner = (): boolean => generation === this.liveGeneration && revision === this.revision &&
+          this.timeline === timeline && this.route === route && this.proof === proof &&
+          !this.interrupted && (!this.attached || this.permitsPageRead()) &&
+          cursor === (older ? timeline.olderCursor() : timeline.newerCursor());
+        const response = await this.online!.read(request, proof);
+        if (!owner()) { return; }
+        if (response && !response.denied && !response.page) {
+          if (response.cursorChanged && this.auxiliary) { this.pageIssue = '分页已变化，请刷新只读窗口'; return; }
+          if (response.cursorChanged && this.attached) { this.pageIssue = '分页已变化'; this.hint(true); return; }
+          // Do not let a previous finger position or page own a later read.
+          // Retain the anchor and all other live actions during this retry.
+          if (response.retryRecent && this.historyRecovery.schedule(
+            () => owner() && this.presented && movement === this.movement && !this.finding && !this.scrolling,
+            () => { this.extend(older, true); }, response.retryBusy)) { return; }
+        }
+        this.historyRecovery.reset();
+        if (!response?.denied && !response?.page && older) { this.pageIssue = '较早的消息暂时无法加载'; return; }
+        if (!this.accepted(response, revision)) { return; }
         page = response!.page;
       } else { page = await this.reader!.read(request); }
-      if (!page || revision !== this.revision || movement !== this.movement) { return; }
+      if (revision !== this.revision || movement !== this.movement || timeline !== this.timeline || this.finding) { return; }
+      if (!page) { throw new Error('page'); }
       this.remember();
-      timeline.extend(page, older);
+      timeline.extend(page, older); this.pageIssue = '';
       if (this.attached) { this.endRoute = null; this.historyOpen = true; this.activity = ''; clearTimeout(this.freshnessTimer); clearTimeout(this.renewalTimer); }
       const items = this.projectRows(timeline);
       this.empty = !items.length;
@@ -2156,13 +3260,65 @@ export struct NativeReadingPage {
       this.restore(revision);
     } catch {
       if (revision === this.revision) {
-        if (this.snapshot) {
-          this.getUIContext().getPromptAction().showToast({ message: '分页已变化，请返回列表重新核对' }); return;
+        if (timeline !== this.timeline || this.finding) { return; }
+        // An incomplete local page can be retried only by its original
+        // offline owner. Revoked accounts still lose the mounted transcript.
+        if (!this.snapshot && this.archive) {
+          const archive = this.archive, owner = this.account;
+          const current = await archive.serial(() => archive.current(owner, false)).catch(() => null) as ArchiveAccount | null;
+          if (timeline !== this.timeline || revision !== this.revision || owner !== this.account || this.archive !== archive) { return; }
+          if (!current || current.revision !== owner.revision || current.status !== owner.status) {
+            this.failed = true; this.more = ''; this.newer = false; this.timeline = null;
+            this.title = '本机记录'; this.headerTitle = ''; this.detail = ''; this.source.load([]); return;
+          }
         }
-        this.failed = true; this.more = ''; this.newer = false; this.timeline = null;
-        this.title = '本机记录'; this.headerTitle = ''; this.detail = ''; this.source.load([]);
+        if (movement !== this.movement) { return; }
+        if (older) { this.pageIssue = '较早的消息暂时无法加载'; }
+        else { this.getUIContext().getPromptAction().showToast({ message: '较新的消息暂时无法加载，请重试' }); }
       }
     } finally { if (revision === this.revision) { this.paging = false; } }
+  }
+  private async explainPartial(item: ReadingRow): Promise<void> {
+    const revision = this.revision;
+    const online = !!this.online?.releaseScope() && this.account.status === 'valid';
+    const result = await this.getUIContext().getPromptAction().showDialog({
+      title: '离线正文已截断', message: '仅保存已加载内容，部分正文已截断。',
+      buttons: online ? [{ text: '返回', color: $r('app.color.subtle') }, { text: '核对在线最近页', color: $r('app.color.accent') }] :
+        [{ text: '返回', color: $r('app.color.accent') }]
+    }).catch(() => null);
+    if (online && result?.index === 1 && this.localAllowed() && this.revision === revision && this.source.contains(item)) {
+      this.checkOnline();
+    }
+  }
+  private async showSavedFiles(): Promise<void> {
+    const revision = this.revision;
+    if (!this.copyStamp || !this.localAllowed() || this.checking || this.paging || this.snapshot ||
+        this.draft && !await this.flushDraft()) { return; }
+    if (this.localAllowed() && revision === this.revision && !this.snapshot) {
+      this.remember(); this.savedFilesBack = () => { this.savedFilesOpen = false; }; this.savedFilesOpen = true;
+    }
+  }
+  private async removeCopy(): Promise<void> {
+    const archive = this.archive, route = this.route, revision = this.revision, stamp = this.copyStamp;
+    const current = (): boolean => this.localAllowed() && this.route === route && this.revision === revision &&
+      this.copyStamp === stamp && !this.snapshot && !this.initialProof && !this.initialPage && !this.catalog;
+    if (!archive || !current() || this.checking || this.paging || !stamp || route.mode !== 'recent') { return; }
+    this.checking = true;
+    try {
+      if (this.draft && !await this.flushDraft() || !current()) { return; }
+      const cleanup = new OfflineCleanup(archive, this.account, current);
+      const plan = await cleanup.prepare('one', 0, Number.MAX_SAFE_INTEGER, route.session, stamp);
+      if (!current()) { return; }
+      const answer = await this.getUIContext().getPromptAction().showDialog({
+        title: '删除本机副本？', message: '仅删除当前对话的本机副本和对应的离线附件。电脑上的对话、草稿和待核对内容都会保留。',
+        buttons: [{ text: '取消', color: $r('app.color.accent') }, { text: '删除', color: $r('app.color.danger') }]
+      }).catch(() => null);
+      if (answer?.index !== 1 || !current() || this.draft && !await this.flushDraft()) { return; }
+      await cleanup.apply(plan);
+      if (current()) { this.stack = []; this.load(new ReadingRoute('list', '')); }
+    } catch {
+      if (current()) { this.getUIContext().getPromptAction().showToast({ message: '本机副本已变化或正在使用，未删除' }); }
+    } finally { if (revision === this.revision) { this.checking = false; } }
   }
   private async checkOnline(): Promise<void> {
     if (!this.online || !this.timeline || this.checking || this.paging || this.snapshot) { return; }
@@ -2171,20 +3327,32 @@ export struct NativeReadingPage {
     this.attempt = this.metrics?.begin('在线核对') || '';
     this.metrics?.mark('读取在线页', this.attempt);
     try {
-      const result = await this.online.recent(this.route.session);
-      if (!result || !this.accepted(result, revision) || !result.page) { return; }
+      const archive = this.archive, reader = this.online, route = this.route;
+      if (!archive || !this.localAllowed() || this.draft && !await this.flushDraft()) { return; }
+      const savedOwner = await archive.serial(() => archive.copyOwner(this.account, route.session)) as string;
+      if (revision !== this.revision || !this.localAllowed() || route !== this.route) { return; }
+      const result = await reader.recent(route.session);
+      if (revision !== this.revision || !this.localAllowed() || route !== this.route || this.online !== reader) { return; }
+      if (result?.identityRejected) { this.reject(); return; }
+      if (!result?.page || result.denied || result.page.session !== route.session || result.verifiedSession !== route.session ||
+          savedOwner && savedOwner !== await reader.offlineOwner(result) ||
+          savedOwner !== await archive.serial(() => archive.copyOwner(this.account, route.session))) {
+        throw new Error('请重新核对原会话');
+      }
+      if (revision !== this.revision || !this.localAllowed() || route !== this.route || this.online !== reader) { return; }
       if (movement !== this.movement) {
         this.getUIContext().getPromptAction().showToast({ message: '已保留当前阅读位置，请再次核对' }); return;
       }
       this.remember();
-      const page = result.page, route = new ReadingRoute('recent', page.session);
-      const timeline = new ReadingWindow(page, route), items = this.projectRows(timeline, result);
+      const page = result.page, onlineRoute = new ReadingRoute('recent', page.session);
+      const timeline = new ReadingWindow(page, onlineRoute), items = this.projectRows(timeline, result);
       if (!items.some((row: ReadingRow) => row.key === this.route.anchorKey)) {
         this.getUIContext().getPromptAction().showToast({ message: '当前消息不在在线最近页，已保留本机位置' }); return;
       }
       this.metrics?.mark('在线页已核对', this.attempt);
-      route.remember(items, items.findIndex((row: ReadingRow) => row.key === this.route.anchorKey), this.route.offset);
-      this.localReturn = this.route; this.route = route; this.proof = result; this.timeline = timeline;
+      onlineRoute.remember(items, items.findIndex((row: ReadingRow) => row.key === this.route.anchorKey), this.route.offset);
+      this.localReturn = this.route; this.route = onlineRoute; this.proof = result; this.timeline = timeline;
+      this.draft = null; this.quoteDraft = () => false;
       this.snapshot = true; this.setReadingTitle(page); this.more = page.next; this.newer = false;
       this.detail = '在线只读快照 · ' + new Date(page.synced).toLocaleString() + (page.gaps ? ' · 仅最近页' : '');
       this.empty = false;
@@ -2194,12 +3362,14 @@ export struct NativeReadingPage {
     } finally { if (revision === this.revision) { this.checking = false; } }
   }
   private async load(route: ReadingRoute): Promise<void> {
-    this.draft = null; this.draftFailure = false; this.flushDraft = async () => true; this.saveDraft = async () => true; this.quoteDraft = () => {};
+    this.savedFilesOpen = false;
+    this.copyStamp = 0;
+    this.draft = null; this.draftFailure = false; this.flushDraft = async () => true; this.saveDraft = async () => true; this.quoteDraft = () => false;
     const revision = ++this.revision;
     this.online?.cancel(); this.snapshot = false; this.checking = false;
     this.previousStep = ''; this.proof = null; this.localReturn = null; this.parents = [];
     clearTimeout(this.restoreTimer); this.first = 0; this.awayFromEnd = false;
-    this.timeline = null; this.newer = false; this.paging = false; this.canPrepend = route.mode === 'recent';
+    this.timeline = null; this.newer = false; this.paging = false; this.pageIssue = ''; this.canPrepend = route.mode === 'recent';
     this.loading = true; this.failed = false; this.more = ''; this.detail = ''; this.empty = false;
     this.source.load([]); this.sessions = []; this.route = route; this.catalog = route.mode === 'list';
     this.title = '本机记录'; this.headerTitle = '';
@@ -2214,6 +3384,13 @@ export struct NativeReadingPage {
       this.more = page.next;
       if (this.catalog) { this.sessions = page.rows; this.filter(); }
       else if (route.mode === 'recent') {
+        const archive = this.archive;
+        const owner = archive && await archive.serial(() => archive.copyOwner(this.account, route.session));
+        if (revision !== this.revision) { return; }
+        if (owner && page.rows.length) {
+          this.copyStamp = page.synced;
+          this.detail = '本机副本 · 只读' + (page.gaps ? ' · 部分已保存' : '');
+        }
         this.timeline = new ReadingWindow(page, route); this.newer = this.timeline.hasNewer();
         const items = this.projectRows(this.timeline);
         this.source.load(items); this.empty = !items.length;
@@ -2232,83 +3409,107 @@ export struct NativeReadingPage {
         Scroll() {
           Row({ space: PageMetrics.small }) {
             if (this.finding) {
-              Search({ value: this.phrase, placeholder: '搜索已载入的消息' }).id(this.side ? 'side-query' : 'reading-query')
+              Search({ value: this.phrase, placeholder: this.searchScope() }).id(this.side ? 'side-query' : 'reading-query')
                 .layoutWeight(1).constraintSize({ minHeight: PageMetrics.touch }).maxLength(200)
                 .backgroundColor($r('app.color.panel')).fontColor($r('app.color.ink'))
-                .accessibilityText('搜索已载入的消息')
+                .accessibilityText(this.searchScope())
                 .onVisibleAreaChange([0.0], (visible: boolean, ratio: number) => this.focusQuery(visible, ratio))
                 .onChange((text: string) => this.queryChanged(text)).onSubmit((text: string) => this.find(text))
               ActionButton({ label: '取消', quiet: true, action: () => this.endFind(false) })
             } else {
-              if (!this.initialPage && (!this.initialProof || !this.canPrepend || this.side)) {
+              if (this.mainToolbar()) {
+                ReadingAction({ label: '对话列表', icon: $r('sys.symbol.list_bullet'), menuLines: true, available: this.toolbarReady(),
+                  action: () => this.openSessions() }).id('reading-sessions')
+              } else if (!this.initialPage && (!this.initialProof || !this.canPrepend || this.side)) {
                 ActionButton({ label: this.side && this.canPrepend ? '侧聊列表' : '返回',
                   focusKey: this.side ? 'side-sessions' : 'reading-back', quiet: true, action: () => {
                     if (this.side && this.canPrepend) { this.openSessions(); }
                     else { this.back(); }
                   } })
               }
-              if (this.initialPage) {
-                Text(this.headerTitle || this.title).fontSize(TypeScale.conversationTitle).fontWeight(TypeScale.bodyWeight)
-                  .lineHeight(TypeScale.headerLine).fontColor($r('app.color.ink')).layoutWeight(1)
-                  .wordBreak(WordBreak.BREAK_WORD).constraintSize({ minHeight: PageMetrics.touch })
+              if (this.initialPage || (this.initialProof && this.canPrepend && this.side)) {
+                Column() { this.readerTitle() }.layoutWeight(1).constraintSize({ minHeight: PageMetrics.touch })
               } else if (this.initialProof && this.canPrepend && !this.side && !this.auxiliary) {
                 Button({ type: ButtonType.Normal }) {
-                  Column({ space: PageMetrics.small }) {
-                    Text(this.headerTitle || this.title).fontSize(TypeScale.conversationTitle).fontWeight(TypeScale.bodyWeight)
-                      .lineHeight(TypeScale.headerLine).fontColor($r('app.color.ink'))
-                      .wordBreak(WordBreak.BREAK_WORD).width('100%')
-                    if (this.detail && !this.notice) {
-                      Text(this.detail).fontSize(TypeScale.caption).lineHeight(TypeScale.captionLine).fontColor($r('app.color.subtle')).width('100%')
-                    }
-                  }.width('100%').alignItems(HorizontalAlign.Start)
-                }.id('reading-title').layoutWeight(1).constraintSize({ minHeight: 48 })
-                  .padding({ top: PageMetrics.small, bottom: PageMetrics.small }).backgroundColor(Color.Transparent)
-                  .accessibilityText((this.headerTitle === '对话详情' ? '对话详情' : '对话详情，' + (this.headerTitle || this.title)) +
-                    (this.detail ? '，' + this.detail : '')).onClick(() => this.showDetails(this.title))
+                  Column() { this.readerTitle() }.width('100%')
+                }.id('reading-title').layoutWeight(1).constraintSize({ minHeight: PageMetrics.touch })
+                  .padding(0).backgroundColor(Color.Transparent).enabled(this.toolbarReady())
+                  .accessibilityText('会话详情与工作区，' + (this.headerTitle || this.title) +
+                    (this.subtitle() ? '，' + this.subtitle() : '')).onClick(() => this.openProject())
               } else {
                 Text(this.headerTitle || this.title).fontSize(this.side ? TypeScale.body : TypeScale.section).fontWeight(TypeScale.bodyWeight)
                   .layoutWeight(1).fontColor($r('app.color.ink')).wordBreak(WordBreak.BREAK_WORD)
               }
-              if (!this.readingOnly && !this.initialPage && this.canPrepend && !this.failed && !this.loading) {
-                if (this.paragraphPending) {
-                  ReadingAction({ label: '直接看最新', icon: $r('sys.symbol.arrow_down'),
-                    action: () => { this.motion.paragraphs.skip(); this.followBottom(true); } })
-                } else if (this.awayFromEnd && !this.notice && !this.historyOpen && !this.empty) {
-                  ReadingAction({ label: '回到底部', icon: $r('sys.symbol.arrow_down'),
-                    available: !this.paging && !this.checking, action: () => this.returnToEnd() }).transition(Motion.enter(Motion.selection, 0, 6))
-                }
-                if (this.more) {
-                  ReadingAction({ label: this.paging ? '正在读取' : '载入更早的消息',
-                    icon: $r('sys.symbol.arrow_counterclockwise_clock'), available: !this.paging && !this.checking,
-                    action: () => { this.extend(true); } })
-                }
-                if (!this.empty) {
-                  ReadingAction({ label: '查找对话内容', icon: $r('sys.symbol.magnifyingglass'),
-                    available: !this.paging && !this.checking, action: () => this.beginFind() })
-                }
+              if (this.mainToolbar()) {
+                this.searchAction()
+              } else if (this.auxiliary && this.canPrepend && !this.failed && !this.loading) {
+                ReadingAction({ label: '搜索窗口内容', icon: $r('sys.symbol.magnifyingglass'),
+                  available: this.permitsPageRead() && !this.empty && !this.paging && !this.checking,
+                  action: () => this.beginFind() })
+                ReadingAction({ label: '刷新只读窗口', icon: $r('sys.symbol.arrow_clockwise'), spinning: this.checking,
+                  available: this.permitsPageRead() && !this.paging && !this.checking, action: () => { this.refreshWindow(); } })
+              } else if (this.canPrepend && !this.failed && !this.loading) {
+                Row({ space: PageMetrics.small }) {
+                  this.readingActions()
+                  if (!this.empty) { this.searchAction() }
+                }.visibility(this.readingOnly ? Visibility.Hidden : Visibility.Visible).enabled(!this.readingOnly)
               }
             }
           }.width('100%').constraintSize({ minHeight: PageMetrics.touch })
+            .padding({ left: this.mainToolbar() ? 4 : 0, right: this.mainToolbar() ? 4 : 0 })
         }.width('100%').constraintSize({
           minHeight: this.finding ? PageMetrics.touch : 0, maxHeight: this.finding ? '32%' : '24%'
         })
         Scroll() {
           Column({ space: PageMetrics.pair }) {
-            if (this.finding && this.matches) {
-              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(PageMetrics.small) } }) {
-                Text(this.matchPosition + ' / ' + this.matches).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
-                  .fontFeature('"tnum" on').flexGrow(1).accessibilityText('第' + this.matchPosition + '条，共' + this.matches + '条')
-                ActionButton({ label: '上一条', quiet: true, action: () => this.locateHit(-1) })
-                ActionButton({ label: '下一条', quiet: true, action: () => this.locateHit(1) })
-                ActionButton({ label: '定位', secondary: true, action: () => this.endFind(true) })
-              }.width('100%')
-            } else if (this.finding && this.phrase.trim() && !this.waitingForQuery) {
-              Text('未找到匹配消息').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
-                .fontColor($r('app.color.subtle')).width('100%')
+            if (this.side && this.initialProof && this.canPrepend && !this.finding && !this.historyOpen) {
+              SideHeader({ temporary: this.initialProof.temporary, managed: this.sideManaged && this.sideReady,
+                navigate: this.sideNavigate })
+                .enabled(!this.readingOnly && this.presented && !this.interrupted && !this.paging && !this.checking &&
+                  !this.stopping && !this.responding && !this.queueOpen && !this.questionVersion)
             }
-            if (this.detail && !this.finding && (!this.initialProof || this.side) && !this.notice) { Text(this.detail).fontSize(TypeScale.note).fontColor($r('app.color.subtle')).width('100%') }
+            if (this.finding) {
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(PageMetrics.small) } }) {
+                ActionButton({ label: '上一条', quiet: true, available: this.matches > 0 && !this.searchBusy &&
+                  this.searchIssue !== 'changed', action: () => this.locateHit(-1) })
+                Text(this.matchPosition + ' / ' + this.matches).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+                  .fontColor($r('app.color.subtle')).fontFeature('"tnum" on').flexGrow(1).textAlign(TextAlign.Center)
+                  .accessibilityText('第' + this.matchPosition + '条，共' + this.matches + '条')
+                ActionButton({ label: '下一条', quiet: true, available: this.matches > 0 && !this.searchBusy &&
+                  this.searchIssue !== 'changed', action: () => this.locateHit(1) })
+                ActionButton({ label: '清空', quiet: true, available: !!this.phrase, action: () => this.queryChanged('') })
+              }.width('100%')
+              if (this.searchNote || (!this.matches && !this.waitingForQuery && !this.searchBusy)) {
+                Text(this.searchNote || (this.phrase.trim() ? '未找到匹配消息' : '输入关键词查找'))
+                  .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
+              }
+              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(PageMetrics.small) } }) {
+                if (this.searchIssue === 'changed') {
+                  ActionButton({ label: this.searchBusy ? '正在核对…' : '重新搜索', quiet: true,
+                    available: !this.searchBusy && !this.interrupted && this.permitsPageRead(), action: () => this.repeatFind() })
+                } else if (this.searchCursor || this.searchIssue === 'retry') {
+                  ActionButton({ label: this.searchBusy ? '正在查找…' : this.searchIssue === 'retry' ? '重试' :
+                    this.searchIssue === 'origin' ? '继续查找' : '加载更早的消息并搜索', quiet: true, secondary: true,
+                    available: !this.searchBusy && !this.waitingForQuery && !this.interrupted && this.permitsPageRead() &&
+                      (!!this.phrase.trim() || this.searchIssue === 'origin'),
+                    action: () => this.searchOlder(this.searchIssue === 'retry' ? this.retryHit : -1, this.searchIssue === 'origin') })
+                }
+                ActionButton({ label: this.searchIssue === 'origin' ? '返回' : '返回查找前的位置', quiet: true,
+                  action: () => this.endFind(false) })
+                if (this.matches && this.activeResult) {
+                  ActionButton({ label: '定位', quiet: true, secondary: true, available: !this.searchBusy,
+                    action: () => this.endFind(true) })
+                }
+              }.width('100%')
+            }
+            if (this.detail && !this.finding && !this.initialProof && !this.initialPage && !this.notice) { Text(this.detail).fontSize(TypeScale.note).fontColor($r('app.color.subtle')).width('100%') }
             if (this.stopNotice && this.canPrepend && !this.finding) {
-              Text(this.stopNotice).width('100%').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
+              Row({ space: PageMetrics.pair }) {
+                Text(this.stopNotice).layoutWeight(1).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
+                if (this.stopNotice.includes('核对') && !this.interrupted && !this.readingOnly) {
+                  ActionButton({ label: '核对任务', quiet: true, secondary: true, action: () => this.recheckControl(false) })
+                }
+              }.width('100%')
             }
             if (this.catalog && !this.failed && !this.loading) {
               Search({ value: this.search, placeholder: '搜索本机对话' }).constraintSize({ minHeight: 48 })
@@ -2321,11 +3522,17 @@ export struct NativeReadingPage {
                   Text(this.notice).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
                     .wordBreak(WordBreak.BREAK_WORD).constraintSize({ maxWidth: '100%' })
                 }
+                if (this.canFillGap()) {
+                  ActionButton({ label: this.gapBusy ? '读取中…' : '补齐中间的消息', secondary: true, quiet: true, compact: true,
+                    available: !this.gapBusy && !this.paging && !this.checking && !this.refreshing,
+                    action: () => { this.fillGap(); } })
+                }
                 ActionButton({ label: this.refreshing ? '正在核对' : '查看最近页', secondary: true, quiet: true,
-                  available: !this.paging && !this.checking && !this.refreshing, action: () => { this.refreshRecent('latest'); } })
+                  available: !this.paging && !this.checking && !this.refreshing && !this.gapBusy, action: () => { this.refreshRecent('latest'); } })
               }.width('100%')
             }
-            if (!this.draft && !this.finding && !this.initialProof && this.online && this.canPrepend && !this.empty && !this.failed && !this.loading) {
+            if ((!this.draft || this.draft.copyOnly()) && !this.finding && !this.initialProof && !this.initialPage &&
+              this.online && this.canPrepend && !this.empty && !this.failed && !this.loading) {
               ActionButton({ label: this.checking ? '正在核对' : (this.snapshot ? '返回本机记录' : '核对在线最近页'),
                 available: !this.paging && !this.checking, secondary: true, action: () => {
                   if (this.snapshot && this.localReturn) { this.load(this.localReturn); } else { this.checkOnline(); }
@@ -2336,151 +3543,183 @@ export struct NativeReadingPage {
               ActionButton({ label: '更早的执行详情', secondary: true, available: !this.checking,
                 action: () => this.continueDetail(this.previousStep) })
             }
+            if (this.atStart && this.more && this.canPrepend && (this.auxiliary ? this.permitsPageRead() : this.toolbarReady()) && !this.finding) {
+              if (this.pageIssue) {
+                Text(this.pageIssue).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
+              }
+              ActionButton({ label: this.pageIssue ? '重试' : this.auxiliary ? '读取更早消息' : '加载更早消息', secondary: true, quiet: true,
+                available: !this.paging && !this.checking, action: () => { this.extend(true); } })
+            }
             if (this.presented && this.paging) {
               LoadingProgress().width(20).height(20).color($r('app.color.accent')).accessibilityText('正在读取消息')
             }
           }.width('100%')
         }.width('100%').constraintSize({ maxHeight: '30%' })
-        Divider().color($r('app.color.separator')).strokeWidth(0.5)
-        List({ scroller: this.scroll, initialIndex: this.firstLayoutIndex }) {
-          if (this.loading) { ListItem() { SurfaceMessage({ loading: this.presented, message: '正在读取消息' }) } }
-          if (this.failed) {
-            ListItem() {
-              Column({ space: 16 }) {
-                SurfaceMessage({ error: true, message: '本机记录已变化或未完整保存，请返回重新选择或联网查看。' })
-                ActionButton({ label: '重试', secondary: true, action: () => { this.load(this.route); } })
-              }
-            }
-          }
-          if (this.empty && this.initialProof) {
-            ListItem() {
-              SurfaceMessage({ message: this.side ? '这条侧聊还没有消息。' : '这条对话还没有消息。' })
-            }
-          } else if (this.empty) {
-            ListItem() { SurfaceMessage({ message: this.catalog ? '没有匹配的对话' : '暂无已保存的正文' }) }
-          }
-          LazyForEach(this.source, (item: ReadingRow) => {
-            ListItem() {
-              MessageArrival({ take: () => this.following() && this.presented && this.source.takeArrival(item) }) {
-                Row() {
-                  if (item.role === 'turnSummary') {
-                    if (item.timingOnly) {
-                      Text(item.text).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
-                        .padding({ top: PageMetrics.group, bottom: PageMetrics.small })
-                    } else if (this.initialPage) {
-                      Text(item.text).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.subtle'))
-                        .constraintSize({ minHeight: PageMetrics.touch }).margin({ top: PageMetrics.pair })
-                    } else {
-                      TurnDisclosure({ item: item, toggle: () => {
-                        this.getUIContext().animateTo(Motion.timing(Motion.reveal),
-                          () => this.toggleTurn(item));
-                      } })
-                    }
-                  } else if (item.role === 'event' && item.changes.length) {
-                    ReadingFileSummary({ item: item })
-                  } else if (item.role === 'process' && !this.initialPage && this.route.mode === 'recent') {
-                    this.processPart(item, item)
-                  } else {
-                    if (item.pagedActivity) {
-                      Column({ space: PageMetrics.pair }) {
-                        this.activityActions(item)
-                        this.message(item)
-                      }.width('100%').alignItems(HorizontalAlign.Start)
-                    } else if (item.response && item.role === 'user') {
-                      Row() { this.message(item) }.width('100%').justifyContent(FlexAlign.End)
-                        .padding({ top: PageMetrics.pair, bottom: PageMetrics.group })
-                    } else if (item.role === 'user' && !item.response) {
-                      Column({ space: PageMetrics.small }) {
-                        if (item.messageTime) {
-                          Text(item.messageTime).fontSize(TypeScale.caption).lineHeight(TypeScale.captionLine).fontColor($r('app.color.subtle')).fontFeature('"tnum" on')
-                            .width('100%').textAlign(TextAlign.Center).margin({ bottom: PageMetrics.pair })
-                        }
-                        if (item.kind === 'functionCallOutput') {
-                          Text('由 ChatGPT 发来').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
-                            .padding({ right: PageMetrics.small })
-                        }
-                        this.message(item)
-                      }.width('100%').alignItems(HorizontalAlign.End).padding({ top: PageMetrics.inset, bottom: PageMetrics.control })
-                    } else { this.message(item) }
-                  }
-                }.width('100%').justifyContent(item.role === 'user' && !item.response ? FlexAlign.End : FlexAlign.Start)
-                  .onSizeChange((previous, current) => this.rowResized(this.source.processOwner(item), Number(previous.height), Number(current.height)))
-                  .onVisibleAreaChange([0.0], (visible: boolean, ratio: number) => {
-                    if (visible && ratio > 0 && !this.loading && !this.checking && this.route.mode === 'recent' &&
-                      ['user', 'assistant'].includes(item.role) && this.source.contains(item)) {
-                      if (item.original?.bodyChunks.length && (item.chunkFirst || item.chunkLast)) {
-                        this.fillBody(item, item.chunkLast && (!item.chunkFirst || this.towardEnd));
-                      }
-                      if (!item.text.trim()) { return; }
-                      this.metrics?.probe?.event(13, item.renderId, Number(!!this.initialPage), this.first);
-                      if (this.initialPage) { this.metrics?.mark('候选正文可见'); }
-                      else { this.metrics?.mark('可见正文', this.attempt); }
-                    }
-                  })
-              }
-            }
-          }, (item: ReadingRow) => JSON.stringify([this.route.session, this.snapshot, this.route.mode, this.route.mode === 'body' ? this.route.cursor : '', item.key, item.renderId]))
-          if (!this.pendingReview && this.canPrepend && !this.historyOpen && !this.finding && (this.composeReady || this.sideReady)) {
-            ForEach(this.approvals.filter((entry: Approval) => !entry.questions.length), (card: Approval) => {
+          .padding({ left: this.mainToolbar() ? this.gutter : 0, right: this.mainToolbar() ? this.gutter : 0 })
+        if (!this.mainToolbar()) { Divider().color($r('app.color.separator')).strokeWidth(0.5) }
+        // A List overlay owns the entire hit region, including transparent space.
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          List({ scroller: this.scroll, initialIndex: this.firstLayoutIndex }) {
+            if (this.loading) { ListItem() { SurfaceMessage({ loading: this.presented, message: '正在读取消息' }) } }
+            if (this.failed) {
               ListItem() {
-                ApprovalPanel({ card: card, loadBase: owner => this.sketchBase(owner), targetTitle: this.headerTitle, planVisible: this.showsPlan(card), bodySize: this.bodySize, codeSize: this.codeSize, leading: this.leading, locked: this.readingOnly || this.interrupted || !!this.responding || this.stopping,
-                    submit: (item: Approval, reply: ArchiveObject) => { this.confirmReply(item, reply); } })
-                    .padding({ top: PageMetrics.control, bottom: PageMetrics.control })
-              }
-            }, (card: Approval) => card.version)
-            if (this.responseNotice) {
-              ListItem() {
-                Text(this.responseNotice).copyOption(CopyOptions.LocalDevice).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
-              }
-            }
-          }
-          if (this.activity && this.canPrepend && !this.historyOpen && !this.finding && !((this.approvals.length || this.questionCount) && this.activity === '等待你的确认')) {
-            ListItem() {
-              Row({ space: PageMetrics.pair }) {
-                if (this.activity === '思考中' && this.presented) {
-                  ActivityPulse()
-                } else if (this.activity === '正在执行工具' && this.presented && !reducedMotion()) {
-                  LoadingProgress().width(TypeScale.inlineIcon).height(TypeScale.inlineIcon)
-                    .color($r('app.color.accent')).accessibilityLevel('no')
-                } else {
-                  SymbolGlyph($r('sys.symbol.ellipsis_bubble')).fontSize(TypeScale.inlineIcon)
-                    .fontColor([$r('app.color.accent')]).accessibilityLevel('no')
+                Column({ space: 16 }) {
+                  SurfaceMessage({ error: true, message: '本机记录已变化或未完整保存，请返回重新选择或联网查看。' })
+                  ActionButton({ label: '重试', secondary: true, action: () => { this.load(this.route); } })
                 }
-                Text(this.activity).fontSize(TypeScale.body).fontWeight(TypeScale.bodyWeight)
-                  .lineHeight(TypeScale.bodyLine).fontColor($r('app.color.accent')).layoutWeight(1)
-              }.width('100%').padding({ top: PageMetrics.pair, bottom: PageMetrics.control })
-                .accessibilityGroup(true).accessibilityText(this.activity)
+              }
             }
-          }
-        }.width('100%').layoutWeight(1).cachedCount(3)
-          .maintainVisibleContentPosition(true)
-          .onAppear(() => this.listReady())
-          .onTouch((event: TouchEvent) => {
-            if (event.type === TouchType.Down && (this.interrupted || this.motion.active() || this.motion.paragraphs.active())) {
-              this.protectSelection();
+            if (this.empty && this.initialProof) {
+              ListItem() {
+                SurfaceMessage({ message: this.side ? '这条侧聊还没有消息。' : '这条对话还没有消息。' })
+              }
+            } else if (this.empty) {
+              ListItem() { SurfaceMessage({ message: this.catalog ? '没有匹配的对话' : '暂无已保存的正文' }) }
             }
-          })
-          .onReachEnd(() => {
-            this.awayFromEnd = false;
-            if (this.scrolling && this.towardEnd) { this.reachedEnd = true; }
-          })
-          .onAreaChange((oldArea, area) => {
-            this.metrics?.probe?.event(11, Number(oldArea.height), Number(area.height));
-            this.listHeight = Number(area.height); this.measureFrames();
-            if (this.returning && Number(oldArea.height) > 0 && oldArea.height !== area.height) {
-              this.metrics?.mark('恢复布局位移');
+            LazyForEach(this.source, (item: ReadingRow) => {
+              ListItem() {
+                MessageArrival({ take: () => this.following() && this.presented && this.source.takeArrival(item) }) {
+                  Row() {
+                    if (item.role === 'turnSummary') {
+                      if (item.timingOnly) {
+                        Text(item.text).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
+                          .padding({ top: PageMetrics.group, bottom: PageMetrics.small })
+                      } else if (this.initialPage) {
+                        Text(item.text).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.subtle'))
+                          .constraintSize({ minHeight: PageMetrics.touch }).margin({ top: PageMetrics.pair })
+                      } else {
+                        TurnDisclosure({ item: item, toggle: () => {
+                          this.getUIContext().animateTo(Motion.timing(Motion.reveal),
+                            () => this.toggleTurn(item));
+                        } })
+                      }
+                    } else if (item.role === 'event' && item.changes.length) {
+                      Column() {
+                        ReadingFileSummary({ item: item, canOpen: this.canOpenSummary(item, this.turnRevision),
+                          open: () => { if (this.canOpenSummary(item, this.turnRevision) && this.source.contains(item)) { this.turnDiff = true; } } })
+                        ForEach(this.answerBelowChange(item, this.turnRevision), (answer: ReadingRow) => {
+                          this.message(answer, item)
+                        }, (answer: ReadingRow) => String(answer.renderId))
+                      }.width('100%').alignItems(HorizontalAlign.Start)
+                    } else if (item.role === 'process' && !this.initialPage && this.route.mode === 'recent') {
+                      this.processPart(item, item)
+                    } else {
+                      if (item.response && item.role === 'user') {
+                        Row() { this.message(item) }.width('100%').justifyContent(FlexAlign.End)
+                          .padding({ top: PageMetrics.pair, bottom: PageMetrics.group })
+                      } else if (item.role === 'user' && !item.response) {
+                        Column({ space: PageMetrics.small }) {
+                          if (item.messageTime) {
+                            Text(item.messageTime).fontSize(TypeScale.caption).lineHeight(TypeScale.captionLine).fontColor($r('app.color.subtle')).fontFeature('"tnum" on')
+                              .width('100%').textAlign(TextAlign.Center).margin({ bottom: PageMetrics.pair })
+                          }
+                          if (item.kind === 'functionCallOutput') {
+                            Text('由 ChatGPT 发来').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
+                              .padding({ right: PageMetrics.small })
+                          }
+                          this.message(item)
+                        }.width('100%').alignItems(HorizontalAlign.End).padding({ top: PageMetrics.inset, bottom: PageMetrics.control })
+                      } else { this.message(item) }
+                    }
+                  }.width('100%').justifyContent(item.role === 'user' && !item.response ? FlexAlign.End : FlexAlign.Start)
+                    .onSizeChange((previous, current) => this.rowResized(this.source.processOwner(item), Number(previous.height), Number(current.height)))
+                    .onVisibleAreaChange([0.0], (visible: boolean, ratio: number) => {
+                      if (visible && ratio > 0 && !this.loading && !this.checking && this.route.mode === 'recent' &&
+                        ['user', 'assistant'].includes(item.role) && this.source.contains(item)) {
+                        if (item.original?.bodyChunks.length && (item.chunkFirst || item.chunkLast)) {
+                          this.fillBody(item, item.chunkLast && (!item.chunkFirst || this.towardEnd));
+                        }
+                        if (!item.text.trim()) { return; }
+                        this.metrics?.probe?.event(13, item.renderId, Number(!!this.initialPage), this.first);
+                        if (this.initialPage) { this.metrics?.mark('候选正文可见'); }
+                        else { this.metrics?.mark('可见正文', this.attempt); }
+                      }
+                    })
+                }
+              }
+            }, (item: ReadingRow) => JSON.stringify([this.route.session, this.snapshot, this.route.mode, this.route.mode === 'body' ? this.route.cursor : '', item.key, item.renderId]))
+            if (!this.pendingReview && this.canPrepend && !this.historyOpen && !this.finding && (this.composeReady || this.sideReady)) {
+              ForEach(this.approvals.filter((entry: Approval) => !entry.questions.length), (card: Approval) => {
+                ListItem() {
+                  ApprovalPanel({ card: card, loadBase: owner => this.sketchBase(owner), targetTitle: this.headerTitle, planVisible: this.showsPlan(card), bodySize: this.bodySize, codeSize: this.codeSize, leading: this.leading, locked: this.readingOnly || this.interrupted || !!this.responding || this.stopping,
+                      submit: (item: Approval, reply: ArchiveObject) => { this.confirmReply(item, reply); } })
+                      .padding({ top: PageMetrics.control, bottom: PageMetrics.control })
+                }
+              }, (card: Approval) => card.version)
+              if (this.responseNotice) {
+                ListItem() {
+                  Row({ space: PageMetrics.pair }) {
+                    Text(this.responseNotice).copyOption(CopyOptions.LocalDevice).fontSize(TypeScale.note)
+                      .lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).layoutWeight(1)
+                    if (this.responsePending && !this.interrupted && !this.readingOnly) {
+                      ActionButton({ label: '核对原请求', quiet: true, secondary: true, action: () => this.recheckControl(true) })
+                    }
+                  }.width('100%')
+                }
+              }
             }
-            if (Number(oldArea.height) > 0 && oldArea.height !== area.height && this.canKeepEnd()) { this.keepEnd(); }
-          })
-          .onScrollIndex((first: number) => {
-            if (!this.loading && first >= 0) {
-              this.first = first; this.checkFontScale();
+            if (this.activity && this.canPrepend && !this.historyOpen && !this.finding && !((this.approvals.length || this.questionCount) && this.activity === '等待你的确认')) {
+              ListItem() {
+                Row({ space: PageMetrics.pair }) {
+                  if (this.activity === '思考中' && this.presented) {
+                    ActivityPulse()
+                  } else if (this.activity === '正在执行工具' && this.presented && !reducedMotion()) {
+                    LoadingProgress().width(TypeScale.inlineIcon).height(TypeScale.inlineIcon)
+                      .color($r('app.color.accent')).accessibilityLevel('no')
+                  } else {
+                    SymbolGlyph($r('sys.symbol.ellipsis_bubble')).fontSize(TypeScale.inlineIcon)
+                      .fontColor([$r('app.color.accent')]).accessibilityLevel('no')
+                  }
+                  Text(this.activity).fontSize(TypeScale.body).fontWeight(TypeScale.bodyWeight)
+                    .lineHeight(TypeScale.bodyLine).fontColor($r('app.color.accent')).layoutWeight(1)
+                }.width('100%').padding({ top: PageMetrics.pair, bottom: PageMetrics.control })
+                  .accessibilityGroup(true).accessibilityText(this.activity)
+              }
             }
-          })
-          .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => {
-            this.scrollStarted(offset, source);
-          })
-          .onScrollStop(() => this.scrollFinished())
+          }.width('100%').height('100%').cachedCount(3)
+            .padding({ left: this.mainToolbar() ? this.gutter : 0, right: this.mainToolbar() ? this.gutter : 0 })
+            .maintainVisibleContentPosition(true)
+            .onAppear(() => this.listReady())
+            .onTouch((event: TouchEvent) => {
+              if (event.type === TouchType.Down) { this.listPressed = true; this.listTouch++; }
+              else if (event.type === TouchType.Up || event.type === TouchType.Cancel) { this.listPressed = false; }
+              if (event.type === TouchType.Down && (this.interrupted || this.motion.active() || this.motion.paragraphs.active())) {
+                this.protectSelection();
+              }
+            })
+            .onReachEnd(() => {
+              this.awayFromEnd = false;
+              if (this.scrolling && this.towardEnd) { this.reachedEnd = true; }
+            })
+            .onAreaChange((oldArea, area) => {
+              this.metrics?.probe?.event(11, Number(oldArea.height), Number(area.height));
+              this.listHeight = Number(area.height); this.measureFrames();
+              if (this.returning && Number(oldArea.height) > 0 && oldArea.height !== area.height) {
+                this.metrics?.mark('恢复布局位移');
+              }
+              if (Number(oldArea.height) > 0 && oldArea.height !== area.height && this.canKeepEnd()) { this.keepEnd(); }
+            })
+            .onScrollIndex((first: number) => {
+              if (!this.loading && first >= 0) {
+                this.first = first; this.atStart = first === 0; this.checkFontScale();
+              }
+            })
+            .onWillScroll((offset: number, _state: ScrollState, source: ScrollSource) => {
+              this.scrollStarted(offset, source);
+            })
+            .onScrollStop(() => this.scrollFinished())
+          this.historyActions()
+        }.width('100%').layoutWeight(1)
+        if (this.pendingReview && !this.side && !this.interrupted && !this.readingOnly && !this.historyOpen &&
+            !this.finding && this.canPrepend && this.composeReady && this.approvals.length) {
+          Row({ space: PageMetrics.pair }) {
+            Text(this.reviewTitle()).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+              .fontColor($r('app.color.ink')).layoutWeight(1)
+            ActionButton({ label: '查看', secondary: true, quiet: true, available: !this.responding && !this.stopping,
+              action: () => this.reviewReturned() })
+          }.width('100%').padding({ left: PageMetrics.control, right: PageMetrics.pair })
+            .backgroundColor($r('app.color.panel')).borderRadius(PageMetrics.corner)
+        }
         if (!this.pendingReview && !this.readingOnly && this.reviewingQuestion()) {
           Scroll() {
             Column({ space: PageMetrics.small }) {
@@ -2509,37 +3748,53 @@ export struct NativeReadingPage {
         if (this.initialProof && this.online && this.canPrepend && !this.finding && !this.historyOpen &&
             (!this.questionCount || this.pendingReview) && !this.composing && (!this.approvals.length || this.pendingReview)) {
           TurnShelf({ revision: this.turnRevision, current: () => this.proof, online: this.online,
+            inlineChange: item => this.summaryOwner(item) && this.source.hasChangeCard(item),
             presented: this.presented, open: () => { this.turnDiff = true; } }).enabled(!this.readingOnly && !this.interrupted)
         }
         if (!this.auxiliary && (this.initialPage || (this.initialProof && this.online))) {
           if (this.composeReady && !this.historyOpen && !this.finding) { Column() { this.webControls(this.turnRevision) }.enabled(!this.readingOnly && !this.interrupted) }
-          ConversationInput({ side: this.side, registerInstall: this.registerInstall, paused: this.readingOnly || this.interrupted || !!this.initialPage,
+          ConversationInput({ side: this.side, shortViewport: this.readingHeight <= PageMetrics.shortReadingHeight, registerInstall: this.registerInstall, paused: this.readingOnly || this.interrupted || !!this.initialPage,
             previewOwner: this.initialPage?.previewOwner || '', previewNote: this.initialPage ? this.connectionNote :
               this.connectingEditor || this.historyOpen || this.interrupted || this.readingOnly ? '' : this.connectionIssue || this.desktopLink,
-            resumeAction: this.initialPage ? this.connectionAction : this.resumeAction,
-            resumeTap: () => { if (this.initialPage) { this.connectionTap(); } else { this.resumeTap(); } },
-            pendingReview: this.pendingReview,
-            reviewReturned: () => { this.reviewReturned(); }, acceptFrame: this.acceptFrame, acceptPng: use => { this.addPicture = use; }, reader: () => this.online, current: () => this.currentInput(),
-            workspaceCurrent: () => !this.readingOnly && this.presented && !!this.currentInput() && this.canPrepend && !this.finding,
-            ready: this.composeReady || this.sideReady, connecting: this.connectingEditor,
+            resumeAction: this.initialPage ? this.connectionAction : this.recoveryLabel ? this.resumeAction || '重试' : '',
+            resumeTap: () => this.retryReading(),
+            pendingReview: this.pendingReview && this.side,
+            reviewReturned: () => { this.reviewReturned(); }, acceptFrame: this.acceptFrame, acceptPng: use => { this.addPicture = use; }, reader: () => this.online, current: () => this.draftInput(),
+            workspaceCurrent: () => !this.readingOnly && this.presented && !!this.draftInput() && this.canPrepend && !this.finding,
+            registerProjectReference: use => { this.addProjectReference = use; },
+            sideAction: action => this.showSideAction(action), returnMain: this.returnMain,
+            sideQuestions: this.side && this.approvals.some(card => !!card.questions.length),
+            sideApprovals: this.side && this.approvals.some(card => !card.questions.length),
+            ready: this.composeReady || this.sideReady || !!this.draftInput()?.prepareDesktop, connecting: this.connectingEditor,
             connectAvailable: this.connectAvailable && !this.historyOpen, recover: () => { this.recoverInput(); },
-            openComposer: this.openComposer, openSide: this.openSide, metrics: this.metrics, newChat: this.canCreate() ? this.newChat : null,
+            openComposer: this.openComposer, openSide: this.openSide, metrics: this.metrics, newChat: this.canCreate ? this.newChat : null,
             canManage: this.queueAvailable && !this.historyOpen, canStop: !!this.stopVersion && !this.historyOpen, reject: this.reject,
             stop: () => { this.confirmStop(); }, refresh: () => {
               this.hint(true, 'control');
             },
-            manage: () => { if (this.queueAvailable) { this.queueOwner = this.proof; this.queueOpen = true; } },
+            registerOutbox: open => { this.localOutbox = open; },
+            manage: (section: string = 'gateway') => {
+              if (this.queueAvailable) { this.queueOwner = this.proof; this.queueSection = section; this.queueOpen = true; }
+            },
             writing: (active: boolean) => {
               if (this.composing !== active) { this.composing = active; this.composerChanged(); }
             },
             register: (update, quote, back) => { this.updateInput = update; this.quoteInput = quote; this.inputBack = back; } })
+            .padding({ left: this.mainToolbar() ? PageMetrics.control : 0, right: this.mainToolbar() ? PageMetrics.control : 0 })
             .visibility((!!this.initialPage || this.canPrepend) && !this.finding ? Visibility.Visible : Visibility.None)
             .enabled(!this.stopping && !this.responding && !this.checking && !this.paging)
         }
         if (this.draft && !this.snapshot) {
           Scroll() {
-            DraftPanel({ model: this.draft, register: (save, quote, flush) => { this.saveDraft = save; this.quoteDraft = quote; this.flushDraft = flush; } })
+            Column() {
+              DraftPanel({ model: this.draft, shortViewport: this.readingHeight <= PageMetrics.shortReadingHeight, register: (save, quote, flush) => { this.saveDraft = save; this.quoteDraft = quote; this.flushDraft = flush; } })
+              if (this.copyStamp && this.draft.copyOnly()) {
+                this.copyActions()
+              }
+            }.width('100%').alignItems(HorizontalAlign.Start).enabled(!this.checking)
           }.width('100%').constraintSize({ maxHeight: '42%' }).visibility(this.finding ? Visibility.None : Visibility.Visible)
+        } else if (this.copyStamp && !this.snapshot && !this.finding && !this.loading && !this.failed && this.account.status !== 'valid') {
+          this.copyActions()
         } else if (this.draftFailure) {
           Text('暂时无法打开草稿，请返回本机记录重新核对').fontColor($r('app.color.subtle')).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
         }
@@ -2557,15 +3812,27 @@ export struct NativeReadingPage {
           }.width('100%').constraintSize({ maxHeight: '20%' })
         }
       }.width('100%').height('100%').constraintSize({ maxWidth: PageMetrics.column }).padding({
-        left: this.gutter, right: this.gutter, top: this.side ? 0 : PageMetrics.pair, bottom: this.side ? 0 : PageMetrics.pair })
+        left: this.mainToolbar() ? 0 : this.gutter, right: this.mainToolbar() ? 0 : this.gutter,
+        top: this.side ? 0 : PageMetrics.pair, bottom: this.side ? 0 : PageMetrics.pair })
         .backgroundColor($r('app.color.paper'))
-        .enabled(!this.turnDiff && !this.questionVersion && !this.imageName && !this.queueOpen && !this.previewBlock)
-        .accessibilityLevel(this.turnDiff || this.questionVersion || this.imageName || this.queueOpen || this.previewBlock ? 'no-hide-descendants' : 'auto')
+        .enabled(!this.turnDiff && !this.questionVersion && !this.imageName && !this.queueOpen && !this.previewBlock && !this.savedFilesOpen)
+        .accessibilityLevel(this.turnDiff || this.questionVersion || this.imageName || this.queueOpen || this.previewBlock || this.savedFilesOpen ? 'no-hide-descendants' : 'auto')
+      if (this.savedFilesOpen && this.copyStamp && !this.snapshot) {
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column().width('100%').height('100%').backgroundColor('#36000000').onClick(() => this.savedFilesBack())
+          OfflineAttachments({ archive: this.archive, account: this.account, session: this.route.session, stamp: this.copyStamp,
+            transfers: this.transfers, online: this.online, reject: this.reject, close: () => { this.savedFilesOpen = false; },
+            current: () => this.savedFilesOpen && this.localAllowed() && !this.snapshot && !!this.copyStamp,
+            registerBack: (back: () => void) => { this.savedFilesBack = back; },
+            updated: () => { if (this.localAllowed() && this.savedFilesOpen) { this.load(this.route); } } })
+            .width('100%').height('74%')
+        }.width('100%').height('100%')
+      }
       if (this.turnDiff && this.online && this.presented) {
         TurnDiffPanel({ revision: this.turnRevision, current: () => this.proof, online: this.online,
           presented: this.presented, close: () => { this.turnDiff = false; this.syncQuestion(); } })
       }
-      if (!this.readingOnly && !this.composing && this.questionVersion && this.presented && this.canPrepend && !this.finding && !this.historyOpen) {
+      if (!this.readingOnly && this.questionVersion && this.presented && this.canPrepend && !this.finding && !this.historyOpen) {
         Stack({ alignContent: Alignment.Bottom }) {
           Column().width('100%').height('100%').backgroundColor($r('app.color.scrim'))
             .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
@@ -2597,31 +3864,26 @@ export struct NativeReadingPage {
       if (this.previewBlock) {
         ReadingPreview({ block: this.previewBlock, bodySize: this.bodySize,
           current: () => this.presented && !!this.previewRow && this.source.contains(this.previewRow),
-          close: () => this.closeBlock() })
+          close: () => { this.closeBlock(); this.syncQuestion(); } })
       }
       if (this.queueOpen && this.queueOwner && this.online) {
-        QueuePanel({ presented: this.presented, connected: this.queueAvailable, registerBack: (back: () => void) => { this.queueBack = back; }, watchQueue: this.watchQueue, journal: this.journal, reader: this.online, proof: this.queueOwner, current: () => this.presented && this.ownsQueue(),
+        QueuePanel({ initialSection: this.queueSection, openLocal: () => {
+            if (!this.side && this.presented && this.ownsQueue() && this.localOutbox()) { this.closeQueue(); }
+          }, presented: this.presented, connected: this.queueAvailable, registerBack: (back: () => void) => { this.queueBack = back; }, watchQueue: this.watchQueue, journal: this.journal, reader: this.online, proof: this.queueOwner, current: () => this.presented && this.ownsQueue(),
           close: () => this.closeQueue() })
       }
       if (this.imageName) {
         Column({ space: PageMetrics.pair }) {
           Row({ space: PageMetrics.pair }) {
-            ActionButton({ label: '返回', quiet: true, action: () => { if (!this.documentBack()) { this.closePicture(); } } })
+            ActionButton({ label: '返回', quiet: true, action: () => { if (!this.documentBack()) { this.closePicture(); this.syncQuestion(); } } })
             Scroll() {
               Text(this.imageName).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
                 .width('100%').fontColor($r('app.color.ink')).wordBreak(WordBreak.BREAK_WORD)
             }.layoutWeight(1).constraintSize({ maxHeight: '100%' }).align(Alignment.Start)
-            if (this.picture && !this.readingOnly && this.proof?.uploadVersion && (this.composeReady || this.sideReady)) {
-              ActionButton({ label: '标注', quiet: true, action: () => { this.marking = true; } })
-                .bindContentCover(this.marking, this.markPicture(), {
-                  enableSafeArea: true, backgroundColor: $r('app.color.paper'), transition: Motion.enter(Motion.cover, 0, 18),
-                  onWillDismiss: () => this.leaveSketch()
-                })
-            }
           }.width('100%').alignItems(VerticalAlign.Top)
             .constraintSize({ minHeight: PageMetrics.touch, maxHeight: '32%' })
             .padding({ left: PageMetrics.small, right: PageMetrics.group })
-          if (this.filePath) {
+          if (this.filePath && !this.document) {
             Row({ space: PageMetrics.pair }) {
               Scroll() {
                 Text(this.filePath).fontSize(TypeScale.caption).lineHeight(TypeScale.noteLine)
@@ -2633,24 +3895,53 @@ export struct NativeReadingPage {
           }
           if (this.document) {
             ReadingDocument({ content: this.document, codeSize: this.codeSize, bodySize: this.bodySize, leading: this.leading,
+              saveAvailable: !!this.answerFile && !this.readingOnly && !this.interrupted, saving: this.savingAnswer,
+              retryAvailable: this.fileRetry && !this.interrupted && !this.loading && !this.paging,
+              retryAnswer: () => this.retryReference(),
+              saveAnswer: () => { this.saveAnswer(); }, copyPath: () => { this.copyPath(); },
+              more: () => this.documentActions(), path: this.filePath,
               reader: () => this.online?.projectReader() || null,
-              access: () => this.imageRow ? this.referenceAccess(this.imageRow) : null,
+              access: () => this.imageRow && this.documentCurrent() ? this.referenceAccess(this.imageRow) : null,
               register: (back: () => boolean) => { this.documentBack = back; } }).width('100%').layoutWeight(1)
           } else if (this.fileNote) {
             Scroll() {
-              Text(this.fileNote).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine)
-                .fontColor($r('app.color.subtle')).padding(PageMetrics.group).textAlign(TextAlign.Center)
+              Column({ space: PageMetrics.group }) {
+                Image($r('app.media.rail_file')).width(TypeScale.sendIcon).height(TypeScale.sendIcon)
+                  .fillColor($r('app.color.subtle')).accessibilityLevel('no')
+                Text(this.fileNote).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+                  .fontColor($r('app.color.subtle')).textAlign(TextAlign.Center)
+                if (this.fileRetry) {
+                  ActionButton({ label: '重新读取', secondary: true, available: !this.savingAnswer && !this.interrupted && !this.loading && !this.paging,
+                    action: () => this.retryReference() })
+                }
+                if (this.answerFile && !this.readingOnly && !this.auxiliary) {
+                  ActionButton({ label: this.savingAnswer ? '正在另存' : '另存答复文件', quiet: true,
+                    available: !this.savingAnswer && !this.interrupted, action: () => { this.saveAnswer(); } })
+                }
+              }.width('100%').padding(PageMetrics.group)
             }.width('100%').layoutWeight(1)
           } else if (this.picture) {
-            ReadingPicture({ picture: this.picture, label: this.imageName }).width('100%').layoutWeight(1)
+            ReadingPicture({ picture: this.picture, label: this.imageName, tools: true, saving: this.savingAnswer,
+              canMark: !this.readingOnly && !!this.proof?.uploadVersion && (this.composeReady || this.sideReady),
+              canSave: !!this.historyImage && !this.readingOnly && !this.auxiliary, interrupted: this.interrupted,
+              markPhoto: () => { this.marking = true; }, savePhoto: () => { this.saveHistoryImage(); } })
+              .width('100%').layoutWeight(1)
+              .bindContentCover(this.marking, this.markPicture(), {
+                enableSafeArea: true, backgroundColor: $r('app.color.paper'), transition: Motion.enter(Motion.cover, 0, 18),
+                onWillDismiss: () => this.leaveSketch()
+              })
           } else if (this.imageFailure) {
             Scroll() {
               Column({ space: PageMetrics.pair }) {
-                Text('无法显示图片').fontSize(TypeScale.section).lineHeight(TypeScale.sectionLine).fontWeight(TypeScale.bodyWeight)
+                Text(!this.snapshot && this.copyStamp ? '离线附件暂不可用' : '无法显示图片')
+                  .fontSize(TypeScale.section).lineHeight(TypeScale.sectionLine).fontWeight(TypeScale.bodyWeight)
                   .fontColor($r('app.color.ink'))
                 Text(this.snapshot ? '返回对话，确认图片是否仍然可用。' : '返回本机记录，检查附件是否已保存。')
                   .textAlign(TextAlign.Center).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine)
                   .fontColor($r('app.color.subtle'))
+                if (!this.snapshot && this.copyStamp) {
+                  ActionButton({ label: '离线附件', secondary: true, action: () => { this.closePicture(); this.showSavedFiles(); } })
+                }
               }.padding(PageMetrics.group)
             }.width('100%').layoutWeight(1)
           } else {
@@ -2660,6 +3951,23 @@ export struct NativeReadingPage {
           }
         }.width('100%').height('100%').padding({ top: PageMetrics.pair }).backgroundColor($r('app.color.paper'))
       }
+      ReadingProcessDetail({
+        register: (actions: ProcessInspection) => {
+          this.inspection = actions;
+          return () => { if (this.inspection === actions) { this.inspection = null; } };
+        },
+        session: this.route.session, online: this.snapshot, choices: this.disclosures, allowQuote: this.mayQuote(),
+        inputOpen: this.inputOpen, outputOpen: this.outputOpen, codeWrap: this.codeWrap,
+        codeSize: this.codeSize, bodySize: this.bodySize, leading: this.leading,
+        protectSelection: () => this.protectSelection(), quoteGuard: () => this.quoteGuard(),
+        quote: (row: ReadingRow, text: string) => this.quoteRow(row, text),
+        owns: (owner: ReadingRow, segment: ReadingRow) => this.ownsCommand(owner, segment),
+        identityGuard: () => this.commandIdentity(), detailGuard: () => this.commandGuard(), detailEpoch: this.turnRevision,
+        detailAccess: this.presented && !this.interrupted && !this.finding && (!this.snapshot || !this.readingOnly),
+        command: (owner, segment, row, cursor, register) => this.readCommand(owner, segment, row, cursor, register),
+        select: (owner, segment, row) => this.selectCommand(owner, segment, row),
+        show: (owner: ReadingRow) => this.open(owner)
+      })
     }.width('100%').height('100%')
       .onTouch((event: TouchEvent) => {
         if (event.type === TouchType.Down && (this.turnDiff || this.questionVersion || this.imageName || this.queueOpen || this.previewBlock || this.finding || !this.canPrepend)) {
@@ -2667,6 +3975,73 @@ export struct NativeReadingPage {
         }
       })
       .onAreaChange((_old, area) => this.measureReading(Number(area.width), Number(area.height)))
+  }
+  @Builder
+  private readerTitle() {
+    Text(this.headerTitle || this.title).fontSize(this.side ? TypeScale.body : TypeScale.conversationTitle)
+      .fontWeight(FontWeight.Bold).lineHeight(TypeScale.headerLine).fontColor($r('app.color.ink'))
+      .wordBreak(WordBreak.BREAK_WORD).width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    // Both lines fit the existing touch target. A transient label never
+    // inserts an extra toolbar above the reading viewport.
+    Row({ space: 6 }) {
+      if (this.mainToolbar()) {
+        Circle().width(7).height(7)
+          .fill(this.toolbarReady() ? $r('app.color.diff_add') : $r('app.color.subtle'))
+          .accessibilityText(this.toolbarReady() ? '已连接' : '正在核对连接')
+      }
+      Text(this.subtitle() || ' ').fontSize(12).lineHeight(TypeScale.captionLine)
+        .fontColor($r('app.color.subtle')).layoutWeight(1)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }.width('100%').visibility(this.subtitle() ? Visibility.Visible : Visibility.Hidden)
+  }
+  private mainToolbar(): boolean {
+    return !this.side && !this.auxiliary && (!!this.initialPage || (!!this.initialProof && this.canPrepend));
+  }
+  private toolbarReady(): boolean {
+    return !this.initialPage && !this.readingOnly && !this.interrupted && !this.failed && !this.loading;
+  }
+  @Builder
+  private searchAction() {
+    ReadingAction({ label: '查找对话内容', icon: $r('sys.symbol.magnifyingglass'),
+      available: this.toolbarReady() && !this.empty && !this.paging && !this.checking,
+      action: () => this.beginFind() }).id('reading-search')
+  }
+  // Keep the local scroll affordance mounted while revalidating the same
+  // visible page. It cannot navigate or request a page until ready.
+  private showEndAction(): boolean {
+    if (!this.awayFromEnd || this.notice || this.historyOpen || this.empty) { return false; }
+    return this.toolbarReady() || (!this.initialPage && !this.failed && !this.loading && this.attached &&
+      this.interrupted && !!this.proof?.verifiedSession && !this.proof?.denied && !this.initialProof?.denied &&
+      this.proof?.verifiedSession === this.initialProof?.verifiedSession);
+  }
+  @Builder
+  private historyActions() {
+    if (this.mainToolbar() && !this.finding &&
+        (this.showEndAction() || (this.toolbarReady() && (this.agentItems.length || this.paragraphPending)))) {
+      Row({ space: PageMetrics.pair }) {
+        if (this.showEndAction() || (this.toolbarReady() && this.paragraphPending)) {
+          Row() { this.readingActions() }
+            .backgroundColor($r('app.color.panel')).borderRadius(PageMetrics.touch / 2)
+        }
+        if (this.toolbarReady() && this.agentItems.length) {
+          AgentCapsule({ events: this.agentItems, revision: this.agentRevision,
+            dismiss: (revision: number) => {
+              if (revision === this.agentRevision) { this.onAgentNotices([]); }
+            }, open: (revision: number) => this.visitAgents(revision) }).flexShrink(1)
+        }
+      }.margin({ bottom: 5, right: 14, left: 8 }).constraintSize({ maxWidth: '95%' })
+    }
+  }
+  @Builder
+  private readingActions() {
+    if (this.toolbarReady() && this.paragraphPending) {
+      ReadingAction({ label: '直接看最新', icon: $r('sys.symbol.arrow_down'),
+        action: () => { this.motion.paragraphs.skip(); this.followBottom(true); } })
+    } else if (this.showEndAction()) {
+      ReadingAction({ label: '回到底部', icon: $r('sys.symbol.arrow_down'),
+        available: this.toolbarReady() && !this.paging && !this.checking,
+        action: () => { if (this.toolbarReady()) { this.returnToEnd(); } } }).id('reading-bottom').transition(Motion.enter(Motion.selection, 0, 6))
+    }
   }
   @Builder
   private markPicture() {
@@ -2723,19 +4098,17 @@ export struct NativeReadingPage {
       ReadingMessage({ item: part, previewOnly: true, bodySize: this.bodySize, codeSize: this.codeSize,
         codeWrap: this.codeWrap, leading: this.leading, protectSelection: () => this.protectSelection(),
         match: this.finding && this.activeResult === part.key ? this.phrase.trim() : '',
-        allowQuote: this.mayQuote() && !!current(),
-        quote: (_row: ReadingRow, text: string) => {
+        allowQuote: this.mayQuote() && !!current(), quoteGuard: () => this.quoteGuard(),
+        quote: (row: ReadingRow, text: string) => {
           const active = current();
-          if (!active || !this.source.contains(active) || !this.mayQuote()) { return; }
-          if (this.snapshot && this.proof) { this.quoteInput(text, active.key); }
-          else { this.quoteDraft(text, active.key); }
+          return !!active && this.source.contains(active) && row.key === active.key && row.version === active.version &&
+            row.turn === active.turn && row.text === active.text && this.quoteRow(active, text);
         } })
     } else if (part.role === 'process') {
       if (part.inlineSteps.length || owner.pendingSections.length) {
         this.processPart(part, owner)
       } else {
-        ActionButton({ label: part.alert === 'failed' ? '查看执行失败记录' :
-          part.alert === 'approval' ? '查看审批记录' : '查看其余执行记录', secondary: true, quiet: true,
+        ActionButton({ label: part.alert === 'approval' ? '查看审批记录' : '查看其余执行记录', secondary: true, quiet: true,
           action: () => this.open(owner) })
       }
     } else if (owner.pendingSections.length) {
@@ -2754,17 +4127,37 @@ export struct NativeReadingPage {
   @Builder
   private processPart(part: ReadingRow, owner: ReadingRow) {
     ReadingProcess({ item: part, section: part !== owner, sectionContent: this.processSection.bind(this),
+      allowQuote: this.mayQuote() && !owner.pendingSections.length, quoteGuard: () => this.quoteGuard(),
+      quote: (segment: ReadingRow, row: ReadingRow, text: string) => {
+        const active = this.source.processOwner(owner);
+        return !active.pendingSections.length && this.source.contains(active) &&
+          (active === segment || active.sections.includes(segment)) && this.quoteRow(row, text);
+      },
       onDisclosure: (open: boolean) => {
         this.metrics?.probe?.event(28, owner.renderId, Number(open), Number(part !== owner), Number(this.following()));
       },
       watch: listener => this.source.watchProcess(owner.renderId, listener), protectSelection: () => this.protectSelection(), turnOpen: owner.turnOpen, session: this.route.session, online: this.snapshot, choices: this.disclosures,
       processDefault: this.processDefault, inputOpen: this.inputOpen, outputOpen: this.outputOpen, codeWrap: this.codeWrap,
       limit: this.segmentHeight(), codeSize: this.codeSize, bodySize: this.bodySize, leading: this.leading,
-      read: (row, register) => this.readSegment(row, register), show: () => this.open(this.source.processOwner(owner)) })
+      read: (row, register) => this.readSegment(row, register),
+      owner: () => this.source.processOwner(owner), inspection: () => this.inspection,
+      show: () => this.open(this.source.processOwner(owner)) })
   }
   @Builder
-  private message(item: ReadingRow) {
-    ReadingMessage({ ownsRow: () => this.source.contains(item),
+  private copyActions() {
+    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+      ActionButton({ label: '离线附件', compact: true, quiet: true, available: !this.paging && !this.checking,
+        action: () => { this.showSavedFiles(); } })
+      ActionButton({ label: '查找离线内容', compact: true, quiet: true, available: !this.paging && !this.checking && !this.empty,
+        action: () => { this.beginFind(); } })
+      ActionButton({ label: '删除本机副本', compact: true, danger: true, available: !this.paging && !this.checking,
+        action: () => { this.removeCopy(); } })
+    }.width('100%')
+  }
+  @Builder
+  private message(item: ReadingRow, after: ReadingRow | null = null) {
+    ReadingMessage({ ownsRow: () => this.ownsMessage(item, after), websites: true,
+      actionsOnly: !!after, deferAnswer: !after && !!item.answer && !!this.answerBelowChange(item, this.turnRevision).length,
       motion: this.motion, finalStart: () => this.source.takeFinal(item),
       followState: () => !this.presented || this.interrupted || this.streamFocused || this.readingOnly ||
         !this.following() || !this.canKeepEnd() || this.questionVersion || !this.source.contains(item) ?
@@ -2777,30 +4170,13 @@ export struct NativeReadingPage {
       imagesActive: this.presented && !this.interrupted && !this.initialPage && !this.queueOpen,
       access: () => this.referenceAccess(item), reader: () => this.online?.projectReader() || null,
       reference: (row: ReadingRow, span: ReadingSpan) => { this.openReference(row, span); },
-      previewOnly: !!this.initialPage, allowQuote: this.mayQuote(),
+      answerPaths: (row: ReadingRow) => this.source.answerPaths(row),
+      showPath: (path: AnswerReference, reopen: () => void) => { this.openReference(path.row, path.span, reopen); },
+      canFork: this.mayFork(item), fork: (row: ReadingRow) => this.startFork(row),
+      previewOnly: !!this.initialPage, allowQuote: this.mayQuote(), quoteGuard: () => this.quoteGuard(),
       quote: (row: ReadingRow, text: string) => {
-        if (!this.source.contains(row) || !this.mayQuote()) { return; }
-        if (this.snapshot && this.proof) { this.quoteInput(text, row.original?.key || row.key); }
-        else { this.quoteDraft(text, row.original?.key || row.key); }
+        return this.source.contains(row) && this.quoteRow(row, text);
       }, open: (row: ReadingRow) => this.open(row),
       preview: (row: ReadingRow, index: number) => { this.preview(row, index); } })
-  }
-  @Builder
-  private activityActions(row: ReadingRow) {
-    Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-      if (this.copying) {
-        ActionButton({ label: '取消读取' + this.copying, secondary: true, action: () => this.cancelCopy() })
-      } else if (row.inputLength >= 0) {
-        if (row.inputLength > 0) {
-          ActionButton({ label: row.command ? '复制命令' : '复制输入', secondary: true,
-            action: () => { this.copyActivity(row, 'input'); } })
-        }
-        if (row.outputOffset > row.inputLength || row.inputLength === 0) {
-          ActionButton({ label: '复制输出', secondary: true, action: () => { this.copyActivity(row, 'output'); } })
-        }
-      } else {
-        ActionButton({ label: '复制完整内容', secondary: true, action: () => { this.copyActivity(row, 'body'); } })
-      }
-    }.width('100%')
   }
 }

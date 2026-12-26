@@ -8,20 +8,27 @@ Future<void> showOutbox(BuildContext context, Workbench w) {
   FocusScope.of(context).unfocus();
   return Navigator.push<void>(
     context,
-    MaterialPageRoute(builder: (_) => _OutboxPage(w, ticket, key)),
+    MaterialPageRoute(builder: (_) => OutboxBody(w, ticket, key)),
   );
 }
 
-class _OutboxPage extends StatefulWidget {
-  const _OutboxPage(this.w, this.ticket, this.identity);
+class OutboxBody extends StatefulWidget {
+  const OutboxBody(
+    this.w,
+    this.ticket,
+    this.identity, {
+    this.embedded = false,
+    super.key,
+  });
+  final bool embedded;
   final Workbench w;
   final int ticket;
   final String identity;
   @override
-  State<_OutboxPage> createState() => _OutboxState();
+  State<OutboxBody> createState() => _OutboxState();
 }
 
-class _OutboxState extends State<_OutboxPage> {
+class _OutboxState extends State<OutboxBody> {
   String notice = '';
   bool busy = false;
   Workbench get w => widget.w;
@@ -60,89 +67,131 @@ class _OutboxState extends State<_OutboxPage> {
           w.pending.isEmpty &&
           w.recovery.compose &&
           s!.writable;
-      return Scaffold(
-        appBar: AppBar(title: const Text('本机待发')),
-        body: SafeArea(
-          child: !current
-              ? const Center(child: Text('原会话已变化，请返回'))
-              : ListView(
-                  padding: const EdgeInsets.fromLTRB(18, 6, 18, 40),
-                  children: [
+      final content = SafeArea(
+        child: !current
+            ? const Center(child: Text('原会话已变化，请返回'))
+            : ListView(
+                padding: const EdgeInsets.fromLTRB(18, 6, 18, 40),
+                children: [
+                  if (!widget.embedded)
                     Text(
                       s!.chat.title,
                       style: Theme.of(context).textTheme.titleLarge,
                     ),
-                    const SizedBox(height: 8),
-                    const Text('只保存在这台设备上。按存入顺序手动发送，重连后不会自动发送。'),
-                    busy
-                        ? const LinearProgressIndicator()
-                        : const SizedBox(height: 4),
-                    notice.isEmpty
-                        ? const SizedBox.shrink()
-                        : Padding(
-                            padding: const EdgeInsets.only(top: 12),
-                            child: Semantics(
-                              liveRegion: true,
-                              child: Text(notice),
-                            ),
-                          ),
-                    const SizedBox(height: 14),
-                    OutboxPanel(
-                      box,
-                      key: const ValueKey('local-mail'),
-                      enabled: enabled,
-                      canSend: s.canSend,
-                      change: (item, text) => run(() async {
-                        await w.amendMail(widget.ticket, box, item, text);
-                        return text == null ? '已移除待发消息' : '已保存修改';
-                      }),
-                      deliver: (item) => run(
-                        () => w.deliverMail(
-                          widget.ticket,
-                          s,
-                          box,
-                          item,
-                          checkOnly: item.state == MailState.checking,
-                          visible: () =>
-                              current &&
-                              ModalRoute.of(context)?.isCurrent == true,
-                        ),
+                  if (busy) const LinearProgressIndicator(),
+                  if (notice.isNotEmpty)
+                    Semantics(liveRegion: true, child: Text(notice)),
+                  OutboxPanel(
+                    box,
+                    key: const ValueKey('local-mail'),
+                    enabled: enabled,
+                    canSend: s!.canSend,
+                    canMove: w.canMoveToDraft,
+                    move: (item) => run(() async {
+                      await w.moveToDraft(widget.ticket, box, item);
+                      return '已转入草稿，未发送';
+                    }),
+                    change: (item, text) => run(() async {
+                      await w.amendMail(widget.ticket, box, item, text);
+                      return text == null ? '已移除待发消息' : '已保存修改';
+                    }),
+                    deliver: (item) => run(
+                      () => w.deliverMail(
+                        widget.ticket,
+                        s,
+                        box,
+                        item,
+                        checkOnly: item.state == MailState.checking,
+                        visible: () =>
+                            current &&
+                            ModalRoute.of(context)?.isCurrent == true,
                       ),
                     ),
-                    if (w.messageText.isNotEmpty || w.files.isNotEmpty) ...[
-                      const SizedBox(height: 20),
-                      Text(
-                        '输入框草稿',
-                        style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                  if (!box.damaged)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton(
+                        onPressed: !enabled || !w.canStoreMessage
+                            ? null
+                            : () => run(() async {
+                                await w.storeMessage(widget.ticket, box);
+                                return '已存入本机待发';
+                              }),
+                        child: const Text('将当前草稿存入待发'),
                       ),
-                      const SizedBox(height: 6),
-                      Text(
-                        w.messageText,
-                        maxLines: 5,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (!w.canStoreMessage)
-                        const Text('只可存入默认模式的文字和引用。请检查指令、附件、技能、消息长度和待核对记录。'),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: FilledButton.tonalIcon(
-                          icon: const Icon(Icons.move_to_inbox_outlined),
-                          label: const Text('存入待发'),
-                          onPressed: !enabled || !w.canStoreMessage
-                              ? null
-                              : () => run(() async {
-                                  await w.storeMessage(widget.ticket, box);
-                                  return '已存入本机待发';
-                                }),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-        ),
+                    ),
+                  if (!box.damaged &&
+                      (w.messageText.isNotEmpty || w.files.isNotEmpty) &&
+                      !w.canStoreMessage)
+                    const Text('只可存入默认模式的文字和引用。请检查指令、附件、技能、消息长度和待核对记录。'),
+                ],
+              ),
       );
+      return widget.embedded
+          ? content
+          : Scaffold(
+              appBar: AppBar(title: const Text('本机待发')),
+              body: content,
+            );
     },
   );
+}
+
+class _MailRow extends StatefulWidget {
+  const _MailRow(this.item, this.controls, {required super.key});
+  final LocalMessage item;
+  final List<Widget> controls;
+  @override
+  State<_MailRow> createState() => _MailRowState();
+}
+
+class _MailRowState extends State<_MailRow> {
+  bool open = false;
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          expanded: open,
+          button: true,
+          child: InkWell(
+            onTap: () => setState(() => open = !open),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 44),
+              child: Row(
+                children: [
+                  Icon(
+                    open ? Icons.arrow_drop_down : Icons.arrow_right,
+                    size: 20,
+                  ),
+                  Expanded(
+                    child: Text(
+                      item.text,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (open) SelectableText(item.text),
+        if (item.state != MailState.pending)
+          Text(
+            item.state == MailState.checking
+                ? '发送结果待核对，不能编辑或重发。'
+                : '未送达，重新存入后可手动发送。',
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        Wrap(children: widget.controls),
+        const Divider(height: 1),
+      ],
+    );
+  }
 }
 
 class OutboxPanel extends StatefulWidget {
@@ -152,12 +201,15 @@ class OutboxPanel extends StatefulWidget {
     required this.enabled,
     required this.change,
     this.deliver,
+    this.move,
+    this.canMove,
     this.canSend = false,
   });
   final Outbox box;
   final bool enabled, canSend;
   final Future<void> Function(LocalMessage, String?) change;
-  final Future<void> Function(LocalMessage)? deliver;
+  final Future<void> Function(LocalMessage)? deliver, move;
+  final bool Function(LocalMessage)? canMove;
   @override
   State<OutboxPanel> createState() => _PanelState();
 }
@@ -196,7 +248,47 @@ class _PanelState extends State<OutboxPanel> {
   Widget build(BuildContext context) {
     final box = widget.box, list = box.items;
     if (box.damaged) return const Text('本机待发记录无法读取，已保留原记录并暂停发送。');
-    if (list.isEmpty) return const Text('还没有待发消息');
+    if (list.isEmpty) return const Text('没有本机待发消息');
+    if (widget.move != null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final (i, row) in list.indexed)
+            _MailRow(row, [
+              if (row.state != MailState.checking) ...[
+                TextButton(
+                  onPressed: widget.enabled ? () => change(row, false) : null,
+                  child: Text(row.state == MailState.failed ? '重新存入' : '编辑'),
+                ),
+                TextButton(
+                  onPressed: widget.enabled && widget.canMove!(row)
+                      ? () => widget.move!(row)
+                      : null,
+                  child: const Text('转入草稿'),
+                ),
+                TextButton(
+                  onPressed: widget.enabled ? () => change(row, true) : null,
+                  child: const Text('移除'),
+                ),
+              ],
+              if (i == 0 &&
+                  widget.deliver != null &&
+                  row.state != MailState.failed)
+                TextButton(
+                  onPressed:
+                      widget.enabled &&
+                          (row.state == MailState.checking || widget.canSend)
+                      ? () => widget.deliver!(row)
+                      : null,
+                  child: Text(
+                    row.state == MailState.checking ? '核对回执' : '手动发送',
+                  ),
+                ),
+            ], key: ValueKey(row.id)),
+          const Text('仅保存在这台设备，按顺序手动发送。重连后不会自动发送。'),
+        ],
+      );
+    }
     final item = list[index],
         checking = item.state == MailState.checking,
         failed = item.state == MailState.failed;

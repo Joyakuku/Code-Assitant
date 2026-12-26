@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:code_assistant/application_status.dart';
+import 'package:code_assistant/sidebar.dart';
 import 'package:code_assistant/settings_page.dart';
 import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/workbench.dart';
@@ -66,6 +67,23 @@ void main() {
   });
 
   Json base = {'id': 'deepseek', 'name': 'DeepSeek', 'enabled': true};
+  test(
+    'failed desktop DSH setup provides local guidance without exposing gateway reasons',
+    () {
+      final data = ApplicationStatus.parse({
+        'clients': [
+          {
+            ...base,
+            'enabled': false,
+            'setupStatus': 'failed',
+            'reason': 'private',
+          },
+        ],
+      });
+      expect(data.single.detail, contains('连接 DSH'));
+      expect(data.single.detail, isNot(contains('private')));
+    },
+  );
   for (final (fields, label) in <(Json, String)>[
     ({'enabled': false, 'pipeReady': true}, '未启用'),
     ({'setupStatus': 'recovery-required', 'connected': true}, '需要恢复连接'),
@@ -184,6 +202,81 @@ void main() {
       w.dispose();
       await io.events.close();
     });
+    testWidgets(
+      'switching through sidebar buttons keeps drafts with their original application',
+      (t) async {
+        t.view.physicalSize = const Size(360, 780);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        await t.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ListenableBuilder(
+                listenable: w,
+                builder: (_, _) => Sidebar(w, false, key: ValueKey(w.entry)),
+              ),
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        for (final name in ['DeepSeek', 'Codex']) {
+          expect(find.text('切换应用'), findsNothing);
+          final button = find.byKey(
+            ValueKey('application-${name.toLowerCase()}'),
+          );
+          await t.ensureVisible(button);
+          await t.pumpAndSettle();
+          await t.tap(button);
+          await t.pumpAndSettle();
+          expect(w.entry?.deep, name == 'DeepSeek');
+          expect(w.draft, name == 'Codex' ? '原草稿' : '');
+          expect(io.writes, isEmpty);
+        }
+        await t.pumpWidget(const SizedBox());
+        await w.disconnect();
+      },
+    );
+    test(
+      'manual refresh discovers newly enabled DSH without replacing the editor',
+      () async {
+        final active = w.entry, chat = w.selected;
+        w.api.entries = [active!];
+        await w.requestDirectory(refreshApps: true);
+        expect(w.visibleEntries.map((e) => e.id), contains('deepseek'));
+        expect(w.entry, same(active));
+        expect(w.selected, same(chat));
+        expect(w.draft, '原草稿');
+        expect(io.writes, isEmpty);
+      },
+    );
+    testWidgets(
+      'a single application still exposes management and the inactive DSH reason',
+      (t) async {
+        t.view.physicalSize = const Size(360, 780);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        w.api.entries = [w.entry!];
+        io.replacement = {
+          'clients': [
+            {'id': 'codex', 'enabled': true, 'connected': true},
+            {...base, 'name': 'DSH', 'enabled': false, 'setupStatus': 'failed'},
+          ],
+        };
+        await t.pumpWidget(
+          MaterialApp(home: Scaffold(body: Sidebar(w, false))),
+        );
+        await t.pumpAndSettle();
+        await t.tap(find.byTooltip('设置'));
+        await t.pumpAndSettle();
+        await t.tap(find.text('应用管理'));
+        await t.pumpAndSettle();
+        expect(find.textContaining('连接 DSH'), findsOneWidget);
+        expect(w.visibleEntries.map((e) => e.id), ['codex']);
+        expect(w.draft, '原草稿');
+        expect(io.writes, isEmpty);
+        await t.pumpWidget(const SizedBox());
+      },
+    );
     test(
       'refresh checks the account twice and keeps actual navigation',
       () async {

@@ -7,19 +7,33 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'reading.dart';
+import 'quote_reading.dart';
+import 'quote_selection.dart';
 import 'workbench.dart' show ReadingRecovery;
 import 'passive_scope.dart' show safeDetail;
 import 'activity_sections.dart';
+import 'context_compaction.dart';
+import 'details.dart';
 import 'activity_copy.dart';
 import 'transport.dart';
 
 part 'process_frames.dart';
 
+// Opening a completed turn reveals commentary and activity summaries.
+// Command previews require their own disclosure, also in a restored frame.
+bool _showSteps(TimelineSegment part, bool? choice, bool turnOpen) =>
+    choice ?? (turnOpen && part.items.every(isReasoning));
+
 bool _emptySummary(TimelineSegment part) =>
     part.items.every((r) => isReasoning(r) && str(r['text']).trim().isEmpty);
 
 String _warning(TimelineSegment part) =>
-    part.items.map(processWarning).where((s) => s.isNotEmpty).firstOrNull ?? '';
+    part.items.map(_headerWarning).where((s) => s.isNotEmpty).firstOrNull ?? '';
+
+String _headerWarning(Json row) {
+  final warning = processWarning(row);
+  return warning == '执行失败' ? '' : warning;
+}
 
 String processWarning(Json r) {
   final state = r['status'], alert = r['processAlert'];
@@ -30,7 +44,7 @@ String processWarning(Json r) {
   if (alert == 'failed' ||
       r['role'] == 'error' ||
       ['failed', 'errored', 'error'].contains(state)) {
-    return '有失败步骤';
+    return '执行失败';
   }
   if (alert != null || ['cancelled', 'interrupted'].contains(state)) {
     return '请核对执行状态';
@@ -66,6 +80,7 @@ class _InlineProcessState extends State<InlineProcess> {
       root['turnId'] == reading.snapshot.turn &&
       reading.messages.lastOrNull?['turnId'] == root['turnId'];
   bool get automatic =>
+      !reading.snapshot.separateProse &&
       root['turnStatus'] != null &&
       (live || root['processAlert'] != 'approval') &&
       root['processCount'] is int &&
@@ -287,7 +302,7 @@ class _InlineProcessState extends State<InlineProcess> {
                   ? widget.arrival
                   : result.length > steps!.length &&
                         result[steps!.length - 1]['key'] == old['key'] &&
-                        parts.last.key != segments.last.key)
+                        parts.last.key != segments.lastOrNull?.key)
           ? parts.last.key
           : null;
       steps = result;
@@ -330,7 +345,8 @@ class _InlineProcessState extends State<InlineProcess> {
     ReadingSelection(true).dispatch(context);
     setState(() {
       if (part != null) {
-        expanded[part.key] = !(expanded[part.key] ?? open);
+        expanded[part.key] =
+            !(expanded[part.key] ?? _showSteps(part, choice, widget.turnOpen));
         frame?.slots[part.key]?.expanded = expanded[part.key]!;
       } else {
         choice = !open;
@@ -350,14 +366,7 @@ class _InlineProcessState extends State<InlineProcess> {
     VoidCallback tap, {
     String warning = '',
   }) {
-    return _ProcessHeader(
-      label,
-      shown,
-      warning: warning,
-      tap: tap,
-      onTap: segments.isEmpty ? widget.details : tap,
-      details: () => widget.details(),
-    );
+    return _ProcessHeader(label, shown, warning: warning, onTap: tap);
   }
 
   // A verified, closed group carries no body or action callback that
@@ -376,7 +385,6 @@ class _InlineProcessState extends State<InlineProcess> {
         warning: warning,
         empty: true,
         onTap: widget.details,
-        details: widget.details,
       );
     }
     final cached = _summaries[part.key];
@@ -396,11 +404,38 @@ class _InlineProcessState extends State<InlineProcess> {
     return header;
   }
 
-  Widget step(Json row) =>
-      _Step(reading, row, disabled: stale, key: ValueKey(row['key']));
+  Widget step(Json row) {
+    final source = reading;
+    ProcessStepSource? locate() {
+      final page = steps;
+      if (!mounted || stale || page == null) return null;
+      final index = page.indexOf(row);
+      if (index < 0) return null;
+      // Anchor the recheck immediately beside this step. Even in a very
+      // long merged group only one original process page is read on quote.
+      return ProcessStepSource(
+        source,
+        row,
+        previous: index == 0 && page.length > 1 ? str(page[1]['key']) : '',
+        next: index > 0 ? str(page[index - 1]['key']) : '',
+        active: () => mounted && !stale && steps?.contains(row) == true,
+      );
+    }
+
+    return _Step(
+      source,
+      row,
+      locate,
+      disabled: stale,
+      key: ValueKey(row['key']),
+    );
+  }
 
   Widget segment(TimelineSegment part) {
     final item = part.items.first;
+    if (part.kind == TimelineKind.compaction) {
+      return ContextCompaction(item, key: ValueKey(item['key']));
+    }
     if (part.kind == TimelineKind.commentary && item['truncated'] != true) {
       final cached = _comments[part.key];
       final follow = widget.follow && live && part == segments.last;
@@ -432,7 +467,9 @@ class _InlineProcessState extends State<InlineProcess> {
       return view;
     }
     _comments.remove(part.key);
-    final visible = !_emptySummary(part) && (expanded[part.key] ?? open);
+    final visible =
+        !_emptySummary(part) &&
+        (expanded[part.key] ?? _showSteps(part, choice, widget.turnOpen));
     final warning = _warning(part);
     final prose = part.kind == TimelineKind.commentary;
     final response = part.kind == TimelineKind.response;
@@ -450,13 +487,21 @@ class _InlineProcessState extends State<InlineProcess> {
                 groupHeader(part, label, visible, warning),
                 if (visible)
                   Padding(
-                    padding: const EdgeInsets.only(left: 24, right: 16),
+                    padding: const EdgeInsets.only(left: 23, right: 12),
                     // Keep a single viewport as commands arrive. Changing
                     // from a Column to a fixed-height list used to displace
                     // the next paragraph and discard the user's scroll.
-                    child: ConstrainedBox(
+                    child: Container(
+                      padding: const EdgeInsets.only(left: 12),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          left: BorderSide(
+                            color: Theme.of(context).colorScheme.outlineVariant,
+                          ),
+                        ),
+                      ),
                       constraints: BoxConstraints(
-                        maxHeight: MediaQuery.sizeOf(context).height * .48,
+                        maxHeight: MediaQuery.sizeOf(context).height * .42,
                       ),
                       child: ListView.builder(
                         key: PageStorageKey((
@@ -470,6 +515,20 @@ class _InlineProcessState extends State<InlineProcess> {
                         itemCount: part.items.length,
                         itemBuilder: (_, index) => step(part.items[index]),
                       ),
+                    ),
+                  ),
+                if (visible &&
+                    (root['processCount'] == null ||
+                        part.items.any(
+                          (row) =>
+                              row['truncated'] == true ||
+                              rows(row['attachments']).isNotEmpty,
+                        )))
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton(
+                      onPressed: stale ? null : widget.details,
+                      child: const Text('完整详情'),
                     ),
                   ),
               ],
@@ -515,11 +574,21 @@ class _InlineProcessState extends State<InlineProcess> {
 
   @override
   Widget build(BuildContext context) {
-    final warning = processWarning(root), title = str(root['title']);
+    // A legacy process page can contain only lifecycle notices. Do not
+    // turn the verified empty projection back into an expandable header.
+    if (!stale && !failed && steps != null && segments.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final warning = _headerWarning(root), title = str(root['title']);
     final count = root['processCount'];
     final pure = count is int && count > 0 && count == root['reasoningCount'];
+    final compact = reading.snapshot.separateProse
+        ? publicProcessLabel(root)
+        : '';
     final label = pure
         ? '思考摘要'
+        : compact.isNotEmpty
+        ? compact
         : title.isEmpty
         ? '查看执行过程'
         : title;
@@ -573,6 +642,8 @@ class _InlineProcessState extends State<InlineProcess> {
               ),
           ],
 
+          if (failed && segments.isEmpty)
+            TextButton(onPressed: widget.details, child: const Text('完整详情')),
           if (failed)
             TextButton.icon(
               onPressed: load,
@@ -611,79 +682,393 @@ class ProcessComments extends StatelessWidget {
   );
 }
 
+Color _activityInk(BuildContext context) {
+  final colors = Theme.of(context).colorScheme;
+  if (MediaQuery.highContrastOf(context)) return colors.onSurface;
+  return colors.brightness == Brightness.dark
+      ? const Color(0xffa9afba)
+      : const Color(0xff70757b);
+}
+
 class _Step extends StatelessWidget {
-  const _Step(this.reading, this.row, {required this.disabled, super.key});
+  const _Step(
+    this.reading,
+    this.row,
+    this.locate, {
+    required this.disabled,
+    super.key,
+  });
+  final ProcessStepSource? Function() locate;
   final Reading reading;
   final Json row;
   final bool disabled;
+
+  bool get _search =>
+      row['activityType'] == 'web-search' || row['kind'] == 'webSearch';
+
+  String _status() {
+    final state = row['status'];
+    if (state == 'completed' || state == 'success') {
+      if (row['activityType'] == 'web-read') return '已浏览网页';
+      if (_search) return '已搜索网页';
+      if (row['kind'] == 'commandExecution') return '已运行';
+      return '已完成';
+    }
+    if (['running', 'inProgress', 'started'].contains(state)) return '运行中';
+    if (row['kind'] == 'commandExecution') return '命令';
+    return str(row['title'] ?? row['kind'] ?? '过程详情');
+  }
+
+  String _preview() {
+    final fragments = activityFragments(row);
+    final input = fragments?[ActivityPart.input] ?? str(row['input']);
+    final value = input.isNotEmpty
+        ? input
+        : fragments == null &&
+              !row.containsKey('activityInputLength') &&
+              reading.w.preferences.expandOutput
+        ? str(row['text'])
+        : '';
+    final line = value.trim().split('\n').first.trim();
+    if (line.isEmpty) {
+      return str(row['title'] ?? row['toolName'] ?? row['kind']);
+    }
+    return line;
+  }
+
+  void _showDetails(BuildContext context) {
+    if (disabled || !reading.current) return;
+    final origin = locate();
+    showModalBottomSheet<void>(
+      sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (_) => ListenableBuilder(
+        listenable: reading.w,
+        builder: (context, _) {
+          if (!reading.current) {
+            return const SafeArea(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text('消息已更新，请重新打开'),
+              ),
+            );
+          }
+          if (row['truncated'] == true) {
+            return FractionallySizedBox(
+              heightFactor: .84,
+              child: DetailPage(
+                reading,
+                row,
+                origin: origin,
+                commandDetail: row['kind'] == 'commandExecution',
+              ),
+            );
+          }
+          return _ActivityDetails(reading, row, origin);
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final warning = processWarning(row);
     final prefs = reading.w.preferences;
-    final parts = activityFragments(row);
-    final activity = row['role'] == 'activity';
-    final caption = str(row['title'] ?? row['toolName'] ?? row['kind']);
     if (isReasoning(row)) {
       final text = str(row['text']);
       if (text.trim().isEmpty) return const SizedBox.shrink();
       return Padding(
-        padding: const EdgeInsets.only(bottom: 10),
-        child: SelectableText(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Text(
           row['truncated'] == true ? '$text…' : text,
-          onSelectionChanged: (v, _) => ReadingSelection.changed(context, v),
           style: TextStyle(fontSize: prefs.fontSize.toDouble(), height: 1.55),
         ),
       );
     }
-    Widget body(String text) => SelectableText(
-      text,
-      onSelectionChanged: (v, _) => ReadingSelection.changed(context, v),
-      style: TextStyle(fontFamily: activity ? 'monospace' : null, height: 1.45),
+    final command = row['kind'] == 'commandExecution';
+    final icon = command
+        ? Icons.terminal_rounded
+        : _search
+        ? Icons.search_rounded
+        : row['activityType'] == 'web-read'
+        ? Icons.language_rounded
+        : Icons.article_outlined;
+    final color = warning.isEmpty
+        ? _activityInk(context)
+        : Theme.of(context).colorScheme.error;
+    final label = warning.isNotEmpty ? warning : _status();
+    final preview = _preview();
+    final style = TextStyle(fontSize: 14, color: color, height: 1.5);
+    Widget line(String text) =>
+        Text(text, maxLines: 1, overflow: TextOverflow.ellipsis, style: style);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: disabled ? null : () => _showDetails(context),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 35),
+            child: Row(
+              children: [
+                Icon(icon, size: 17, color: color),
+                const SizedBox(width: 9),
+                Expanded(
+                  // Only cap a long status. Give the preview all unused space
+                  // and keep both strings individually accessible.
+                  child: label.isEmpty || preview.isEmpty || label == preview
+                      ? line(preview.isEmpty ? label : preview)
+                      : LayoutBuilder(
+                          builder: (_, box) => Row(
+                            children: [
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: box.maxWidth * .55,
+                                ),
+                                child: line(label),
+                              ),
+                              const SizedBox(width: 4),
+                              Expanded(child: line(preview)),
+                            ],
+                          ),
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        if (planSource(row)) PlanList(row),
+      ],
     );
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+  }
+}
+
+class _ActivityDetails extends StatefulWidget {
+  const _ActivityDetails(this.reading, this.row, this.origin);
+  final ProcessStepSource? origin;
+  final Reading reading;
+  final Json row;
+
+  @override
+  State<_ActivityDetails> createState() => _ActivityDetailsState();
+}
+
+class _ActivityDetailsState extends State<_ActivityDetails> {
+  bool loading = true;
+  String failure = '';
+  List<(ActivityPart, String, String)> content = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    try {
+      final source = ActivityText(widget.row);
+      final loaded = <(ActivityPart, String, String)>[];
+      if (source.choices.isNotEmpty) {
+        for (final entry in source.choices.entries) {
+          loaded.add((
+            entry.key,
+            entry.value,
+            await source.read(
+              widget.reading,
+              entry.key,
+              () => mounted && widget.reading.current,
+            ),
+          ));
+        }
+      } else {
+        if (!widget.reading.current) throw StateError('过程已变化');
+        await widget.reading.verifySource();
+        final text = str(widget.row['text']);
+        loaded.add((
+          ActivityPart.body,
+          str(widget.row['title'] ?? '执行记录'),
+          text,
+        ));
+        await widget.reading.verifySource();
+      }
+      if (!mounted) return;
+      setState(() {
+        content = loaded;
+        loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        failure = '执行记录已变化或暂不可用';
+        loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final command = widget.row['kind'] == 'commandExecution';
+    final warning = processWarning(widget.row);
+    final status = warning.isNotEmpty ? warning : _statusLabel(widget.row);
+    final success = status == '已完成' && command;
+    final statusColor = warning.isNotEmpty
+        ? colors.error
+        : success
+        ? (theme.brightness == Brightness.dark
+              ? const Color(0xff7be2bb)
+              : const Color(0xff126445))
+        : colors.onSurfaceVariant;
+    final title = command
+        ? '命令详情'
+        : str(widget.row['title'] ?? widget.row['toolName']);
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          12,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 20,
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * .76,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: Text(
-                  [
-                    caption.isEmpty ? '步骤' : caption,
-                    if (warning.isNotEmpty) warning,
-                  ].join(' · '),
-                  style: TextStyle(
-                    color: warning.isEmpty
-                        ? Theme.of(context).colorScheme.primary
-                        : Theme.of(context).colorScheme.error,
+              Center(
+                child: Container(
+                  width: 34,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: colors.outlineVariant,
+                    borderRadius: BorderRadius.circular(4),
                   ),
                 ),
               ),
-              if (ActivityText(row).choices.isNotEmpty)
-                Flexible(
-                  flex: 2,
-                  child: ActivityCopy(reading, row, disabled: disabled),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  const Icon(Icons.terminal_rounded, size: 20),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      title.isEmpty ? '执行详情' : title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
+                ],
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: statusColor.withValues(alpha: .09),
+                  borderRadius: BorderRadius.circular(16),
                 ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    success ? '●  执行成功' : status,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: statusColor,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: loading
+                      ? const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(24),
+                            child: CircularProgressIndicator(),
+                          ),
+                        )
+                      : failure.isNotEmpty
+                      ? Text(failure, style: TextStyle(color: colors.error))
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            for (final (part, label, text) in content) ...[
+                              if (!command || part == ActivityPart.output)
+                                Padding(
+                                  padding: const EdgeInsets.only(bottom: 6),
+                                  child: Text(
+                                    command ? '运行结果' : label,
+                                    style: theme.textTheme.labelMedium,
+                                  ),
+                                ),
+                              Container(
+                                width: double.infinity,
+                                margin: const EdgeInsets.only(bottom: 16),
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: colors.surfaceContainerLow,
+                                  borderRadius: BorderRadius.circular(14),
+                                ),
+                                child: text.isEmpty
+                                    ? const Text('（无内容）')
+                                    : ReadingQuote(
+                                        widget.reading,
+                                        step: widget.origin,
+                                        part: part,
+                                      ).wrap(
+                                        SelectableText(
+                                          text,
+                                          contextMenuBuilder: quoteToolbar,
+                                          style: TextStyle(
+                                            fontFamily:
+                                                label == '命令' || label == '输出'
+                                                ? 'monospace'
+                                                : null,
+                                            height: 1.45,
+                                          ),
+                                        ),
+                                        text,
+                                        whole: activityQuoteLabel(
+                                          widget.row,
+                                          part,
+                                        ),
+                                      ),
+                              ),
+                            ],
+                          ],
+                        ),
+                ),
+              ),
             ],
           ),
-          if (planSource(row)) PlanList(row),
-          if (parts != null)
-            for (final part in parts.entries)
-              if (part.key == ActivityPart.input
-                  ? prefs.expandInput
-                  : prefs.expandOutput)
-                body(part.value)
-              else
-                Text(part.key == ActivityPart.input ? '输入已收起' : '输出已收起')
-          else if (activity && (!prefs.expandInput || !prefs.expandOutput))
-            const Text('工具内容已收起')
-          else if (str(row['text']).isNotEmpty)
-            body(row['text']),
-        ],
+        ),
       ),
     );
   }
+}
+
+String _statusLabel(Json row) {
+  final state = row['status'];
+  if (state == 'completed' || state == 'success') return '已完成';
+  if (['running', 'inProgress', 'started'].contains(state)) return '运行中';
+  if (['pendingApproval', 'waitingForApproval'].contains(state)) return '等待确认';
+  return '执行记录';
 }
 
 class _Comment extends StatefulWidget {
@@ -827,58 +1212,78 @@ class _ProcessHeader extends StatelessWidget {
     this.label,
     this.shown, {
     required this.warning,
-    this.tap,
-    this.details,
     this.onTap,
     this.empty = false,
   });
   final bool empty;
   final String label, warning;
   final bool shown;
-  final VoidCallback? tap, details, onTap;
+  final VoidCallback? onTap;
+
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final ink = _activityInk(context);
+    final icon = label.startsWith('已编辑') || label.startsWith('文件变更')
+        ? Icons.edit_outlined
+        : label.startsWith('已查看') && label.contains('张图像')
+        ? Icons.photo_library_outlined
+        : label.contains('思考') || label.contains('等待')
+        ? Icons.psychology_alt_outlined
+        : empty
+        ? Icons.article_outlined
+        : Icons.terminal_rounded;
     return Semantics(
+      button: true,
       expanded: empty ? null : shown,
-      child: InkWell(
-        onTap: onTap,
-        child: Row(
-          children: [
-            if (empty)
-              const SizedBox(width: 18)
-            else
-              IconButton(
-                tooltip: shown ? '收起过程预览' : '展开过程预览',
-                onPressed: tap,
-                icon: Icon(
-                  shown ? Icons.expand_more : Icons.chevron_right,
-                  size: 19,
+      child: Padding(
+        padding: const EdgeInsets.only(left: 16, right: 8),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(9),
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 42),
+            child: Row(
+              children: [
+                Icon(icon, size: 17, color: ink),
+                const SizedBox(width: 9),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(
+                      context,
+                    ).textTheme.bodyMedium?.copyWith(color: ink),
+                  ),
                 ),
-              ),
-            Expanded(
-              child: Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: colors.onSurfaceVariant,
+                if (warning.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      warning,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: colors.error, fontSize: 12),
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 9),
+                Tooltip(
+                  message: empty
+                      ? '完整详情'
+                      : shown
+                      ? '收起过程预览'
+                      : '展开过程预览',
+                  child: Icon(
+                    shown ? Icons.expand_less : Icons.expand_more,
+                    size: 16,
+                    color: ink,
+                  ),
                 ),
-              ),
+              ],
             ),
-            if (warning.isNotEmpty)
-              Flexible(
-                child: Text(
-                  warning,
-                  style: TextStyle(color: colors.error, fontSize: 12),
-                ),
-              ),
-            IconButton(
-              tooltip: '完整详情',
-              icon: const Icon(Icons.more_horiz, size: 18),
-              onPressed: details,
-            ),
-          ],
+          ),
         ),
       ),
     );

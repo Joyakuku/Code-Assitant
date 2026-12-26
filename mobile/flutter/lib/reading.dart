@@ -244,7 +244,11 @@ Future<Json> readProcessPage(
 }
 
 Future<Json> _readPage(Gateway api, Snapshot snapshot, String query) async {
-  final data = await api.page(snapshot.chat, query);
+  final data = await api.page(
+    snapshot.chat,
+    query,
+    prose: snapshot.separateProse,
+  );
   final meta = obj(data['session'] ?? data['meta']);
   final account = data['draftAccountIdentity'] ?? meta['draftAccountIdentity'];
   if (data['sourceVersion'] != null &&

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:markdown/markdown.dart' as md;
 import 'package:flutter/foundation.dart' show compute;
+import 'chat_links.dart' show browserAddress;
 import 'documents.dart';
 import 'gateway.dart';
 import 'project.dart';
@@ -76,11 +77,6 @@ String displayReference(String raw) {
   } catch (_) {
     return '';
   }
-}
-
-ReplyFile? pageReference(Iterable<ReplyFile> files, String href) {
-  final reference = _normal(href);
-  return files.where((f) => f.reference == reference).singleOrNull;
 }
 
 class ReplyFile {
@@ -385,6 +381,7 @@ class ReplySource {
     final page = await w.api.page(
       s.chat,
       'mode=range&start=$key&end=$key&limit=1',
+      prose: s.separateProse,
     );
     check();
     if (reading.side != null) reading.side!.thread.validate(obj(page['meta']));

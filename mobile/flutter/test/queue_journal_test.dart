@@ -259,8 +259,7 @@ void main() {
       ),
     );
     await tap(t, find.text('打开'));
-    await tap(t, find.byTooltip('消息操作 · 1').first);
-    await tap(t, find.text('编辑'));
+    await tap(t, find.text('编辑').first);
   }
 
   testWidgets('leaving and reopening editor never sends until explicit save', (
@@ -357,8 +356,7 @@ void main() {
             MaterialApp(home: QueuePage.side(reader, reader.view!)),
           );
           await t.pumpAndSettle();
-          await tap(t, find.byTooltip('消息操作 · 1').first);
-          await tap(t, find.text('编辑'));
+          await tap(t, find.text('编辑').first);
           await t.enterText(find.byType(TextFormField), '侧聊修改');
           await t.pumpAndSettle();
           expect(side.vault.values.any((v) => v.contains('侧聊修改')), !temp);

@@ -19,6 +19,7 @@ class _RootFeed {
   Set<String> _topics = const {};
   int _version = 0, _attempts = 0, _interval = 0;
   bool _checking = false, _coversAll = false, _session = false;
+  bool _pendingCheck = false;
   bool get current =>
       identical(this, w._rootFeed) &&
       w.connected &&
@@ -31,6 +32,7 @@ class _RootFeed {
 
   void _cancel() {
     _version++;
+    _pendingCheck = false;
     _stream?.cancel();
     _stream = null;
     _merge?.cancel();
@@ -45,6 +47,51 @@ class _RootFeed {
   void close() {
     _cancel();
     _poll?.cancel();
+  }
+
+  // A failed read can leave a healthy subscription on its 20-second poll.
+  // Spend one quick verification per interruption, never per incoming frame.
+  void retryRead(Object failure) {
+    if (!current ||
+        _stream == null ||
+        _blocked ||
+        _backoff?.isActive == true ||
+        _retry?.isActive == true ||
+        failure is HistoryScanStopped ||
+        !transientReadFailure(failure) ||
+        failure is GatewayHttpFailure &&
+            const [429, 501].contains(failure.status)) {
+      return;
+    }
+    _scheduleCheck();
+  }
+
+  void _scheduleCheck() {
+    _retry = Timer(const Duration(milliseconds: 250), () {
+      if (!w.onlineActionsPaused) {
+        unawaited(recheck());
+        return;
+      }
+      _pendingCheck = true;
+      verifyPending();
+    });
+  }
+
+  // If the first opportunity races with an older auth, a page read or a
+  // temporarily unfocused Activity, consume it once the reader is available.
+  bool verifyPending() {
+    if (!_pendingCheck ||
+        _checking ||
+        !current ||
+        w.refreshing == ticket ||
+        !WidgetsBindingState.foreground ||
+        w._attaching == ticket) {
+      return false;
+    }
+    _pendingCheck = false;
+    if (!w.onlineActionsPaused) return false;
+    unawaited(recheck());
+    return true;
   }
 
   void syncInterval() {
@@ -118,6 +165,10 @@ class _RootFeed {
 
     void ended([Object? reason]) {
       if (!valid()) return;
+      if (reason is GatewayHttpFailure && reason.sessionDenied && session) {
+        w._withdrawSession();
+        return;
+      }
       if (reason is GatewayIdentityRejected ||
           reason is GatewayHttpFailure && reason.denied) {
         w._accessDenied();
@@ -128,12 +179,17 @@ class _RootFeed {
       final http = reason is GatewayHttpFailure ? reason : null;
       final permanent =
           http != null && (!transientReadFailure(http) || http.status == 501);
+      if (!permanent && chat != null && w.view != null) {
+        w._pauseOnlineActions();
+        if (reason is PrivateRouteChanged) w._routeRecovery.signal();
+        if (!current) return;
+      }
       if (_attempts < _delays.length) _attempts++;
       if (permanent) {
         _blocked = true;
       } else if (http?.status != 429 &&
           (_attempts == 1 || _attempts == 2 && frames >= 2)) {
-        _retry = Timer(const Duration(milliseconds: 250), () => recheck());
+        _scheduleCheck();
       } else {
         // Capacity and repeated EOFs must not trigger more HTTP traffic.
         // Let the next successful ordinary poll redial after this interval.
@@ -145,22 +201,51 @@ class _RootFeed {
       }
     }
 
+    // One failed source does not mean the HTTPS stream is gone. Recheck
+    // its scope once per outage, leaving other subscriptions and heartbeats
+    // alone. A real changed edge, not a heartbeat, re-arms that index.
+    final unavailableSources = <int>{};
+    void unavailable(Set<int> indexes) {
+      if (!valid()) return;
+      final failed = indexes.where(unavailableSources.add).toList();
+      if (failed.isEmpty) return;
+      if (failed.any((i) => specs[i]['kind'] == 'session')) {
+        w._pauseOnlineActions();
+        if (!valid()) return;
+        if (_retry?.isActive != true && _backoff?.isActive != true) {
+          _scheduleCheck();
+        }
+      } else if (chat == null) {
+        if (_retry?.isActive != true) _scheduleCheck();
+      } else {
+        _scheduleDirectory();
+      }
+    }
+
     mark?.call(Stage.subscribed);
     try {
       final source = w.io;
       final indexed = source is FrameTransport;
       final changes = indexed
-          ? (source as FrameTransport).observedUpdates(specs, observed)
+          ? (source as FrameTransport).observedUpdates(
+              specs,
+              observed,
+              unavailable: unavailable,
+            )
           : source.updates(specs).map((_) => specs.asMap().keys.toSet());
       _stream = changes.listen(
         (indexes) {
           if (!valid()) return;
           if (!indexed) observed();
+          unavailableSources.removeAll(indexes);
           if (indexed && chat != null) {
             // Queue the list independently, even during a session burst.
             final kinds = indexes.map((i) => specs[i]['kind']);
             if (kinds.contains(directory)) _scheduleDirectory();
-            if (!kinds.contains('session')) return;
+            if (!kinds.contains('session') ||
+                w.onlineActionsPaused && _retry?.isActive == true) {
+              return;
+            }
           }
           if (_merge?.isActive == true) return;
           // Respond quickly after a quiet spell without increasing sustained
@@ -213,7 +298,14 @@ class _RootFeed {
       try {
         await w._checkDirectory(entry, chat, valid, publish: true);
       } catch (e) {
-        if (valid() && e is GatewayHttpFailure && e.denied) w._accessDenied();
+        if (!valid()) return;
+        if (e is PrivateRouteChanged) {
+          w._readInterrupted(e);
+        } else if (e is GatewayHttpFailure && e.sessionDenied && chat != null) {
+          w._withdrawSession();
+        } else if (e is GatewayHttpFailure && e.denied) {
+          w._accessDenied();
+        }
       } finally {
         _listing = false;
         if (_listAgain) {
@@ -229,6 +321,7 @@ class _RootFeed {
   Future<void> recheck({bool manual = false}) async {
     if (!current || _checking || w._attaching == ticket) return;
     _checking = true;
+    final version = _version;
     _retry?.cancel();
     if (manual) {
       _attempts = 0;
@@ -236,6 +329,7 @@ class _RootFeed {
       _backoff?.cancel();
     }
     try {
+      final writeEpoch = w._writeEpoch;
       Set<String> topics = const {};
       final enabled = await w.api.authenticate(
         updateSupport: (value) => topics = value,
@@ -246,16 +340,33 @@ class _RootFeed {
         w._accessDenied();
         return;
       }
+      if (version != _version) return;
       if (w.refreshing == ticket) {
+        // A plain trailing refresh cannot lift a write pause. Wait for the
+        // current read to finish, then verify the original target in full.
+        if (w.onlineActionsPaused) {
+          _pendingCheck = true;
+          return;
+        }
         w.dirty = true;
         w._directoryDirty = true;
         return;
       }
-      await w.refresh();
+      // A heartbeat is not proof that the original reader can write. Only a
+      // fresh auth + directory + page check after the last loss can unpause.
+      var verified = false;
+      await w.refresh(verified: () => verified = true);
       if (!current ||
+          version != _version ||
           w.error.startsWith('更新失败') ||
           chat != null && w.view == null) {
         return;
+      }
+      if (verified && writeEpoch == w._writeEpoch) {
+        final resuming = w.onlineActionsPaused;
+        w._resumeOnlineActions(notify: true);
+        if (!current) return;
+        if (resuming) w._background?.focusReturned();
       }
       if (_blocked || _backoff?.isActive == true) return;
       if (_stream == null ||
@@ -270,10 +381,11 @@ class _RootFeed {
       if (error is GatewayHttpFailure && error.denied) {
         w._accessDenied();
       } else {
-        w._readInterrupted();
+        w._readInterrupted(error);
       }
     } finally {
       _checking = false;
+      verifyPending();
       syncInterval();
     }
   }

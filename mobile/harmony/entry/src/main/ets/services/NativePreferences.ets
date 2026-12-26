@@ -1,6 +1,12 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 
+interface LocalUpdate {
+  name: string;
+  key: string;
+  value: boolean | string;
+}
+
 export class NativePreferences {
   private prefs: preferences.Preferences | undefined = undefined;
   async init(context: common.Context): Promise<void> {
@@ -36,7 +42,7 @@ export class NativePreferences {
     await this.commit(key, key, next);
   }
   private recoveryKey(name: string): string {
-    if (!['preview', 'delta', 'compose'].includes(name)) { throw new Error('未知选项'); }
+    if (!['connect', 'preview', 'delta', 'compose'].includes(name)) { throw new Error('未知选项'); }
     return 'native-recovery-v1:' + name;
   }
   recoveryUnconfirmed(name: string): boolean { return this.uncertain.has(name); }
@@ -50,21 +56,42 @@ export class NativePreferences {
     if (expected === enabled || this.enabled(name) !== expected) { throw new Error('请重新核对选项'); }
     await this.commit(name, key, enabled);
   }
+  async resetRecovery(expected: Record<string, boolean>): Promise<void> {
+    const updates: LocalUpdate[] = [];
+    for (const name of ['preview', 'delta', 'compose']) {
+      const key = this.recoveryKey(name);
+      if (!this.prefs || this.savingLocal || this.uncertain.has(name) ||
+          typeof expected[name] !== 'boolean' || this.prefs.getSync(key, true) !== expected[name]) {
+        throw new Error('设置已变化，请重新核对');
+      }
+      if (!expected[name]) { updates.push({ name: name, key: key, value: true }); }
+    }
+    if (updates.length) { await this.commitLocal(updates); }
+  }
   private async commit(name: string, key: string, value: boolean | string): Promise<void> {
-    if (!this.prefs || this.savingLocal || this.uncertain.has(name)) { throw new Error('请重新核对选项'); }
+    await this.commitLocal([{ name: name, key: key, value: value }]);
+  }
+  private async commitLocal(updates: LocalUpdate[]): Promise<void> {
+    if (!this.prefs || this.savingLocal || updates.some((item: LocalUpdate) => this.uncertain.has(item.name))) {
+      throw new Error('请重新核对选项');
+    }
     this.savingLocal = true;
     // A changed value is already visible in the process cache before flush.
     // Never use that cache as a receipt after a timeout, even on a late success.
-    this.uncertain.add(name);
+    for (const item of updates) { this.uncertain.add(item.name); }
     let timer: number = -1;
     try {
-      this.prefs.putSync(key, value);
+      for (const item of updates) { this.prefs.putSync(item.key, item.value); }
       const expiry = new Promise<void>((_resolve, reject) => {
         timer = setTimeout(() => { reject(new Error('保存超时')); }, 4000);
       });
       await Promise.race([this.prefs.flush(), expiry]);
-      if (this.prefs.getSync(key, typeof value === 'boolean' ? !value : '') !== value) { throw new Error('保存未确认'); }
-      this.uncertain.delete(name);
+      for (const item of updates) {
+        if (this.prefs.getSync(item.key, typeof item.value === 'boolean' ? !item.value : '') !== item.value) {
+          throw new Error('保存未确认');
+        }
+      }
+      for (const item of updates) { this.uncertain.delete(item.name); }
     } catch {
       throw new Error('结果待确认，本次运行已停用该项。下次启动后请核对。');
     } finally {

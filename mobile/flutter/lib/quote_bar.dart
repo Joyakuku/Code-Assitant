@@ -23,6 +23,9 @@ class QuoteBar extends StatelessWidget {
     final quote = quotes.items[index];
     await showModalBottomSheet<void>(
       context: context,
+      sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : null,
       showDragHandle: true,
       useSafeArea: true,
       isScrollControlled: true,
