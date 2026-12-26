@@ -2,7 +2,16 @@
 
 ## v0.13.4 发行核验
 
-2026-12-26。移动端来源为 mobile-v0.13.4，Windows 宿主来源为 windows-v0.13.4。Linux 原生包沿用 v0.13.3 已验签的 v0.13.1 原件。移动端与 Windows 发布结果按各自标签和签名清单核对。
+2026-12-26 · [主线正式版](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.4) `e6da330` · [移动端联合版](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.4) `c5c75ee` · [Windows](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.4) `5203e85` · [下载与文件摘要](docs/downloads.md)
+
+| 复核范围 | 结果 |
+| --- | --- |
+| 公开顺序 | Windows 和移动端公开时 Latest 仍是 v0.13.3。主线公开后从 GitHub 读回 v0.13.4，三个页面均为正式版 |
+| 清单和附件 | [主线签名](https://github.com/Joyakuku/Code-Assitant/actions/runs/51940726878)通过。主线 11 件、移动端 5 件、Windows 7 件附件全部复下载。核对整包、签名原文、v1 与 v2 的绑定及同名文件摘要 |
+| 真实更新检查 | 用上一批两份已验签清单建立隔离缓存。v0.13.3 和本版的清单、缓存、选版源码相同。隔离回放和真实 Latest 都从序号 13003 升至 13004，Android 两个渠道均为构建 10、鸿蒙为 151。Linux x86_64 复用 v0.13.1 原件，Windows x64 为 v0.13.4 |
+| Windows 便携更新 | v0.13.2 与 v0.13.4 的更新器在临时目录读取真实公开 ZIP 与签名，核对解压清单、原生组件和启动目标。启动器自检通过。未切换运行实例 |
+| 安装身份 | 公开 Android APK 证书、双架构、内容、对齐与发行标志通过。0.5.2 公开包不能跨包名覆盖。未签名 HAP 的应用标识、版本、编译入口和资源通过 |
+| 设计原文 | 从 GitHub 正式标签读取通用 Harness 总方案与配套提案，逐字节比对本轮整理前原稿，相同 |
 
 - 主线集成提交 193f41b 的 [GitHub 检查](https://github.com/Joyakuku/Code-Assitant/actions/runs/51939810489)覆盖 Ubuntu、Windows 和 macOS。Windows 本机 12 个用例无法创建符号链接，对应的两个 Ubuntu 套件共 304 项通过。macOS 只运行隔离验证。
 - 移动应用来源 c5c75ee，主线的 mobile 树、根包版本和锁文件逐项一致。合并后 Node 1071 项通过、4 项环境跳过。主线校验 2113 个文件、70 篇笔记。已确认的架构总方案与提案按原始字节核对。
