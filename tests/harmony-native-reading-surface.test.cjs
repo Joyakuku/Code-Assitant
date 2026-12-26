@@ -107,6 +107,8 @@ test('A09 native outbox only submits an explicit, unchanged first item with curr
   assert.deepEqual(dispatched, []);
   head = first; panel.dispatchPending('pending');
   head = { ...first, state: 'checking' }; panel.outbox = [head]; panel.model.modes = [];
+  assert.equal(panel.expanded,false);panel.dispatchPending('check');assert.deepEqual(dispatched,['pending']);
+  panel.expanded = true;
   panel.dispatchPending('pending'); panel.dispatchPending('check');
   assert.deepEqual(dispatched, ['pending', 'check']);
 });
@@ -115,15 +117,24 @@ test('A07 A15 A16 share native reading surfaces and keep live activity outside f
   const page = read('pages/ReadingPage');
   assert.equal((page.match(/\bText\(this\.activity\)/g) || []).length, 1);
   assert.ok(page.indexOf('Text(this.activity)') > page.indexOf('LazyForEach('));
-  assert.doesNotMatch(page, /this\.(openProject|workbench)\(|label: '(打开侧栏|会话栏|打开工作区)'/);
+  assert.match(page,/reading-title[\s\S]*?会话详情与工作区[\s\S]*?this\.openProject\(\)/);
+  assert.doesNotMatch(page,/reading-project|label: '项目文件'/);
+  assert.doesNotMatch(page,/this\.workbench\(|label: '(打开侧栏|会话栏|打开工作区)'/);
   assert.match(read('pages/SidePanel'), /NativeReadingPage\(\{/);
   assert.match(read('pages/WorkspacePage'), /NativeReadingPage\(\{/);
   assert.match(read('entryability/EntryAbility'), /setKeyboardAvoidMode\(KeyboardAvoidMode\.RESIZE\)/);
   assert.match(read('pages/SideComposer'), /constraintSize\(\{ maxHeight: '48%' \}\)\.align\(Alignment.Bottom\)/);
   for (const view of [draft, read('pages/SideComposer')]) {
     assert.match(view, /lineHeight\(TypeScale.compactLine\)/);
-    assert.match(view, /secondary: mode === 'steer'/);
-    assert.match(view, /justifyContent: FlexAlign.End/);
+    if (view === draft) {
+      assert.match(view,/this\.modes\.includes\('steer'\)[\s\S]*?this\.deliver\('steer'\)/);
+      assert.match(view,/this\.modes\.includes\('queue'\)[\s\S]*?this\.deliver\('queue'\)/);
+      assert.match(view,/ComposerSend\(\{ label: '发送或排队'/);
+    } else {
+      assert.match(view, /this\.modes\.filter\(mode => mode === 'queue' \|\| mode === 'steer'\)/);
+      assert.match(view, /'排队发送' : '补充当前任务'[\s\S]*?this\.finish\(mode\)/);
+      assert.match(view, /this\.modes\.includes\('send'\)[\s\S]*?this\.finish\('send'\)/);
+    }
     assert.match(view, /enterKeyType\(EnterKeyType\.NEW_LINE\)/);
   }
 });
@@ -232,6 +243,9 @@ test('A07 navigation uses the verified directory name and is independent of the 
   const wrapped = '/goal\\\n\\\n## ' + initial + '\\\n' + '正文\\\n'.repeat(120);
   assert.equal(make(wrapped).navigationTitle(), initial);
   assert.equal(make(wrapped).navigationTitle('侧聊', '目录中的会话名'), '目录中的会话名');
+  const directory = '这是会话目录中的长标题，'.repeat(5) + '… (2)';
+  assert.equal(make(wrapped).navigationTitle('对话详情', directory), directory);
+  assert.equal(make(body).navigationTitle('对话详情', '/goal ' + initial + '。' + body), initial);
   assert.equal(make(wrapped).navigationTitle('侧聊', '未命名对话'), initial);
   assert.equal(make('标题\n第二行').navigationTitle(), '标题');
   assert.equal(make('无断句'.repeat(80)).navigationTitle('侧聊'), '侧聊');
@@ -317,8 +331,9 @@ test('A08 one inline editor stays in the reader, including across focus, side ch
   assert.doesNotMatch(input,/暂时无法发送/);
   assert.match(page,/paused: this\.readingOnly \|\| this\.interrupted/);
   for (const editor of [draft, child]) {
-    assert.match(editor,/placeholder: this\.paused \?/);
-    assert.match(editor,/if \(this\.paused\) \{\s+Button\(this\.resumeAction\)/);
+    assert.doesNotMatch(editor,/placeholder: this\.paused \?|正在恢复连接/);
+    assert.match(editor,/if \(this\.paused\) \{\s+if \(this\.resumeAction\) \{\s+Button\(this\.resumeAction\)/);
+    assert.match(editor,/\.onClick\(this\.resumeTap\)\s+\} else \{\s+ComposerSend\(\{ available: false, recovering: true \}\)/);
   }
   assert.match(page,/ConversationInput\(\{ side: this.side/);
   assert.match(page,/this\.composing \|\| !this\.presented/);

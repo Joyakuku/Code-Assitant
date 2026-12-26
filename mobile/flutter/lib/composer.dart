@@ -101,14 +101,30 @@ extension ComposerAccess on Snapshot {
     return result;
   }
 
-  String get contextSummary {
+  ContextUsage? get contextUsage {
     final usage = obj(meta['contextUsage']);
     final used = usage['usedTokens'], limit = usage['contextWindow'];
-    if (used is! int || used < 0) return '';
-    final prefix = usage['cached'] == true ? '上次记录 · ' : '';
-    if (limit is! int || limit < 1) return '$prefix$used tokens';
-    return '$prefix$used / $limit tokens（${(100 * used / limit).round()}%）';
+    if (used is! int || used < 0) return null;
+    return ContextUsage(
+      used,
+      limit is int && limit > 0 ? limit : null,
+      usage['cached'] == true,
+    );
   }
+
+  String get contextSummary => contextUsage?.summary ?? '';
+}
+
+class ContextUsage {
+  const ContextUsage(this.used, this.limit, this.cached);
+  final int used;
+  final int? limit;
+  final bool cached;
+
+  double? get fraction => limit == null ? null : used / limit!;
+  String get count => limit == null ? '$used tokens' : '$used / $limit tokens';
+  String get summary =>
+      '${cached ? '上次记录 · ' : ''}$count${fraction == null ? '' : '（${(fraction! * 100).round()}%）'}';
 }
 
 class Skill {

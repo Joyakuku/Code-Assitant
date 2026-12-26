@@ -189,6 +189,7 @@ final class TimelineWindow {
         next.account.isEmpty ||
         !_stamp.hasMatch(str(stamp)) ||
         previous.binding != next.binding ||
+        previous.separateProse != next.separateProse ||
         previous.wire['sourceVersion'] == stamp ||
         next.wire['hasNewer'] == true ||
         next.wire['gaps'] == true) {
@@ -208,6 +209,7 @@ final class TimelineWindow {
       wire = await api.page(
         next.chat,
         'mode=range&start=$anchor&end=$anchor&limit=1',
+        prose: next.separateProse,
       );
     } on GatewayHttpFailure catch (error) {
       if (error.denied) rethrow;

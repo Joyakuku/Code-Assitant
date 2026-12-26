@@ -5,6 +5,7 @@ import { GatewayHttp, GatewayResponse } from './GatewayHttp';
 import { GatewayUrl } from './GatewayUrl';
 import { DeviceBinding } from './DeviceBinding';
 import { Digest } from './Digest';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 
 export class DownloadState {
   phase: string = 'idle';
@@ -89,6 +90,35 @@ export class AttachmentDownload {
     } catch { this.cancel(); }
   }
   static strong(etag: string): boolean { return /^"[^"\r\n]{1,256}"$/.test(etag); }
+  private static checksum(etag: string): string {
+    const match = /^"(?:sha256-)?([0-9a-f]{64})"$/.exec(etag);
+    return match ? match[1] : '';
+  }
+  // Check the entire staging file, including any prefix restored from a
+  // previous process. Never promote or export unverified resumed bytes.
+  private async verifyFile(path: string, size: number, digest: string, generation: number,
+    active: () => boolean): Promise<void> {
+    if (!digest) { return; }
+    const hash = cryptoFramework.createMd('SHA256');
+    const file = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+    let matched = false;
+    try {
+      let bytes = 0;
+      while (bytes < size && generation === this.generation && active()) {
+        const part = new ArrayBuffer(Math.min(size - bytes, 256 * 1024));
+        const length = fileIo.readSync(file.fd, part);
+        if (length <= 0) { break; }
+        await hash.update({ data: new Uint8Array(part, 0, length) });
+        bytes += length;
+      }
+      matched = bytes === size && fileIo.statSync(path).size === size && Digest.hex((await hash.digest()).data) === digest;
+    } finally { fileIo.closeSync(file); }
+    if (generation !== this.generation || !active()) { throw new Error('下载状态已变化'); }
+    if (!matched) {
+      this.state.restart = true;
+      throw new Error('下载完整性核对失败，请重新下载');
+    }
+  }
   private static header(response: GatewayResponse, name: string): string {
     const key = Object.keys(response.headers).find(value => value.toLowerCase() === name);
     return key ? String(response.headers[key]) : '';
@@ -152,7 +182,8 @@ export class AttachmentDownload {
         this.checkpoint(); this.publish();
       }
       let sample = Date.now(), previous = this.state.bytes;
-      do {
+      const active = (): boolean => generation === this.generation && DeviceBinding.cookies(base) === cookie;
+      while (this.state.bytes === 0 || this.state.bytes < this.state.total) {
         const offset = this.state.bytes;
         if (offset > 0 && !AttachmentDownload.strong(this.etag)) { this.state.restart = true; throw new Error('服务器不支持续传，请重新下载'); }
         if (fileIo.statSync(this.path()).size !== offset) { this.state.restart = true; throw new Error('本地文件已变化，请重新下载'); }
@@ -194,6 +225,11 @@ export class AttachmentDownload {
           (length && (!/^[0-9]+$/.test(length) || Number(length) !== received)) ||
           (AttachmentDownload.header(response, 'content-encoding') && AttachmentDownload.header(response, 'content-encoding') !== 'identity')) { throw new Error('附件长度无效'); }
         if (total > received && !AttachmentDownload.strong(etag)) { this.state.restart = true; throw new Error('服务器未提供安全续传标识'); }
+        const part = AttachmentDownload.header(response, 'x-chunk-sha256');
+        if (part) {
+          await this.verifyFile(incoming, received, part, generation, active);
+          if (!active()) { throw new Error('下载状态已变化'); }
+        }
         // Headers and identity are validated before any byte is appended.
         const file = fileIo.openSync(this.path(), fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.APPEND);
         const source = fileIo.openSync(incoming, fileIo.OpenMode.READ_ONLY);
@@ -213,7 +249,11 @@ export class AttachmentDownload {
         const now = Date.now(); this.state.speed = (this.state.bytes - previous) * 1000 / Math.max(1, now - sample);
         sample = now; previous = this.state.bytes;
         if (this.state.bytes < this.state.total) { this.checkpoint(); this.publish(); }
-      } while (this.state.bytes < this.state.total && generation === this.generation);
+        if (!active()) { throw new Error('下载状态已变化'); }
+        if (this.state.bytes === this.state.total) { break; }
+      }
+      await this.verifyFile(this.path(), this.state.bytes, AttachmentDownload.checksum(this.etag), generation, active);
+      if (generation === this.generation && !active()) { throw new Error('登录状态已变化'); }
       if (generation === this.generation) {
         this.state.phase = 'complete'; this.state.speed = 0;
         try { this.checkpoint(); } catch { this.state.error = '进度未能持久保存，请立即保存文件'; }
@@ -239,6 +279,17 @@ export class AttachmentDownload {
       const selected = await new picker.DocumentViewPicker(context).save(options);
       if (selected.length !== 1 || !valid()) { return; }
       if (await this.authorize(base, cookie) !== this.identity || !valid()) { throw new Error('下载状态已变化'); }
+      try {
+        await this.verifyFile(this.path(), this.state.bytes, AttachmentDownload.checksum(this.etag), generation, valid);
+      } catch (error) {
+        if (generation === this.generation && this.state.restart) {
+          this.state.phase = 'paused'; this.state.error = '下载完整性核对失败，请重新下载';
+          try { this.checkpoint(); } catch { /* The invalid file remains unavailable for export. */ }
+          this.publish();
+        }
+        throw error as Error;
+      }
+      if (!valid()) { return; }
       const target = fileIo.openSync(selected[0], fileIo.OpenMode.READ_WRITE);
       try { await fileIo.copyFile(this.path(), target.fd); } finally { fileIo.closeSync(target); }
       if (generation === this.generation) { this.cancel(); }

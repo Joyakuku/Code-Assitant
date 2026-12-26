@@ -288,6 +288,8 @@ void main() {
     await show(t, alerts: port);
     await t.tap(find.byTooltip('返回连接页'));
     await t.pump();
+    await t.tap(find.text('添加电脑'));
+    await t.pump();
     await t.enterText(find.byType(TextField), other);
     port.gate!.complete();
     await t.pumpAndSettle();
@@ -295,10 +297,93 @@ void main() {
     expect(find.text(other), findsOneWidget);
   });
 
+  testWidgets(
+    'a narrow keyboard never submits an invalid add address or changes saved computers',
+    (t) async {
+      io.vault[mode] = 'off';
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(320, 640);
+      t.platformDispatcher.textScaleFactorTestValue = 1.55;
+      addTearDown(t.view.reset);
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+      await show(t);
+      await t.pumpAndSettle();
+      final before = List.of(w.computers);
+      final button = find.text('添加电脑').first;
+      await t.ensureVisible(button);
+      await t.tap(button);
+      await t.pumpAndSettle();
+      t.view.viewInsets = const FakeViewPadding(bottom: 280);
+      await t.pumpAndSettle();
+      final field = find.byType(TextField);
+      const bad = 'http://demo.invalid/path';
+      await t.enterText(field, bad);
+      await t.testTextInput.receiveAction(TextInputAction.done);
+      await t.pumpAndSettle();
+      expect(find.text('请填写完整的 Tailscale HTTPS 根地址'), findsOneWidget);
+      expect(io.attempts, isEmpty);
+      expect(io.calls, isEmpty);
+      await t.enterText(field, other);
+      await t.pumpAndSettle();
+      expect(find.text('请填写完整的 Tailscale HTTPS 根地址'), findsNothing);
+      t.view.resetViewInsets();
+      await t.pumpAndSettle();
+      await t.ensureVisible(find.byTooltip('关闭'));
+      await t.tap(find.byTooltip('关闭'));
+      await t.pumpAndSettle();
+      expect(field, findsNothing);
+      expect(w.computers, before);
+      expect(io.attempts, isEmpty);
+      expect(io.writes, isEmpty);
+      expect(t.takeException(), isNull);
+      await t.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('confirmed local defaults keep computers, identity and drafts', (
+    t,
+  ) async {
+    io.vault[mode] = 'off';
+    const initial = RecoverySettings(
+      preview: true,
+      delta: false,
+      compose: false,
+    );
+    io.vault[RecoverySettings.key] = initial.encoded;
+    await show(t);
+    await t.pumpAndSettle();
+    final before = Map.of(io.vault)..remove(RecoverySettings.key);
+    before['local:launch-reading:v1'] = 'off';
+    final saved = List.of(w.computers);
+    Future<void> tap(Finder f) async {
+      await t.ensureVisible(f);
+      await t.pumpAndSettle();
+      await t.tap(f);
+      await t.pumpAndSettle();
+    }
+
+    await tap(find.byTooltip('故障排查'));
+    await tap(find.text('恢复默认设置'));
+    expect(find.text('恢复默认设置？'), findsOneWidget);
+    await tap(find.text('取消'));
+    expect(w.recovery.encoded, initial.encoded);
+    await tap(find.text('恢复默认设置'));
+    await tap(find.text('恢复默认'));
+    expect(w.recovery.encoded, const RecoverySettings().encoded);
+    expect(Map.of(io.vault)..remove(RecoverySettings.key), before);
+    expect(w.computers, saved);
+    expect(io.attempts, isEmpty);
+    expect(io.writes, isEmpty);
+    expect(t.takeException(), isNull);
+    await t.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('manual typing takes precedence over delayed startup', (t) async {
     io.ownerGate = Completer();
     await show(t);
     await t.tap(find.byTooltip('返回连接页'));
+    await t.pump();
+    await t.tap(find.text('添加电脑'));
     await t.pump();
     await t.enterText(find.byType(TextField), 'https://other.demo.ts.net');
     io.ownerGate!.complete();
@@ -331,8 +416,8 @@ void main() {
     io.vault[mode] = 'off';
     await show(t);
     await t.pumpAndSettle();
-    await t.ensureVisible(find.text('故障排查'));
-    await t.tap(find.text('故障排查'));
+    await t.ensureVisible(find.byTooltip('故障排查'));
+    await t.tap(find.byTooltip('故障排查'));
     await t.pumpAndSettle();
     await t.ensureVisible(find.text('启动时连接上次的电脑'));
     await t.pumpAndSettle();

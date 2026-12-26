@@ -202,7 +202,7 @@ void main() {
     );
     await t.pumpAndSettle();
     for (final label in ['故障排查', '在线聊天操作']) {
-      final target = find.text(label);
+      final target = label == '故障排查' ? find.byTooltip(label) : find.text(label);
       await t.ensureVisible(target);
       await t.pumpAndSettle();
       await t.tap(target);
@@ -212,7 +212,8 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('在线聊天操作已关闭'), findsOneWidget);
     expect(find.byTooltip('发送'), findsNothing);
-    expect(find.byTooltip('项目工作台'), findsOneWidget);
+    expect(find.byTooltip('项目工作台'), findsNothing);
+    expect(find.byTooltip('会话详情与工作区'), findsOneWidget);
     await t.pumpWidget(const SizedBox.shrink());
     store.dispose();
     await io.events.close();
@@ -231,7 +232,9 @@ void main() {
       );
       await t.pumpWidget(MaterialApp(home: SideConversation(r)));
       await t.pumpAndSettle();
-      await t.tap(find.byTooltip('搜索侧聊内容'));
+      await t.tap(find.text('侧聊操作'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('搜索侧聊内容'));
       await t.pumpAndSettle();
       await t.enterText(find.byType(TextField), '更早');
       await t.pumpAndSettle();

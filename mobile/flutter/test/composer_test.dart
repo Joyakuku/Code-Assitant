@@ -287,7 +287,39 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    await tap(find.byTooltip('对话工具'));
+    final tools = find.byTooltip('对话工具');
+    for (final control in [
+      tools,
+      find.byTooltip('发送'),
+      find.byTooltip('搜索对话内容'),
+    ]) {
+      // IconButton's padded hit target surrounds the painted tooltip child.
+      final button = find.ancestor(
+        of: control,
+        matching: find.byType(IconButton),
+      );
+      expect(
+        tester.getSize(button).shortestSide,
+        greaterThanOrEqualTo(48),
+        reason: control.toString(),
+      );
+    }
+    expect(find.byTooltip('添加附件'), findsNothing);
+    expect(tester.widget<Icon>(find.byIcon(Icons.add_rounded)).size, 22);
+    io.permission = 'full-access';
+    await app.refresh();
+    await tester.pumpAndSettle();
+    expect(find.text('完全访问'), findsOneWidget);
+    await tap(find.text('完全访问'));
+    expect(find.text('对话权限'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    io.permission = 'ask';
+    await app.refresh();
+    await tester.pumpAndSettle();
+    expect(find.text('完全访问'), findsNothing);
+    await tap(tools);
+    await tap(find.text('工作模式 · 默认'));
     await tap(find.text('计划模式'));
     expect(app.composition.plan(app.view!), isTrue);
     await tap(find.byTooltip('对话工具'));

@@ -38,7 +38,8 @@ android {
     }
 
     defaultConfig {
-        applicationId = "io.github.try2love.code_assistant"
+        // Keep the installed test5 data directory and Android Keystore identity.
+        applicationId = "io.github.try2love.code_assistant.preview"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = 26

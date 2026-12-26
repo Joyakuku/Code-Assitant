@@ -80,6 +80,7 @@ class Releases extends Fixture implements BinaryTransport {
       fallBack = false;
   var ready = false, missingResult = false, authorized = true;
   String? attempt;
+  bool loseDownload = false, failedDownload = false;
   final requests = <String>[];
   final positions = <String?>[];
   Completer<void>? held;
@@ -88,7 +89,10 @@ class Releases extends Fixture implements BinaryTransport {
     final action = path.split('/').last;
     requests.add(action);
     await held?.future;
-    if (action == 'download') ready = true;
+    if (action == 'download') {
+      if (loseDownload) throw TimeoutException('download');
+      ready = !failedDownload;
+    }
     if (action == 'install') {
       attempt = body!['operation'];
       if (missingResult) throw TimeoutException('missing');
@@ -105,6 +109,8 @@ class Releases extends Fixture implements BinaryTransport {
                 : 'installed'
           : ready
           ? 'ready'
+          : failedDownload
+          ? 'failed'
           : 'idle',
       if (signed) ...{'signedSha256': digest, 'signedSize': bytes.length},
     };
@@ -158,22 +164,28 @@ void main() {
   late Releases io;
   late ReleaseController c;
   String signer = public;
+  var package = 'io.github.try2love.code_assistant';
   var launches = 0;
+  var handoff = 'installer', installed = false;
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('releases');
     io = Releases();
     signer = public;
+    package = 'io.github.try2love.code_assistant';
     launches = 0;
+    handoff = 'installer';
+    installed = false;
     c = ReleaseController(io, verifier: TestVerifier());
     messenger.setMockMethodCallHandler(PrivateTransport.channel, (call) async {
       switch (call.method) {
         case 'releaseInfo':
           return {
-            'version': '0.1.0',
-            'build': 3,
+            'version': installed ? '0.2.0' : '0.1.0',
+            'build': installed ? 4 : 3,
             'signer': signer,
+            'package': package,
             'cache': tmp.path,
           };
         case 'verifyRelease':
@@ -183,12 +195,37 @@ void main() {
         case 'openRelease':
           expect(call.arguments['token'], 'once');
           launches++;
-          return 'installer';
+          return handoff;
         default:
           throw MissingPluginException();
       }
     });
   });
+  test(
+    'official channel binds the local test5 package and its exact signing certificate',
+    () async {
+      package = 'io.github.try2love.code_assistant.preview';
+      expect((await InstalledApp.read()).official, isFalse);
+      signer =
+          'bfc9633b56bdca566bab462b73e265eabe7fa919195329da0f350c819d8eef44';
+      final installed = await InstalledApp.read();
+      expect(installed.official, isTrue);
+      expect(installed.channel, 'public');
+      final updated = manifest('public');
+      updated['assets'][0]['package'] = package;
+      expect(
+        Release.checked(info('public'), updated, 'public').package,
+        installed.package,
+      );
+      expect(
+        Release.checked(info('public'), manifest('public'), 'public').package,
+        isNot(installed.package),
+      );
+      package = 'io.github.try2love.code_assistant';
+      expect((await InstalledApp.read()).channel, 'local');
+    },
+  );
+
   tearDown(() {
     c.dispose();
     tmp.deleteSync(recursive: true);
@@ -198,6 +235,20 @@ void main() {
     c.attach('scope', () => true, () async => safe);
     await settle(c);
   }
+
+  test(
+    'old public inventory cannot be offered to the promoted installation',
+    () async {
+      package = 'io.github.try2love.code_assistant.preview';
+      signer =
+          'bfc9633b56bdca566bab462b73e265eabe7fa919195329da0f350c819d8eef44';
+      await connect();
+      await c.check();
+      expect(c.latest, isNull);
+      expect(c.failure, contains('另一安装包'));
+      expect(launches, 0);
+    },
+  );
 
   test(
     'signed UTF-8 manifest rejects substitution, duplicate fields and test roots in production',
@@ -430,6 +481,124 @@ void main() {
       expect(io.requests.where((a) => a == 'install'), hasLength(1));
       expect(c.pendingSignature, isFalse);
       expect(launches, 0);
+    },
+  );
+
+  test(
+    'signature reconciliation is read-only, preserves receipt and survives denied results',
+    () async {
+      signer = 'a' * 64;
+      io.missingResult = true;
+      await connect();
+      await c.download();
+      await c.install(c.latest!, () => true);
+      final attempted = io.attempt;
+      final marker = io.vault.entries.singleWhere(
+        (e) => e.key.startsWith('release-operation:'),
+      );
+      expect(c.step(c.latest!), UpdateStep.signature);
+      io.requests.clear();
+      await c.install(c.latest!, () => true);
+      await c.review(c.latest!);
+      expect(io.requests, ['status']);
+      expect(io.vault[marker.key], marker.value);
+      expect(io.attempt, attempted);
+      expect(c.pendingSignature, isTrue);
+      expect(launches, 0);
+      io.missingResult = false;
+      await c.review(c.latest!);
+      expect(c.step(c.latest!), UpdateStep.downloaded);
+      expect(io.requests, ['status', 'status']);
+      expect(launches, 0);
+    },
+  );
+
+  test(
+    'status never signs and authorization changes must be explicitly confirmed',
+    () async {
+      signer = 'a' * 64;
+      io.authorized = false;
+      await connect();
+      await c.download();
+      expect(c.step(c.latest!), UpdateStep.authorization);
+      io.requests.clear();
+      io.authorized = true;
+      await c.review(c.latest!);
+      expect(c.step(c.latest!), UpdateStep.downloaded);
+      expect(io.requests, ['status']);
+      expect(io.attempt, isNull);
+      expect(launches, 0);
+    },
+  );
+
+  test(
+    'unknown download result is checked before a retry and gateway states are separate',
+    () async {
+      await connect();
+      io.loseDownload = true;
+      await c.download();
+      expect(c.step(c.latest!), UpdateStep.verifying);
+      await c.download();
+      expect(io.requests.where((a) => a == 'download'), hasLength(1));
+      io.loseDownload = false;
+      io.failedDownload = true;
+      await c.review(c.latest!);
+      expect(c.step(c.latest!), UpdateStep.interrupted);
+      await c.checkGateway();
+      io.failedDownload = false;
+      await c.downloadGateway();
+      expect(c.step(c.gateway!), UpdateStep.downloaded);
+      expect(c.step(c.latest!), UpdateStep.interrupted);
+      expect(launches, 0);
+    },
+  );
+
+  test(
+    'paused download can end locally with no second server cancellation',
+    () async {
+      await connect();
+      io.held = Completer<void>();
+      final start = c.download();
+      final stop = c.cancel();
+      io.held!.complete();
+      await Future.wait([start, stop]);
+      expect(c.step(c.latest!), UpdateStep.paused);
+      expect(io.requests.where((a) => a == 'cancel'), hasLength(1));
+      await c.cancelPaused(c.latest!);
+      expect(c.step(c.latest!), UpdateStep.available);
+      expect(io.requests.where((a) => a == 'cancel'), hasLength(1));
+      await connect();
+      expect(c.step(c.latest!), UpdateStep.available);
+      expect(io.positions, isEmpty);
+    },
+  );
+
+  test(
+    'installation permission and installer return only verify local package',
+    () async {
+      await connect();
+      await c.download();
+      handoff = 'permission';
+      await c.install(c.latest!, () => true);
+      expect(c.permissionPending, isTrue);
+      expect(c.step(c.latest!), UpdateStep.permission);
+      await connect();
+      expect(c.step(c.latest!), UpdateStep.permission);
+      io.requests.clear();
+      await c.reviewInstallation();
+      expect(io.requests, isEmpty);
+      expect(launches, 1);
+      expect(c.step(c.latest!), UpdateStep.downloaded);
+      handoff = 'installer';
+      await c.install(c.latest!, () => true);
+      expect(c.step(c.latest!), UpdateStep.installation);
+      installed = true;
+      io.requests.clear();
+      await c.reviewInstallation();
+      expect(io.requests, isEmpty);
+      expect(launches, 2);
+      expect(c.step(c.latest!), UpdateStep.current);
+      expect(c.installerPending, isFalse);
     },
   );
 

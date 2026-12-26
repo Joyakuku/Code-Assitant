@@ -1,5 +1,17 @@
 # Code Assitant 验证入口
 
+## 双端界面验收
+
+从 main 工作树使用项目技能「mobile-ui-review」。在 main 执行以下命令会自动定位登记的 mobile 工作树，批次存放于这里的 `.tmp/mobile-ui-review/`。按需选择 smoke、recovery 或 full。自动化默认不访问设备。采样、模拟器和安装需单独按当次授权执行。
+
+    python -B .agents/skills/mobile-ui-review/scripts/review.py plan
+    python -B .agents/skills/mobile-ui-review/scripts/review.py run --suite smoke
+    python -B .agents/skills/mobile-ui-review/scripts/review.py run --suite recovery --only android --only harmony
+
+- Android 在 mobile/flutter 下使用[无网工程](../mobile/flutter/tool/ui_review/stage.py)、[交互数据](../mobile/flutter/tool/ui_review/review.dart)和[专用 AVD 集成测试](../mobile/flutter/tool/ui_review/emulator.py)。按空闲、单任务、并发、生命周期和长文选择已有样例。
+- 鸿蒙使用[独立工程操作说明](../mobile/harmony/tool/ui_review/README.md)，空闲和动态都要比对输入与包内容。缺少独立签名时仅验未签名包。
+- 真实连接和隔离样例分开记录。回看时至少核对刚滑离底部和已停稳的旧段，记录中间帧与稳定帧。采样中没有同一正文时应换位置复验。参考[场景基线](../docs/architecture/mobile-ui-scenarios.md)和[验收记录](../VERIFICATION.md)。
+
 ## 单端发行后的更新检查
 
 1. 对照[主线和移动端版本](../docs/downloads.md)，在两个标签上比较 `mobile/` 文件树。使用发布提交的脚本，在只含完整主线附件的独立目录分别运行[两份清单核验](../docs/mobile-release.md#发布与复核)。检查 APK 证书、包名、构建号和 ABI。
@@ -109,11 +121,19 @@ node --test tests/harmony-background.test.cjs tests/harmony-session-runtime.test
 
 ## 后台恢复无感验收
 
+把同一进程回前台和冷启动分开。鸿蒙在已核验的主会话分别保留普通回答、只有过程的窗口和失效记录。用 `node --test tests/harmony-offline-archive.test.cjs tests/harmony-session-runtime.test.cjs` 核对仅有位置时不展示旧内容，自动打开不清手工未读。隐去原应用、使旧身份失效、打开再关闭侧栏、暂停查询或延迟归档时，不得误开另一个会话。在单应用和多应用目录中分别复查。真机通过有授权的保数据覆盖核对回到同一页，不用用户消息制造测试样本。
+
+在 Android 和鸿蒙各检查一次主聊顶栏与交接占位，两处都没有新建按钮。左栏搜索右侧只能有一个新建入口，按下后打开原有创建流程，取消保留原会话。仅在隔离数据中确认创建和回执，另验窄屏字号和项目操作锁。
+
+用 `flutter test --no-pub test/connection_recovery_test.dart test/next_draft_test.dart test/paragraph_playback_test.dart test/folding_test.dart` 在 `mobile/flutter` 回放手机输入与正文。仓库根执行 `node --test tests/harmony-reading-recovery.test.cjs tests/harmony-live-reading.test.cjs tests/harmony-composer-sheets.test.cjs tests/harmony-reading-typesetting.test.cjs` 复核鸿蒙。隔离时钟与布局断言只证明受测时序，真实设备另验。
+
 Android 和鸿蒙先验[阅读与输入连续性](../docs/frontend-maintenance.md#后台恢复无感)。对受影响的主聊、侧聊分别测试。固定窗口、字号和键盘状态，对比退后台前、本机首帧、重连中、在线接续、回答结束、长文补齐和图片解码后的画面。检查中间帧，记录可见消息与行内位置、输入框和工具栏坐标、草稿及选区。
 
 | 场景 | 通过条件 |
 | --- | --- |
 | 私网、目录或历史页延迟，连续切换前后台 | 本机核验通过后原文即可读，重连不清屏、不换会话、不挡住输入。旧连接的迟到结果无效。 |
+| 第三段淡入时失流，重复收到网络事件，继续输入，旧回执迟到 | 记录原行与光标、编辑、正文追上、允许写入四个时刻。断流立即停写，约一秒才在原标题区提示，恢复或撤权后不留旧提示。回执不得清掉新输入或触发重发。 |
+| 手机窄屏与小平板竖屏，含大字号、输入法、长标题和高权限 | 分别测量图标和触控区，核对停止、审批和权限仍能找到。展开整轮先见阶段说明，单独打开命令。窗口跨过边距分界时比较同一行的偏移。 |
 | 回看旧消息时回答结束，或重连期间继续上滑、选字、编辑 | 可见的稳定消息留在原位。旧书签不拉回，输入与选区不被覆盖。贴底时才追随新增内容，触摸可中止。 |
 | 同轮选择、追加输入、最终答复，随后恢复或补齐历史 | 正常完成后默认只保留一个过程入口，已答选择和补充前后的说明不冒出。真实补充和最终答复可见，主动展开顺序正确，待处理请求仍可找到。 |
 | 长文、文件引用、图片和手动展开的过程 | 已显示的内容不退回短预览。文件框、图片占位与操作栏不因重新核验而消失或挤动正文。 |

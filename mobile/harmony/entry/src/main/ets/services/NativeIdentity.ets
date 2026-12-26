@@ -6,7 +6,7 @@ import { DeviceBinding } from './DeviceBinding';
 
 interface SyncIdentity { version: number; gatewayId: string; identity: string; }
 interface ComputerName { name?: string; }
-interface AuthProof { authenticated?: boolean; sessionSync?: SyncIdentity; computer?: ComputerName; cookieName?: string; }
+interface AuthProof { authenticated?: boolean; authStatus?: string; sessionSync?: SyncIdentity; computer?: ComputerName; cookieName?: string; }
 
 // No document participates in authentication. A restored binding is a
 // candidate until the selected Serve origin confirms the account and epoch.
@@ -16,6 +16,7 @@ export class NativeIdentity {
   private account: ArchiveAccount | null = null;
   private cookie: string = '';
   private authorizationRevision: number = 0;
+  private resumeRevision: number = 0;
   private http: GatewayHttp = new GatewayHttp();
   private resumeHttp: GatewayHttp = new GatewayHttp(8000);
   authorized: ((account: ArchiveAccount, base: string, cookie: string, gateway: string) => void) | undefined = undefined;
@@ -23,7 +24,7 @@ export class NativeIdentity {
   constructor(archive: OfflineArchive, guard: DocumentGuard) {
     this.archive = archive; this.guard = guard;
   }
-  cancelResume(): void { this.resumeHttp.cancel(); }
+  cancelResume(): void { this.resumeRevision++; this.resumeHttp.cancel(); }
   detach(): void {
     this.authorizationRevision++; this.account = null; this.cookie = '';
     this.cancelResume(); this.http.cancel();
@@ -64,12 +65,17 @@ export class NativeIdentity {
       throw error as Error;
     }
     if (!current()) { throw new Error('登录已变化'); }
-    if ([408, 502, 503, 504].includes(response.status)) { return false; }
+    if (response.reason === 'revoked') {
+      await this.rejectBinding(base, candidate, current); throw new Error('无法核对连接');
+    }
+    if ([408, 429, 502, 503, 504].includes(response.status)) { return false; }
     if (response.status === 401 || response.status === 403) { await this.rejectBinding(base, candidate, current); }
     if (response.status !== 200) { throw new Error('无法核对连接'); }
     const auth = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(response.data)) as AuthProof;
     const sync = auth.sessionSync, name = auth.cookieName || 'codex_mobile_session';
-    if (auth.authenticated === false) { await this.rejectBinding(base, candidate, current); }
+    if (auth.authStatus === 'revoked' || auth.authenticated === false) {
+      await this.rejectBinding(base, candidate, current); throw new Error('无法确认电脑身份');
+    }
     if (auth.authenticated !== true || sync?.version !== 1 || !/^[a-f0-9]{32}$/.test(sync.gatewayId) ||
         !/^[a-f0-9]{64}$/.test(sync.identity)) {
       throw new Error('无法确认电脑身份');
@@ -120,28 +126,37 @@ export class NativeIdentity {
       bound.identity === account.identity && bound.epoch === account.epoch && bound.revision === account.revision &&
       this.account === account && revision === this.authorizationRevision && this.current(generation, cookie);
   }
-  async verifyResume(base: string, generation: number): Promise<boolean> {
+  // null is an obsolete attempt. Never let it revoke a successor, including
+  // one reusing the same cookie after an intervening login or asset change.
+  async verifyResume(base: string, generation: number): Promise<boolean | null> {
     const account = this.account, cookie = this.cookie, revision = this.authorizationRevision;
+    const attempt = ++this.resumeRevision, login = DeviceBinding.revision;
     if (base !== this.guard.base || !this.guard.accepts(base, this.guard.base, generation)) { return false; }
     if (!account || !cookie || !this.current(generation, cookie)) { return false; }
+    const current = (): boolean => attempt === this.resumeRevision && login === DeviceBinding.revision &&
+      revision === this.authorizationRevision && this.account === account &&
+      this.cookie === cookie && this.current(generation, cookie);
     let auth: AuthProof;
     try { auth = await this.resumeHttp.json(base, '/api/auth', cookie) as AuthProof; }
     catch (error) {
-      if (!/ (401|403)$/.test((error as Error).message)) { throw error as Error; }
+      if (!current()) { return null; }
+      if (!/ (401|403)$/.test((error as Error).message) && GatewayHttp.reason(error as Error) !== 'revoked') { throw error as Error; }
       auth = { authenticated: false };
     }
-    const current = (): boolean => revision === this.authorizationRevision && this.account === account &&
-      this.cookie === cookie && this.current(generation, cookie);
-    if (!current()) { return false; }
-    const matched = auth.authenticated === true && auth.sessionSync?.version === 1 &&
+    if (!current()) { return null; }
+    const matched = auth.authStatus !== 'revoked' && auth.authenticated === true && auth.sessionSync?.version === 1 &&
       auth.sessionSync.gatewayId === account.gateway && auth.sessionSync.identity === account.identity;
-    return await this.archive.serial(async () => {
+    let rejected = false;
+    const verified = await this.archive.serial(async () => {
+      if (!current()) { return null; }
       const bound = await this.archive.forAddress(base);
-      if (!current() || !bound || bound.id !== account.id || bound.status !== 'valid' ||
+      if (!current()) { return null; }
+      if (!bound || bound.id !== account.id || bound.status !== 'valid' || bound.revision !== account.revision ||
         bound.epoch !== account.epoch || bound.gateway !== account.gateway || bound.identity !== account.identity) {
         return false;
       }
       if (!matched) {
+        rejected = true;
         // A mismatched proof cannot authorize a second account on this page.
         this.account = null; this.cookie = ''; this.authorizationRevision++;
         this.unauthorized?.();
@@ -149,7 +164,9 @@ export class NativeIdentity {
         await this.archive.status(bound, 'unknownRejected').catch(() => {});
         return false;
       }
-      return bound.revision === account.revision;
-    }) === true && current();
+      return true;
+    });
+    if (rejected) { return false; }
+    return current() ? verified === true : null;
   }
 }

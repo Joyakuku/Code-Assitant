@@ -17,7 +17,9 @@ class _Gateway extends ResumeFixture {
   final requests = <String>[];
   String? problem;
   Completer<void>? olderGate, resumeGate, clientsGate;
-  int resumes = 0;
+  int resumes = 0, olderAttempts = 0;
+  GatewayHttpFailure? historyFailure;
+  bool longHistory = false;
   bool negotiate = false;
   List<Json> topics = [];
   @override
@@ -31,7 +33,24 @@ class _Gateway extends ResumeFixture {
     final uri = Uri.parse(path);
     requests.add(uri.path);
     if (path == '/api/clients') await clientsGate?.future;
-    if (uri.queryParameters['mode'] == 'older') await olderGate?.future;
+    if (uri.queryParameters['mode'] == 'older') {
+      olderAttempts++;
+      await olderGate?.future;
+      if (historyFailure case final failure?) throw failure;
+      if (longHistory && olderAttempts <= 4) {
+        return {
+          'before': 'cursor-$olderAttempts',
+          'rows': [
+            {
+              'key': 'older-$olderAttempts',
+              'version': 'v1',
+              'role': 'user',
+              'text': '过渡',
+            },
+          ],
+        };
+      }
+    }
     if (path == '/api/session/resume') {
       resumes++;
       final gate = resumeGate;
@@ -40,8 +59,14 @@ class _Gateway extends ResumeFixture {
       switch (problem) {
         case 'denied':
           throw GatewayHttpFailure(403);
+        case 'session_denied':
+          throw GatewayHttpFailure(403, code: 'session_denied');
         case 'unavailable':
           throw GatewayHttpFailure(503);
+        case 'desktop':
+          throw GatewayHttpFailure(409, code: 'desktop_unavailable');
+        case 'cursor':
+          throw GatewayHttpFailure(409, code: 'sync_cursor_changed');
         case '404':
           throw GatewayHttpFailure(404);
         case 'reload':
@@ -96,8 +121,9 @@ class _IndexedGateway extends _Gateway implements FrameTransport {
   @override
   Stream<Set<int>> observedUpdates(
     List<Json> specs,
-    void Function() observed,
-  ) => updates(specs).map((_) {
+    void Function() observed, {
+    void Function(Set<int>)? unavailable,
+  }) => updates(specs).map((_) {
     observed();
     return {0};
   });
@@ -489,6 +515,88 @@ void main() {
       expect(io.writes, isEmpty);
     },
   );
+  test(
+    'a changed cursor requires a fresh, exact member and one new page',
+    () async {
+      await w.disconnect(pause: true);
+      io.problem = 'cursor';
+      await w.resumeSession();
+      expect(w.view?.chat.id, first);
+      expect(w.canSubmit, isTrue);
+      expect(io.resumes, 1);
+      expect(io.requests.where((p) => p == '/api/sessions'), hasLength(1));
+      expect(io.requests.where((p) => p.endsWith('/sync')), hasLength(1));
+      expect(io.writes, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'desktop preflight outage waits on this gateway and keeps editor',
+    (t) async {
+      await w.disconnect(pause: true);
+      final local = w.displayReading!;
+      io.problem = 'desktop';
+      final resume = w.resumeSession();
+      await t.pump();
+      final connection = w.connection;
+      expect(w.displayReading, same(local));
+      expect(w.canSubmit, isFalse);
+      io.problem = null;
+      await t.pump(const Duration(milliseconds: 150));
+      await resume;
+      expect(w.view?.chat.id, first);
+      expect(io.resumes, 2);
+      expect(w.connection, connection);
+      expect(w.cursor!.extentOffset, 1);
+      expect(io.writes, isEmpty);
+      await w.disconnect();
+    },
+  );
+
+  testWidgets(
+    'warm restore retries a temporary read on its own and keeps local edits',
+    (t) async {
+      await w.disconnect(pause: true);
+      io.problem = 'unavailable';
+      await w.resumeSession();
+      final local = w.displayReading!;
+      const selection = TextSelection(baseOffset: 3, extentOffset: 0);
+      w.typeLocally(local, '离线继续', selection);
+      expect(w.canSubmit, isFalse);
+      io.problem = null;
+      await t.pump(const Duration(milliseconds: 1500));
+      expect(io.resumes, 2);
+      expect(w.draft, '离线继续');
+      expect(w.cursor, selection);
+      expect(w.canSubmit, isTrue);
+      expect(io.writes, isEmpty);
+      await w.disconnect();
+    },
+  );
+
+  testWidgets('warm retry is bounded and cannot cross a manual disconnect', (
+    t,
+  ) async {
+    await w.disconnect(pause: true);
+    io.problem = 'unavailable';
+    await w.resumeSession();
+    await t.pump(const Duration(minutes: 5));
+    expect(io.resumes, 11);
+    expect(w.displayReading, isNotNull);
+    expect(w.canSubmit, isFalse);
+    io.problem = null;
+    await w.retryReading();
+    expect(w.connected, isTrue);
+    await w.disconnect(pause: true);
+    io.problem = 'unavailable';
+    await w.resumeSession();
+    final attempts = io.resumes;
+    await w.disconnect();
+    await t.pump(const Duration(seconds: 45));
+    expect(io.resumes, attempts);
+    expect(io.writes, isEmpty);
+  });
+
   testWidgets('a session event wakes preparation before the retry timer', (
     t,
   ) async {
@@ -560,6 +668,123 @@ void main() {
     expect(w.cursor!.baseOffset, 3);
     expect(w.cursor!.extentOffset, 1);
   });
+  for (final negotiated in [true, false]) {
+    testWidgets(
+      'failed bookmark page retains verified reader, input and selection, resume=$negotiated',
+      (t) async {
+        io.fast = negotiated;
+        io.older = {
+          'before': '',
+          'rows': [
+            {'key': 'old', 'role': 'user', 'version': '1', 'text': '回看'},
+          ],
+        };
+        await w.older();
+        await w.remember(ReadingPosition.at(w.messages.first, 9));
+        await w.disconnect(pause: true);
+        final local = w.displayReading!;
+        io.historyFailure = GatewayHttpFailure(
+          409,
+          code: 'desktop_unavailable',
+        );
+        await w.resumeSession();
+        expect(w.connected, isTrue);
+        expect(w.displayReading, same(local));
+        expect(w.joiningWindow, isTrue);
+        expect(w.historyPaused, isTrue);
+        expect(w.canSubmit, isTrue);
+        expect(w.location?.key, 'old');
+        final connection = w.connection;
+        const selection = TextSelection(baseOffset: 4, extentOffset: 1);
+        await w.edit('补读期间编辑', selection: selection);
+        io.historyFailure = null;
+        await t.pump(const Duration(milliseconds: 550));
+        expect(w.historyPaused, isFalse);
+        expect(w.displayReading, isNull);
+        expect(w.messages.first['key'], 'old');
+        expect(w.location?.offset, 9);
+        expect(w.connection, connection);
+        expect(w.draft, '补读期间编辑');
+        expect(w.cursor, selection);
+        expect(io.olderAttempts, 3);
+        expect(io.writes, isEmpty);
+        await w.disconnect();
+      },
+    );
+  }
+
+  test('hitting the three-page budget never jumps to the live tail', () async {
+    io.older = {
+      'before': '',
+      'rows': [
+        {'key': 'old', 'version': '1', 'role': 'user', 'text': '历史'},
+      ],
+    };
+    await w.older();
+    await w.remember(ReadingPosition.at(w.messages.first, 9));
+    await w.disconnect(pause: true);
+    final local = w.displayReading!;
+    io.longHistory = true;
+    await w.resumeSession();
+    expect(w.displayReading, same(local));
+    expect(w.historyPrompt, contains('继续'));
+    expect(io.olderAttempts, 4);
+    expect(w.canSubmit, isTrue);
+    await w.retryHistory();
+    expect(io.olderAttempts, 5);
+    expect(w.displayReading, isNull);
+    expect(w.messages.first['key'], 'old');
+    expect(w.location?.offset, 9);
+    expect(w.draft, '保留文字');
+    expect(io.writes, isEmpty);
+  });
+
+  testWidgets(
+    'manual history errors have one retry and cannot trigger reconnect',
+    (t) async {
+      final connection = w.connection;
+      io.historyFailure = GatewayHttpFailure(503);
+      await w.older();
+      await t.pump(const Duration(seconds: 3));
+      expect(io.olderAttempts, 2);
+      expect(w.inlineHistoryError, isTrue);
+      expect(w.canSubmit, isTrue);
+      expect(w.connection, connection);
+      io.historyFailure = null;
+      await w.retryHistory();
+      expect(w.error, isEmpty);
+      expect(io.olderAttempts, 3);
+      expect(w.draft, '保留文字');
+      await w.disconnect();
+    },
+  );
+
+  test('explicit session denial withdraws only this reader', () async {
+    final connection = w.connection;
+    io.historyFailure = GatewayHttpFailure(403, code: 'session_denied');
+    await w.older();
+    expect(w.connected, isTrue);
+    expect(w.connection, connection);
+    expect(w.view, isNull);
+    expect(w.displayReading, isNull);
+    expect(w.canSubmit, isFalse);
+    expect(io.writes, isEmpty);
+  });
+
+  test(
+    'scoped resume denial keeps directory without opening another chat',
+    () async {
+      await w.disconnect(pause: true);
+      io.problem = 'session_denied';
+      await w.resumeSession();
+      expect(w.connected, isTrue);
+      expect(w.view, isNull);
+      expect(w.displayReading, isNull);
+      expect(w.chats, isNotEmpty);
+      expect(io.writes, isEmpty);
+    },
+  );
+
   test(
     'a second pause during older history keeps the original window',
     () async {

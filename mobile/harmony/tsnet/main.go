@@ -3,7 +3,6 @@ package main
 import "C"
 import (
 	"context"
-	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -193,7 +192,7 @@ func serveRoutes(ctx, startup context.Context, finish context.CancelFunc, host s
 		}
 
 		route := newRoute(host, status, dial)
-		budget := 2500 * time.Millisecond
+		budget := resumeProbeBudget
 		if first {
 			deadline, _ := startup.Deadline()
 			budget = time.Until(deadline)
@@ -301,21 +300,6 @@ func resumeNode(host string) bool {
 	notifyPhaseLocked()
 	state.wake = nil
 	return true
-}
-
-//export BridgeForget
-func BridgeForget(input *C.char) C.int {
-	root := C.GoString(input)
-	state.Lock()
-	defer state.Unlock()
-	if state.cancel != nil || !filepath.IsAbs(root) {
-		return 0
-	}
-	err := os.Remove(filepath.Join(root, "private-net", "identity.bin"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return 0
-	}
-	return 1
 }
 
 //export BridgeStop

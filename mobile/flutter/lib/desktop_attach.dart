@@ -275,9 +275,7 @@ extension SessionAttach on Workbench {
     final initialText = draft;
     bool adopted = false;
     bool current() =>
-        connected &&
-        !suspended &&
-        !pickerPaused &&
+        projectWriteCurrent &&
         recovery.compose &&
         generation == ticket &&
         entry == original.chat.entry &&
@@ -300,7 +298,7 @@ extension SessionAttach on Workbench {
         ? draft
         : '';
     final originalBinding = original.attachmentIdentity;
-    bool sent = false;
+    bool sent = false, activationReturned = false;
     bool marked = false;
     try {
       // Let an already running passive read finish. It cannot supply the
@@ -344,6 +342,7 @@ extension SessionAttach on Workbench {
             if (!original.chat.entry.wsl && original.attachEpoch.isNotEmpty)
               'epoch': original.attachEpoch,
           });
+          activationReturned = true;
           check(receipt['ok'] == true && receipt['connected'] == true);
         }
       }
@@ -409,8 +408,12 @@ extension SessionAttach on Workbench {
         throw StateError('已有桌面草稿，未发送，请核对当前输入');
       }
     } catch (failure) {
+      // A later read may be rejected after a successful activation. Only
+      // the activation's own rejection can prove that it was not submitted.
       final rejected =
+          !activationReturned &&
           failure is GatewayHttpFailure &&
+          !transientReadFailure(failure) &&
           const {400, 401, 403, 404, 409}.contains(failure.status);
       if (marked && (!sent || rejected && !original.chat.entry.wsl)) {
         try {

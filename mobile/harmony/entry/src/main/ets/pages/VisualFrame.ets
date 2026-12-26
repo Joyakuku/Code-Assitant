@@ -73,6 +73,7 @@ export struct SurfaceMessage {
 // controls before the account and the selected conversation are verified.
 @Component
 export struct ChatOpening {
+  @State private shortViewport: boolean = false;
   @Prop title: string = '';
   @Prop status: string = '正在同步';
   cancel: (() => void) | null = null;
@@ -88,11 +89,15 @@ export struct ChatOpening {
         if (this.cancel) {
           ActionButton({ label: '取消连接', secondary: true, quiet: true, action: () => this.cancel?.() })
         }
-      }.width('100%').constraintSize({ minHeight: PageMetrics.composerRest })
+      }.width('100%').constraintSize({ minHeight: PageMetrics.composerRest(this.shortViewport) })
         .padding({ left: PageMetrics.group, right: PageMetrics.pair })
         .backgroundColor($r('app.color.composer')).borderRadius(PageMetrics.inset)
         .borderWidth(1).borderColor($r('app.color.separator'))
     }.padding({ left: PageMetrics.inset, right: PageMetrics.inset, top: PageMetrics.small, bottom: PageMetrics.control })
       .width('100%').height('100%').backgroundColor($r('app.color.paper'))
+      .onAreaChange((_old, area) => {
+        const height = Number(area.height);
+        if (height > 0) { this.shortViewport = height <= PageMetrics.shortReadingHeight; }
+      })
   }
 }

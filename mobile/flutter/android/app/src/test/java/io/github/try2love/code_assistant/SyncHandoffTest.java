@@ -99,6 +99,23 @@ public final class SyncHandoffTest implements SyncHandoff.Host {
         assert t.replies.equals(List.of(true, false)) && t.launches == 2;
         assert t.sync.arm(PC, 2, "always");
 
+        // The still-visible Activity can lose the route before Dart's hide.
+        t = new SyncHandoffTest();
+        assert t.sync.arm(PC, 3, "always");
+        t.sync.paused();
+        stale = t.ticket;
+        t.sync.promoted(stale);
+        t.route = false;
+        t.sync.checkRoute();
+        t.sync.resumed();
+        assert t.ends.equals(List.of("3:route")) && t.parks == 0;
+        t.route = true;
+        assert t.sync.arm(PC, 4, "always");
+        t.sync.paused();
+        t.sync.promoted(stale);
+        t.sync.cancel(stale, "route");
+        assert t.ends.size() == 1;
+
         // The OS refused to start. A duplicate or late acknowledgement cannot revive it.
         t = new SyncHandoffTest();
         t.allowed = false;

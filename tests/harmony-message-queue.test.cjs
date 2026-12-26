@@ -90,7 +90,7 @@ test('A04 A09 queue refuses changed identity, account, target, permission and la
 });
 test('A09 withdraw and ignore only after confirmation, unknown outcomes can only refresh',async()=>{
   for(const [action,kind,id] of [['withdraw','queued',a],['ignore','unknown',u]]){
-    const f=fixture(),{panel}=f;await panel.refresh();const item=panel.snapshot[kind][0];
+    const f=fixture(),{panel}=f;await panel.refresh();if(kind==='unknown')panel.selectSection('review');const item=panel.snapshot[kind][0];
     await panel.change(item,action);assert.equal(f.calls.length,1);f.choice=1;
     await panel.change(item,action);assert.equal(f.calls.length,3);
     assert.equal(f.calls[1].change.id,id);assert.equal(f.calls[1].change.action,action);
@@ -268,6 +268,7 @@ test('A09 local pending checks require the original receipt and a fresh confirma
       return f.journal(...args);
     });
     await panel.refresh();const row=model.pending[0];
+    await panel.reviewLocal(row,false);assert.equal(f.calls.length,1);panel.selectSection('review');
     await panel.reviewLocal(row,true);assert.equal(f.calls.length,1);assert.equal(ignored.length,0);
     await panel.reviewLocal(row,false);assert(row.label());assert.equal(row.result,status);
     await panel.reviewLocal(row,true);assert.equal(ignored.length,0);
@@ -286,7 +287,7 @@ test('A04 A09 changed or ambiguous receipts, old document and invalid selection 
       if(args[1]==='ignore-local'){ignored.push(1);return '';}
       return f.journal(...args);
     });
-    await panel.refresh();const row=model.pending[0];await panel.reviewLocal(row,false);
+    await panel.refresh();panel.selectSection('review');const row=model.pending[0];await panel.reviewLocal(row,false);
     if(mode==='missing')f.data.receipts=[];
     if(mode==='changed')f.data.receipts[0].status='accepted';
     if(mode==='duplicate')f.data.receipts.push(f.data.receipts[0]);

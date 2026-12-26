@@ -261,7 +261,8 @@ void main() {
       }
 
       await tap(find.text(entry.title));
-      await tap(find.byTooltip('引用到本机草稿'));
+      await tap(find.byTooltip('更多离线答复操作'));
+      await tap(find.text('选择文字'));
       expect(find.text('引用完整答复'), findsOneWidget);
       final content = find.descendant(
         of: find.byType(OfflineSelection),

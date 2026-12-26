@@ -370,6 +370,10 @@ print(json.dumps([p,a,b]))
     (t) async {
       io.revealInBody = true;
       io.onlyPicture = true;
+      w.preferences = w.preferences.change(
+        expandInput: false,
+        expandOutput: false,
+      );
       await t.pumpWidget(MaterialApp(home: DetailPage(reading, reading.root)));
       await t.pumpAndSettle();
       Future<void> tap(Finder f) async {
@@ -380,9 +384,12 @@ print(json.dumps([p,a,b]))
       }
 
       await tap(find.text('查看步骤全文'));
-      expect(find.text('复制命令'), findsOneWidget);
+      expect(find.text('命令详情'), findsOneWidget);
+      expect(find.text('flutter test').hitTestable(), findsOneWidget);
+      expect(find.text('复制命令'), findsNothing);
       await tap(find.textContaining('继续读取步骤'));
-      expect(find.text('全部通过 🌙'), findsOneWidget);
+      expect(find.text('运行结果'), findsOneWidget);
+      expect(find.text('全部通过 🌙').hitTestable(), findsOneWidget);
       await t.pageBack();
       await t.pumpAndSettle();
       await tap(find.text('下一页过程'));

@@ -23,6 +23,33 @@ function fixture(t){
  return {d,Download,dir,data,requests,changed,c,cookie:v=>cookie=v,identity:v=>identity=v,hook:v=>hook=v,reply:v=>reply=v,
  start:()=>d.start({filesDir:dir},'https://gateway.example.ts.net/api/sessions/12345678-1234-4234-9234-123456789012/workspace/download?path=a','https://gateway.example.ts.net','attachment; filename="a.bin"',data.length)};
 }
+const digest=data=>crypto.createHash('sha256').update(data).digest('hex');
+function digestGateway(f) {
+ f.c.cryptoFramework={createMd(){const hash=crypto.createHash('sha256');return {
+  update:async({data})=>hash.update(data),digest:async()=>({data:hash.digest()})
+ };}};
+ f.c.Digest.hex=data=>Buffer.from(data).toString('hex');
+ f.reply(r=>({...r,headers:{...r.headers,etag:'"sha256-'+digest(f.data)+'"','X-Chunk-SHA256':digest(r.data)}}));
+}
+test('P2 #222 download verifies a resumed prefix before completion and requires an explicit restart after corruption',async t=>{
+ const f=fixture(t);digestGateway(f);f.hook(offset=>{if(offset)f.d.pause();});await f.start();
+ const path=f.dir+'/bridge-download/attachment.part',bytes=fs.readFileSync(path);bytes[0]^=1;fs.writeFileSync(path,bytes);
+ f.hook(null);const restored=new f.Download(()=>{});restored.init({filesDir:f.dir});await restored.resume();
+ assert.equal(restored.state.phase,'paused');assert.equal(restored.state.restart,true);assert.match(restored.state.error,/完整性/);
+ const requests=f.requests.length;await restored.resume();assert.equal(f.requests.length,requests);
+ await restored.resume(true);assert.equal(restored.state.phase,'complete');assert.deepEqual(fs.readFileSync(path),f.data);
+});
+test('P2 #222 reject a bad advertised chunk before append and reject same-size replacements after picker',async t=>{
+ const f=fixture(t);digestGateway(f);f.reply(r=>({...r,headers:{...r.headers,'x-chunk-sha256':'0'.repeat(64)}}));
+ await f.start();assert.equal(f.d.state.restart,true);assert.equal(f.d.state.bytes,0);
+ digestGateway(f);await f.d.resume(true);assert.equal(f.d.state.phase,'complete');
+ const output=f.dir+'/chosen.bin';fs.writeFileSync(output,'');
+ f.c.picker={DocumentSaveOptions:class{},DocumentViewPicker:class{async save(){
+  const file=f.dir+'/bridge-download/attachment.part',bytes=fs.readFileSync(file);bytes[1]^=1;fs.writeFileSync(file,bytes);return [output];
+ }}};
+ await assert.rejects(f.d.save({}),/完整性/);assert.equal(f.d.state.phase,'paused');assert.equal(f.d.state.restart,true);
+ assert.equal(fs.statSync(output).size,0);
+});
 test('ordinary attachment pause/restart resumes validated chunks with Range and If-Range, no persisted credential',async t=>{
  const f=fixture(t);f.hook(offset=>{if(offset)f.d.pause();});await f.start();assert.equal(f.d.state.phase,'paused');assert.equal(f.d.state.bytes,1048576);
  const checkpoint=fs.readFileSync(f.dir+'/bridge-download/attachment.json','utf8');assert.ok(!checkpoint.includes('valid-cookie'));assert.match(JSON.parse(checkpoint).identity,/^[a-f0-9]{64}$/);

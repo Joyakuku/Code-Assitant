@@ -27,9 +27,11 @@ extension LocalQuoting on OfflineShelf {
     OfflineEdit editor,
     Json answer, {
     TextSelection? selection,
+    QuoteSlice? slice,
     required bool Function() disconnected,
   }) => library._serial(() async {
     final entry = editor.original.entry;
+    _require(slice == null || selection == null);
     _require(!retained && entry.canQuote && disconnected());
     editor._verify(this, editor.original);
     final raw = await _call('get', {'id': entry.id});
@@ -53,7 +55,61 @@ extension LocalQuoting on OfflineShelf {
       _require(DraftCursor.valid(text, selection) && !selection.isCollapsed);
     }
     final next = editor.original.quotes.add(
-      selection?.textInside(text) ?? text,
+      slice?.resolve(text) ?? selection?.textInside(text) ?? text,
+      row['key'],
+    );
+    await _writeQuotes(editor, next, disconnected);
+  });
+
+  // A saved process is a nested record. Never grant a step the ability to
+  // quote a neighbouring step, the whole process or a partially saved field.
+  Future<void> quoteActivity(
+    OfflineEdit editor,
+    Json parent,
+    Json step,
+    ActivityPart part,
+    QuoteSlice slice, {
+    required bool Function() disconnected,
+  }) => library._serial(() async {
+    final entry = editor.original.entry;
+    _require(!retained && entry.canQuote && disconnected());
+    editor._verify(this, editor.original);
+    final raw = await _call('get', {'id': entry.id});
+    _require(disconnected() && raw is Map && raw['header'] == entry.header);
+    final records =
+        jsonDecode(utf8.decode((raw as Map)['body'] as Uint8List)) as List;
+    _require(records.length == entry.count && str(parent['key']).isNotEmpty);
+    final root = records.whereType<Json>().singleWhere(
+      (r) => r['key'] == parent['key'],
+    );
+    _require(
+      root['version'] == parent['version'] && root['role'] == parent['role'],
+    );
+    final row = rows(root['steps']).singleWhere((r) => r['key'] == step['key']);
+    _require(
+      str(row['key']).isNotEmpty &&
+          row['role'] == 'activity' &&
+          row['kind'] != 'reasoning' &&
+          row['truncated'] != true &&
+          const [
+            'role',
+            'kind',
+            'version',
+            'text',
+            'activityInputLength',
+            'activityOutputOffset',
+          ].every((key) => row[key] == step[key]),
+    );
+    final fragments = activityFragments(row);
+    final original =
+        part == ActivityPart.body &&
+            !row.containsKey('activityInputLength') &&
+            !row.containsKey('activityOutputOffset')
+        ? str(row['text'])
+        : fragments?[part];
+    _require(original != null && original.trim().isNotEmpty);
+    final next = editor.original.quotes.add(
+      slice.resolve(original!),
       row['key'],
     );
     await _writeQuotes(editor, next, disconnected);

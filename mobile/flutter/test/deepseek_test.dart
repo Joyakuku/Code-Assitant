@@ -37,6 +37,30 @@ void main() {
     await io.events.close();
   });
   test(
+    'manual DSH uses the session grant and honors optional version locks',
+    () {
+      final current = w.view!;
+      Snapshot sample(Json session, {bool locked = false}) =>
+          Snapshot(current.chat, {
+            ...current.wire,
+            'session': {...obj(current.wire['session']), ...session},
+            'capabilities': {...current.caps, 'optimisticLock': locked},
+          });
+      expect(sample({}).writable, isTrue);
+      expect(sample({'connectionState': 'unknown'}).writable, isFalse);
+      expect(sample({'connected': false}).writable, isFalse);
+      expect(sample({'draftAccountIdentity': 'b' * 64}).writable, isFalse);
+      expect(sample({}, locked: true).writable, isFalse);
+      expect(sample({'web': {}}).writable, isFalse);
+      final locked = sample({
+        'web': {'version': 'd' * 24, 'live': true},
+      }, locked: true);
+      expect(locked.writable, isTrue);
+      expect(locked.proof, isNot(current.proof));
+    },
+  );
+
+  test(
     'desktop image signatures match the gateway and reject extension spoofing',
     () async {
       for (final e in {
@@ -342,7 +366,8 @@ void main() {
         await t.pumpAndSettle();
       }
 
-      await tap(find.byTooltip('添加附件'));
+      expect(find.byTooltip('添加附件'), findsNothing);
+      await tap(find.byTooltip('对话工具'));
       expect(find.text('选择图片'), findsOneWidget);
       expect(find.text('选择文件'), findsNothing);
       await t.binding.handlePopRoute();

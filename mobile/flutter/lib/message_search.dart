@@ -2,36 +2,57 @@ import 'dart:async';
 import 'transport.dart';
 import 'search_controls.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderSliver;
 import 'reading_position.dart';
 import 'offline.dart';
 import 'passive_scope.dart';
 import 'side_chat.dart';
+import 'agent_notice.dart';
 import 'workbench.dart';
 
 class MessageSearch extends StatefulWidget {
-  const MessageSearch(this.w, this.ticket, {super.key})
-    : offline = null,
-      side = null,
-      window = null,
-      onPage = null;
-  MessageSearch.side(SideReader reader, {super.key})
-    : offline = null,
+  const MessageSearch(
+    this.w,
+    this.ticket, {
+    super.key,
+    this.initialQuery = '',
+    this.initialOrigin,
+  }) : offline = null,
+       side = null,
+       window = null,
+       onPage = null;
+  MessageSearch.side(SideReader reader, {super.key, this.initialQuery = ''})
+    : initialOrigin = null,
+      offline = null,
       w = reader.w,
       ticket = reader.w.generation,
       side = reader,
       window = null,
       onPage = null;
-  MessageSearch.window(WindowReader reader, this.onPage, {super.key})
-    : offline = null,
-      w = reader.w,
-      ticket = reader.ticket,
-      window = reader,
-      side = null;
-  const MessageSearch.offline(this.w, this.ticket, SavedChat saved, {super.key})
-    : offline = saved,
-      window = null,
-      side = null,
-      onPage = null;
+  MessageSearch.window(
+    WindowReader reader,
+    this.onPage, {
+    super.key,
+    this.initialQuery = '',
+  }) : initialOrigin = null,
+       offline = null,
+       w = reader.w,
+       ticket = reader.ticket,
+       window = reader,
+       side = null;
+  const MessageSearch.offline(
+    this.w,
+    this.ticket,
+    SavedChat saved, {
+    super.key,
+    this.initialQuery = '',
+  }) : initialOrigin = null,
+       offline = saved,
+       window = null,
+       side = null,
+       onPage = null;
+  final String initialQuery;
+  final ReadingPosition? initialOrigin;
   final SavedChat? offline;
   final WindowReader? window;
   final VoidCallback? onPage;
@@ -48,21 +69,30 @@ class _MessageSearchState extends State<MessageSearch> {
   ReadingPosition? origin;
   Timer? pending;
   int revision = 0;
+  final scroll = ScrollController();
+  final bar = GlobalKey();
+  final results = GlobalKey();
+  final selected = ValueNotifier<ReadingPosition?>(null);
+  int seeking = 0;
 
   @override
   void initState() {
     super.initState();
+    query = editor.text = widget.initialQuery;
     // Capture before the search page can load older messages.
     if (widget.offline == null &&
         widget.window == null &&
         widget.side == null) {
-      origin = widget.w.location;
+      origin = query.isEmpty ? widget.w.location : widget.initialOrigin;
     }
   }
 
   void change(String text, {bool submit = false}) {
     pending?.cancel();
+    selected.value = null;
+    seeking++;
     final token = ++revision;
+    if (scroll.hasClients && scroll.offset > 0) scroll.jumpTo(0);
     setState(() {
       query = text;
       pending = text.trim().isEmpty || submit
@@ -86,7 +116,10 @@ class _MessageSearchState extends State<MessageSearch> {
                   (side == null || side.current && !side.invalid));
   }
 
-  List<Json> messages({required bool withBodies}) {
+  List<Json> messages({required bool withBodies}) =>
+      visibleAgentRows(_source(withBodies), saved: widget.offline != null);
+
+  List<Json> _source(bool withBodies) {
     final w = widget.w, side = widget.side;
     if (!current) return const [];
     if (widget.offline != null) return widget.offline!.readerRows;
@@ -122,21 +155,88 @@ class _MessageSearchState extends State<MessageSearch> {
 
   Future<void> seek() async {
     final w = widget.w;
-
     FocusScope.of(context).unfocus();
     final route = ModalRoute.of(context);
-    final found = await w.seekBookmark(
-      stillHere: () => mounted && route?.isCurrent == true,
-    );
+    final mark = w.location;
+    final epoch = ++seeking;
+    bool valid() =>
+        mounted && epoch == seeking && current && route?.isCurrent == true;
+    while (valid() &&
+        w.location == mark &&
+        w.before.isNotEmpty &&
+        !w.historyPaused &&
+        !w.reading &&
+        !w.seeking) {
+      final before = w.before;
+      final found = await w.seekBookmark(stillHere: valid);
+      if (!mounted || !valid()) return;
+      if (found) {
+        Navigator.pop(context);
+        return;
+      }
+      if (w.historyPaused ||
+          w.location != mark ||
+          w.readableLocation != null ||
+          w.messages.any((row) => row['key'] == mark?.key)) {
+        return;
+      }
+      final more = w.before.isNotEmpty && w.before != before;
+      final again = await searchIssue(
+        context,
+        title: '跨页未找到原位置',
+        detail: more ? '未找到上次阅读的消息，每次最多读取 10 页。可继续查找。' : '未找到上次阅读的消息，已保留当前位置。',
+        action: more ? '继续查找' : null,
+      );
+      if (!again || !more) return;
+    }
+  }
 
-    if (!mounted || widget.ticket != w.generation || !found) return;
-    if (ModalRoute.of(context)?.isCurrent == true) Navigator.pop(context);
+  Future<void> changedHit() async {
+    final epoch = revision;
+    if (await searchIssue(context) &&
+        mounted &&
+        current &&
+        epoch == revision &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      change(editor.text, submit: true);
+    }
+  }
+
+  void move(MessageHit hit, int index, double extent, int epoch) {
+    if (!mounted ||
+        !current ||
+        epoch != revision ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    final rows = messages(withBodies: true);
+    final row = rows.where(hit.position.matches).singleOrNull;
+    if (row == null || findMessages([row], query).isEmpty) {
+      changedHit();
+      return;
+    }
+    selected.value = hit.position;
+    final list = results.currentContext?.findRenderObject();
+    if (list is! RenderSliver || !list.attached || !scroll.hasClients) return;
+    final pin = bar.currentContext?.size?.height ?? 0;
+    final top = list.constraints.precedingScrollExtent + index * extent;
+    final pos = scroll.position;
+    final desired = top < pos.pixels + pin
+        ? top - pin
+        : top + extent > pos.pixels + pos.viewportDimension
+        ? top + extent - pos.viewportDimension
+        : pos.pixels;
+    if (desired != pos.pixels) {
+      scroll.jumpTo(desired.clamp(pos.minScrollExtent, pos.maxScrollExtent));
+    }
   }
 
   @override
   void dispose() {
     pending?.cancel();
     editor.dispose();
+    selected.dispose();
+    scroll.dispose();
     super.dispose();
   }
 
@@ -158,9 +258,7 @@ class _MessageSearchState extends State<MessageSearch> {
       if (mark is SearchCursor &&
           (mark.term != query.trim() ||
               mark.move(0, messages(withBodies: true)) == null)) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('消息已变化，请重新搜索')));
+        changedHit();
         return;
       }
       if (!primary) {
@@ -170,9 +268,7 @@ class _MessageSearchState extends State<MessageSearch> {
       if (w.locate(widget.ticket, mark)) {
         Navigator.pop(context);
       } else {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('消息已变化，请重新搜索')));
+        changedHit();
       }
     }
 
@@ -190,6 +286,10 @@ class _MessageSearchState extends State<MessageSearch> {
         final hits = live && ready
             ? findMessages(data, query)
             : const <MessageHit>[];
+        final paused = primary && w.historyPaused;
+        final scaler = MediaQuery.textScalerOf(context);
+        final extent = (scaler.scale(13) * 1.3 + scaler.scale(16) * 2.6 + 20)
+            .ceilToDouble();
         final location = primary ? w.location : null;
         final target = primary ? w.readableLocation : null;
         final canRestore = target != null;
@@ -214,6 +314,7 @@ class _MessageSearchState extends State<MessageSearch> {
                 ? const Center(child: Text('会话已变化，请返回聊天'))
                 : CustomScrollView(
                     key: ValueKey(widget.ticket),
+                    controller: scroll,
                     keyboardDismissBehavior:
                         ScrollViewKeyboardDismissBehavior.onDrag,
                     slivers: [
@@ -231,24 +332,87 @@ class _MessageSearchState extends State<MessageSearch> {
                             onChanged: change,
                             onSubmitted: (text) => change(text, submit: true),
                             decoration: InputDecoration(
-                              hintText: '搜索消息和附件名称',
+                              hintText: '搜索已载入的消息',
                               prefixIcon: const Icon(Icons.search),
                               counterText: '',
-                              suffixIcon: query.isEmpty
-                                  ? null
-                                  : IconButton(
-                                      tooltip: '清空搜索',
-                                      onPressed: () {
-                                        editor.clear();
-                                        change('');
-                                      },
-                                      icon: const Icon(Icons.clear),
-                                    ),
                               filled: true,
                               border: const OutlineInputBorder(
                                 borderSide: BorderSide.none,
                               ),
                             ),
+                          ),
+                        ),
+                      ),
+                      PinnedHeaderSliver(
+                        child: Material(
+                          key: bar,
+                          color: Theme.of(context).scaffoldBackgroundColor,
+                          child: ValueListenableBuilder<ReadingPosition?>(
+                            valueListenable: selected,
+                            builder: (context, mark, _) {
+                              final index = mark == null
+                                  ? 0
+                                  : hits.indexWhere(
+                                      (h) =>
+                                          h.position.key == mark.key &&
+                                          h.position.version == mark.version,
+                                    );
+                              void step(int delta) {
+                                final next = (index + delta) % hits.length;
+                                move(hits[next], next, extent, token);
+                              }
+
+                              if (index < 0 && ready) {
+                                return ListTile(
+                                  title: const Text('搜索结果已变化'),
+                                  onTap: () =>
+                                      change(editor.text, submit: true),
+                                  trailing: const Text('重新搜索'),
+                                );
+                              }
+                              final enabled = hits.length > 1 && !loading;
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: Wrap(
+                                  alignment: WrapAlignment.spaceBetween,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    TextButton(
+                                      onPressed: enabled
+                                          ? () => step(-1)
+                                          : null,
+                                      child: const Text('上一条'),
+                                    ),
+                                    Text(
+                                      hits.isEmpty
+                                          ? '0 / 0'
+                                          : '${index + 1} / ${hits.length}',
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.labelLarge,
+                                    ),
+                                    TextButton(
+                                      onPressed: enabled ? () => step(1) : null,
+                                      child: const Text('下一条'),
+                                    ),
+                                    Tooltip(
+                                      message: '清空搜索',
+                                      child: TextButton(
+                                        onPressed: query.isEmpty
+                                            ? null
+                                            : () {
+                                                editor.clear();
+                                                change('');
+                                              },
+                                        child: const Text('清空'),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
                           ),
                         ),
                       ),
@@ -293,19 +457,32 @@ class _MessageSearchState extends State<MessageSearch> {
                                 ? const Text('每次最多读取 10 页，可继续查找')
                                 : null,
                             onTap: w.seeking
-                                ? w.cancelSeek
+                                ? () {
+                                    seeking++;
+                                    w.cancelSeek();
+                                  }
                                 : canRestore
                                 ? () => open(target)
-                                : !changed && !w.reading && w.before.isNotEmpty
+                                : !changed &&
+                                      !paused &&
+                                      !w.reading &&
+                                      w.before.isNotEmpty
                                 ? seek
                                 : null,
                           ),
                         ),
-                      if (primary ? w.error == '无法加载更早的消息' : failed)
+                      if (primary ? w.inlineHistoryError : failed)
                         const SliverToBoxAdapter(
                           child: Center(child: Text('加载失败，请稍后重试')),
                         ),
-                      if (before.isNotEmpty)
+                      if (paused)
+                        SliverToBoxAdapter(
+                          child: TextButton(
+                            onPressed: loading ? null : w.retryHistory,
+                            child: Text(w.historyPrompt),
+                          ),
+                        )
+                      else if (before.isNotEmpty)
                         SliverToBoxAdapter(
                           child: TextButton.icon(
                             onPressed: loading
@@ -321,60 +498,91 @@ class _MessageSearchState extends State<MessageSearch> {
                         const SliverToBoxAdapter(
                           child: Center(child: Text('已加载内容中没有匹配项')),
                         ),
-                      SliverList.builder(
-                        itemCount: hits.length,
-                        itemBuilder: (_, i) {
-                          final hit = hits[i];
-                          return ListTile(
-                            title: Text(
-                              hit.label,
-                              style: TextStyle(
-                                color: color.primary,
-                                fontSize: 13,
-                              ),
-                            ),
-                            subtitle: Text.rich(
-                              TextSpan(
-                                children: [
-                                  TextSpan(
-                                    text: hit.preview.substring(0, hit.start),
+                      ValueListenableBuilder<ReadingPosition?>(
+                        valueListenable: selected,
+                        builder: (context, mark, _) =>
+                            SliverFixedExtentList.builder(
+                              key: results,
+                              itemExtent: extent,
+                              itemCount: hits.length,
+                              itemBuilder: (_, i) {
+                                final hit = hits[i];
+                                final active = mark == null
+                                    ? i == 0
+                                    : hit.position.key == mark.key &&
+                                          hit.position.version == mark.version;
+                                return ListTile(
+                                  dense: true,
+                                  selected: active,
+                                  selectedTileColor: color.primaryContainer
+                                      .withValues(alpha: .32),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(14),
                                   ),
-                                  TextSpan(
-                                    text: hit.preview.substring(
-                                      hit.start,
-                                      hit.end,
+                                  title: Text(
+                                    hit.label,
+                                    style: TextStyle(
+                                      color: color.primary,
+                                      fontSize: 13,
+                                      height: 1.3,
+                                    ),
+                                  ),
+                                  subtitle: Text.rich(
+                                    TextSpan(
+                                      children: [
+                                        TextSpan(
+                                          text: hit.preview.substring(
+                                            0,
+                                            hit.start,
+                                          ),
+                                        ),
+                                        TextSpan(
+                                          text: hit.preview.substring(
+                                            hit.start,
+                                            hit.end,
+                                          ),
+                                          style: TextStyle(
+                                            backgroundColor:
+                                                color.primaryContainer,
+                                            color: color.onPrimaryContainer,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                        TextSpan(
+                                          text: hit.preview.substring(hit.end),
+                                        ),
+                                      ],
                                     ),
                                     style: TextStyle(
-                                      backgroundColor: color.primaryContainer,
-                                      color: color.onPrimaryContainer,
-                                      fontWeight: FontWeight.bold,
+                                      color: color.onSurface,
+                                      fontSize: 16,
+                                      height: 1.3,
                                     ),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
                                   ),
-                                  TextSpan(
-                                    text: hit.preview.substring(hit.end),
-                                  ),
-                                ],
-                              ),
-                              style: TextStyle(
-                                color: color.onSurface,
-                                fontSize: 16,
-                              ),
+                                  onTap: paging
+                                      ? null
+                                      : () {
+                                          if (token == revision) {
+                                            open(
+                                              SearchCursor.at(
+                                                hits,
+                                                i,
+                                                origin: origin,
+                                              ),
+                                            );
+                                          }
+                                        },
+                                );
+                              },
                             ),
-                            onTap: paging
-                                ? null
-                                : () {
-                                    if (token == revision) {
-                                      open(
-                                        SearchCursor.at(
-                                          hits,
-                                          i,
-                                          origin: origin,
-                                        ),
-                                      );
-                                    }
-                                  },
-                          );
-                        },
+                      ),
+                      SliverToBoxAdapter(
+                        child: ListTile(
+                          title: const Text('返回查找前的位置'),
+                          onTap: () => Navigator.maybePop(context),
+                        ),
                       ),
                     ],
                   ),

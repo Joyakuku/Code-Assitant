@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'attachments.dart';
+import 'input_choices.dart';
 import 'dialogs.dart';
 import 'documents.dart';
 import 'project.dart';
@@ -22,57 +23,174 @@ String _bytes(int size) => size >= mib
     ? '${(size / 1024).toStringAsFixed(1)} KiB'
     : '$size B';
 
-Future<void> chooseAttachment(BuildContext context, Workbench w) async {
-  final s = w.view!, ticket = w.generation;
+const attachmentLimits = '每条消息最多 10 个附件，合计不超过 100 MiB。单个文件不超过 20 MiB。';
+
+Future<void> chooseLocalAttachment(BuildContext context, Workbench w) async {
+  final target = w.view, ticket = w.generation, permit = w.writePermit;
+  if (target == null || !canUpload(target) || permit == null) return;
+  final pending = w.files.where((file) => file.checking).toList();
   final selection = await showModalBottomSheet<String>(
-    isScrollControlled: true,
     context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
     showDragHandle: true,
-    builder: (ctx) => SafeArea(
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+    builder: (ctx) => ActionSheet('添加附件', [
+      sheetChoice(ctx, 'image', Icons.photo_outlined, '选择图片'),
+      if (!target.deep)
+        sheetChoice(ctx, 'file', Icons.description_outlined, '选择文件'),
+      for (final (i, file) in pending.indexed)
+        sheetChoice(
+          ctx,
+          'check:$i',
+          Icons.sync_problem_rounded,
+          '待核对附件',
+          detail: file.name,
+        ),
+    ], note: attachmentLimits),
+  );
+  if (!context.mounted ||
+      selection == null ||
+      ticket != w.generation ||
+      permit != w.writePermit ||
+      w.view?.proof != target.proof ||
+      w.view!.cards.any(w.questionForms.manual)) {
+    return;
+  }
+  if (selection.startsWith('check:')) {
+    final index = int.tryParse(selection.substring(6));
+    if (index != null && index >= 0 && index < pending.length) {
+      await inspectAttachment(context, w, pending[index]);
+    }
+    return;
+  }
+  await chooseAttachment(context, w, selection);
+}
+
+Future<String?> pendingAttachmentChoice(
+  BuildContext context,
+  DraftAttachment file,
+) {
+  return showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    showDragHandle: true,
+    builder: (ctx) => ActionSheet('核对待处理附件', [
+      Row(
+        children: [
+          Expanded(
+            child: FilledButton.tonal(
+              onPressed: () => Navigator.pop(ctx, 'check'),
+              child: const Text('核对结果'),
+            ),
+          ),
+          Expanded(
+            child: TextButton(
+              onPressed: () => Navigator.pop(ctx, 'remove'),
+              child: const Text('移除附件'),
+            ),
+          ),
+        ],
+      ),
+    ], note: '${file.name}\n附件结果待核对，不会自动重传。'),
+  );
+}
+
+Future<void> inspectAttachment(
+  BuildContext context,
+  Workbench w,
+  DraftAttachment file,
+) async {
+  final ticket = w.generation, owner = w.view?.binding;
+  bool current() =>
+      context.mounted &&
+      ticket == w.generation &&
+      owner != null &&
+      owner == w.view?.binding &&
+      !w.projectBusy &&
+      !w.busy &&
+      !w.suspended &&
+      !w.pickerPaused &&
+      !w.onlineActionsPaused &&
+      w.pending.isEmpty &&
+      w.files.contains(file) &&
+      file.checking;
+  if (!current()) return;
+  final op = await pendingAttachmentChoice(context, file);
+  if (!context.mounted || !current()) return;
+  try {
+    if (op == 'remove' &&
+        await confirm(
+          context,
+          '移除待核对附件？',
+          '移除不会撤回已上传内容。请先在电脑上核对，避免重复上传。',
+          '移除',
+        ) &&
+        current()) {
+      await w.removeFile(file);
+    } else if (op == 'check') {
+      await w.checkAttachment(file);
+    }
+  } catch (e) {
+    if (context.mounted && current()) _notice(context, _error(e));
+  }
+}
+
+Future<bool> _attachmentIssue(
+  BuildContext context,
+  String title,
+  String detail, {
+  bool reselect = false,
+}) async =>
+    await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (ctx) => ActionSheet(title, [
+        Row(
           children: [
-            if (canUpload(s))
-              ListTile(
-                leading: const Icon(Icons.photo_outlined),
-                title: const Text('选择图片'),
-                onTap: () => Navigator.pop(ctx, 'image'),
+            Expanded(
+              child: FilledButton.tonal(
+                onPressed: () => Navigator.pop(ctx, reselect),
+                child: Text(reselect ? '重新选择' : '检查附件'),
               ),
-            if (!s.deep && canUpload(s))
-              ListTile(
-                leading: const Icon(Icons.attach_file),
-                title: const Text('选择文件'),
-                onTap: () => Navigator.pop(ctx, 'file'),
+            ),
+            Expanded(
+              child: TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('返回'),
               ),
-            if (canReferenceProject(s))
-              ListTile(
-                leading: const Icon(Icons.folder_open_outlined),
-                title: const Text('引用项目文件'),
-                subtitle: const Text('选择电脑上的文件或文件夹'),
-                onTap: () => Navigator.pop(ctx, 'project'),
-              ),
-            if (canUpload(s))
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Text(
-                  s.deep
-                      ? '支持 PNG、JPEG、GIF 和 WebP。单张不超过 20 MiB，最多 10 张，合计不超过 100 MiB。其他文件请使用项目文件传输。'
-                      : '单个附件不超过 20 MiB，每条消息最多 10 个，合计不超过 100 MiB。',
-                ),
-              ),
+            ),
           ],
         ),
-      ),
-    ),
-  );
-  if (selection == null ||
-      !context.mounted ||
-      ticket != w.generation ||
-      w.view?.binding != s.binding ||
+      ], note: detail),
+    ) ==
+    true;
+
+// The sheet only chooses an action. Revalidate the captured target before
+// opening a native picker, and again before attaching the selected file.
+Future<void> chooseAttachment(
+  BuildContext context,
+  Workbench w,
+  String selection,
+) async {
+  final s = w.view, ticket = w.generation;
+  if (s == null ||
       w.busy ||
       w.projectBusy ||
-      w.pending.isNotEmpty) {
+      w.pending.isNotEmpty ||
+      s.cards.any(w.questionForms.manual) ||
+      w.suspended ||
+      w.pickerPaused ||
+      w.onlineActionsPaused ||
+      !w.connected ||
+      !const {'image', 'file', 'project'}.contains(selection) ||
+      s.deep && selection == 'file') {
+    return;
+  }
+  if (w.files.length >= 10) {
+    await _attachmentIssue(context, '附件超过限制', attachmentLimits);
     return;
   }
   if (selection == 'project') {
@@ -82,13 +200,17 @@ Future<void> chooseAttachment(BuildContext context, Workbench w) async {
   if (!canUpload(w.view!)) return;
   final image = selection == 'image';
   AndroidDocument? file;
+  bool again = false;
   try {
     file = await w.withPicker(() => AndroidDocument.pick(image: image));
     if (file == null || !context.mounted || ticket != w.generation) return;
-    if (!validFileName(file.name) ||
-        file.size <= 0 ||
-        file.size > maxAttachment) {
-      throw StateError('请选择文件名有效且不超过 20 MiB 的非空文件');
+    if (file.size > maxAttachment ||
+        w.files.fold<int>(0, (total, f) => total + f.size) + file.size >
+            100 * mib) {
+      throw StateError(attachmentLimits);
+    }
+    if (!validFileName(file.name) || file.size <= 0) {
+      throw StateError('请选择文件名有效的非空文件');
     }
     if (!await confirm(
       context,
@@ -101,9 +223,32 @@ Future<void> chooseAttachment(BuildContext context, Workbench w) async {
     if (ticket != w.generation || !context.mounted) return;
     await w.uploadAttachment(s, file);
   } catch (e) {
-    if (context.mounted && ticket == w.generation) _notice(context, _error(e));
+    if (!context.mounted ||
+        ticket != w.generation ||
+        w.view?.binding != s.binding) {
+      return;
+    }
+    final message = _error(e);
+    if (message == attachmentLimits || message.contains('最多 10 个附件')) {
+      await _attachmentIssue(context, '附件超过限制', attachmentLimits);
+    } else if (message.startsWith('请选择 PNG') || message.startsWith('请选择文件名')) {
+      again = await _attachmentIssue(
+        context,
+        '文件类型错误',
+        message,
+        reselect: true,
+      );
+    } else {
+      _notice(context, message);
+    }
   } finally {
     await file?.close();
+  }
+  if (again &&
+      context.mounted &&
+      ticket == w.generation &&
+      s.proof == w.view?.proof) {
+    await chooseAttachment(context, w, selection);
   }
 }
 
@@ -112,25 +257,32 @@ class AttachmentBar extends StatelessWidget {
   final Workbench w;
   @override
   Widget build(BuildContext context) {
-    final locked = w.busy || w.projectBusy || w.pending.isNotEmpty;
-    Future<void> update(DraftAttachment file, bool remove) async {
+    final locked =
+        w.busy ||
+        w.projectBusy ||
+        w.pending.isNotEmpty ||
+        w.onlineActionsPaused;
+    Future<void> remove(DraftAttachment file) async {
+      final ticket = w.generation;
       try {
-        if (remove) {
-          if (file.checking &&
-              !await confirm(
-                context,
-                '移除待核对附件？',
-                '此操作仅移除草稿记录。电脑上可能已经保存了文件。',
-                '移除',
-              )) {
-            return;
-          }
+        if (file.checking &&
+            !await confirm(
+              context,
+              '移除待核对附件？',
+              '移除不会撤回已上传内容。请先在电脑上核对，避免重复上传。',
+              '移除',
+            )) {
+          return;
+        }
+        if (context.mounted &&
+            ticket == w.generation &&
+            w.files.contains(file)) {
           await w.removeFile(file);
-        } else {
-          await w.checkAttachment(file);
         }
       } catch (e) {
-        if (context.mounted) _notice(context, _error(e));
+        if (context.mounted && ticket == w.generation) {
+          _notice(context, _error(e));
+        }
       }
     }
 
@@ -164,8 +316,8 @@ class AttachmentBar extends StatelessWidget {
                     '${file.label} · ${file.path.isNotEmpty ? file.path : _bytes(file.size)}',
                 onPressed: locked || !file.checking
                     ? null
-                    : () => update(file, false),
-                onDeleted: locked ? null : () => update(file, true),
+                    : () => inspectAttachment(context, w, file),
+                onDeleted: locked ? null : () => remove(file),
                 deleteButtonTooltipMessage: '移除 ${file.name}',
               ),
             ),

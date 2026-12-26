@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:code_assistant/answers.dart';
 import 'package:code_assistant/gateway.dart';
 import 'package:code_assistant/inline_process.dart';
+import 'package:code_assistant/activity_copy.dart';
 import 'package:code_assistant/main.dart';
 import 'package:code_assistant/passive_scope.dart';
 import 'package:code_assistant/reading_position.dart';
@@ -376,7 +377,7 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
       w.messages.last,
     ];
     expect(project(data).items, [data.first, data.last]);
-    expect(processWarning(data[1]), '有失败步骤');
+    expect(processWarning(data[1]), '执行失败');
   });
   Future<void> start(
     WidgetTester t, {
@@ -404,15 +405,17 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
   }
 
   testWidgets(
-    'main folds without reading, toggle opens bounded steps, locate reveals exact result',
+    'main folds without reading, turn opens commentary before commands, locate reveals exact result',
     (t) async {
       await start(t);
       expect(io.processReads, 0);
       expect(find.text('检查了请求顺序'), findsNothing);
-      await tap(t, find.textContaining('展开思考与执行'));
+      await tap(t, find.byKey(const ValueKey('展开思考与执行')));
       expect(find.text('检查了请求顺序'), findsOneWidget);
+      expect(find.text('flutter test'), findsNothing);
+      await tap(t, find.byTooltip('展开过程预览'));
       expect(find.text('flutter test'), findsOneWidget);
-      await tap(t, find.textContaining('收起思考与执行'));
+      await tap(t, find.byKey(const ValueKey('收起思考与执行')));
       expect(find.text('检查了请求顺序'), findsNothing);
       expect(w.locate(w.generation, ReadingPosition.at(w.messages[1])), isTrue);
       await t.pumpAndSettle();
@@ -426,7 +429,7 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
     await w.remember(ReadingPosition.at(w.messages[1], 1200));
     await start(t);
     expect(io.processReads, 0);
-    expect(find.textContaining('展开思考与执行'), findsOneWidget);
+    expect(find.byKey(const ValueKey('展开思考与执行')), findsOneWidget);
     expect(find.text(io.public, findRichText: true), findsNothing);
     expect(find.text(io.messages.first['text']).hitTestable(), findsOneWidget);
   });
@@ -450,9 +453,11 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
     await t.pumpAndSettle();
     expect(io.processReads, 0);
     expect(find.text('保留我的补充'), findsOneWidget);
-    await tap(t, find.textContaining('展开思考与执行'));
+    await tap(t, find.byKey(const ValueKey('展开思考与执行')));
+    expect(find.text('flutter test'), findsNothing);
+    await tap(t, find.byTooltip('展开过程预览'));
     expect(find.text('flutter test'), findsOneWidget);
-    await tap(t, find.textContaining('收起思考与执行'));
+    await tap(t, find.byKey(const ValueKey('收起思考与执行')));
     expect(find.text('flutter test'), findsNothing);
     expect(find.text('保留我的补充'), findsOneWidget);
   });
@@ -463,6 +468,10 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
       expect(find.text(io.public, findRichText: true), findsOneWidget);
       expect(find.text('flutter test'), findsNothing);
       expect(find.text('检查请求序号是否递增'), findsNothing);
+      expect(find.text('1 条思考摘要'), findsNothing);
+      expect(find.text('已运行 1 条命令'), findsOneWidget);
+      expect(find.byTooltip('展开过程预览'), findsOneWidget);
+      expect(find.byTooltip('完整详情'), findsNothing);
       await w.refresh();
       await t.pumpAndSettle();
       expect(io.processReads, 1);
@@ -473,53 +482,64 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
       await t.pump(const Duration(milliseconds: 650));
       await t.pumpAndSettle();
       expect(find.text(io.public, findRichText: true), findsOneWidget);
-      await tap(t, find.byTooltip('展开过程预览'));
+      await tap(t, find.text('已运行 1 条命令'));
       expect(find.text('flutter test'), findsOneWidget);
       await tap(t, find.byTooltip('收起过程预览'));
       expect(find.text('flutter test'), findsNothing);
       io.populate(stamp: '3');
       await w.refresh();
       await t.pumpAndSettle();
-      expect(find.textContaining('展开思考与执行'), findsOneWidget);
+      expect(find.byKey(const ValueKey('展开思考与执行')), findsOneWidget);
       expect(w.draft, '保留输入');
     },
   );
-  testWidgets(
-    'input and output collapse independently in preview and full record',
-    (t) async {
-      await w.savePreferences(
-        w.connection,
-        w.preferences,
-        w.preferences.change(expandOutput: false),
-      );
-      await start(t);
-      await tap(t, find.textContaining('展开思考与执行'));
-      expect(find.text('flutter test'), findsOneWidget);
-      expect(find.text('输出已收起'), findsOneWidget);
-      expect(find.text('全部通过'), findsNothing);
-      expect(find.text('复制命令'), findsOneWidget);
-      expect(find.text('复制输出'), findsOneWidget);
-      expect(find.text('复制完整内容'), findsNothing);
-      expect(find.text('检查请求序号是否递增'), findsOneWidget);
-      await tap(t, find.byTooltip('完整详情'));
-      expect(find.text('flutter test'), findsOneWidget);
-      expect(find.text('全部通过'), findsNothing);
-      await tap(t, find.text('输出'));
-      expect(find.text('全部通过'), findsOneWidget);
-      await tap(t, find.text('命令'));
-      expect(find.text('全部通过'), findsOneWidget);
-      expect(find.text('flutter test'), findsNothing);
-      expect(w.preferences.expandInput, isTrue);
-      expect(w.preferences.expandOutput, isFalse);
-    },
-  );
+  testWidgets('failure marks only the affected compact command', (t) async {
+    await start(t, running: true, warning: 'failed');
+    expect(find.textContaining('失败'), findsNothing);
+    expect(find.byIcon(Icons.more_horiz), findsNothing);
+    await tap(t, find.text('已运行 1 条命令'));
+    expect(find.text('执行失败'), findsOneWidget);
+    final row = find
+        .ancestor(of: find.text('flutter test'), matching: find.byType(InkWell))
+        .first;
+    expect(t.getSize(row).height, inInclusiveRange(35, 42));
+    expect(
+      find.descendant(of: row, matching: find.byIcon(Icons.chevron_right)),
+      findsNothing,
+    );
+    expect(
+      t.getTopLeft(find.byTooltip('收起过程预览')).dx -
+          t.getTopRight(find.text('已运行 1 条命令')).dx,
+      lessThan(12),
+    );
+    await tap(t, find.byTooltip('收起过程预览'));
+    expect(find.textContaining('失败'), findsNothing);
+  });
+  testWidgets('command details open in a sheet without inline copy controls', (
+    t,
+  ) async {
+    await start(t);
+    await tap(t, find.byKey(const ValueKey('展开思考与执行')));
+    await tap(t, find.byTooltip('展开过程预览'));
+    expect(find.text('flutter test'), findsOneWidget);
+    expect(find.text('全部通过'), findsNothing);
+    expect(find.byType(ActivityCopy), findsNothing);
+    await tap(t, find.text('flutter test'));
+    await t.pumpAndSettle();
+    expect(find.text('全部通过'), findsOneWidget);
+    expect(find.text('复制命令'), findsNothing);
+    expect(find.text('复制输出'), findsNothing);
+    expect(find.text('检查请求序号是否递增'), findsOneWidget);
+    expect(w.preferences.expandInput, isTrue);
+    expect(w.preferences.expandOutput, isTrue);
+  });
   for (final text in ['', '已有摘要']) {
     testWidgets('summary has no tool actions even if truncated: $text', (
       t,
     ) async {
       io.summary = {'text': text, 'truncated': true};
       await start(t, pure: true);
-      await tap(t, find.textContaining('展开思考与执行'));
+      await tap(t, find.byKey(const ValueKey('展开思考与执行')));
       expect(find.text('思考摘要'), findsNothing);
       expect(find.text('复制完整内容'), findsNothing);
       expect(find.text('查看完整步骤'), findsNothing);
@@ -531,7 +551,7 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
         expect(find.byTooltip('收起过程预览'), findsNothing);
         expect(find.byTooltip('展开过程预览'), findsNothing);
       }
-      await tap(t, find.byTooltip('完整详情'));
+      await tap(t, text.isEmpty ? find.byTooltip('完整详情') : find.text('完整详情'));
       expect(find.byTooltip('复制'), findsNothing);
       expect(find.text('复制完整内容'), findsNothing);
       expect(find.text('查看步骤全文'), findsOneWidget);
@@ -674,7 +694,9 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
       await w.remember(mark);
       await t.pumpWidget(MaterialApp(home: SessionWindow(reader, () {})));
       await t.pumpAndSettle();
-      await tap(t, find.textContaining('展开思考与执行'));
+      await tap(t, find.byKey(const ValueKey('展开思考与执行')));
+      expect(find.text('flutter test'), findsNothing);
+      await tap(t, find.byTooltip('展开过程预览'));
       expect(find.text('flutter test'), findsOneWidget);
       expect(
         io.calls.where((p) => p.contains('mode=process')).single,
@@ -706,7 +728,7 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
       MaterialApp(home: SideConversation(reader, initialPosition: saved)),
     );
     await t.pumpAndSettle();
-    expect(find.textContaining('展开思考与执行').hitTestable(), findsOneWidget);
+    expect(find.byKey(const ValueKey('展开思考与执行')).hitTestable(), findsOneWidget);
     expect(find.text('检查了缓存实现和读写路径'), findsNothing);
     expect(transport.writes, isEmpty);
     await t.pumpWidget(const SizedBox.shrink());
@@ -724,8 +746,9 @@ print(json.dumps(sync.read(t,'recent',limit=50)))
     final reader = SideReader(space, dir.find(SideFixture.saved)!);
     await t.pumpWidget(MaterialApp(home: SideConversation(reader)));
     await t.pumpAndSettle();
-    expect(find.textContaining('展开思考与执行'), findsOneWidget);
-    await tap(t, find.byTooltip('搜索侧聊内容'));
+    expect(find.byKey(const ValueKey('展开思考与执行')), findsOneWidget);
+    await tap(t, find.text('侧聊操作'));
+    await tap(t, find.text('搜索侧聊内容'));
     await t.enterText(find.byType(TextField), '检查了缓存');
     await t.pumpAndSettle();
     await tap(t, find.text('执行记录'));

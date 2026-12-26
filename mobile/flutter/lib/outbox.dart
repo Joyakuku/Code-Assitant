@@ -132,6 +132,7 @@ class Outbox {
     String key,
     Outbox next, {
     Map<String, String?>? source,
+    LocalMessage? toDraft,
     String? offlineEdit,
     bool clearEdit = false,
     Map<String, String?> route = const {},
@@ -139,6 +140,12 @@ class Outbox {
     final name = 'outbox:$key';
     if (damaged ||
         next.damaged ||
+        toDraft != null &&
+            (source == null ||
+                (source['draft'] ?? '').isNotEmpty ||
+                !items.contains(toDraft) ||
+                toDraft.state == MailState.checking ||
+                next.items.any((row) => row.id == toDraft.id)) ||
         !await io.replaceDraft(
           {
             name: raw,
@@ -152,7 +159,10 @@ class Outbox {
           {
             name: next.raw,
             if (clearEdit) 'offline-edit:$key': null,
-            if (source != null) ...{'draft:$key': null, 'quotes:$key': null},
+            if (source != null) ...{
+              'draft:$key': toDraft?.text,
+              'quotes:$key': null,
+            },
           },
         )) {
       throw StateError('本机待发或原草稿已变化，请重新打开核对');

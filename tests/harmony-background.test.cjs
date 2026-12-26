@@ -188,14 +188,15 @@ test('Index immediately stops network and write control, allowing only an existi
     });
     Object.assign(views,{selected:'root',root:'main-key',side:'side-key',rootView:()=>f.root,
       sideView:()=>{if(mode==='throwing-view')throw Error('detached');return f.side;}});
-    Object.assign(host,{runtime,windowTicket,workspaceOpen:true,connected:true,connectedAccount:{status:'valid'},
+    Object.assign(host,{resumeRecovery:{reset(){}},runtime,windowTicket,workspaceOpen:true,connected:true,connectedAccount:{status:'valid'},
       activeOrigin:'https://example.ts.net',targets:()=>views,backgroundSession:f.session,
       prefs:{enabled:()=>true,backgroundMode:()=>mode==='off'||mode==='always'?mode:'smart'},
       workspaceCurrent:()=>runtime.visible&&!runtime.blocked,clearLaunch:noop,guard:{generation:4},
       identity:{owns:()=>true,cancelResume:noop},streams:new Map([['root',{cancel:()=>events.push('cancel')}]]),
       queueWatches:new Map([['side',active=>events.push('queue:'+active)]]),receiveHint:noop,sideHint:noop,
       privateNet:{suspend:()=>events.push('suspend'),resume:()=>events.push('resume')},downloads:{pause:noop},
-      network:{stop:()=>events.push('stop'),start:async()=>{}},notifications:{visibility:v=>events.push('notify:'+v)},
+      networkRoute:'up:original',network:{available:true,route:'original',routeRevision:1,
+        stop:()=>events.push('stop'),start:async()=>1},notifications:{visibility:v=>events.push('notify:'+v)},
       updateForeground:noop,metrics:{begin:noop},resumeLocalReader:noop,checkLocalReading:()=>events.push('local'),
       startWorkspace:noop,resumePrivate:()=>events.push('verify'),notificationTap:noop});
     host.saveChat(f.root,[]);assert(commit(),mode);

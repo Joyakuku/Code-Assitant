@@ -1,6 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:code_assistant/main.dart';
+import 'package:code_assistant/answer_controls.dart';
+import 'package:code_assistant/document_reader.dart';
+import 'package:flutter/material.dart';
 import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/reading.dart';
 import 'package:code_assistant/answers.dart';
@@ -302,6 +305,74 @@ void main() {
       expect(io.ranges, isEmpty);
     },
   );
+  Future<void> renderReply(WidgetTester t) async {
+    for (
+      var i = 0;
+      i < 100 &&
+          (find.text('正在核对答复文件…').evaluate().isNotEmpty ||
+              find.byType(ReplyFilePage).evaluate().isEmpty);
+      i++
+    ) {
+      await t.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)),
+      );
+      await t.pump(const Duration(milliseconds: 30));
+    }
+    expect(find.text('正在核对答复文件…'), findsNothing);
+  }
+
+  testWidgets(
+    'verified file exposes source and filter, stale grant cannot export or follow a replacement',
+    (t) async {
+      await t.pumpWidget(MaterialApp(home: ReplyFilePage(source())));
+      await renderReply(t);
+      expect(find.byType(DocumentReader), findsOneWidget);
+      expect(find.byTooltip('另存答复文件'), findsOneWidget);
+      await t.tap(find.byTooltip('查看源码'));
+      await t.pumpAndSettle();
+      await t.enterText(find.byType(TextField), '后完成');
+      await t.pumpAndSettle();
+      expect(find.text('没有匹配的行'), findsOneWidget);
+      await t.enterText(find.byType(TextField), '滚动位置');
+      await t.pumpAndSettle();
+      expect(find.text('1 行'), findsOneWidget);
+      await t.tap(find.byTooltip('清除行筛选'));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('预览文档'));
+      await t.pumpAndSettle();
+      io.descriptor['id'] = '2' * 64;
+      await w.refresh();
+      await t.pumpAndSettle();
+      expect(find.text('答复已更新，请返回重新打开'), findsOneWidget);
+      expect(find.byTooltip('另存答复文件'), findsNothing);
+      final count = io.rangesRead;
+      await t.tap(find.text('重新读取'));
+      await t.pump();
+      expect(io.rangesRead, count);
+      expect(find.byType(DocumentReader), findsNothing);
+      expect(io.writes, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'validation failure removes save and explicit retry verifies original grant',
+    (t) async {
+      io.changed = true;
+      await t.pumpWidget(MaterialApp(home: ReplyFilePage(source())));
+      await renderReply(t);
+      expect(find.text('文件不可用或校验失败，请返回刷新后重试'), findsOneWidget);
+      expect(find.byTooltip('另存答复文件'), findsNothing);
+      final reads = io.rangesRead;
+      io.changed = false;
+      await t.tap(find.text('重新读取'));
+      await t.pump();
+      await renderReply(t);
+      expect(io.rangesRead, greaterThan(reads));
+      expect(find.byType(DocumentReader), findsOneWidget);
+      expect(find.byTooltip('另存答复文件'), findsOneWidget);
+      expect(io.writes, isEmpty);
+    },
+  );
   testWidgets('quote whole answer and open plain selection without writing', (
     t,
   ) async {
@@ -316,6 +387,10 @@ void main() {
     }
 
     await tap(find.byTooltip('更多答复操作'));
+    expect(find.text('复制完整答复'), findsOneWidget);
+    expect(find.text('答复文件 · notes.md'), findsOneWidget);
+    expect(find.text('查看引用路径'), findsNothing);
+    expect(find.text(ReplyFixture.path), findsNothing);
     await tap(find.text('选择文字'));
     expect(find.text('引用所选文字'), findsOneWidget);
     await t.pageBack();

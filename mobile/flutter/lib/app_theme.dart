@@ -1,6 +1,28 @@
 import 'preferences.dart';
 import 'package:flutter/material.dart';
 
+// Use the same surfaces online and while the original reader is reverified.
+BoxDecoration questionBubble(ColorScheme colors) => BoxDecoration(
+  color: colors.surfaceContainerLow,
+  borderRadius: BorderRadius.circular(18),
+);
+
+BoxDecoration composerSurface(ColorScheme colors) => BoxDecoration(
+  color: colors.brightness == Brightness.dark
+      ? colors.surfaceContainerLow
+      : colors.surface,
+  border: Border.all(color: colors.outlineVariant),
+  borderRadius: BorderRadius.circular(26),
+);
+
+ButtonStyle composerAction(ColorScheme colors, {bool paused = false}) =>
+    IconButton.styleFrom(
+      backgroundColor: paused
+          ? colors.surfaceContainerHighest
+          : colors.onSurface,
+      foregroundColor: paused ? colors.onSurfaceVariant : colors.surface,
+    );
+
 ThemeData theme(Brightness brightness) {
   final dark = brightness == Brightness.dark;
   final scheme =

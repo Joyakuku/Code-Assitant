@@ -131,9 +131,12 @@ class DraftAttachment {
     if (!checking || !canUpload(s)) throw StateError('无法确认附件目标');
     if (s.deep) {
       if (!_images.contains(row['expectedImage'])) throw StateError('图片类型无效');
+      final lock = s.requiresVersion
+          ? '&webVersion=${s.stateVersion}&account=${s.account}'
+          : '';
       return post
-          ? "${s.chat.route('uploads')}&id=$id&name=${encode(name)}"
-          : "${s.chat.route('uploads/$id/preview')}&download=1";
+          ? "${s.chat.route('uploads')}&id=$id&name=${encode(name)}$lock"
+          : "${s.chat.route('uploads/$id/preview')}&download=1$lock";
     }
     return "${s.chat.route('draft-upload')}&version=${s.meta['uploadVersion']}&id=$id${post ? '&name=${encode(name)}' : ''}";
   }

@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 import 'body_reader.dart';
 import 'gateway.dart';
 import 'transport.dart';
@@ -65,6 +64,44 @@ class RecentDelta {
       held[row['key']] = row;
     }
     return RecentDelta._(previous, held);
+  }
+
+  // Resume still returns the legacy mixed index. The new page must supply
+  // every cursor, process, event and grant. Only scalar public messages are
+  // eligible for a fresh key + version + type check in the new index.
+  static RecentDelta? _public(
+    Chat chat,
+    Snapshot previous,
+    Map<String, Json> retained,
+  ) {
+    if (previous.chat.key != chat.key ||
+        previous.account.isEmpty ||
+        previous.wire['readable'] == false ||
+        previous.meta['readable'] == false ||
+        previous.meta['loadingHistory'] == true ||
+        previous.wire['gaps'] == true ||
+        previous.wire['hasNewer'] == true) {
+      return null;
+    }
+    bool message(Json row) =>
+        (row['role'] == 'assistant' || row['role'] == 'user') &&
+        row['kind'] != 'processPage' &&
+        row['interaction'] != 'response' &&
+        row['processCursor'] == null &&
+        !str(row['key']).startsWith('process-');
+    final held = {...retain(previous, message)};
+    if (retained.isNotEmpty) {
+      // A warm commentary can be absent entirely from the mixed page.
+      // Never let a warm row override a newly observed row with the same ID.
+      final seen = rows(previous.wire['rows']).map((r) => r['key']).toSet();
+      for (final row in retained.values) {
+        if (held.length >= 100) break;
+        if (!seen.contains(row['key']) && message(row) && _valid(row)) {
+          held[row['key']] = row;
+        }
+      }
+    }
+    return held.isEmpty ? null : RecentDelta._(previous, held);
   }
 
   // Retain only scalar public display fields. Rows with attachments, tool
@@ -189,6 +226,8 @@ class RecentDelta {
     'effort',
     'processCount',
     'reasoningCount',
+    'processStats',
+    'planRevision',
     'processAlert',
   ];
   // Avoid serializing every scalar in the index. Keep wire equality for
@@ -321,35 +360,57 @@ extension DisplayRefresh on Gateway {
     Snapshot? previous,
     bool Function() current, {
     BodyShelf? bodies,
+    Map<String, Json> retained = const {},
+    bool observe = false,
   }) async {
-    final plan = RecentDelta.prepare(chat, previous);
+    final observation =
+        observe && supportsContinuity && chat.entry.id == 'codex'
+        ? '&continuity=1'
+        : '';
+    final recentQuery = 'mode=recent&limit=50$observation';
+    Future<Snapshot> complete() async =>
+        Snapshot(chat, await page(chat, recentQuery, current: current));
+    final sameProjection =
+        previous == null || previous.separateProse == separateProse(chat);
+    final plan = sameProjection
+        ? RecentDelta.prepare(chat, previous)
+        : RecentDelta._public(chat, previous, retained);
     if (plan == null) {
-      final full = await recent(chat);
+      final full = await complete();
       checkReading(full, previous);
       return full;
     }
-    final tail = BodyTail.offer(bodies, plan.previous);
-    final query = 'mode=recent&limit=50${plan.query}';
+    final tail = sameProjection ? BodyTail.offer(bodies, plan.previous) : null;
+    final query = '$recentQuery${plan.query}';
     Json wire;
     bool requested = tail != null;
     try {
-      wire = await page(chat, '$query${tail?.query ?? ''}');
-    } on HttpException catch (e) {
+      wire = await page(chat, '$query${tail?.query ?? ''}', current: current);
+    } on GatewayHttpFailure catch (e) {
+      if (!current()) rethrow;
+      if (e.cursorChanged) {
+        // Only the old cursor was rejected. Recheck the exact same target
+        // once without an index or body hint, leaving other readers alone.
+        final full = await complete();
+        if (!current()) throw StateError('已切换会话');
+        checkReading(full, previous);
+        return full;
+      }
       // A rolled-back gateway may no longer support this optional read hint.
-      if (!requested || !current() || e.message != '网关请求失败 (400)') rethrow;
+      if (!requested || e.status != 400 || e.denied) rethrow;
       requested = false;
-      wire = await page(chat, query);
+      wire = await page(chat, query, current: current);
     }
     if (!current()) throw StateError('已切换会话');
     final merged = plan.merge(chat, wire);
     if (merged != null) {
       if (requested) tail!.accept(merged);
-      bodies?.acceptUnchanged(plan.previous, merged);
+      if (sameProjection) bodies?.acceptUnchanged(plan.previous, merged);
       return merged;
     }
     // One ordinary read repairs an incomplete delta. Never merge partial
     // responses from the full-read fallback or use this path for writes.
-    final full = await recent(chat);
+    final full = await complete();
     checkReading(full, previous);
     if (!current() ||
         full.wire['notModified'] == true ||

@@ -5,7 +5,8 @@ import 'fixture.dart';
 
 class DesktopFixture extends Fixture {
   bool attached = false;
-  int? rejection;
+  int? rejection, afterRejection;
+  String? rejectionCode;
   Json changes = {}, grants = {}, after = {}, directoryChanges = {};
   Json response = {'ok': true, 'connected': true};
   int attachedReads = 0;
@@ -27,10 +28,15 @@ class DesktopFixture extends Fixture {
       bodies.add(body);
       if (!posted.isCompleted) posted.complete();
       await receipt?.future;
-      if (rejection != null) throw GatewayHttpFailure(rejection!);
+      if (rejection != null) {
+        throw GatewayHttpFailure(rejection!, code: rejectionCode);
+      }
       attached = true;
       if (lose) throw TimeoutException('unknown');
       return response;
+    }
+    if (attached && afterRejection != null && path == '/api/auth') {
+      throw GatewayHttpFailure(afterRejection!);
     }
     final data = obj(jsonDecode(jsonEncode(await super.request(path, body))));
 

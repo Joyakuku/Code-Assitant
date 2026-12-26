@@ -150,16 +150,17 @@ void main() {
       await w.refresh();
       await w.disconnect(pause: true);
       final local = w.launchReading!;
-      expect(local.mark?.key, 'question');
-      expect(local.mark?.offset, 0);
-      expect(local.rows.map((r) => r['text']), ['原始问题', '我的补充', '最终答复']);
+      expect(local.mark?.key, 'tail');
+      expect(local.mark?.offset, 637);
+      expect(local.rows.map((r) => r['text']), ['补充后的进度', '最终答复']);
       expect(local.mountedRows!.skip(32).map((r) => r['text']), [
         '原始问题',
+        '补充前的进度',
         '我的补充',
+        '补充后的进度',
         '最终答复',
       ]);
-      expect(local.rows.first['summary'], '思考与执行');
-      expect(local.encoded, isNot(contains('进度')));
+      expect(local.encoded, contains('补充后的进度'));
       expect(local.encoded, isNot(contains('已选答案')));
     },
   );
@@ -177,12 +178,14 @@ void main() {
       await w.older();
       expect(w.messages.where((r) => r['key'] == 'question'), hasLength(1));
       final page = w.saveScreen()!;
-      expect(page.rows.map((r) => r['text']).toList().reversed.take(3), [
+      expect(page.rows.map((r) => r['text']).toList().reversed.take(5), [
         '最终答复',
+        '补充后的进度',
         '我的补充',
+        '补充前的进度',
         '原始问题',
       ]);
-      expect(page.encoded, isNot(contains('进度')));
+      expect(page.encoded, contains('进度'));
       expect(page.encoded, isNot(contains('已选答案')));
     },
   );
@@ -448,7 +451,7 @@ void main() {
       final input = t.widget<TextField>(field).controller;
       final scroll = t.widget<CustomScrollView>(list).controller!.position;
       final editor = t.getRect(field), anchor = t.getRect(row);
-      final model = find.text('GPT-5 · high');
+      final model = find.text('GPT-5 · 高');
       final title = find.text(w.selected!.title);
       final project = find.text('Codex  ·  Atlas');
       final heading = t.getRect(title);
@@ -493,7 +496,7 @@ void main() {
       expect(t.getRect(model), controls);
       expect(find.byTooltip('发送'), findsNothing);
       expect(find.byTooltip('对话工具'), findsNothing);
-      expect(find.byIcon(Icons.grid_view_rounded), findsOneWidget);
+      expect(find.byKey(const ValueKey('composer-tools')), findsOneWidget);
       expect(w.view, isNull);
       await t.enterText(field, '本机新增输入');
       io.gate!.complete();
@@ -502,7 +505,7 @@ void main() {
       expect(t.getRect(model), controls);
       expect(t.getRect(project), subtitle);
       expect(find.byTooltip('取消连接'), findsNothing);
-      expect(find.byIcon(Icons.grid_view_rounded), findsOneWidget);
+      expect(find.byKey(const ValueKey('composer-tools')), findsOneWidget);
       expect(find.byTooltip('发送'), findsNothing);
       expect(io.reads, ['list']);
       io.directory!.complete();

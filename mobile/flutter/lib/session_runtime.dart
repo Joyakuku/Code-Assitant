@@ -53,7 +53,12 @@ extension SessionLifecycle on Workbench {
       if ((launchReading?.revision ?? 0) > 0) {
         _changedStartup();
       }
+    } else if (connected) {
+      _routeRecovery.wake();
+      _rootFeed?.verifyPending();
+      _background?.focusReturned();
     }
+    _resumeRetry?.focus();
     if (!picking || !pickerPaused) return true;
     unawaited(resumePicker());
     return false;

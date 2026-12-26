@@ -1,5 +1,6 @@
 import { codeParts, CodePart } from './ReadingCode';
 import { ArchiveAccount, ArchiveObject, OfflineArchive } from './OfflineArchive';
+import { url } from '@kit.ArkTS';
 
 // The gateway counts Unicode scalar values. Some ArkTS runtimes turn
 // Array.from(string) into UTF-16 units even for well-formed pairs.
@@ -51,9 +52,46 @@ export class ReadingSpan {
   kind: string;
   text: string;
   reference: string;
+  emphasis: string = '';
+  // A website never participates in the authenticated file index.
+  website: string = '';
   constructor(kind: string, text: string, reference: string = '') {
     this.kind = kind; this.text = text; this.reference = reference;
   }
+}
+
+export function readingWebsite(value: string): string {
+  if (!/^(?:https?:\/\/|www\.)/i.test(value) || value.length > 8192 ||
+      /[\s\\<>"\x60\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/.test(value) ||
+      /%(?:0[0-9a-f]|1[0-9a-f]|7f|5c)|%(?![0-9a-f]{2})/i.test(value)) { return ''; }
+  const short = /^www\./i.test(value);
+  const address = short ? 'https://' + value : value;
+  const authority = address.slice(address.indexOf('//') + 2).split(/[/?#]/)[0];
+  if (address.length > 8192 || !authority || /[@%]|:$/.test(authority)) { return ''; }
+  try {
+    const parsed = url.URL.parseURL(address);
+    const host = parsed.hostname;
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password ||
+        !host || host.length > 253 || (parsed.port && (Number(parsed.port) < 1 || Number(parsed.port) > 65535)) ||
+        (!host.includes(':') && !host.split('.').every((label: string) =>
+          /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) ||
+        (short && host.split('.').length < 3)) { return ''; }
+    return address;
+  } catch { return ''; }
+}
+
+// Keep matched parentheses in e.g. a wiki path, leaving the sentence's
+// closing delimiter and punctuation outside the selectable link.
+function bareWebsite(raw: string): string {
+  let round = 0, square = 0, end = 0;
+  for (; end < raw.length; end++) {
+    const ch = raw[end];
+    if (ch === '(') { round++; }
+    if (ch === '[') { square++; }
+    if ((ch === ')' && --round < 0) || (ch === ']' && --square < 0)) { break; }
+  }
+  while (end && '.,;:!?*_~'.includes(raw[end - 1])) { end--; }
+  return raw.slice(0, end);
 }
 
 // A display target is never a read grant. Only OnlineReader can associate
@@ -79,6 +117,20 @@ export class ReadingFile {
 export function readingLine(path: string): number {
   const line = /(?:#L|:)([1-9][0-9]{0,6})(?:-L?[1-9][0-9]{0,6})?$/.exec(path);
   return line ? Number(line[1]) : 0;
+}
+
+// A display label is not a grant. Keep the original destination intact for
+// row-level verification, selection of a line and copying the exact path.
+export function fileReferenceLabel(title: string, target: string): string {
+  const line = readingLine(target);
+  const name = (target.split(/[\\/]/).pop() || target).replace(/(?:#L|:)[1-9][0-9]{0,6}(?:-L?[1-9][0-9]{0,6})?$/, '');
+  const label = !title || title === target || title === target.split(/[\\/]/).pop() ? name || title || target : title;
+  if (!line) { return label; }
+  // The confirmed destination owns the line number. A previous display
+  // caption must not point the reader to a different line or duplicate it.
+  const hint = /(?:[（(]\s*(?:line\s*|L|第\s*)?\d+(?:-L?\d+)?(?:\s*行)?\s*[）)]|(?:#L|:)\d+(?:-L?\d+)?|(?:^|\s)(?:line\s+|L)\d+(?:-L?\d+)?|第\s*\d+\s*行)$/i;
+  const stem = label.replace(hint, '').trimEnd().replace(hint, '').trimEnd();
+  return (!stem || /^\d+$/.test(stem) ? name || label : stem) + ' (line ' + line + ')';
 }
 
 // Markdown permits padding inside parentheses. Only remove horizontal
@@ -130,6 +182,11 @@ export class ReadingBlock {
   widths: number[] = [];
   spans: ReadingSpan[] = [];
   visible: string;
+  // One inline image occupies one UTF-16 selection position in ArkUI.
+  selectable: string = '';
+  // Only synthetic ImageSpan slots are excluded from a quote. A user's
+  // literal U+FFFC can occur beside one in the same selectable paragraph.
+  fileIcons?: number[];
   // Published code blocks are immutable. Keep tokens only as long as the block.
   private highlighted: CodePart[] | null = null;
   tokens(): CodePart[] {
@@ -140,7 +197,7 @@ export class ReadingBlock {
     this.kind = kind; this.text = text; this.label = label; this.visible = text;
     if (kind === 'code' || kind === 'table' || kind === 'literal' || text.length > 16000 ||
         text.includes('|') && text.includes('\n') || /\x60\x60/.test(text)) { return; }
-    if (text.includes('](') || text.includes(':codex-file-citation{')) {
+    if (text.includes('](') || text.includes(':codex-file-citation{') || /https?:\/\/|www\./i.test(text)) {
       if (this.links(text)) { return; }
     }
     if (kind === 'user' || text.length > 6000 || /[\\\[\]<>]|\*\*\*/.test(text)) { return; }
@@ -148,7 +205,8 @@ export class ReadingBlock {
   }
   private links(text: string): boolean {
     // Consume code before links. Keep unsupported/partial syntax literal.
-    const tokens = /\x60[^\x60\n]*\x60|!?\[([^\[\]\n]*)\]\([ \t]*(?:<([^>\n]+)>[ \t]*|((?:[^()\n<>]|\([^()\n]*\))+))\)|:codex-file-citation\{[^{}\n]*\}/g;
+    const tokens = /\x60[^\x60\n]*\x60|!?\[([^\[\]\n]*)\]\([ \t]*(?:<([^>\n]+)>[ \t]*|((?:[^()\n<>]|\([^()\n]*\))+))\)|:codex-file-citation\{[^{}\n]*\}|((?:https?:\/\/|www\.)[^\s<>"'\x60{}|，。；：？！、（）【】《》「」『』“”‘’…]+)/gi;
+    const source = this.kind === 'user' && /https?:\/\/|www\./i.test(text);
     const spans: ReadingSpan[] = [];
     let at = 0, found = false, part = tokens.exec(text);
     const append = (raw: string): void => {
@@ -161,21 +219,63 @@ export class ReadingBlock {
     while (part) {
       const prefix = text.slice(at, part.index);
       if (prefix.includes('\x60') || spans.length > 48) { return false; }
-      append(prefix);
       const raw = part[0], image = raw.startsWith('!');
-      const path = raw.startsWith(':') ? citationPath(raw) : part[2] || readingDestination(part[3] || '');
-      if (raw.startsWith('\x60') || prefix.endsWith('\\') || !readingPath(path)) { append(raw); }
+      const bare = part[4] ? bareWebsite(raw) : '';
+      const path = bare || (raw.startsWith(':') ? citationPath(raw) : part[2] || readingDestination(part[3] || ''));
+      const escaped = prefix.endsWith('\\') || !!bare &&
+        (/[a-z0-9_@./:+%=\[-]$/i.test(prefix) || /\]\([ \t]*<?$/.test(prefix));
+      const website = !escaped && !image && !raw.startsWith(':') ? readingWebsite(path) : '';
+      // Interpret wrappers only after classifying a real Markdown file
+      // token. Formatting never changes the path or creates an extra link.
+      const local = !website && !bare && !raw.startsWith('\x60') && !escaped && readingPath(path);
+      const decorate = local && !image && this.kind !== 'user';
+      let wrapper = '';
+      if (decorate) {
+        for (const marker of ['**', '~~', '*']) {
+          const before = prefix.length - marker.length;
+          if (prefix.endsWith(marker) && text.startsWith(marker, tokens.lastIndex) &&
+              prefix.charAt(before - 1) !== marker[0] && prefix.charAt(before - 1) !== '\\' &&
+              text.charAt(tokens.lastIndex + marker.length) !== marker[0]) {
+            wrapper = marker; tokens.lastIndex += marker.length; break;
+          }
+        }
+      }
+      append(wrapper ? prefix.slice(0, -wrapper.length) : prefix);
+      if (website) {
+        const link = new ReadingSpan('website', bare || (source ? raw : (part[1] || '').trim() || path));
+        link.website = website; spans.push(link); found = true;
+        if (bare) { tokens.lastIndex = part.index + bare.length; }
+      } else if (!local) { append(raw); }
       else {
         const name = path.split(/[\\/]/).pop() || path;
-        let label = (part[1] || '').trim().replace(/^\x60([^\x60]+)\x60$/, '$1');
+        let label = (part[1] || '').trim();
+        if (decorate && !wrapper) {
+          const inner = /^(\*\*|~~|\*)([^*~\n]+)\1$/.exec(label);
+          if (inner && inner[2] === inner[2].trim()) { wrapper = inner[1]; label = inner[2]; }
+        }
+        label = label.replace(/^\x60([^\x60]+)\x60$/, '$1');
         if (!label || label === path) { label = name; }
-        spans.push(new ReadingSpan(image ? 'image' : 'link', label, path)); found = true;
+        const link = new ReadingSpan(image ? 'image' : 'link',
+          source ? raw : image ? label : fileReferenceLabel(label, path), path);
+        link.emphasis = wrapper === '**' ? 'bold' : wrapper === '*' ? 'italic' : wrapper ? 'strike' : '';
+        spans.push(link); found = true;
       }
       at = tokens.lastIndex; part = tokens.exec(text);
     }
     append(text.slice(at));
     if (!found || spans.length > 50) { return false; }
     this.spans = spans; this.visible = spans.map((span: ReadingSpan) => span.text).join('');
+    if (spans.some((span: ReadingSpan) => span.kind === 'link' && !!span.reference)) {
+      const icons: number[] = [];
+      let offset = 0;
+      this.selectable = spans.map((span: ReadingSpan): string => {
+        const icon = span.kind === 'link' && !!span.reference;
+        if (icon) { icons.push(offset); offset++; }
+        offset += span.text.length;
+        return (icon ? '\uFFFC' : '') + span.text;
+      }).join('');
+      this.fileIcons = icons;
+    }
     return true;
   }
   private format(text: string): void {
@@ -415,23 +515,97 @@ export function eventSummary(row: ArchiveObject): string {
       String(files.length) + ' 个文件  +' + String(added) + '  −' + String(removed);
   }
   if (role !== 'activity') { return ''; }
-  if (kind === 'contextCompaction') { return field(row, 'title') || '已整理上下文'; }
+  if (kind === 'contextCompaction') { return field(row, 'text').trim() || field(row, 'title') || '已整理上下文'; }
   const event = row['agentEvent'] as ArchiveObject;
   const agents = event?.['agents'] as ArchiveObject[];
   if (!Array.isArray(agents) || !agents.length || agents.length > 128) { return ''; }
   const action = field(event, 'event');
   if (!['started', 'completed', 'interrupted', 'observed', 'interacted'].includes(action)) { return ''; }
   const names: string[] = [];
+  // A collaboration call may observe a completed recipient. Keep its operation
+  // and detail route. Completion itself belongs to the transient capsule.
+  const tool = action === 'observed' && kind === 'collabAgentToolCall' ? field(row, 'toolName') : '';
+  const operation = tool === 'wait' || tool === 'wait_agent' ? '等待子智能体' :
+    tool === 'spawnAgent' || tool === 'spawn_agent' ? '启动子智能体' :
+    tool === 'sendInput' || tool === 'send_input' ? '发送输入' : '协作记录';
   for (const agent of agents) {
     if (!agent || !field(agent, 'name')) { return ''; }
     const name = field(agent, 'name').split('/').filter((part: string) => !!part).pop() || '子智能体';
     const status = action === 'observed' ? field(agent, 'status') : action;
+    if (action === 'observed' && kind === 'collabAgentToolCall' && status !== 'errored') {
+      names.push(operation + ' · ' + name.slice(0, 256));
+      continue;
+    }
     const label = status === 'completed' ? '已完成' : status === 'started' ? '已启动' :
       status === 'interrupted' || status === 'shutdown' ? '已停止' : status === 'running' ? '当时运行中' :
       status === 'pendingInit' ? '等待启动' : status === 'errored' ? '失败' : status === 'interacted' ? '协作记录' : '状态未知';
     names.push(name.slice(0, 256) + ' · ' + label);
   }
   return names.join('\n');
+}
+
+// Immutable evidence from the wire. No message body or gateway credentials
+// are retained by the foreground notice tracker.
+export class AgentSignal {
+  id: string;
+  name: string;
+  state: string;
+  constructor(id: string, name: string, state: string) {
+    this.id = id; this.name = name; this.state = state;
+  }
+}
+
+function noticeTitle(action: string): string {
+  if (action === 'started') { return '已启动子智能体'; }
+  if (action === 'completed') { return '子智能体已完成'; }
+  if (action === 'interrupted') { return '子智能体已停止'; }
+  return action === 'interacted' ? '与子智能体协作' : '';
+}
+
+function consistentNotice(action: string, item: ArchiveObject): boolean {
+  const status = field(item, 'status');
+  return !item['status'] || ['completed', 'success', 'succeeded'].includes(status) ||
+    (action === 'started' && ['running', 'pendingInit', 'started', 'inProgress'].includes(status)) ||
+    (action === 'interrupted' && ['interrupted', 'shutdown', 'stopped'].includes(status));
+}
+
+function agentSignals(row: ArchiveObject): AgentSignal[] | null {
+  const event = row['agentEvent'] as ArchiveObject, agents = event?.['agents'] as ArchiveObject[];
+  if (row['role'] !== 'activity' || !Array.isArray(agents) || !agents.length || agents.length > 128) { return null; }
+  const action = field(event, 'event');
+  const observed = row['kind'] === 'collabAgentToolCall' && action === 'observed';
+  if (!observed && (row['kind'] !== 'subAgentActivity' || agents.length !== 1 ||
+    !noticeTitle(action) || !consistentNotice(action, row) || !consistentNotice(action, event))) { return null; }
+  const result: AgentSignal[] = [], seen = new Set<string>();
+  for (const agent of agents) {
+    if (!agent || typeof agent !== 'object' || (!observed && !consistentNotice(action, agent))) { return null; }
+    const id = field(agent, 'id'), name = field(agent, 'name').trim();
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id) || seen.has(id.toLowerCase()) ||
+      !name || name.length > 512 || /[\u0000-\u001f\u007f]/.test(name)) { return null; }
+    seen.add(id.toLowerCase());
+    const label = name.split('/').filter((part: string) => !!part.trim()).pop()?.trim() || '子智能体';
+    result.push(new AgentSignal(id, label, observed ? field(agent, 'status') : action));
+  }
+  return result;
+}
+
+function pureAgentNotice(row: ArchiveObject, signals: AgentSignal[] | null): boolean {
+  if (row['kind'] !== 'subAgentActivity' || signals?.length !== 1 || row['truncated'] === true ||
+      row['text'] || row['turnError'] || (row['title'] && row['title'] !== noticeTitle(signals[0].state)) ||
+      (row['activityType'] && row['activityType'] !== 'agent') ||
+      !field(row, 'key') || !field(row, 'version') || !field(row, 'turnId')) { return false; }
+  // sync.cursors supplies this alias on every non-process row, even when
+  // no detail exists. A foreign cursor or real payload still needs a row.
+  const cursor = row['detailCursor'];
+  if ((cursor !== undefined && cursor !== null && cursor !== '' && cursor !== row['key']) ||
+      row['hasDetail'] === true || (row['id'] && row['id'] !== row['key'])) { return false; }
+  for (const name of ['error', 'alert', 'processAlert', 'interaction', 'requestId', 'requests', 'toolName',
+    'commandActions', 'input', 'output', 'processCursor', 'attachments', 'fileSummary', 'activityFiles', 'changes',
+    'steps', 'textRef', 'activityInputLength', 'activityOutputOffset']) {
+    const value = row[name];
+    if (value && !(Array.isArray(value) && value.length === 0)) { return false; }
+  }
+  return true;
 }
 
 export class ReadingChange {
@@ -458,15 +632,34 @@ function recordedChanges(record: ArchiveObject, summary: string): ReadingChange[
   return result;
 }
 
+// Keep the clock separate from the normalized milliseconds. Missing evidence
+// can be supplied by another row, but a bad endpoint or mixed clocks cannot.
+const relativeClock = 1, epochClock = 2, invalidClock = relativeClock | epochClock;
+const turnIso = /^(\d{4})-(\d\d)-(\d\d)T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+
 function turnInstant(value: Object | null | undefined): number {
-  const time = typeof value === 'number' ? value : typeof value === 'string' &&
-    /^\d{4}-\d\d-\d\dT.*(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) : 0;
-  // Desktop uses Unix seconds, native snapshots may carry epoch milliseconds.
-  if (time >= 1000000000 && time < 10000000000) { return Math.round(time * 1000); }
-  return Number.isFinite(time) && time > 0 && Number.isFinite(new Date(time).getTime()) ? time : 0;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 1 || value > 253402300799999) { return 0; }
+    return value >= 1000000000 && value < 10000000000 ? Math.round(value * 1000) : Math.trunc(value);
+  }
+  if (typeof value !== 'string' || value.length > 64) { return 0; }
+  const parts = turnIso.exec(value);
+  if (!parts || parts[0].length !== value.length) { return 0; }
+  const month = Number(parts[2]), day = Number(parts[3]);
+  if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(Number(parts[1]), month, 0)).getUTCDate()) { return 0; }
+  const time = Date.parse(value);
+  return time > 0 ? time : 0;
+}
+
+function clockOf(value: Object | null | undefined, millis: number): number {
+  if (value === null || value === undefined) { return 0; }
+  if (!millis) { return invalidClock; }
+  return typeof value === 'number' && value < 1000000000 ? relativeClock : epochClock;
 }
 
 export class ReadingRow {
+  agentSignals: AgentSignal[] | null = null;
+  noticeOnly: boolean = false;
   key: string;
   version: string;
   role: string;
@@ -542,7 +735,7 @@ export class ReadingRow {
       this.phase === old.phase && this.kind === old.kind && this.order === old.order &&
       this.turnStatus === old.turnStatus && this.status === old.status && this.turnOpen === old.turnOpen &&
       this.completionKnown === old.completionKnown && this.completed === old.completed &&
-      this.turnStartedAt === old.turnStartedAt && this.turnCompletedAt === old.turnCompletedAt &&
+      this.turnClock === old.turnClock && this.turnStartedAt === old.turnStartedAt && this.turnCompletedAt === old.turnCompletedAt &&
       this.messageTime === old.messageTime && this.answer === old.answer;
   }
   private streaming(): boolean {
@@ -605,7 +798,7 @@ export class ReadingRow {
       'turnCompletionKnown': this.completionKnown, 'status': this.status } as ArchiveObject);
     view.liveDisplay = true; view.enteringReply = entering;
     view.messageTime = this.messageTime; view.turnOpen = this.turnOpen;
-    view.turnStartedAt = this.turnStartedAt; view.turnCompletedAt = this.turnCompletedAt;
+    view.turnClock = this.turnClock; view.turnStartedAt = this.turnStartedAt; view.turnCompletedAt = this.turnCompletedAt;
     return view;
   }
   appendTail(next: ReadingRow, animate: boolean = true): boolean {
@@ -626,6 +819,7 @@ export class ReadingRow {
   previewDisclosure: boolean = false;
   turnStartedAt: number = 0;
   turnCompletedAt: number = 0;
+  turnClock: number = 0;
   changes: ReadingChange[] = [];
   toolName: string = '';
   netChanges: boolean = false;
@@ -652,7 +846,7 @@ export class ReadingRow {
     }
     if (!old.sections.length) {
       this.pendingSections = old.pendingSections;
-      this.activityLabel = old.activityLabel;
+      if (!this.activityLabel && !this.stepsOnly) { this.activityLabel = old.activityLabel; }
       return;
     }
     for (const part of old.sections) {
@@ -661,9 +855,12 @@ export class ReadingRow {
         const display = new ReadingRow({ 'key': part.key, 'turnId': this.turn } as ArchiveObject, 'process');
         display.alert = part.alert; display.ended = part.ended;
         display.count = part.count; display.reasoningCount = part.reasoningCount;
-        display.activityLabel = part.alert === 'failed' ? '执行记录 · 有失败步骤' : part.alert === 'approval' ? '审批记录' :
+        display.activityLabel = part.alert === 'approval' ? '审批记录' :
           part.activityLabel || processSummary(groupProcessSteps(part.inlineSteps), part.ended);
         this.pendingSections.push(display);
+      } else if (part.kind === 'contextCompaction' && part.role === 'event') {
+        this.pendingSections.push(new ReadingRow({ 'key': part.key, 'turnId': this.turn, 'role': 'activity',
+          'kind': part.kind, 'version': part.version } as ArchiveObject));
       } else if ((part.role === 'assistant' || (part.role === 'user' && part.response)) && part.text.trim()) {
         // A process preview may contain only the first 1200 bytes of a
         // paragraph. Losing the next detail request must not erase that
@@ -689,12 +886,16 @@ export class ReadingRow {
       part.alert = steps.some((row: ReadingRow) => ['pendingApproval', 'waitingForApproval'].includes(row.status)) ?
         'approval' : steps.some((row: ReadingRow) => ['failed', 'error', 'errored'].includes(row.status)) ? 'failed' : '';
       part.inlineSteps = steps;
+      part.reasoningCount = steps.filter((step: ReadingRow) => step.kind === 'reasoning' || step.role === 'reasoning').length;
       const groups = groupProcessSteps(visibleProcessSteps(steps));
       if (groups.length) { part.activityLabel = processSummary(groups, part.ended); }
       sections.push(part); steps = [];
     };
     for (const row of rows) {
-      if (row.response && row.role === 'user' && row.key && row.responseTurn === this.turn &&
+      if (row.kind === 'contextCompaction' && row.role === 'event' && row.key && row.turn === this.turn) {
+        flush(true);
+        sections.push(row); boundary = this.key + ':' + row.key;
+      } else if (row.response && row.role === 'user' && row.key && row.responseTurn === this.turn &&
           (row.text.trim() || row.attachments.length || row.truncated)) {
         flush(true);
         sections.push(row); boundary = this.key + ':' + row.key;
@@ -702,7 +903,9 @@ export class ReadingRow {
           !['reasoning', 'loading', 'placeholder', 'contextCompaction', 'commandExecution'].includes(row.kind)) {
         flush(true);
         sections.push(row); boundary = this.key + ':' + row.key;
-      } else { steps.push(row); }
+      } else {
+        steps.push(row);
+      }
     }
     if (!sections.length) { return false; }
     flush(false);
@@ -942,8 +1145,10 @@ export class ReadingRow {
     this.promptQuestion = record['interaction'] === 'question';
     this.turn = this.response ? '' : field(record, 'turnId');
     this.responseTurn = this.response ? field(record, 'turnId') : '';
-    this.turnStartedAt = turnInstant(record['turnStartedAt']);
-    this.turnCompletedAt = turnInstant(record['turnCompletedAt']);
+    const start = record['turnStartedAt'], end = record['turnCompletedAt'];
+    this.turnStartedAt = turnInstant(start);
+    this.turnCompletedAt = turnInstant(end);
+    this.turnClock = clockOf(start, this.turnStartedAt) | clockOf(end, this.turnCompletedAt);
     this.toolName = field(record, 'toolName');
     this.netChanges = (record['fileSummary'] as ArchiveObject)?.['basis'] === 'net';
     this.activityType = field(record, 'activityType');
@@ -979,6 +1184,16 @@ export class ReadingRow {
     }
     const count = record['processCount'] as number;
     this.count = Number.isSafeInteger(count) && count > 0 ? count : 0;
+    const stats = record['processStats'] as ArchiveObject;
+    if (this.stepsOnly && stats && typeof stats === 'object') {
+      const commands = Number(stats['commands'] || 0), searches = Number(stats['searches'] || 0);
+      const pages = Number(stats['pages'] || 0), images = Number(stats['images'] || 0);
+      const files = Number(stats['files'] || 0), running = Number(stats['running'] || 0);
+      if ([commands, searches, pages, images, files, running].every((n: number) => Number.isSafeInteger(n) && n >= 0) &&
+          commands + searches + pages + images + running <= this.count && files <= 512 * this.count) {
+        this.activityLabel = activityCounts(files, commands, running > 0, searches, pages, images).join('，');
+      }
+    }
     const reasoning = record['reasoningCount'] as number;
     this.reasoningCount = this.count && Number.isSafeInteger(reasoning) && reasoning >= 0 && reasoning <= this.count ? reasoning : -1;
     this.synced = Number(record['syncedAt'] || 0);
@@ -988,8 +1203,16 @@ export class ReadingRow {
     this.order = Number(record['order'] || 0);
     const summary = !type ? eventSummary(record) : '';
     if (summary) { this.role = 'event'; }
+    if (!type && record['agentEvent']) {
+      this.agentSignals = agentSignals(record);
+      this.noticeOnly = pureAgentNotice(record, this.agentSignals);
+    }
     this.changes = recordedChanges(record, summary);
     this.text = summary || field(record, 'text') || field(record, 'title');
+    if (summary && record['agentEvent'] && field(record, 'text').trim()) {
+      // An event with real content is still a readable activity.
+      this.role = 'activity'; this.text = field(record, 'text');
+    }
     this.truncated = record['truncated'] === true;
     // The existing gateway formats a single response as question LF answer.
     // Preserve ambiguous multiline records, partial pages and old text as-is.
@@ -1144,32 +1367,53 @@ export class ProcessStepGroup {
 }
 
 export function visibleProcessSteps(rows: ReadingRow[]): ReadingRow[] {
-  return rows.filter((row: ReadingRow) => !!row.text.trim() || row.attachments.length > 0 || !!row.changes?.length ||
+  return rows.filter((row: ReadingRow) => !row.noticeOnly &&
+    (!!row.text.trim() || row.attachments.length > 0 || !!row.changes?.length ||
     (row.bodyRole || row.role) === 'error' || !!row.alert ||
-    ['failed', 'error', 'errored', 'pendingApproval', 'waitingForApproval'].includes(row.status));
+    ['failed', 'error', 'errored', 'pendingApproval', 'waitingForApproval'].includes(row.status)));
+}
+
+function activityCounts(files: number, commands: number, running: boolean, searches: number,
+  pages: number, images: number): string[] {
+  const labels: string[] = [];
+  if (files) { labels.push('已编辑 ' + files + ' 个文件'); }
+  if (commands) { labels.push('已运行 ' + commands + ' 条命令'); }
+  if (running) { labels.push('正在运行命令'); }
+  if (searches) { labels.push('已搜索网页 ' + searches + ' 次'); }
+  if (pages) { labels.push('已浏览网页 ' + pages + ' 次'); }
+  if (images) { labels.push('已查看 ' + images + ' 张图像'); }
+  return labels;
 }
 
 export function processSummary(groups: ProcessStepGroup[], ended: boolean): string {
-  let commands = 0, thinking = false, running = false, others = 0;
+  let commands = 0, searches = 0, pages = 0, images = 0;
+  let thinking = false, running = false, fileEvent = false;
+  const paths = new Set<string>();
+  const others: ProcessStepGroup[] = [];
   for (const group of groups) {
-    if (group.category === 'reasoning' || group.category === 'pause') { thinking = true; }
-    else if (group.category === 'command') {
-      commands += group.rows.length;
-      running = running || group.rows.some((step: ReadingRow) => ['inProgress', 'running', 'started'].includes(step.status));
-    } else { others += group.rows.length; }
+    for (const row of group.rows) {
+      if (row.kind === 'reasoning' || row.role === 'reasoning') { thinking = true; }
+      else if (row.activityType === 'web-read') { pages++; }
+      else if (row.activityType === 'web-search' || row.kind === 'webSearch') { searches++; }
+      else if (['ImageView', 'imageView'].includes(row.kind)) { images++; }
+      else if (row.command) {
+        if (!ended && ['inProgress', 'running', 'started'].includes(row.status)) { running = true; }
+        else { commands++; }
+      } else if (row.kind === 'fileChange' || row.kind === 'FileChange' || row.activityType.startsWith('file-')) {
+        fileEvent = true;
+        if (!row.status || ['completed', 'success', 'succeeded'].includes(row.status)) {
+          for (const file of row.changes) { paths.add(file.path); }
+        }
+      } else { others.push(new ProcessStepGroup(row, group.category)); }
+    }
   }
-  const labels: string[] = [];
-  if (commands) {
-    labels.push(running && !ended ? '正在运行命令' :
-      commands > 1 ? '运行了 ' + commands + ' 条命令' : '运行了命令');
+  const labels = activityCounts(paths.size, commands, running, searches, pages, images);
+  if (fileEvent && !paths.size) { labels.unshift('文件变更'); }
+  if (!labels.length && others.length) {
+    labels.push(others.length === 1 && others[0].category ? others[0].title() : '执行了 ' + others.length + ' 项操作');
   }
-  if (others) {
-    const extra = groups.filter((group: ProcessStepGroup) =>
-      !['command', 'reasoning', 'pause'].includes(group.category));
-    labels.push(extra.length === 1 && extra[0].category ? extra[0].title() : '执行了 ' + others + ' 项操作');
-  }
-  if (thinking) { labels.push('思考摘要'); }
-  return labels.join(' · ') || (ended ? '执行记录' : '执行过程');
+  if (!labels.length && thinking) { labels.push('思考摘要'); }
+  return labels.join('，') || (ended ? '执行记录' : '执行过程');
 }
 
 // Group only adjacent operations. Never infer a command's purpose by parsing
@@ -1201,20 +1445,20 @@ export function groupProcessSteps(rows: ReadingRow[]): ProcessStepGroup[] {
   return groups;
 }
 
-function elapsedTurn(rows: ReadingRow[]): string {
-  let start = 0, end = 0;
+function elapsedTurn(question: ReadingRow, rows: ReadingRow[]): string {
+  let start = question.turnStartedAt, end = question.turnCompletedAt, clock = question.turnClock;
   for (const row of rows) {
-    if ((start && row.turnStartedAt && start !== row.turnStartedAt) ||
-        (end && row.turnCompletedAt && end !== row.turnCompletedAt)) { return '思考与执行'; }
+    clock |= row.turnClock;
+    if (clock === invalidClock || (start && row.turnStartedAt && start !== row.turnStartedAt) ||
+        (end && row.turnCompletedAt && end !== row.turnCompletedAt)) { return ''; }
     start = start || row.turnStartedAt; end = end || row.turnCompletedAt;
   }
-  if (!start || !end || end < start) { return '思考与执行'; }
+  if (!start || !end || end < start) { return ''; }
   const seconds = Math.floor((end - start) / 1000);
   if (!seconds) { return '用时不到 1 秒'; }
   const hours = Math.floor(seconds / 3600), minutes = Math.floor(seconds / 60) % 60, rest = seconds % 60;
-  if (seconds < 60) { return '用时 ' + seconds + '秒'; }
-  return ('用时 ' + (hours ? hours + 'h ' : '') + (minutes ? minutes + 'm ' : '') +
-    (rest ? rest + 's' : '')).trimEnd();
+  return ('用时 ' + (hours ? hours + ' 小时 ' : '') + (minutes ? minutes + ' 分 ' : '') +
+    (rest ? rest + ' 秒' : '')).trimEnd();
 }
 
 // A command can fail and be retried in a successful turn. Keep its error
@@ -1247,18 +1491,7 @@ export function foldReadingTurns(rows: ReadingRow[], choices: ProcessChoices, se
     for (const row of work) { row.turnOpen = false; }
     const last = work.findIndex((row: ReadingRow) => !!row.answer && row.role === 'assistant' && row.completed &&
       row.phase === 'final_answer' && !row.truncated);
-    if (last === 0 && work.length === 1 && question.key && question.completionKnown && !unsafeStep(question) &&
-        !unsafeStep(work[0]) && question.turnStartedAt && work[0].turnCompletedAt) {
-      // An older gateway may deliver only the two endpoints of a turn.
-      // Never offer an empty disclosure, nor synthesize tool records.
-      const elapsed = elapsedTurn([question, work[0]]);
-      if (elapsed.startsWith('用时 ')) {
-        const timer = new ReadingRow({ 'key': 'turn-summary:' + question.key, 'turnId': question.turn,
-          'text': elapsed, 'turnStatus': 'completed' } as ArchiveObject, 'turnSummary');
-        timer.timingOnly = true; result.push(timer);
-      }
-    }
-    if (last < 1 || unsafeStep(question) || !question.completionKnown || !question.key ||
+    if (last < 0 || unsafeStep(question) || !question.completionKnown || !question.key ||
         (question.turnStatus && question.turnStatus !== 'completed') ||
         work.some((row: ReadingRow) => blocksDisclosure(row) || !row.completionKnown ||
           row.turnStatus !== 'completed' ||
@@ -1272,22 +1505,31 @@ export function foldReadingTurns(rows: ReadingRow[], choices: ProcessChoices, se
       if (prior.role !== 'assistant' || prior.phase !== 'final_answer' || !prior.completed || prior.truncated) { break; }
       first = n;
     }
-    if (first < 1 || work.slice(first, last + 1).filter((row: ReadingRow) => row.role === 'assistant')
-        .map((row: ReadingRow) => row.text).join('\n\n') !== work[last].answer ||
-        !work.slice(0, first).some((row: ReadingRow) =>
-        row.role === 'process' || row.response || row.phase === 'commentary' || row.kind === 'plan' || row.kind === 'imageGeneration')) {
+    const answer = first === last ? work[last].text : work.slice(first, last + 1)
+      .filter((row: ReadingRow) => row.role === 'assistant').map((row: ReadingRow) => row.text).join('\n\n');
+    if (answer !== work[last].answer) {
       result.push(...work); continue;
     }
+    const collapsible = first > 0 && work.slice(0, first).some((row: ReadingRow) =>
+      row.role === 'process' || row.response || row.kind === 'plan' ||
+      row.kind === 'contextCompaction' || row.kind === 'imageGeneration');
+    const elapsed = elapsedTurn(question, work);
+    if (!collapsible && !elapsed) { result.push(...work); continue; }
     const summary = new ReadingRow({ 'key': 'turn-summary:' + question.key, 'turnId': question.turn,
-      'text': elapsedTurn([question].concat(work)), 'turnStatus': 'completed' } as ArchiveObject, 'turnSummary');
+      'text': elapsed || '思考与执行', 'turnStatus': 'completed' } as ArchiveObject, 'turnSummary');
+    if (!collapsible) {
+      summary.timingOnly = true; result.push(summary);
+      result.push(...work); continue;
+    }
     summary.turnOpen = choices.turnExpanded(session, online, summary);
-    if (summary.turnOpen) { result.push(summary); }
+    result.push(summary);
     for (let n = 0; n < first; n++) {
       const row = work[n];
       row.turnOpen = summary.turnOpen;
-      if (summary.turnOpen || row.promptQuestion || row.questionMirror || row.changes.length || (row.role === 'user' && !row.response)) { result.push(row); }
+      if (summary.turnOpen || row.promptQuestion || row.questionMirror || row.changes.length ||
+          (row.role === 'assistant' && row.phase === 'commentary') ||
+          (row.role === 'user' && !row.response)) { result.push(row); }
     }
-    if (!summary.turnOpen) { result.push(summary); }
     result.push(...work.slice(first));
   }
   return result;
@@ -1301,6 +1543,7 @@ export class ReadingRoute {
   cursor: string;
   wideChunk: boolean = false;
   inlineProcess: boolean = false;
+  bridgeGap: boolean = false;
   rangeStart: string = '';
   rangeEnd: string = '';
   bodyKind: string = '';
@@ -1369,6 +1612,9 @@ export class ReadingStyle {
     const size = raw['fontSize'];
     if (typeof size === 'number' && ReadingStyle.validSize(String(size))) { values['fontSize'] = String(size); }
     if (ReadingStyle.validSize(local?.['fontSize'])) { values['fontSize'] = local['fontSize']; }
+    for (const key of ['wrapBlocks', 'expandActivities']) {
+      if (local?.[key] === 'on' || local?.[key] === 'off') { values[key] = local[key]; }
+    }
     for (const theme of [raw['theme'], local?.['theme']]) {
       if (typeof theme === 'string' && ['system', 'light', 'dark'].includes(theme)) { values['theme'] = theme; }
     }
@@ -1382,8 +1628,8 @@ export class ReadingStyle {
     this.percent = wide ? 36 : 24;
     this.inputOpen = false;
     this.outputOpen = false;
-    this.wrap = false;
-    this.processDefault = 'auto';
+    this.wrap = values['wrapBlocks'] === 'on';
+    this.processDefault = values['expandActivities'] === 'on' ? 'open' : 'auto';
   }
 }
 
@@ -1405,13 +1651,22 @@ export class ReadingPage {
   // the full prompt. Navigation must not depend on which messages are loaded.
   navigationTitle(fallback: string = '对话详情', directoryTitle: string = ''): string {
     const name = directoryTitle.trim();
+    // An explicit list title is the user's navigation label, including
+    // disambiguating suffixes. Only derive a phrase from raw prompt titles.
+    if (name && name !== '未命名对话' && !/[\r\n]/.test(name) && !/^\/goal(?:\s|$)/i.test(name)) {
+      return name;
+    }
     const title = name && name !== '未命名对话' ? name : this.title.trim();
     const content = title.replace(/^\/goal(?:\\?[ \t]*\r?\n|[ \t])+/i, '').trim();
     const clean = content.replace(/\\[ \t]*\r?\n/g, '\n').replace(/^#{1,6}[ \t]+/, '').trim();
     if (!clean || /^\/[a-z0-9_-]+$/i.test(clean)) { return fallback; }
     if (clean.length <= 48 && !/[\r\n]/.test(clean)) { return clean; }
     const first = clean.split(/[\r\n。！？]|[.!?](?:\s|$)/, 1)[0].trim();
-    return first.length >= 2 && first.length <= 48 && !/^\/[a-z0-9_-]+$/i.test(first) ? first : fallback;
+    // Long mobile prompts often have only commas before their first line
+    // break. Keep a real phrase in the toolbar without exposing a pasted
+    // unbroken token, command or a whole multi-line request as its title.
+    const phrase = first.length <= 48 ? first : first.split(/[，、；：]|[,;:][ \t]/, 1)[0].trim();
+    return phrase.length >= 2 && phrase.length <= 48 && !/^\/[a-z0-9_-]+$/i.test(phrase) ? phrase : fallback;
   }
   constructor(route: ReadingRoute, data: ArchiveObject) {
     this.cursor = route.cursor;
@@ -1610,7 +1865,49 @@ export class ReadingWindow {
     }
     return false;
   }
+  // A search result can reopen a verified page using cursors only. Never retain
+  // an unbounded list of bodies or reuse a stale display offset as a cursor.
+  searchCursors(): string[] {
+    const path = this.newer.slice();
+    for (let i = this.pages.length - 1; i >= 0; i--) { path.push(this.pages[i].cursor); }
+    return path;
+  }
   syncedAt(): number { return this.pages[0].synced; }
+  // A held and a newly arrived window are separate until the newer cursor
+  // chain proves the whole visible suffix. Never infer order from timestamps.
+  disjoint(page: ReadingPage): boolean {
+    if (this.hasNewer() || page.cursor || page.gaps || !page.next || page.next !== page.rows[0]?.key ||
+        page.session !== this.pages[0].session) { return false; }
+    const keys = new Set<string>(page.rows.map((row: ReadingRow) => row.key));
+    if (keys.has('') || keys.size !== page.rows.length) { return false; }
+    for (const held of this.pages) {
+      if (held.gaps || !held.rows.length || held.rows.some((row: ReadingRow) => !row.key || keys.has(row.key))) { return false; }
+    }
+    return true;
+  }
+  coversFrom(prior: ReadingWindow, key: string, version: string): boolean {
+    if (!key || !version || prior.pages[0].session !== this.pages[0].session) { return false; }
+    const rows: ReadingRow[] = [];
+    for (const page of this.pages) {
+      if (page.gaps) { return false; }
+      rows.push(...page.rows);
+    }
+    let at = rows.findIndex((row: ReadingRow) => row.key === key && row.version === version);
+    if (at < 0) { return false; }
+    let found = false;
+    for (const page of prior.pages) {
+      if (page.gaps) { return false; }
+      for (const held of page.rows) {
+        if (!found && held.key !== key) { continue; }
+        found = true;
+        const next = rows[at++];
+        if (!next || !held.version || held.key !== next.key || held.version !== next.version || held.role !== next.role ||
+            held.kind !== next.kind || held.turn !== next.turn || held.phase !== next.phase ||
+            held.response !== next.response || held.responseTurn !== next.responseTurn) { return false; }
+      }
+    }
+    return found;
+  }
   olderCursor(): string { return this.pages[0].next; }
   hasNewer(): boolean { return this.newer.length > 0; }
   newerCursor(): string { return this.newer[this.newer.length - 1] || ''; }
@@ -1718,51 +2015,6 @@ export class ReadingWindow {
     }
     return rows;
   }
-}
-
-// Read only on explicit request. Legacy locally sliced pages count UTF-16
-// units. Gateway pages count code points. Never change units mid-chain.
-export async function activityText(route: ReadingRoute, shown: ReadingRow, part: string, online: boolean,
-  read: (route: ReadingRoute) => Promise<ReadingPage | null>): Promise<string> {
-  if (!route.activity || route.mode !== 'body' || !shown.pagedActivity || !route.key || !route.version ||
-      shown.key !== route.key || shown.version !== route.version || shown.turn !== route.bodyTurn ||
-      !['input', 'output', 'body'].includes(part) || (part === 'body') !== (shown.inputLength < 0)) { return ''; }
-  let cursor = '', points = 0, units = 0, matched = false, byPoints = true, byUnits = !online;
-  const pieces: string[] = [];
-  let delimiter = '';
-  for (let i = 0; i < 32; i++) {
-    const page = await read(route.advance(cursor));
-    if (!page || page.session !== route.session || page.rows.length !== 1 || page.cursor !== cursor) { return ''; }
-    const row = page.rows[0], text = row.text;
-    if (!text || row.key !== route.key || row.version !== route.version || row.turn !== route.bodyTurn ||
-        row.bodyOffset !== Number(cursor) || row.inputLength !== shown.inputLength ||
-        row.outputOffset !== shown.outputOffset || row.bodyNext !== page.next || row.truncated ||
-        text.length > 65536) { return ''; }
-    if (cursor === route.cursor) {
-      if (text !== shown.text || page.next !== shown.bodyNext) { return ''; }
-      matched = true;
-    }
-    const count = readingPoints(text), length = shown.inputLength, offset = shown.outputOffset;
-    if (count < 0) { return ''; }
-    units += text.length;
-    if (units > 524288) { return ''; }
-    if (part === 'body') { pieces.push(text); }
-    else {
-      const start = readingBoundary(text, length - points), end = readingBoundary(text, offset - points);
-      pieces.push(part === 'input' ? text.slice(0, start) : text.slice(end));
-      delimiter += text.slice(start, end);
-    }
-    points += count;
-    if (!page.next) {
-      if (!matched || offset > points || (offset !== length && delimiter !== '\n\n')) { return ''; }
-      return pieces.join('');
-    }
-    byPoints = byPoints && page.next === String(points);
-    byUnits = byUnits && page.next === String(units);
-    if (!byPoints && !byUnits) { return ''; }
-    cursor = page.next;
-  }
-  return '';
 }
 
 // Read transport chunks behind a single message. Offline rows can use

@@ -1,4 +1,6 @@
 import 'ui_timing.dart';
+import 'sketch_answer.dart';
+import 'sketch_protocol.dart';
 import 'question_forms.dart';
 export 'question_forms.dart' show ResponseDraft;
 import 'model_picker.dart';
@@ -356,7 +358,10 @@ Future<bool> models(
     current: valid,
     read: (refresh) async {
       final data = await w.api.modelDirectory(s, refresh: refresh);
-      if (valid()) visit?.content();
+      if (valid()) {
+        w.rememberModelNames(s, data);
+        visit?.content();
+      }
       return data;
     },
   );
@@ -365,6 +370,7 @@ Future<bool> models(
 
 String requestLabel(Json card, {bool side = false}) {
   if (card['method'] == planMethod) return '查看计划';
+  if (!side && sketchAvailable(obj(card['sketchProof']))) return '有待标注的草图';
   if (rows(card['questions']).isNotEmpty) return side ? '回答侧聊问题' : '回答问题';
   return side ? '查看侧聊审批' : '查看待审批操作';
 }
@@ -437,7 +443,9 @@ Future<void> respond(
         forms.available(card) &&
         w.view!.cards.any((c) => jsonEncode(c) == jsonEncode(card));
     if (!current()) return;
-    final response = await chooseResponse(context, s, card, draft, w, current);
+    final response = await (obj(card['sketchProof']).isNotEmpty
+        ? sketchAnswer(context, w, s, card, draft, current)
+        : chooseResponse(context, s, card, draft, w, current));
     if (response == null || !context.mounted || !current()) return;
     final ok = await w.act(s, 'respond', {
       'requestId': card['id'],

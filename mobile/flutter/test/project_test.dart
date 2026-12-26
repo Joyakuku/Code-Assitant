@@ -207,7 +207,8 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      await tap(find.byTooltip('项目工作台'));
+      await tap(find.byTooltip('会话详情与工作区'));
+      await tap(find.text('项目文件'));
       await tap(find.text('README.md'));
       await tap(find.text('示例截图'));
       expect(find.byType(InteractiveViewer), findsOneWidget);

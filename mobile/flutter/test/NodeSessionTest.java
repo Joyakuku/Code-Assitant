@@ -57,6 +57,28 @@ public final class NodeSessionTest implements NodeSession.Engine {
         t.route = "43|wifi|ip";
         assert t.node.status(HOST, true).equals("changed") && t.node.idle();
 
+        // A diagnostic probe or the service may win the race with Dart.
+        assert t.node.status(HOST, true).equals("changed") && t.stops == 1;
+        t = new NodeSessionTest();
+        t.node.routeLost();
+        t.node.routeLost();
+        assert t.node.status(HOST, false).equals("changed");
+        assert t.node.status(HOST, true).equals("changed") && t.stops == 1;
+        assert !t.node.wake(HOST, true) && !t.node.readyForSync(HOST);
+        try {
+            t.node.status("other.demo.ts.net", true);
+            throw new AssertionError("foreign route");
+        } catch (IllegalStateException ok) {}
+        t.phase = "ready:4567";
+        t.node.started(HOST, t.route);
+        assert t.node.status(HOST, true).equals(t.phase);
+        t.node.routeLost();
+        t.node.close();
+        try {
+            t.node.status(HOST, true);
+            throw new AssertionError("explicit close");
+        } catch (IllegalStateException ok) {}
+
         for (String changed : new String[]{"43|wifi|ip", "42|cell|ip", "42|wifi|new", "", null}) {
             t = new NodeSessionTest();
             assert t.node.park();

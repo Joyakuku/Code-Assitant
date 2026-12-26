@@ -1,13 +1,18 @@
+import 'session_window.dart' show showSessionWindow;
 import 'search_controls.dart';
 import 'search_mark.dart';
 import 'message_paths.dart';
 import 'reply_files.dart' show prepareReferences;
 import 'message_header.dart';
+import 'context_compaction.dart';
 import 'reading.dart' show isContextCompaction, isReasoning;
 import 'package:flutter/material.dart';
 import 'app_theme.dart';
 import 'activity_sections.dart';
-import 'conversation.dart' show markdown, copyButton;
+import 'activity_copy.dart' show ActivityPart;
+import 'agent_notice.dart';
+import 'quote_selection.dart';
+import 'conversation.dart' show markdown, copyButton, sourceMessage;
 import 'dialogs.dart';
 import 'draft_usage.dart';
 import 'offline_selection.dart';
@@ -22,25 +27,31 @@ import 'message_search.dart';
 import 'transport.dart';
 import 'workbench.dart';
 
-Future<void> saveOffline(BuildContext context, Workbench w) async {
+Future<void> saveOffline(
+  BuildContext context,
+  Workbench w, {
+  bool prepareFiles = false,
+}) async {
   if (!w.archiveAvailable || w.view == null || w.messages.isEmpty) return;
   final capture = OfflineCapture(w);
   await showDialog<void>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => _SaveDialog(capture),
+    builder: (_) => _SaveDialog(capture, prepareFiles),
   );
 }
 
 class _SaveDialog extends StatefulWidget {
-  const _SaveDialog(this.capture);
+  const _SaveDialog(this.capture, this.prepareFiles);
+  final bool prepareFiles;
   final OfflineCapture capture;
   @override
   State<_SaveDialog> createState() => _SaveDialogState();
 }
 
 class _SaveDialogState extends State<_SaveDialog> {
-  bool loading = false, attachments = false, restart = false, processes = false;
+  bool loading = false, restart = false, processes = false;
+  late bool attachments = widget.prepareFiles;
   String? result;
   int count = 0;
   Future<void> save(bool history) async {
@@ -170,13 +181,28 @@ class _SaveDialogState extends State<_SaveDialog> {
   );
 }
 
-Future<void> offlinePage(BuildContext context, Workbench w, String host) async {
+enum OfflineSection { records, cleanup, previous }
+
+Future<void> offlinePage(
+  BuildContext context,
+  Workbench w,
+  String host, {
+  OfflineSection section = OfflineSection.records,
+  VoidCallback? localCleanup,
+}) async {
   final ticket = w.connection;
   final scope = w.connected ? w.scope : null;
   await Navigator.push(
     context,
     MaterialPageRoute<void>(
-      builder: (_) => OfflinePage(w, host, scope, ticket),
+      builder: (_) => OfflinePage(
+        w,
+        host,
+        scope,
+        ticket,
+        section: section,
+        localCleanup: localCleanup,
+      ),
     ),
   );
 }
@@ -188,12 +214,16 @@ class OfflinePage extends StatefulWidget {
     this.scope,
     this.ticket, {
     this.retained,
+    this.section = OfflineSection.records,
+    this.localCleanup,
     super.key,
   });
   final Workbench w;
   final String host;
   final String? scope;
   final OfflineShelf? retained;
+  final OfflineSection section;
+  final VoidCallback? localCleanup;
   final int ticket;
   @override
   State<OfflinePage> createState() => _OfflinePageState();
@@ -558,6 +588,119 @@ class _OfflinePageState extends State<OfflinePage> with WidgetsBindingObserver {
     },
   );
 
+  Future<void> byAge(BuildContext context) async {
+    final token = visit, source = entries;
+    final choice = await showModalBottomSheet<int>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(title: Text('按保存时间清理')),
+              for (final age in [7, 30, 90])
+                ListTile(
+                  title: Text('清理 $age 天前的副本'),
+                  onTap: () => Navigator.pop(context, age),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (choice != null &&
+        context.mounted &&
+        token == visit &&
+        identical(source, entries) &&
+        current &&
+        !hidden &&
+        !loading) {
+      await clean(context, choice);
+    }
+  }
+
+  Widget _storageSection(
+    BuildContext context,
+    List<OfflineEntry> copies,
+    bool canClearAccount,
+  ) {
+    final archive = widget.section == OfflineSection.previous;
+    final ready = !loading && !locked && !hidden && error.isEmpty && current;
+    final images = previews, downloads = staging;
+    Widget item(String label, String detail, VoidCallback? onTap) => ListTile(
+      leading: const Icon(Icons.delete_outline),
+      title: Text(label),
+      subtitle: Text(detail),
+      trailing: const Icon(Icons.chevron_right),
+      enabled: onTap != null && ready,
+      onTap: ready ? onTap : null,
+    );
+    return Scaffold(
+      appBar: AppBar(title: Text(archive ? '查找旧版草稿' : '清理本机数据')),
+      body: SafeArea(
+        child: ListView(
+          children: [
+            if (loading) const LinearProgressIndicator(),
+            if (error.isNotEmpty) ...[
+              ListTile(title: Text(error)),
+              if (!locked)
+                TextButton(
+                  onPressed: loading ? null : load,
+                  child: const Text('重新读取'),
+                ),
+            ] else if (archive) ...[
+              const ListTile(title: Text('仅核对原账号的本机副本，找回未列出的草稿和待发。不会发送或覆盖消息。')),
+              if (incomplete) const ListTile(title: Text('本机目录不完整，请返回离线记录刷新。')),
+              if (!loading && copies.isEmpty)
+                const ListTile(title: Text('没有可核对的离线副本')),
+              TextButton(
+                onPressed: ready && local && copies.isNotEmpty && !incomplete
+                    ? () => restoreIndex(context)
+                    : null,
+                child: const Text('开始查找'),
+              ),
+            ] else ...[
+              item(
+                '清除图片缓存',
+                images == null ? '暂时无法统计' : sizeLabel(images.bytes),
+                images == null || images.count == 0
+                    ? null
+                    : () => clearImages(context, images),
+              ),
+              item(
+                '清除未完成的下载',
+                downloads == null ? '暂时无法统计' : sizeLabel(downloads.bytes),
+                downloads == null ||
+                        downloads.count == 0 ||
+                        widget.w.projectBusy
+                    ? null
+                    : () => discard(context, downloads),
+              ),
+              item(
+                '按保存时间清理',
+                '选择日期范围',
+                copies.isEmpty ? null : () => byAge(context),
+              ),
+              item(
+                '清除此账号的离线内容',
+                widget.scope == null
+                    ? (incomplete
+                          ? '本机目录不完整，请先核对。'
+                          : '${copies.length} 份副本及本机草稿和待发')
+                    : '需要先断开当前电脑，清理前将核对范围。',
+                canClearAccount
+                    ? () => cleanAccount(context)
+                    : widget.localCleanup,
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget directory(BuildContext context) {
     final list = entries
         .where(
@@ -575,6 +718,9 @@ class _OfflinePageState extends State<OfflinePage> with WidgetsBindingObserver {
         entries.isNotEmpty &&
         !incomplete &&
         shelf != null;
+    if (widget.section != OfflineSection.records) {
+      return _storageSection(context, copies, canClearAccount);
+    }
     final bytes = copies.fold<int>(0, (n, e) => n + e.size);
     return Scaffold(
       appBar: AppBar(
@@ -649,6 +795,12 @@ class _OfflinePageState extends State<OfflinePage> with WidgetsBindingObserver {
                             ].join('\n'),
                           ),
                   ),
+                  if (error.isNotEmpty && !locked && !loading)
+                    TextButton.icon(
+                      onPressed: load,
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('重新读取'),
+                    ),
                   if (incomplete)
                     const ListTile(
                       leading: Icon(Icons.info_outline),
@@ -678,6 +830,31 @@ class _OfflinePageState extends State<OfflinePage> with WidgetsBindingObserver {
                         );
                         if (current) await load();
                       },
+                    ),
+                  if (!locked && shelf != null)
+                    ListTile(
+                      leading: const Icon(Icons.delete_outline),
+                      title: const Text('清理本机数据'),
+                      trailing: const Icon(Icons.chevron_right),
+                      enabled: !loading,
+                      onTap: loading
+                          ? null
+                          : () async {
+                              await Navigator.push<void>(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => OfflinePage(
+                                    widget.w,
+                                    widget.host,
+                                    widget.scope,
+                                    widget.ticket,
+                                    retained: widget.retained,
+                                    section: OfflineSection.cleanup,
+                                  ),
+                                ),
+                              );
+                              if (current) await load();
+                            },
                     ),
                   if (previews case final usage? when usage.count > 0)
                     ListTile(
@@ -879,11 +1056,94 @@ class _OfflineReaderState extends State<_OfflineReader>
     super.dispose();
   }
 
-  Future<void> quote(Json answer) async {
+  // The first layout can clamp a long final answer before the encrypted
+  // draft has loaded. Correct it once, unless the user has already moved.
+  bool initialLayout = true;
+  void draftReady() {
+    final point = widget.bookmark;
+    if (!initialLayout || point == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !initialLayout ||
+          navigation != 0 ||
+          !local ||
+          !scroll.hasClients ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          anchor == null ||
+          !point.matches(anchor!)) {
+        return;
+      }
+      initialLayout = false;
+      final pos = scroll.position;
+      final correct = point.offset.clamp(
+        pos.minScrollExtent,
+        pos.maxScrollExtent,
+      );
+      if ((pos.pixels - correct).abs() >= 1) scroll.jumpTo(correct);
+    });
+  }
+
+  final inlineDraft = GlobalKey<OfflineDraftState>();
+  double draftHeight = 0;
+  bool editingElsewhere = false;
+
+  Future<bool> pauseDraft() async {
+    if (editingElsewhere) return false;
+    final editor = inlineDraft.currentState;
+    if (editor != null && !await editor.releaseEditor()) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('本机草稿尚未暂存，请先核对正文。')));
+      }
+      return false;
+    }
+    if (!mounted ||
+        editingElsewhere ||
+        widget.ticket != widget.w.connection ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return false;
+    }
+    final box = inlineDraft.currentContext?.findRenderObject();
+    draftHeight = box is RenderBox && box.attached && box.hasSize
+        ? box.size.height
+        : 0;
+    setState(() => editingElsewhere = true);
+    return true;
+  }
+
+  Future<void> openDraft() async {
+    if (quoting || !await pauseDraft() || !mounted) return;
+    try {
+      await Navigator.push(
+        context,
+        readingRoute<void>(
+          widget.reading,
+          OfflineDraftPage(
+            widget.shelf,
+            widget.saved.entry,
+            widget.w,
+            widget.ticket,
+            fontSize: widget.reading.fontSize,
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => editingElsewhere = false);
+    }
+  }
+
+  Future<void> quote(
+    Json answer, {
+    QuoteSlice? slice,
+    Json? process,
+    ActivityPart? part,
+  }) async {
     if (!local || quoting || !allowsQuotes) return;
     final token = visit;
     final route = ModalRoute.of(context);
     bool live() => local && visit == token && route?.isCurrent == true;
+    if (!await pauseDraft() || !mounted) return;
     setState(() => quoting = true);
     var message = '';
     try {
@@ -900,30 +1160,50 @@ class _OfflineReaderState extends State<_OfflineReader>
         message = '最多引用 8 段。请先在本机草稿中移除一段。';
         return;
       }
-      final choice = await Navigator.push(
-        context,
-        readingRoute<TextSelection>(
-          widget.reading,
-          OfflineSelection(
-            str(answer['text']),
-            widget.reading.fontSize,
-            widget.w,
-            widget.ticket,
-          ),
-        ),
-      );
-      if (choice == null || !live()) return;
-      await widget.shelf.quoteAnswer(
-        editor,
-        answer,
-        selection: choice,
-        disconnected: live,
-      );
+      if (process != null && part != null && slice != null) {
+        await widget.shelf.quoteActivity(
+          editor,
+          process,
+          answer,
+          part,
+          slice,
+          disconnected: live,
+        );
+      } else {
+        TextSelection? choice;
+        if (slice == null) {
+          choice = await Navigator.push(
+            context,
+            readingRoute<TextSelection>(
+              widget.reading,
+              OfflineSelection(
+                str(answer['text']),
+                widget.reading.fontSize,
+                widget.w,
+                widget.ticket,
+              ),
+            ),
+          );
+          if (choice == null || !live()) return;
+        }
+        await widget.shelf.quoteAnswer(
+          editor,
+          answer,
+          selection: choice,
+          slice: slice,
+          disconnected: live,
+        );
+      }
       message = '已加入本机草稿';
     } catch (_) {
       message = '未能确认引用，请重新打开本机草稿核对。';
     } finally {
-      if (mounted) setState(() => quoting = false);
+      if (mounted) {
+        setState(() {
+          quoting = false;
+          editingElsewhere = false;
+        });
+      }
       if (mounted && live() && message.isNotEmpty) {
         ScaffoldMessenger.of(
           context,
@@ -940,14 +1220,23 @@ class _OfflineReaderState extends State<_OfflineReader>
       .expand((r) => rows(r['attachments']))
       .where((f) => f['digest'] != null)
       .length;
-  late List<Json> visible = widget.saved.messages;
+  late final List<Json> records = visibleAgentRows(
+    widget.saved.messages,
+    saved: true,
+  );
+  late List<Json> visible = records;
+  final parents = Map<Json, Json>.identity();
   void project() {
-    visible = [
-      for (final row in widget.saved.messages) ...[
-        row,
-        if (expanded.contains(row['key'])) ...rows(row['steps']),
-      ],
-    ];
+    parents.clear();
+    visible = [];
+    for (final row in records) {
+      visible.add(row);
+      if (!expanded.contains(row['key'])) continue;
+      for (final step in visibleAgentRows(rows(row['steps']), saved: true)) {
+        parents[step] = row;
+        visible.add(step);
+      }
+    }
   }
 
   void toggle(Json row) {
@@ -980,7 +1269,7 @@ class _OfflineReaderState extends State<_OfflineReader>
     return true;
   }
 
-  Future<void> search() async {
+  Future<void> search([String term = '']) async {
     final point = anchor;
     final offset = scroll.hasClients ? scroll.offset : 0.0;
     final groups = {...expanded};
@@ -988,13 +1277,20 @@ class _OfflineReaderState extends State<_OfflineReader>
       context,
       readingRoute<ReadingPosition>(
         widget.reading,
-        MessageSearch.offline(widget.w, widget.ticket, widget.saved),
+        MessageSearch.offline(
+          widget.w,
+          widget.ticket,
+          widget.saved,
+          initialQuery: term,
+        ),
       ),
     );
     if (!mounted || hit == null || widget.w.connection != widget.ticket) return;
-    origin = point;
-    originPixels = offset;
-    originExpanded = groups;
+    if (term.isEmpty) {
+      origin = point;
+      originPixels = offset;
+      originExpanded = groups;
+    }
     locate(hit);
   }
 
@@ -1010,9 +1306,9 @@ class _OfflineReaderState extends State<_OfflineReader>
 
   bool select(ReadingPosition mark) {
     final target = widget.saved.readerRows.where(mark.matches).singleOrNull;
-    if (target == null) return false;
+    if (target == null || savedAgentRowHidden(target)) return false;
     anchor = target;
-    for (final row in widget.saved.messages) {
+    for (final row in records) {
       if (rows(row['steps']).contains(target)) {
         expanded.add(row['key']);
         project();
@@ -1047,6 +1343,37 @@ class _OfflineReaderState extends State<_OfflineReader>
     builder: (context, _) {
       if (widget.ticket != widget.w.connection) return _expired();
       final record = widget.saved.entry, rowsAll = widget.saved.readerRows;
+      final w = widget.w;
+      final target =
+          w.connected &&
+              !w.suspended &&
+              !w.pickerPaused &&
+              !w.recovering &&
+              !widget.shelf.retained &&
+              w.host == widget.shelf.host
+          ? record.onlineTarget(w.scope)
+          : null;
+      final chat = target == null
+          ? null
+          : w.chats
+                .where(
+                  (chat) =>
+                      chat.entry == w.entry &&
+                      chat.key == target.key &&
+                      chat.row['archived'] != true,
+                )
+                .singleOrNull;
+      final ticket = w.generation;
+      bool sameTarget() =>
+          mounted &&
+          target != null &&
+          w.connected &&
+          w.connection == widget.ticket &&
+          w.generation == ticket &&
+          !w.suspended &&
+          !w.pickerPaused &&
+          !w.recovering &&
+          record.onlineTarget(w.scope) == target;
       final items = visible;
       keys.removeWhere((_, key) => key.currentContext == null);
       const center = ValueKey('offline-center');
@@ -1059,15 +1386,47 @@ class _OfflineReaderState extends State<_OfflineReader>
         if (isContextCompaction(item)) {
           return KeyedSubtree(
             key: keys.putIfAbsent(item, () => GlobalKey()),
-            child: const ContextCompaction(),
+            child: ContextCompaction(item, key: ValueKey(item['key'])),
           );
         }
-        final steps = rows(item['steps']);
+        final steps = visibleAgentRows(rows(item['steps']), saved: true);
+        final process = parents[item];
+        final answer =
+            item['role'] == 'assistant' &&
+            process == null &&
+            item['truncated'] != true &&
+            text.trim().isNotEmpty &&
+            widget.saved.messages.contains(item);
+        Object? owner() =>
+            !local ||
+                quoting ||
+                !allowsQuotes ||
+                item['truncated'] == true ||
+                !visible.contains(item) ||
+                !answer && process == null
+            ? null
+            : (
+                widget.ticket,
+                widget.saved.entry,
+                visit,
+                process,
+                item,
+                item['version'],
+              );
+        final canQuote = allowsQuotes && local && answer;
+        Widget withQuote(Widget child) => !canQuote
+            ? child
+            : QuoteRegion(
+                source: text,
+                owner: owner,
+                whole: '引用完整答复',
+                save: (slice) => quote(item, slice: slice),
+                child: child,
+              );
         final open = expanded.contains(item['key']);
         final label = switch (item['role']) {
           _ when isReasoning(item) => '思考摘要',
-          'activity' when rows(item['steps']).isNotEmpty =>
-            '执行过程 · ${rows(item['steps']).length} 条',
+          'activity' when steps.isNotEmpty => '执行过程 · ${steps.length} 条',
           'activity' when item['kind'] == 'commandExecution' => '命令与输出',
           'assistant' when item['phase'] == 'commentary' => '进度',
           'user' => inputAuthor(item),
@@ -1100,14 +1459,6 @@ class _OfflineReaderState extends State<_OfflineReader>
                         [
                           if (steps.any(
                             (r) => [
-                              'failed',
-                              'error',
-                              'errored',
-                            ].contains(r['status']),
-                          ))
-                            '含失败记录',
-                          if (steps.any(
-                            (r) => [
                               'pendingApproval',
                               'waitingForApproval',
                             ].contains(r['status']),
@@ -1132,16 +1483,32 @@ class _OfflineReaderState extends State<_OfflineReader>
                             ),
                           ),
                         ),
-                        if (allowsQuotes &&
-                            local &&
-                            item['role'] == 'assistant' &&
-                            item['truncated'] != true &&
-                            text.trim().isNotEmpty &&
-                            widget.saved.messages.contains(item))
-                          IconButton(
-                            tooltip: '引用到本机草稿',
-                            icon: const Icon(Icons.format_quote_rounded),
-                            onPressed: quoting ? null : () => quote(item),
+                        if (canQuote)
+                          PopupMenuButton<VoidCallback>(
+                            tooltip: '更多离线答复操作',
+                            enabled: !quoting,
+                            itemBuilder: (_) {
+                              final before = owner();
+                              void choose(bool whole) {
+                                if (before == null || before != owner()) return;
+                                quote(
+                                  item,
+                                  slice: whole ? QuoteSlice(text) : null,
+                                );
+                              }
+
+                              return [
+                                PopupMenuItem(
+                                  value: () => choose(true),
+                                  child: const Text('引用完整答复'),
+                                ),
+                                PopupMenuItem(
+                                  value: () => choose(false),
+                                  child: const Text('选择文字'),
+                                ),
+                              ];
+                            },
+                            onSelected: (invoke) => invoke(),
                           ),
                         if (text.isNotEmpty &&
                             item['role'] == 'assistant' &&
@@ -1152,7 +1519,8 @@ class _OfflineReaderState extends State<_OfflineReader>
                           copyButton(context, text),
                       ],
                     ),
-                  if (['failed', 'error', 'errored'].contains(item['status']))
+                  if (steps.isEmpty &&
+                      ['failed', 'error', 'errored'].contains(item['status']))
                     Text(
                       '执行失败',
                       style: TextStyle(
@@ -1176,18 +1544,20 @@ class _OfflineReaderState extends State<_OfflineReader>
                       ),
                       text,
                       item['role'] == 'user'
-                          ? SelectableText(
-                              text,
-                              style: TextStyle(fontSize: size, height: 1.55),
+                          ? Builder(
+                              builder: (inner) =>
+                                  sourceMessage(inner, item, text, size),
                             )
-                          : Builder(
-                              builder: (inner) => Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: markdown(
-                                  inner,
-                                  text,
-                                  fontSize: size,
-                                ).toList(),
+                          : withQuote(
+                              Builder(
+                                builder: (inner) => Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: markdown(
+                                    inner,
+                                    text,
+                                    fontSize: size,
+                                  ).toList(),
+                                ),
                               ),
                             ),
                     )
@@ -1199,6 +1569,24 @@ class _OfflineReaderState extends State<_OfflineReader>
                       widget.reading,
                       item,
                       reveal: anchor == item,
+                      localQuote:
+                          !allowsQuotes ||
+                              !local ||
+                              process == null ||
+                              item['truncated'] == true
+                          ? null
+                          : (part, field, child) => QuoteRegion(
+                              source: field,
+                              owner: owner,
+                              whole: activityQuoteLabel(item, part),
+                              save: (slice) => quote(
+                                item,
+                                process: process,
+                                part: part,
+                                slice: slice,
+                              ),
+                              child: child,
+                            ),
                     )
                   else if (text.isNotEmpty)
                     SelectableText(
@@ -1233,6 +1621,21 @@ class _OfflineReaderState extends State<_OfflineReader>
                               file,
                               widget.w,
                               widget.ticket,
+                              prepare:
+                                  target != null &&
+                                      target.binding == w.view?.binding &&
+                                      w.archiveAvailable
+                                  ? (context) {
+                                      if (sameTarget() &&
+                                          target.binding == w.view?.binding) {
+                                        saveOffline(
+                                          context,
+                                          w,
+                                          prepareFiles: true,
+                                        );
+                                      }
+                                    }
+                                  : null,
                               fontSize: widget.reading.fontSize,
                             ),
                           ),
@@ -1260,6 +1663,7 @@ class _OfflineReaderState extends State<_OfflineReader>
                       ? rowsAll
                       : null,
                   onMove: locate,
+                  onSearch: search,
                   onReturn: returnFromSearch,
                   onClose: () => setState(() => searchHit = null),
                 ),
@@ -1271,19 +1675,7 @@ class _OfflineReaderState extends State<_OfflineReader>
             IconButton(
               tooltip: '本机草稿',
               icon: const Icon(Icons.edit_note_outlined),
-              onPressed: () => Navigator.push(
-                context,
-                readingRoute<void>(
-                  widget.reading,
-                  OfflineDraftPage(
-                    widget.shelf,
-                    record,
-                    widget.w,
-                    widget.ticket,
-                    fontSize: widget.reading.fontSize,
-                  ),
-                ),
-              ),
+              onPressed: editingElsewhere ? null : openDraft,
             ),
             IconButton(
               tooltip: '查找离线内容',
@@ -1312,6 +1704,7 @@ class _OfflineReaderState extends State<_OfflineReader>
                 if (event.depth == 0) {
                   if (event is ScrollStartNotification &&
                       event.dragDetails != null) {
+                    initialLayout = false;
                     reveal.cancel();
                   } else if (event is ScrollEndNotification) {
                     keys.removeWhere((_, key) => key.currentContext == null);
@@ -1344,6 +1737,31 @@ class _OfflineReaderState extends State<_OfflineReader>
                               ].join(' · '),
                             ),
                           ),
+                          if (target != null && chat != null ||
+                              record.partial ||
+                              record.earlier)
+                            ListTile(
+                              title: const Text('核对在线最近页'),
+                              subtitle: chat == null
+                                  ? const Text('请先连接原账号并载入原对话目录。')
+                                  : const Text('在线只读快照 · 不替换本机副本'),
+                              trailing: const Icon(Icons.chevron_right),
+                              enabled: chat != null && target != null,
+                              onTap: chat == null || target == null
+                                  ? null
+                                  : () {
+                                      if (sameTarget() &&
+                                          ModalRoute.of(context)?.isCurrent ==
+                                              true) {
+                                        showSessionWindow(
+                                          context,
+                                          w,
+                                          chat,
+                                          expectedBinding: target.binding,
+                                        );
+                                      }
+                                    },
+                            ),
                         ],
                       ),
                     ),
@@ -1357,6 +1775,22 @@ class _OfflineReaderState extends State<_OfflineReader>
                       itemCount: items.length - start,
                       itemBuilder: (_, i) => row(start + i),
                     ),
+                    if (local)
+                      SliverToBoxAdapter(
+                        child: editingElsewhere
+                            ? SizedBox(height: draftHeight)
+                            : OfflineDraftPage(
+                                widget.shelf,
+                                record,
+                                widget.w,
+                                widget.ticket,
+                                key: inlineDraft,
+                                onReady: draftReady,
+                                loadingHeight: draftHeight,
+                                embedded: true,
+                                fontSize: widget.reading.fontSize,
+                              ),
+                      ),
                   ],
                 ),
               ),

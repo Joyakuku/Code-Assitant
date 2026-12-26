@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'package:code_assistant/attachments.dart';
-import 'package:code_assistant/file_controls.dart';
+import 'package:code_assistant/composer_controls.dart';
 import 'package:code_assistant/project.dart';
 import 'package:code_assistant/project_page.dart';
 import 'package:code_assistant/transport.dart';
@@ -203,7 +203,7 @@ void main() {
                   child: const Text('工作台'),
                 ),
                 TextButton(
-                  onPressed: () => chooseAttachment(context, w),
+                  onPressed: () => ComposerControls(w).menu(context),
                   child: const Text('附件'),
                 ),
               ],

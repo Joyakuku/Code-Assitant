@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
+import 'agent_notice.dart';
 import 'answers.dart';
 import 'gateway.dart';
 import 'reading.dart';
 import 'reading_position.dart';
+import 'timeline_clock.dart';
 import 'transport.dart';
+import 'turn_review.dart';
 
 typedef TurnIdentity = (String, String, String);
 
@@ -32,20 +35,30 @@ bool _blocks(Json row) =>
         !(row['status'] == 'accepted' && _submittedInput(row));
 
 String elapsedLabel(Iterable<Json> group) {
-  final starts = <int>{}, ends = <int>{};
+  TurnInstant? start, end;
+  Object? priorStart, priorEnd;
   for (final item in group) {
     final a = item['turnStartedAt'], b = item['turnCompletedAt'];
-    if (a != null && a is! int || b != null && b is! int) return '';
-    if (a is int) starts.add(a);
-    if (b is int) ends.add(b);
+    if (a != null && a != priorStart) {
+      final value = turnInstant(a);
+      if (value == null || start != null && value != start) return '';
+      start = value;
+      priorStart = a;
+    }
+    if (b != null && b != priorEnd) {
+      final value = turnInstant(b);
+      if (value == null || end != null && value != end) return '';
+      end = value;
+      priorEnd = b;
+    }
   }
-  if (starts.length != 1 ||
-      ends.length != 1 ||
-      starts.single <= 0 ||
-      ends.single < starts.single) {
+  if (start == null ||
+      end == null ||
+      start.relative != end.relative ||
+      end.millis < start.millis) {
     return '';
   }
-  final seconds = (ends.single - starts.single) ~/ 1000;
+  final seconds = (end.millis - start.millis) ~/ 1000;
   if (seconds == 0) return '用时不到 1 秒';
   return '用时 ${[if (seconds >= 3600) '${seconds ~/ 3600} 小时', if (seconds ~/ 60 % 60 > 0) '${seconds ~/ 60 % 60} 分', if (seconds % 60 > 0) '${seconds % 60} 秒'].join(' ')}';
 }
@@ -102,6 +115,44 @@ class TurnLayout {
   final headers = Map<Json, TurnHeader>.identity();
   final hiddenBy = <String, Json>{};
   final expanded = Set<Json>.identity();
+  // Keep both timeline rows intact. Only the original, authorized Answer
+  // can supply a toolbar. Local frames can reserve its space, never rebuild it.
+  final deferred = Map<Json, String>.identity();
+  final afterChanges = Map<Json, Answer>.identity();
+  final reserved = Set<Json>.identity();
+  static String _changeId(Json row) => "${row['key']}:${row['version']}";
+  static final _savedId = RegExp(r'^[a-f0-9]{24}-[0-9]+:[a-f0-9]{24}$');
+  static bool validSavedToolbar(Json row) =>
+      row['role'] == 'assistant' &&
+      row['actions'] == true &&
+      row['answer'] == true &&
+      row['partial'] != true &&
+      _savedId.hasMatch(str(row['changesAfter']));
+
+  void _placeToolbar(
+    List<Json> work,
+    Answer answer,
+    Map<Json, Json>? predecessors,
+    bool Function(Json)? verified,
+  ) {
+    if (work.length < 2 || work.last['role'] != 'fileChanges') return;
+    final card = work.last, owner = work[work.length - 2];
+    if (!identical(owner, answer.parts.last) ||
+        predecessors != null && !identical(predecessors[card], owner) ||
+        work.take(work.length - 1).any((row) => row['role'] == 'fileChanges') ||
+        answer.parts.any(
+          (row) =>
+              row['turnId'] != card['turnId'] ||
+              str(row['version']).isEmpty ||
+              !_displayable(row, verified),
+        ) ||
+        card['truncated'] == true ||
+        TurnChanges.parse(card) == null) {
+      return;
+    }
+    deferred[owner] = _changeId(card);
+    afterChanges[card] = answer;
+  }
 
   bool differsFrom(List<Json> previous) {
     if (previous.length != items.length) return true;
@@ -134,9 +185,20 @@ class TurnLayout {
   }
 
   TurnLayout();
-  TurnLayout.local(List<Json> rows) {
-    items.addAll(rows);
-    for (final row in rows) {
+  TurnLayout.local(List<Json> rows, {Set<String> gaps = const {}}) {
+    items.addAll(visibleAgentRows(rows));
+    for (var i = 1; i < rows.length; i++) {
+      final card = rows[i], owner = rows[i - 1];
+      if (card['changes'] case [int _, int _, int _, bool _, bool _]
+          when card['role'] == 'fileChanges' &&
+              !gaps.contains(card['key']) &&
+              validSavedToolbar(owner) &&
+              owner['changesAfter'] == _changeId(card)) {
+        deferred[owner] = _changeId(card);
+        reserved.add(card);
+      }
+    }
+    for (final row in items) {
       final summary = str(row['summary']);
       if (summary.isEmpty) continue;
       final disclosure = summary == '思考与执行' || summary.startsWith('思考与执行 · ');
@@ -182,17 +244,32 @@ class TurnDisclosure extends StatelessWidget {
           child: Padding(
             padding: const EdgeInsets.only(left: 8, right: 8),
             child: Semantics(
+              label: header.open ? '收起思考与执行' : '展开思考与执行',
               expanded: header.open,
               child: TextButton.icon(
+                key: ValueKey(header.open ? '收起思考与执行' : '展开思考与执行'),
+                iconAlignment: IconAlignment.end,
                 onPressed: toggle == null ? null : () => toggle!(header),
                 style: TextButton.styleFrom(
+                  minimumSize: const Size.square(48),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  foregroundColor: Theme.of(
+                    context,
+                  ).colorScheme.onSurfaceVariant,
                   disabledForegroundColor: Theme.of(
                     context,
-                  ).colorScheme.primary,
+                  ).colorScheme.onSurfaceVariant,
                 ),
-                icon: Icon(header.open ? Icons.expand_less : Icons.expand_more),
+                icon: Icon(
+                  header.open ? Icons.expand_more : Icons.chevron_right,
+                  size: 19,
+                ),
                 label: Text(
-                  '${header.open ? "收起" : "展开"}思考与执行${header.label.isEmpty ? "" : " · ${header.label}"}',
+                  header.label.isEmpty ? '思考与执行' : header.label,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.normal,
+                  ),
                 ),
               ),
             ),
@@ -254,10 +331,12 @@ class TurnChoices {
 
   TurnLayout project(
     Snapshot source,
-    List<Json> messages,
+    List<Json> original,
     Map<String, Answer> answers, {
     bool Function(Json)? complete,
+    bool Function(Json)? verified,
   }) {
+    final messages = visibleAgentRows(original);
     final layout = TurnLayout();
     final selected = reveal;
     reveal = null;
@@ -280,6 +359,14 @@ class TurnChoices {
         source.meta['connectionState'] == 'awaiting' ||
         source.active;
     final binding = source.binding;
+    // A filtered event must not make non-neighbouring messages look adjacent.
+    final predecessors = identical(messages, original)
+        ? null
+        : (Map<Json, Json>.identity()..addEntries([
+            for (var i = 1; i < original.length; i++)
+              if (original[i]['role'] == 'fileChanges')
+                MapEntry(original[i], original[i - 1]),
+          ]));
     final turns = <String, int>{};
     String? prior;
     for (final row in messages) {
@@ -316,6 +403,14 @@ class TurnChoices {
         layout.items.addAll(work);
         continue;
       }
+      if (source.meta['loadingHistory'] != true &&
+          source.meta['connected'] != false &&
+          source.access['readable'] != false &&
+          source.wire['readable'] != false &&
+          source.wire['pendingFinal'] != true &&
+          source.wire['hasNewer'] != true) {
+        layout._placeToolbar(work, answer, predecessors, verified);
+      }
       final first = work.indexOf(answer.parts.first);
       final id = (binding, turn, str(question['key']));
       final cached = _structures[question];
@@ -335,7 +430,7 @@ class TurnChoices {
                 .where(
                   (r) =>
                       (isProcess(r) ||
-                          r['phase'] == 'commentary' ||
+                          isContextCompaction(r) ||
                           r['kind'] == 'plan' ||
                           r['role'] == 'user' &&
                               r['interaction'] == 'response') &&
@@ -349,6 +444,9 @@ class TurnChoices {
         _structures[question] = _TurnStructure(work, answer, time, foldable);
       }
       if (foldable.isEmpty) {
+        if (time.isNotEmpty) {
+          layout.headers[question] = TurnHeader(id, time, false, 0);
+        }
         layout.items.addAll(work);
         continue;
       }

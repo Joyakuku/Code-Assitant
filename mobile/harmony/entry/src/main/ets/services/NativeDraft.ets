@@ -16,7 +16,7 @@ function draftArray(value: Object | null): ArchiveObject[] {
 
 export function effortName(effort: string): string {
   const names: Record<string, string> = { 'none': '无', 'minimal': '最低', 'low': '低', 'medium': '中',
-    'high': '高', 'xhigh': '极高', 'max': 'Max', 'ultra': 'Ultra' };
+    'high': '高', 'xhigh': '极高', 'persistent': '持续', 'max': 'Max', 'ultra': 'Ultra' };
   return Object.keys(names).includes(effort) ? names[effort] : '';
 }
 
@@ -26,11 +26,11 @@ export class ModelOption {
   efforts: string[];
   preferred: string;
   constructor(row: ArchiveObject, web: boolean = false) {
-    this.id = row['id'] as string; this.name = (row['name'] || this.id) as string;
+    this.id = row['id'] as string; this.name = (row['displayName'] || row['name'] || this.id) as string;
     const efforts = (row['efforts'] ?? []) as string[];
     if (typeof this.id !== 'string' || !this.id || this.id.length > 200 || /[\s\x00-\x1f\x7f]/.test(this.id) ||
         typeof this.name !== 'string' || !this.name.trim() || !Array.isArray(efforts) ||
-        efforts.some((item: string) => typeof item !== 'string' || (!effortName(item) && !(web && /^[a-zA-Z0-9_.-]{1,64}$/.test(item))))) {
+        efforts.some((item: string) => typeof item !== 'string' || ((item === 'persistent' || !effortName(item)) && !(web && /^[a-zA-Z0-9_.-]{1,64}$/.test(item))))) {
       throw new Error('无法识别模型，请重新读取目录');
     }
     this.efforts = Array.from(new Set(efforts));
@@ -255,6 +255,17 @@ export class DraftFields {
   value(): ArchiveObject {
     return { 'text': this.text, 'selectionStart': this.start, 'selectionEnd': this.end, 'quotes': this.quotes.slice() };
   }
+  // Keep the original UTF-16 string, including indentation and line endings.
+  // Never infer a quote from Markdown that someone typed in an older draft.
+  addQuote(text: string, source: string, provider: string): void {
+    if (!source || !provider || !text.trim()) { throw new Error('请重新选择引用内容'); }
+    if (text.length > 100000) { throw new Error('每段不超过 100000 字符'); }
+    if (this.quotes.some((row: ArchiveObject) => row['text'] === text)) {
+      throw new Error('这段文字已在草稿中');
+    }
+    if (this.quotes.length >= 8) { throw new Error('最多引用 8 段'); }
+    this.quotes.push({ 'text': text, 'source': source.slice(0, 500), 'provider': provider });
+  }
   serialized(): string {
     const reply = this.quotes.map((q: ArchiveObject) => (q['text'] as string).split('\n')
       .map((line: string) => '> ' + line).join('\n')).join('\n\n');
@@ -315,15 +326,28 @@ export class NativeDraft {
   canPlan: boolean = false;
   composerVersion: string = '';
   canGoal: boolean = false;
+  // Editor-local only. Never copy an uncertain command into another account's
+  // draft or the message outbox. A fresh composer version resolves the block.
+  unconfirmedGoal: string = '';
   canCompact: boolean = false;
   goalStatus: string = '';
   goalObjective: string = '';
   contextSummary: string = '';
   sessionSummary: string = '';
+  displayedPermission: string = '';
   permissionMode: string = '';
   permissionTitle: string = '';
   webReady: boolean = false;
   readPermissions: (() => Promise<PermissionCatalog>) | null = null;
+  // Display names belong to this editor only and never supply submit arguments.
+  private modelNames: Map<string, string> = new Map();
+  rememberNames(catalog: ModelCatalog | null): void {
+    this.modelNames.clear();
+    if (catalog?.fresh) {
+      for (const row of catalog.rows) { this.modelNames.set(row.id, row.name); }
+    }
+  }
+  get namedModel(): string { return this.modelNames.get(this.currentModel) || this.currentModel; }
   currentModel: string = '';
   currentEffort: string = '';
   readModels: ((refresh: boolean) => Promise<ModelCatalog>) | null = null;
@@ -384,16 +408,34 @@ export class NativeDraft {
   private uncertain: boolean = false;
   private title: string;
   fields: DraftFields = new DraftFields();
-  constructor(archive: OfflineArchive, account: ArchiveAccount, session: string, title: string, isolated: boolean = false) {
+  private copyOwner: string = '';
+  private copySession: string = '';
+  constructor(archive: OfflineArchive, account: ArchiveAccount, session: string, title: string, isolated: boolean = false,
+    copyOwner: string = '') {
     this.archive = archive; this.account = account; this.title = title;
     // The server target and binding key stay unchanged. Only the local CAS
     // record is separate, so unknown web uploads and outbox entries stay sealed.
-    this.session = isolated ? OfflineArchive.onlineDraftPrefix + session : session;
+    this.copyOwner = copyOwner; this.copySession = session;
+    this.session = copyOwner ? OfflineArchive.copyDraftPrefix + session :
+      isolated ? OfflineArchive.onlineDraftPrefix + session : session;
     this.target = new SessionTarget(session);
   }
   private async current(): Promise<ArchiveObject> {
     const active = await this.archive.current(this.account);
     if (active.revision !== this.account.revision || this.account.status !== 'valid') { throw new Error('本机记录已变化'); }
+    if (this.copyOwner) {
+      if (this.owner || await this.archive.copyOwner(active, this.copySession) !== this.copyOwner) {
+        throw new Error('本机副本已变化');
+      }
+      const row = await this.archive.composer(active, 'composerRead', { 'sessionId': this.session });
+      const local = row['value'] as ArchiveObject | null;
+      if (local && (local['binding'] !== this.copyOwner || local['canSend'] !== false ||
+          !Array.isArray(local['outbox']) || (local['outbox'] as ArchiveObject[]).length)) {
+        throw new Error('本机草稿归属待确认');
+      }
+      this.token = this.copyOwner;
+      return row;
+    }
     const key = 'binding:' + JSON.stringify([this.target.provider, this.target.host]);
     const binding = await this.archive.composer(active, 'composerRead', { 'sessionId': key });
     const bound = binding['value'] as ArchiveObject | null;
@@ -418,6 +460,8 @@ export class NativeDraft {
       this.adopt(row);
       this.fields = new DraftFields(this.saved['draft'] as ArchiveObject | null);
       const ids = new Set<string>();
+      const pending = this.saved['outbox'];
+      if (pending !== undefined && pending !== null && !Array.isArray(pending)) { throw new Error('无法识别，请核对本机待发消息'); }
       for (const item of this.pending()) {
         const id = item?.['id'];
         if (typeof id !== 'string' || !id || ids.has(id) || !item['body'] || typeof item['body'] !== 'object' ||
@@ -433,13 +477,28 @@ export class NativeDraft {
   private writerScope: string = '';
   // Local draft ownership only. No outbox claims before a verified live read.
   private awaitingDesktop: boolean = false;
+  // Presentation only. Keep the original CAS and never adopt a conflicting
+  // draft. An outbox receipt alone is not evidence of another desktop draft.
+  private detachedOrigin: boolean = false;
+  desktopConflict: string = '';
+  private inspectDesktopDraft(row: ArchiveObject): void {
+    this.desktopConflict = '';
+    if (!this.detachedOrigin || this.sealed || row['revision'] === this.stamp) { return; }
+    const latest = row['value'] as ArchiveObject;
+    if (!latest || latest['account'] !== this.saved['account'] || latest['gateway'] !== this.saved['gateway'] ||
+        latest['writerScope'] !== this.writerScope || !this.writerScope ||
+        JSON.stringify(latest['draft']) === JSON.stringify(this.saved['draft'])) { return; }
+    const draft = latest['draft'] as ArchiveObject;
+    this.desktopConflict = typeof draft?.['text'] === 'string' && (draft['text'] as string).trim() ?
+      '已有桌面草稿' : '原桌面草稿已变化';
+  }
   desktopReady(liveScope: string): void {
     if (!liveScope || liveScope !== this.writerScope) { throw new Error('原桌面草稿归属已变化'); }
     this.awaitingDesktop = false;
   }
   afterEdit: (() => void) | null = null;
   async bindOnline(gateway: string, account: string, passive: boolean = false, writerScope: string = '', awaitingDesktop: boolean = false): Promise<void> {
-    if (!this.started || this.sealed || this.busy || !this.owner || !/^[a-f0-9]{64}$/.test(gateway) ||
+    if (this.copyOwner || !this.started || this.sealed || this.busy || !this.owner || !/^[a-f0-9]{64}$/.test(gateway) ||
         !/^[a-f0-9]{64}$/.test(account)) { throw new Error('请核对编辑权限'); }
     await this.checkOwner();
     const record = await this.archive.serial(async (): Promise<ArchiveObject> => {
@@ -453,7 +512,7 @@ export class NativeDraft {
         throw new Error('本机草稿归属待确认');
       }
       this.writerScope = writerScope;
-      this.awaitingDesktop = awaitingDesktop;
+      this.awaitingDesktop = awaitingDesktop; this.detachedOrigin = awaitingDesktop;
       if (this.saved['canSend'] === true) { return row; }
       const next = cloneDraft(this.saved);
       next['account'] = account; next['gateway'] = gateway; next['canSend'] = true;
@@ -474,6 +533,7 @@ export class NativeDraft {
       await this.checkOwner();
       const result = await this.archive.serial(async (): Promise<ArchiveObject> => {
         const row = await this.current();
+        this.inspectDesktopDraft(row);
         if (row['revision'] !== revision || this.sealed) { throw new Error('输入已变化'); }
         const next = cloneDraft(this.saved);
         const outbox = draftArray(next['outbox']);
@@ -527,6 +587,7 @@ export class NativeDraft {
   async unchanged(): Promise<boolean> {
     await this.checkOwner();
     const row = await this.archive.serial(() => this.current()) as ArchiveObject;
+    this.inspectDesktopDraft(row);
     return this.started && !this.sealed && row['revision'] === this.stamp;
   }
   pending(): ArchiveObject[] { return draftArray(this.saved['outbox']); }
@@ -543,21 +604,23 @@ export class NativeDraft {
     return notes.join(' · ');
   }
   needsReview(): boolean { return this.uncertain; }
+  copyOnly(): boolean { return !!this.copyOwner; }
   private bound(): boolean {
     const account = this.saved['account'], gateway = this.saved['gateway'];
-    return this.started && !this.sealed && !this.uncertain && this.saved['canSend'] === true &&
+    return !this.copyOwner && this.started && !this.sealed && !this.uncertain && this.saved['canSend'] === true &&
       (this.saved['binding'] ?? '') === this.token && Array.isArray(this.saved['outbox']) &&
       typeof account === 'string' && /^[a-f0-9]{64}$/.test(account) &&
       typeof gateway === 'string' && /^[a-f0-9]{64}$/.test(gateway);
   }
   quotable(): boolean {
-    return this.bound() && (this.webReady && this.target.provider === 'deepseek' || ['codex', 'claude'].includes(this.target.provider.split(':')[0]));
+    if (this.copyOwner) {
+      return !this.owner && this.started && !this.sealed && !this.uncertain && this.token === this.copyOwner;
+    }
+    return this.bound() && ((this.target.deepseek && this.online()) || ['codex', 'claude'].includes(this.target.provider.split(':')[0]));
   }
   addQuote(text: string, source: string): void {
-    if (!this.quotable() || !text.trim() || text.length > 100000 || this.fields.quotes.length >= 8) {
-      throw new Error('最多引用 8 段，每段不超过 100000 字符');
-    }
-    this.fields.quotes.push({ 'text': text, 'source': source.slice(0, 500), 'provider': this.target.provider });
+    if (!this.quotable()) { throw new Error('请先核对当前草稿'); }
+    this.fields.addQuote(text, source, this.target.provider);
   }
   canQueue(): boolean {
     if (this.fields.text === '/' || (this.fields.text.startsWith('/') && !!commandName(this.fields.text))) { return false; }
@@ -569,6 +632,7 @@ export class NativeDraft {
   private async commit(fields: ArchiveObject, message: string, id: string): Promise<ArchiveObject> {
     const row = await this.current();
     const latest = row['value'] as ArchiveObject | null;
+    this.inspectDesktopDraft(row);
     if (row['revision'] !== this.stamp) {
       // A receipt may have changed the outbox while a draft was being
       // edited. Preserve it only if this edit still owns the exact draft.
@@ -623,8 +687,52 @@ export class NativeDraft {
   }
   editable(item: ArchiveObject): boolean {
     return this.bound() && this.pending().some((row: ArchiveObject) => row['id'] === item['id'] &&
-      row['state'] === item['state'] && (row['state'] === 'pending' || row['state'] === 'failed' &&
+      row['state'] === item['state'] && JSON.stringify(row['body']) === JSON.stringify(item['body']) &&
+      (row['state'] === 'pending' || row['state'] === 'failed' &&
         ((row['body'] as ArchiveObject)?.['mode'] ?? 'send') === 'send'));
+  }
+  // A transfer is one local CAS, never a delivery attempt. Only a plain pending
+  // message fits in an empty draft without discarding non-text instructions.
+  canReturnPending(item: ArchiveObject): boolean {
+    if (!item || item['state'] !== 'pending' || !this.editable(item) || this.awaitingDesktop ||
+        this.plan || this.files.length || this.skillIds.length || this.extras() ||
+        this.fields.text || this.fields.quotes.length) { return false; }
+    const body = item['body'] as ArchiveObject, text = body?.['text'];
+    if (!body || typeof text !== 'string' || !text.trim() || text.length > 100000 ||
+        body['mode'] !== 'send' || (body['workMode'] !== undefined && body['workMode'] !== 'default')) { return false; }
+    for (const key of Object.keys(body)) {
+      if (['mode', 'text', 'workMode', 'uiLocale'].includes(key)) { continue; }
+      const value = body[key] as ArchiveObject[];
+      if (!['skills', 'references', 'attachments'].includes(key) || !Array.isArray(value) || value.length) { return false; }
+    }
+    return true;
+  }
+  async takePending(item: ArchiveObject): Promise<void> {
+    if (this.busy || !this.canReturnPending(item)) { throw new Error('请先保留当前草稿'); }
+    const expected = JSON.stringify(item);
+    this.busy = true;
+    try {
+      await this.checkOwner();
+      const result = await this.archive.serial(async (): Promise<ArchiveObject> => {
+        const row = await this.current();
+        if (row['revision'] !== this.stamp || !row['value'] || !this.canReturnPending(item) ||
+            expected !== JSON.stringify(item)) { throw new Error('待发记录已变化'); }
+        const record = cloneDraft(row['value'] as ArchiveObject);
+        const items = draftArray(record['outbox']);
+        const index = items.findIndex((entry: ArchiveObject) => JSON.stringify(entry) === expected);
+        const draft = record['draft'] as ArchiveObject | null;
+        if (index < 0 || JSON.stringify(draft) !== JSON.stringify(this.saved['draft']) ||
+            draft?.['text'] || draftArray(draft?.['quotes'] || null).length) { throw new Error('草稿已变化'); }
+        const next = draft || new DraftFields().value();
+        const text = (items[index]['body'] as ArchiveObject)['text'] as string;
+        next['text'] = text; next['selectionStart'] = text.length; next['selectionEnd'] = text.length;
+        record['draft'] = next; items.splice(index, 1);
+        return this.persistRecord(row, record, true);
+      }) as ArchiveObject;
+      this.adopt(result);
+      this.fields = new DraftFields(this.saved['draft'] as ArchiveObject);
+      this.afterEdit?.();
+    } finally { this.busy = false; }
   }
   private async amend(id: string, text: string | null): Promise<ArchiveObject> {
     const row = await this.current();

@@ -244,7 +244,7 @@ function longReplies(count) {
 
 async function toolSummary() {
   const component = load('pages/ReadingProcess').split('  build() {')[0].split('@Component')[1]
-    .replace('struct ReadingProcess', 'class ReadingProcess').replace(/@Watch\('[a-zA-Z]+'\) /g, '').replace(/@(State|Prop) /g, '');
+    .replace('struct ReadingProcess', 'class ReadingProcess').replaceAll('@BuilderParam ', '').replace(/@Watch\('[a-zA-Z]+'\) /g, '').replace(/@(State|Prop) /g, '');
   const script = stripTypeScriptTypes(load('services/ArchiveReader') + '\n' + component + '}');
   const panel = runInNewContext(script + '\nnew ReadingProcess()', {setTimeout, clearTimeout});
   const rows = Array.from({length:100}, (_,i)=>new ReadingRow({key:'cmd-'+i, turnId:'t', role:'activity',
@@ -253,11 +253,11 @@ async function toolSummary() {
     role:'process', processCount:rows.length, turnStatus:'inProgress'}), read:async()=>rows});
   panel.aboutToAppear();
   await panel.load();
-  assert.equal(panel.summary(),'运行了 100 条命令');
+  assert.equal(panel.summary(),'已运行 100 条命令');
   let reads = 0;
   // Count status reads after load, not the initial classification of commands.
   for (const row of rows) Object.defineProperty(row, 'status', {get(){ reads++; return 'completed'; }});
-  for (let i = 0; i < ticks; i++) assert.equal(panel.summary(),'运行了 100 条命令');
+  for (let i = 0; i < ticks; i++) assert.equal(panel.summary(),'已运行 100 条命令');
   panel.aboutToDisappear();
   if (!process.argv.includes('--baseline')) assert.equal(reads,0);
   return {toolSteps:rows.length, summaryRequests:ticks, repeatedStatusReads:reads};
@@ -271,14 +271,16 @@ function checkHints() {
   assert(begin > 0 && end > begin);
   const tasks = new Map();
   let id = 0, reads = 0;
-  const method = stripTypeScriptTypes('class Gate {\n' + pageCode.slice(begin, end) + '}');
+  const method = stripTypeScriptTypes(load('services/ReadRecovery') + '\nclass Gate {\n' +
+    'recentRecovery = new ReadRecovery(); historyRecovery = new ReadRecovery();\n' + pageCode.slice(begin, end) + '}');
   const gate = runInNewContext(method + '\nnew Gate()', {
     setTimeout(fn, delay) { tasks.set(++id, { fn, delay }); return id; },
     clearTimeout(key) { tasks.delete(key); }
   });
   Object.assign(gate, {
     attached: true, liveTimer: -1, liveBusy: false, liveGeneration: 0,
-    closeBlock() {}, cancelCopy() {}, setComposer() {}, refreshRecent() { reads++; }
+    motion: { stop() {}, paragraphs: {skip() {}} }, cancelChunk() {},
+    closeBlock() {}, setComposer() {}, refreshRecent() { reads++; }
   });
   const hints = 100;
   for (let i = 0; i < hints; i++) gate.hint(true);

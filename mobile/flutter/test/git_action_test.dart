@@ -88,6 +88,14 @@ void main() {
     () async {
       io.staged = 405;
       final intent = await prepare(GitAction.commit);
+      expect(intent.paths, hasLength(200));
+      expect(intent.ready, isFalse);
+      await expectLater(intent.execute('too early'), throwsStateError);
+      await intent.nextStaged();
+      expect(intent.paths, hasLength(400));
+      expect(intent.ready, isFalse);
+      await intent.nextStaged();
+      expect(intent.ready, isTrue);
       expect(intent.paths, hasLength(405));
       expect(intent.paths.last, 'lib/file404.dart');
       expect(io.calls.where((p) => p.contains('section=staged')), hasLength(3));
@@ -244,7 +252,8 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    await tap(find.byTooltip('项目工作台'));
+    await tap(find.byTooltip('会话详情与工作区'));
+    await tap(find.text('项目文件'));
     await tap(find.text('变更'));
     for (final cancel in [true, false]) {
       await tap(find.byTooltip('Git 操作'));

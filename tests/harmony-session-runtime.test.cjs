@@ -69,12 +69,12 @@ test('replacement synchronously retires every old resource, late detach cannot c
 
 test('a rejected resume closes the proxy and node before returning to the chooser',async()=>{
   const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/Index.ets','utf8');
-  const body=src.slice(src.indexOf('  private async resumePrivate('),src.indexOf('  private async forgetPrivate('));
+  const body=src.slice(src.indexOf('  private async resumePrivate('),src.indexOf('  private recoveringIdentity:'));
   const base='https://pc.example.ts.net',calls=[],runtime=new SessionRuntime();
   const host=runInNewContext(stripTypeScriptTypes('new (class Host {\n'+body+'})()'),{
     GatewayUrl:{privateRoutes:new Set([base])}
   });
-  Object.assign(host,{runtime,windowTicket:runtime.attach(),guard:{generation:1},activeOrigin:base,
+  Object.assign(host,{resumeRecovery:{reset(){}},runtime,windowTicket:runtime.attach(),guard:{generation:1},activeOrigin:base,
     foreground:()=>true,connected:true,localResume:true,
     privateNet:{connected:()=>true,stop:()=>calls.push('stop')},
     startPrivate:async()=>true,identity:{verifyResume:async()=>false,detach:()=>calls.push('detach')},
@@ -132,8 +132,8 @@ test('ArkUI startup resolves foreground and both feed owners without component a
     part('async startWorkspace()', 'revokeEditors()');
   const host=runInNewContext(stripTypeScriptTypes('new (class Host {\n'+code+'})()'),{NotificationRoute:{pending:false}});
   const runtime=new SessionRuntime(),first=runtime.attach(),calls=[],base='https://pc.example.ts.net';
-  Object.assign(host,{runtime,windowTicket:first,ready:true,firstConnection:true,addresses:[base],
-    navigation:{startup:(saved,last)=>saved.includes(last)?last:''},store:{last:()=>base},
+  Object.assign(host,{resumeRecovery:{reset(){}},runtime,windowTicket:first,ready:true,firstConnection:true,addresses:[base],
+    prefs:{enabled:key=>key==='connect'},navigation:{startup:(saved,last)=>saved.includes(last)?last:''},store:{last:()=>base},
     prepareChat:value=>calls.push(['prepare',value]),openNotification:async()=>{},notificationTap(){},
     connect:async value=>calls.push(['connect',value])});
   runtime.visibility(false);await host.startWorkspace();assert.deepEqual(calls,[]);
@@ -157,7 +157,7 @@ test('returning to an offline startup page rechecks its grant without replacing 
     const route={pending:false};
     const host=runInNewContext(stripTypeScriptTypes('new (class Host {\n'+code+'})()'),{
       NotificationRoute:route,clearTimeout,LocalChat:{load:()=>gate.promise}});
-    Object.assign(host,{runtime,windowTicket,target:base,addresses:[base],appForeground:true,firstConnection:false,
+    Object.assign(host,{resumeRecovery:{reset(){}},runtime,windowTicket,target:base,addresses:[base],appForeground:true,firstConnection:false,
       ready:true,connected:false,startingChat:true,launchChat:original,launchOffline:true,launchGeneration:1,
       navigation:{startup:()=>''},store:{last:()=>base},network:{available:mode==='online',start:async()=>{},stop:noop},
       archiveReady:Promise.resolve(true),prefs:{enabled:()=>mode!=='disabled',backgroundMode:()=> 'smart'},coverLocalReader:noop,
@@ -192,7 +192,7 @@ test('cold login interruption cannot discard a locally validated page or publish
     const host=runInNewContext(stripTypeScriptTypes('new (class Host {\n'+code+'})()'),{
       NotificationRoute:{pending:false},clearTimeout,PrivateNetwork:{address:x=>x},GatewayHttp:{UPGRADE:'请升级电脑网关后重新连接'},
       LocalChat:{load:()=>mode==='late-disk'?gate.promise:Promise.resolve(preview)}});
-    Object.assign(host,{runtime,windowTicket,target:base,addresses:[base],launchGeneration:1,ready:true,
+    Object.assign(host,{resumeRecovery:{reset(){}},runtime,windowTicket,target:base,addresses:[base],launchGeneration:1,ready:true,
       startingChat:true,launchOffline:false,archiveReady:Promise.resolve(true),guard:{generation:0,navigate(){return ++this.generation;}},
       archive:{serial:f=>f(),forAddress:async()=>preview.owner},store:{requiresHandoff:async()=>false},
       network:{available:false,stop:noop,start:async()=>{}},prefs:{enabled:()=>true,backgroundMode:()=> 'smart'},metrics:{begin:noop,mark:noop},
@@ -219,4 +219,179 @@ test('cold login interruption cannot discard a locally validated page or publish
       assert.equal(host.launchOffline,true,mode);
     }
   }
+});
+
+// Run Index's actual workspace guard and launch parser. The synthetic database
+// supplies only the result of the one bounded launch query, never an HTTP body.
+function coldWorkspace() {
+  const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/Index.ets','utf8');
+  const part=(start,end)=>src.slice(src.indexOf('  private '+start),src.indexOf('  private '+end));
+  const methods=part('targets()', 'migrationHold:')+part('foreground()', 'foregroundChanged =')+
+    part('async locateLaunch(', 'saveChat(')+part('openWorkspace(', 'async hiddenApplications(');
+  assert.match(src,/locateLaunch: \(current: \(\) => boolean\) => this\.locateLaunch\(current\)/);
+  const code=['OfflineArchive','ArchiveReader','OnlineReader','StartupReading','NativeIdentity'].map(read).join('\n');
+  const {Script}=require('node:vm');
+  const script=new Script(stripTypeScriptTypes(code+'\nclass Host {\n'+methods+'}\n')+
+    '({Host,OfflineArchive,NativeIdentity,LocalChat})');
+  return (entry='codex')=>{
+    const base='https://pc.example.ts.net',calls=[],runtime=new SessionRuntime(),windowTicket=runtime.attach();
+    runtime.verified(windowTicket,runtime.begin());
+    const key=JSON.stringify([entry,'local',entry==='codex'?'00000000-0000-4000-8000-000000000001':'example']);
+    const page={id:key,title:'原会话',rows:[{key:'a',role:'user',text:'已存'}],editorScope:'v2:'+'a'.repeat(64)};
+    const row=[1,'gateway','identity','example','valid',2,'3',1,JSON.stringify(page),null,1,0];
+    const route={pending:''},saved={name:'session',token:'same'};
+    const binding={revision:3,load:async origin=>{calls.push(['asset',origin]);return saved;},
+      cookies:()=>saved.token,credential:cookie=>({token:cookie})};
+    const {Host,OfflineArchive,NativeIdentity,LocalChat}=script.runInNewContext({
+      DeviceBinding:binding,NotificationRoute:route,WorkspacePreferences:class {},
+      GatewayHttp:class {json(){calls.push('unexpected HTTP');throw new Error('passive only');}}
+    });
+    const archive=new OfflineArchive({rows:async(sql,args)=>{
+      calls.push([sql.includes('LEFT JOIN launch_pages')?'launch':'unexpected query',...args]);
+      return [row];
+    }});
+    const account=archive.accountRow(row),guard={base,generation:2,
+      accepts:(source,active,generation)=>source===base&&active===base&&generation===guard.generation};
+    const identity=Object.assign(new NativeIdentity(archive,guard),{account,cookie:saved.token});
+    const host=Object.assign(new Host(),{runtime,windowTicket,connected:true,connectedAccount:account,
+      activeOrigin:base,target:base,addresses:[base],guard,identity,network:{available:true},privateNet:{connected:()=>true},
+      prefs:{enabled:()=>true},archive,archiveReady:Promise.resolve(true),recordRevision:1,authorization:2,
+      coldWorkspace:true,notificationRevision:2,launchGeneration:3,networkRoute:'up:fixture',launchChat:null,initialSession:''});
+    assert.equal(host.openWorkspace(),true);
+    const f={calls,archive,account,base,host,key,row,page,binding,route,runtime,current:true};
+    f.locate=()=>host.locateLaunch(()=>f.current);
+    f.load=()=>LocalChat.load(archive,host.archiveReady,base,()=>f.current);
+    return f;
+  };
+}
+
+test('verified cold workspace locates only the saved local Codex or DSH key, without rendering or granting writes',async()=>{
+  const make=coldWorkspace();
+  for(const entry of ['codex','deepseek']){
+    const f=make(entry), reader=f.host.onlineReader;
+    assert.equal(await f.locate(),f.key);
+    assert.deepEqual(f.calls,[['asset',f.base],['launch',f.base]]);
+    assert.equal(f.host.onlineReader,reader);
+    assert.equal(f.host.launchChat,null);
+    assert.equal(f.host.initialSession,'');
+    assert.equal(f.host.targets().selected,'');
+    assert.equal(f.runtime.editors.size,0);
+  }
+  for(const stop of [f=>f.current=false,f=>f.host.prefs.enabled=()=>false,f=>f.host.coldWorkspace=false,
+    f=>f.host.initialSession=f.key,f=>f.host.launchChat={},f=>f.route.pending='notification',
+    f=>f.host.targets().selected='chosen',f=>f.host.workspaceOpen=false,f=>f.host.cover=true,
+    f=>f.host.cancelled=true,f=>f.host.choosingComputer=true,f=>f.host.network.available=false,
+    f=>f.host.identity.cookie='obsolete',f=>f.account.status='revoked',f=>f.runtime.visibility(false)]){
+    const f=make();stop(f);
+    assert.equal(await f.locate(),null,String(stop));assert.deepEqual(f.calls,[],String(stop));
+  }
+});
+
+test('a minimal route is never a local page and cannot expose an older startup candidate',async()=>{
+  const make=coldWorkspace();
+  for(const entry of ['codex','deepseek']){
+    const f=make(entry);
+    f.row[8]=JSON.stringify({routeV1:f.key});
+    f.row[11]=1;
+    let fallback=0;
+    f.archive.startupPage=async()=>{fallback++;return f.page;};
+    assert.equal(await f.load(),null);
+    assert.equal(await f.locate(),f.key);
+    assert.equal(fallback,0);
+    assert.equal(f.host.launchChat,null);
+    assert.equal(f.host.targets().selected,'');
+    assert.equal(f.runtime.editors.size,0);
+    for(const change of [
+      ()=>JSON.stringify({...f.page,routeV1:f.key}),
+      ()=>JSON.stringify({routeV1:f.key,editorScope:f.page.editorScope}),
+      ()=>JSON.stringify({routeV1:f.key.replace('local','remote')}),
+      ()=>JSON.stringify({routeV1:' '+f.key}),
+      ()=>JSON.stringify({routeV1:f.key})+' ',
+      ()=>JSON.stringify({routeV1:null}),
+      ()=>'{"routeV1":"","routeV1":'+JSON.stringify(f.key)+'}'
+    ]){
+      f.row[8]=change();
+      assert.equal(await f.locate(),null,String(change));
+      assert.equal(await f.load(),null,String(change));
+    }
+    assert.equal(fallback,0);
+  }
+});
+
+test('only confirmed absence of both launch records allows the default single-app choice',async()=>{
+  const make=coldWorkspace();
+  const empty=make();
+  empty.row[7]=empty.row[8]=null;empty.row[10]=0;
+  assert.equal(await empty.locate(),'');
+  assert.deepEqual(empty.calls,[['asset',empty.base],['launch',empty.base]]);
+  assert.equal(await empty.load(),null);
+  for(const change of [f=>f.row[10]=1,f=>f.row[11]=1,f=>f.row.length=10,
+    f=>f.row[4]='revoked',f=>f.row[5]++,f=>f.row[6]='4',f=>f.row[8]='bad',
+    f=>f.host.reading={...f.account,identity:'other'},f=>f.host.connectedAccount=null,
+    f=>f.host.archiveReady=Promise.resolve(false),f=>f.host.archiveReady=null,
+    f=>f.host.prefs.enabled=()=>false,f=>f.binding.load=async()=>null,f=>f.current=false]){
+    const f=make();
+    f.row[7]=f.row[8]=null;f.row[10]=0;
+    let oldReads=0;
+    f.archive.startupPage=async()=>{oldReads++;return null;};
+    change(f);
+    assert.equal(await f.locate(),null,String(change));
+    assert.equal(oldReads,f.row[10]===0&&f.row[11]===1?1:0,String(change));
+  }
+});
+
+test('login route never substitutes a mismatched archive, hidden app or unbound session',async()=>{
+  const make=coldWorkspace();
+  for(const change of [f=>f.row[0]++,f=>f.row[1]='other',f=>f.row[2]='other',f=>f.row[4]='revoked',
+    f=>f.row[5]++,f=>f.row[6]='4',f=>f.row[8]='{',f=>f.row[9]=JSON.stringify({nativeHidden:['codex']}),
+    f=>f.row[8]=JSON.stringify({...f.page,id:f.key.replace('local','remote')}),
+    f=>f.row[8]=JSON.stringify({...f.page,id:JSON.stringify(['deepseek:'+'a'.repeat(32),'local','s'])}),
+    f=>f.binding.load=async()=>null,f=>f.binding.credential=()=>({token:'other'}),
+    f=>f.archive.db.rows=async()=>[],f=>f.archive.db.rows=async()=>{throw new Error('offline');}]){
+    const f=make();change(f);
+    assert.equal(await f.locate(),null,String(change));assert.equal(f.host.launchChat,null);
+  }
+});
+
+test('an expired queue slot skips the query, late launch results lose to navigation, visibility or permission changes',async()=>{
+  const make=coldWorkspace();
+  const queued=make(),gate=Promise.withResolvers();
+  const blocker=queued.archive.serial(()=>gate.promise);
+  const waiting=queued.locate();await new Promise(setImmediate);
+  queued.current=false;gate.resolve();await blocker;
+  assert.equal(await waiting,null);assert.deepEqual(queued.calls,[['asset',queued.base]]);
+  const finished=make(), serial=finished.archive.serial.bind(finished.archive);
+  finished.archive.serial=async action=>{
+    const result=await serial(action);
+    finished.binding.credential=()=>null;
+    return result;
+  };
+  assert.equal(await finished.locate(),null);
+  assert.deepEqual(finished.calls,[['asset',finished.base],['launch',finished.base]]);
+  for(const stop of [f=>f.current=false,f=>f.host.prefs.enabled=()=>false,f=>f.host.notificationRevision++,
+    f=>f.host.launchGeneration++,f=>f.host.authorization++,f=>f.host.guard.generation++,f=>f.host.recordRevision++,
+    f=>f.runtime.invalidate(),f=>f.runtime.attach(),f=>f.host.networkRoute='up:other',
+    f=>f.host.workspaceCurrent=()=>true,f=>f.host.onlineReader={},f=>f.host.activeOrigin='other',
+    f=>f.host.connectedAccount={...f.account},f=>f.account.revision='4',f=>f.binding.revision++,
+    f=>f.binding.cookies=()=>'changed',f=>f.host.targets().selected='manual',f=>f.route.pending='tap']){
+    const f=make(),pause=Promise.withResolvers(),rows=f.archive.db.rows;
+    f.archive.db.rows=async(...args)=>{await pause.promise;return rows(...args);};
+    const pending=f.locate();await new Promise(setImmediate);
+    stop(f);pause.resolve();
+    assert.equal(await pending,null,String(stop));
+    assert.deepEqual(f.calls,[['asset',f.base],['launch',f.base]],String(stop));
+  }
+});
+
+test('P2 automatic launch off stays at computers and still handles an explicit notification',async()=>{
+ const src=readFileSync('mobile/harmony/entry/src/main/ets/pages/Index.ets','utf8');
+ const code=src.slice(src.indexOf('  private async startWorkspace()'),src.indexOf('  private revokeEditors()'));
+ for(const pending of [false,true]){
+  const page=runInNewContext(stripTypeScriptTypes('new (class Host {'+code+'})()'),{NotificationRoute:{pending}});
+  const calls=[];
+  Object.assign(page,{ready:true,foreground:()=>true,prefs:{enabled:key=>key!=='connect'},
+   navigation:{startup:()=> 'saved'},store:{last:()=> 'saved'},clearLaunch:()=>calls.push('clear'),
+   notificationTap:()=>calls.push('tap'),connect:()=>calls.push('forbidden')});
+  await page.startWorkspace();assert.deepEqual(calls,pending?['clear','tap']:['clear']);assert(!page.target);
+ }
 });

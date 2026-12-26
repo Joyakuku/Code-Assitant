@@ -225,9 +225,10 @@ test('application streaming is beside settings and outside the project tools',()
   const page=name=>readFileSync('mobile/harmony/entry/src/main/ets/pages/'+name+'.ets','utf8');
   assert.doesNotMatch(page('ProjectPanel'),/WindowPanel|应用串流|streamPanel/);
   const workspace=page('WorkspacePage');
-  assert.match(workspace,/focusKey: 'sessions-settings'[^{}]+\}\)\.layoutWeight\(1\)\s+ActionButton\(\{ label: '应用串流'/);
+  const foot=workspace.slice(workspace.indexOf('  private navigationFoot()'),workspace.indexOf('  private navigation()'));
+  assert.match(foot,/切换电脑[\s\S]*?if \(this\.streamVisible\(\)\)[\s\S]*?label: '应用串流'[\s\S]*?sessions-settings[\s\S]*?QuotaShortcut\(\{[^}]*openPreferences\(true\)/);
   assert.equal(workspace.match(/label: '应用串流'/g).length,1);
-  assert.match(workspace,/label: '应用串流'[\s\S]+QuotaShortcut\(\{[^}]*openPreferences\(true\)/);
+  assert.match(foot,/available: !this\.streamReason\(\)/);
   assert.match(workspace,/pageIndex\(\) === WorkspacePreferences.quotaIndex\)[^{]*\{\s*QuotaPanel/);
   assert.match(page('QuotaPanel'),/ProgressType.Ring/);
 });

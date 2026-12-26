@@ -332,24 +332,133 @@ func TestTunnelHalfClose(t *testing.T) {
 }
 
 func TestResumeSlowFirstDial(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
-	defer cancel()
-	attempts := 0
-	route := newRoute(testHost, func(context.Context) (*ipnstate.Status, error) {
-		return routeStatus(), nil
-	}, func(c context.Context, _, _ string) (net.Conn, error) {
-		attempts++
-		if attempts == 1 {
-			<-c.Done()
-			return nil, c.Err()
-		}
-		a, b := net.Pipe()
-		b.Close()
-		return a, nil
-	})
-	defer route.close()
-	if result := route.prepareInterval(ctx, true); result != "" || attempts != 2 {
-		t.Fatalf("resume did not reserve second lookup: %q, %d", result, attempts)
+	for _, mode := range []string{"slow-dial", "slow-map", "fast-error"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+				defer cancel()
+				first, next := routeStatus(), routeStatus()
+				var nextAddress string
+				for _, p := range next.Peer {
+					p.TailscaleIPs[0] = p.TailscaleIPs[0].Next()
+					nextAddress = net.JoinHostPort(p.TailscaleIPs[0].String(), "443")
+				}
+				wantStart, wantDials := 1100*time.Millisecond, 2
+				if mode == "fast-error" {
+					wantStart = 150 * time.Millisecond
+				}
+				if mode == "slow-map" {
+					wantDials = 1
+				}
+				reads, dials := 0, 0
+				route := newRoute(testHost, func(c context.Context) (*ipnstate.Status, error) {
+					reads++
+					if reads == 1 {
+						if mode == "slow-map" {
+							<-c.Done()
+						}
+						return first, nil
+					}
+					return next, nil
+				}, func(c context.Context, network, addr string) (net.Conn, error) {
+					dials++
+					if reads == 1 {
+						if mode != "fast-error" {
+							<-c.Done()
+						}
+						return nil, context.DeadlineExceeded
+					}
+					deadline, _ := c.Deadline()
+					if network != "tcp" || addr != nextAddress || time.Since(start) != wantStart ||
+						deadline.Sub(start) != 2500*time.Millisecond {
+						t.Fatalf("second probe %s %s at %s until %s", network, addr, time.Since(start), deadline.Sub(start))
+					}
+					time.Sleep(1200 * time.Millisecond)
+					a, b := net.Pipe()
+					b.Close()
+					return a, nil
+				})
+				defer route.close()
+				if result := route.prepareInterval(ctx, true); result != "" || reads != 2 || dials != wantDials ||
+					time.Since(start) != wantStart+1200*time.Millisecond || route.peer != peer(next, testHost) {
+					t.Fatal(result, reads, dials, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestResumeProbeStops(t *testing.T) {
+	for _, tc := range []struct {
+		mode, result      string
+		deadline, elapsed time.Duration
+		reads, dials      int
+	}{
+		{"own-limit", "timeout", 0, 2500, 2, 2},
+		{"parent-first", "timeout", 900, 900, 1, 1},
+		{"parent-backoff", "timeout", 100, 100, 1, 1},
+		{"cancel-backoff", "closed", 0, 100, 1, 1},
+		{"cancel-map", "closed", 0, 0, 1, 0},
+		{"late-socket", "timeout", 1200, 1200, 2, 2},
+		{"revoked", "missing", 0, 1100, 2, 1},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.deadline != 0 {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, tc.deadline*time.Millisecond)
+					defer stop()
+				}
+				reads, dials := 0, 0
+				var remote net.Conn
+				route := newRoute(testHost, func(context.Context) (*ipnstate.Status, error) {
+					reads++
+					st := routeStatus()
+					if tc.mode == "cancel-map" {
+						cancel()
+					}
+					if reads == 2 && tc.mode == "revoked" {
+						for _, p := range st.Peer {
+							p.Expired = true
+						}
+					}
+					return st, nil
+				}, func(c context.Context, _, _ string) (net.Conn, error) {
+					dials++
+					switch tc.mode {
+					case "cancel-backoff":
+						time.AfterFunc(100*time.Millisecond, cancel)
+						return nil, net.ErrClosed
+					case "parent-backoff":
+						return nil, net.ErrClosed
+					}
+					<-c.Done()
+					if tc.mode == "late-socket" && dials == 2 {
+						a, b := net.Pipe()
+						remote = b
+						return a, nil
+					}
+					return nil, c.Err()
+				})
+				defer route.close()
+				got := route.prepareInterval(ctx, true)
+				if got != tc.result || reads != tc.reads || dials != tc.dials ||
+					time.Since(start) != tc.elapsed*time.Millisecond || route.warm != nil {
+					t.Fatal(got, reads, dials, time.Since(start))
+				}
+				if remote != nil {
+					defer remote.Close()
+					remote.SetReadDeadline(time.Now().Add(time.Millisecond))
+					if _, err := remote.Read(make([]byte, 1)); err != io.EOF {
+						t.Fatal("late socket still open", err)
+					}
+				}
+			})
+		})
 	}
 }
 

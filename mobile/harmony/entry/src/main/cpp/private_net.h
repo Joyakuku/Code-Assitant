@@ -23,7 +23,6 @@ static napi_value PrivateNet(napi_env env, napi_callback_info info) {
     } else {
         static auto input = reinterpret_cast<char *(*)(const char *)>(dlsym(library, "BridgeInput"));
         static auto start = reinterpret_cast<int (*)(const char *, uint8_t *)>(dlsym(library, "BridgeStart"));
-        static auto forget = reinterpret_cast<int (*)(const char *)>(dlsym(library, "BridgeForget"));
         static auto stop = reinterpret_cast<void (*)()>(dlsym(library, "BridgeStop"));
         static auto suspendNode = reinterpret_cast<int (*)()>(dlsym(library, "BridgeSuspend"));
         static auto resumeNode = reinterpret_cast<int (*)(const char *)>(dlsym(library, "BridgeResume"));
@@ -70,9 +69,6 @@ static napi_value PrivateNet(napi_env env, napi_callback_info info) {
                         reply = errno == EEXIST ? "exists" : "failed";
                     }
                 }
-            } else if (forget && command.rfind("forget|/", 0) == 0) {
-                std::lock_guard<std::mutex> lock(identityLock);
-                if (forget(command.c_str() + 7)) { identityPath.clear(); reply = "forgotten"; }
             } else if (!command.empty() && command.front() == '/') {
                 std::array<uint8_t, 32> key {};
                 std::lock_guard<std::mutex> lock(identityLock);

@@ -1,3 +1,6 @@
+import 'draft_cursor.dart';
+import 'quote_reading.dart';
+import 'quote_selection.dart';
 import 'document_reader.dart';
 import 'picture_viewer.dart';
 import 'side_chat.dart';
@@ -7,6 +10,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'answers.dart';
 import 'conversation.dart';
+import 'body_reader.dart';
+import 'reply_layout.dart';
+import 'session_action.dart';
+import 'session_menu.dart';
 import 'dialogs.dart';
 import 'documents.dart';
 import 'history_image.dart';
@@ -24,6 +31,36 @@ void noticeAnswer(BuildContext context, String message) {
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(message)));
   }
+}
+
+class LegacyReplyMenu extends StatelessWidget {
+  const LegacyReplyMenu(this.source, this.text, {super.key});
+  final ReadingQuote source;
+  final String text;
+  @override
+  Widget build(BuildContext context) => PopupMenuButton<VoidCallback>(
+    tooltip: '更多答复操作',
+    onSelected: (action) => action(),
+    itemBuilder: (_) {
+      final owner = source.owner();
+      return [
+        PopupMenuItem(
+          enabled: owner != null,
+          value: () async {
+            if (!context.mounted || source.owner() != owner) return;
+            try {
+              await source.save(QuoteSlice(text));
+            } catch (e) {
+              if (context.mounted) {
+                noticeAnswer(context, e is StateError ? e.message : '无法核对原答复');
+              }
+            }
+          },
+          child: const Text('引用完整答复'),
+        ),
+      ];
+    },
+  );
 }
 
 class AnswerActions extends StatefulWidget {
@@ -88,6 +125,14 @@ class _AnswerActionsState extends State<AnswerActions> {
         await Clipboard.setData(ClipboardData(text: text));
         if (mounted && !stale()) noticeAnswer(context, '已复制完整答复');
       } else if (action == 'quote') {
+        if (widget.locked ||
+            w.onlineActionsPaused ||
+            side?.actionsPaused == true ||
+            w.suspended ||
+            w.pickerPaused ||
+            w.pending.isNotEmpty) {
+          return;
+        }
         if (side == null) {
           await quoteText(w, ticket, text, source: answer.key);
         } else {
@@ -119,6 +164,94 @@ class _AnswerActionsState extends State<AnswerActions> {
     }
   }
 
+  List<PopupMenuEntry<VoidCallback>> options(bool writable) {
+    final w = widget.w, answer = widget.answer, side = widget.side;
+    final s = side == null ? w.view : side.view?.snapshot;
+    if (s == null) return const [];
+    final ticket = w.generation, link = w.connection;
+    bool current() {
+      if (!mounted ||
+          !ready ||
+          link != w.connection ||
+          ticket != w.generation ||
+          !w.connected ||
+          w.suspended ||
+          w.pickerPaused ||
+          side != widget.side ||
+          side != null && (!side.current || side.invalid) ||
+          (side?.answers ?? w.answers)[answer.key]?.signature !=
+              answer.signature) {
+        return false;
+      }
+      final live = side == null ? w.view : side.view?.snapshot;
+      return live != null &&
+          live.binding == s.binding &&
+          live.wire['sourceVersion'] == s.wire['sourceVersion'] &&
+          live.meta['readable'] != false &&
+          live.access['readable'] != false &&
+          live.wire['readable'] != false;
+    }
+
+    PopupMenuItem<VoidCallback> option(
+      String title,
+      VoidCallback call, {
+      bool enabled = true,
+    }) => PopupMenuItem<VoidCallback>(
+      enabled: enabled,
+      value: () {
+        if (current()) call();
+      },
+      child: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
+    );
+    if (!current()) return const [];
+    final point = answer.parts.last;
+    final canFork =
+        side == null &&
+        writable &&
+        s.idle &&
+        SessionAction.fork.allowed(s.chat) &&
+        (s.deep
+            ? s.caps['fork'] == true && str(point['forkMessageId']).isNotEmpty
+            : s.access['canEditMessages'] == true && point['forkable'] == true);
+    final entries = <PopupMenuEntry<VoidCallback>>[
+      option('引用完整答复', () => run('quote'), enabled: writable),
+      option('复制完整答复', () => run('copy')),
+      option('选择文字', () => run('select')),
+      if (canFork)
+        option(
+          '从答复新建分支',
+          () => sessionMenu(
+            context,
+            w,
+            s.chat,
+            direct: SessionAction.fork,
+            forkPoint: point,
+            sourceValid: current,
+          ),
+        ),
+    ];
+    for (final row in answer.parts) {
+      final reading = side == null ? Reading(w, row) : Reading.side(side, row);
+      final body = row['truncated'] == true
+          ? reading.bodies.lookup(s, row)
+          : null;
+      if (row['truncated'] == true && body?.complete != true) continue;
+      final text = body?.text ?? str(row['text']);
+      final links = ReplyLinks(reading.replyFiles, row, text, body?.files);
+      for (final file in links.buttons) {
+        if (!reading.mainChat && file.localProject) continue;
+        entries.add(
+          option(
+            '答复文件 · ${file.name}',
+            () =>
+                openReplyFile(context, reading, file, body: body?.files[file]),
+          ),
+        );
+      }
+    }
+    return entries;
+  }
+
   @override
   Widget build(BuildContext context) {
     final w = widget.w;
@@ -140,6 +273,8 @@ class _AnswerActionsState extends State<AnswerActions> {
     final writable =
         available &&
         !widget.locked &&
+        !w.onlineActionsPaused &&
+        widget.side?.actionsPaused != true &&
         (widget.side == null
             ? w.view?.writable == true
             : widget.side!.view?.editable == true) &&
@@ -164,23 +299,12 @@ class _AnswerActionsState extends State<AnswerActions> {
           onPressed: available ? () => run('copy') : null,
           icon: const Icon(Icons.copy_rounded, size: 17),
         ),
-        IconButton(
-          tooltip: '引用完整答复',
-          onPressed: writable ? () => run('quote') : null,
-          icon: const Icon(Icons.format_quote_rounded, size: 20),
-        ),
-        PopupMenuButton<String>(
+        PopupMenuButton<VoidCallback>(
           tooltip: '更多答复操作',
+          icon: const Icon(Icons.more_horiz, size: 20),
           enabled: available,
-          onSelected: run,
-          itemBuilder: (_) => [
-            PopupMenuItem(
-              value: 'quote',
-              enabled: writable,
-              child: const Text('引用完整答复'),
-            ),
-            const PopupMenuItem(value: 'select', child: Text('选择文字')),
-          ],
+          onSelected: (action) => action(),
+          itemBuilder: (_) => options(writable),
         ),
       ],
     );
@@ -210,9 +334,12 @@ class AnswerSelection extends StatefulWidget {
 }
 
 class _AnswerSelectionState extends State<AnswerSelection> {
-  String selected = '';
+  TextSelection? selected;
   bool get current =>
       widget.ticket == widget.w.generation &&
+      widget.w.connected &&
+      !widget.w.suspended &&
+      !widget.w.pickerPaused &&
       (widget.side == null || widget.side!.current && !widget.side!.invalid) &&
       (widget.side?.answers ?? widget.w.answers)[widget.answer.key]
               ?.signature ==
@@ -222,6 +349,12 @@ class _AnswerSelectionState extends State<AnswerSelection> {
     listenable: widget.w,
     builder: (context, _) {
       final w = widget.w;
+      final range = selected;
+      final validRange =
+          range != null &&
+          DraftCursor.valid(widget.text, range) &&
+          !range.isCollapsed &&
+          range.textInside(widget.text).trim().isNotEmpty;
       return Scaffold(
         appBar: AppBar(title: const Text('选择文字')),
         body: SafeArea(
@@ -238,11 +371,8 @@ class _AnswerSelectionState extends State<AnswerSelection> {
                             height: 1.55,
                             fontSize: w.preferences.fontSize.toDouble(),
                           ),
-                          onSelectionChanged: (v, _) => setState(
-                            () => selected = v.isValid
-                                ? v.textInside(widget.text)
-                                : '',
-                          ),
+                          onSelectionChanged: (v, _) =>
+                              setState(() => selected = v),
                         ),
                       ),
                     ),
@@ -251,7 +381,9 @@ class _AnswerSelectionState extends State<AnswerSelection> {
                       child: FilledButton.tonalIcon(
                         icon: const Icon(Icons.format_quote),
                         onPressed:
-                            selected.trim().isEmpty ||
+                            !validRange ||
+                                w.onlineActionsPaused ||
+                                widget.side?.actionsPaused == true ||
                                 widget.locked ||
                                 (widget.side == null
                                     ? w.view?.writable != true
@@ -264,17 +396,38 @@ class _AnswerSelectionState extends State<AnswerSelection> {
                                 if (!current) return;
                                 try {
                                   final side = widget.side;
+                                  final original = await widget.answer.resolve(
+                                    w,
+                                    widget.ticket,
+                                    side: side,
+                                    cancelled: () =>
+                                        !mounted ||
+                                        !current ||
+                                        selected != range,
+                                  );
+                                  if (!mounted ||
+                                      !current ||
+                                      selected != range ||
+                                      widget.locked ||
+                                      w.onlineActionsPaused) {
+                                    return;
+                                  }
+                                  final text = QuoteSlice(
+                                    widget.text,
+                                    range,
+                                  ).resolve(original);
                                   if (side == null) {
                                     await quoteText(
                                       w,
                                       widget.ticket,
-                                      selected,
+                                      text,
                                       source: widget.answer.key,
                                     );
                                   } else {
                                     await side.quote(
-                                      selected,
+                                      text,
                                       answer: widget.answer,
+                                      selection: range,
                                     );
                                     if (mounted && current) {
                                       widget.onQuoted?.call();
@@ -352,6 +505,101 @@ class _ReplyFileState extends State<ReplyFilePage> {
     super.dispose();
   }
 
+  // A retry can re-bind only the same file explicitly granted by the live
+  // answer. Never reuse an expired page grant or follow a matching filename.
+  ReplySource? replacement() {
+    final old = source.reading;
+    final live = old.liveSnapshot;
+    if (live == null ||
+        old.ticket != old.w.generation ||
+        old.w.suspended ||
+        old.w.pickerPaused ||
+        !old.w.connected ||
+        live.binding != old.snapshot.binding ||
+        old.side != null && (!old.side!.current || old.side!.invalid) ||
+        old.auxiliary != null && !old.auxiliary!.current) {
+      return null;
+    }
+    final row = old.messages
+        .where(
+          (m) =>
+              m['key'] == old.root['key'] &&
+              m['turnId'] == old.root['turnId'] &&
+              m['role'] == old.root['role'],
+        )
+        .singleOrNull;
+    if (row == null) return null;
+    final reading = old.side != null
+        ? Reading.side(old.side!, row)
+        : old.auxiliary != null
+        ? Reading.window(old.auxiliary!, row)
+        : Reading(old.w, row);
+    final body = row['truncated'] == true
+        ? reading.bodies.lookup(live, row)
+        : null;
+    if (row['truncated'] == true && body?.complete != true) return null;
+    final links = ReplyLinks(
+      reading.replyFiles,
+      row,
+      body?.text ?? str(row['text']),
+      body?.files,
+    );
+    final grant = links.lookup(file.reference);
+    if (grant == null || !file.same(grant)) return null;
+    final next = ReplySource(reading, grant, body: body?.files[grant]);
+    return next.current ? next : null;
+  }
+
+  Future<void> retry() async {
+    if (loading ||
+        saving ||
+        source.w.suspended ||
+        source.w.pickerPaused ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    if (!source.current) {
+      final next = replacement();
+      if (next == null) {
+        noticeAnswer(context, '原文件授权已变化，请从最新答复重新打开');
+        return;
+      }
+      await Navigator.pushReplacement(
+        context,
+        MaterialPageRoute<void>(builder: (_) => ReplyFilePage(next)),
+      );
+      return;
+    }
+    image?.dispose();
+    setState(() {
+      image = null;
+      info = null;
+      text = null;
+      error = '';
+      loading = true;
+    });
+    await load();
+  }
+
+  Widget issue(String message) => Center(
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.all(18),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(message, textAlign: TextAlign.center),
+          TextButton(
+            onPressed:
+                loading || saving || source.w.suspended || source.w.pickerPaused
+                ? null
+                : retry,
+            child: const Text('重新读取'),
+          ),
+        ],
+      ),
+    ),
+  );
+
   Future<void> load() async {
     try {
       if (file.localProject) {
@@ -389,12 +637,15 @@ class _ReplyFileState extends State<ReplyFilePage> {
         }
         image = decoded;
       } else {
-        if (bytes.contains(0)) throw const FormatException();
-        text = utf8.decode(bytes);
+        try {
+          if (bytes.contains(0)) throw const FormatException();
+          text = utf8.decode(bytes);
+        } on FormatException {
+          error = previewOnly ? '此文件无法按文字显示' : '此文件无法按文字显示，可另存到本机';
+        }
       }
-    } on FormatException {
-      error = previewOnly ? '此文件无法按文字显示' : '此文件无法按文字显示，可另存到本机';
     } catch (_) {
+      info = null;
       error = '文件不可用或校验失败，请返回刷新后重试';
     } finally {
       if (mounted) setState(() => loading = false);
@@ -471,7 +722,7 @@ class _ReplyFileState extends State<ReplyFilePage> {
         ),
         body: SafeArea(
           child: !current
-              ? const Center(child: Text('答复已更新，请返回重新打开'))
+              ? issue('答复已更新，请返回重新打开')
               : Column(
                   children: [
                     if (loading || saving)
@@ -506,12 +757,7 @@ class _ReplyFileState extends State<ReplyFilePage> {
                       child: loading
                           ? const Center(child: Text('正在核对答复文件…'))
                           : error.isNotEmpty
-                          ? Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(18),
-                                child: Text(error),
-                              ),
-                            )
+                          ? issue(error)
                           : image != null
                           ? Center(
                               child: PictureViewer(
@@ -527,8 +773,9 @@ class _ReplyFileState extends State<ReplyFilePage> {
                               ),
                             )
                           : text == null || text!.isEmpty
-                          ? const Center(child: Text('空文件'))
+                          ? issue('空文件')
                           : DocumentReader(
+                              onReload: retry,
                               text: text!,
                               line: file.line,
                               source: !md || raw,

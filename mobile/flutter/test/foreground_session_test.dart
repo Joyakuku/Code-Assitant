@@ -377,7 +377,10 @@ void main() {
     final page = w.displayReading!;
     final ticket = w.connection;
     final calls = io.calls.length;
-    expect(t.getCenter(find.byIcon(Icons.grid_view_rounded)), tool);
+    expect(t.getCenter(find.byKey(const ValueKey('composer-tools'))), tool);
+    expect(find.byTooltip('项目工作台'), findsNothing);
+    expect(find.byTooltip('搜索对话内容'), findsOneWidget);
+    expect(find.byIcon(Icons.edit_square), findsNothing);
     expect(find.byTooltip('取消连接'), findsNothing);
     expect(find.text('取消连接'), findsNothing);
     await t.tapAt(tool);
@@ -473,31 +476,32 @@ void main() {
     );
   }
 
-  testWidgets(
-    'disabled previews keep only the retry target on a node failure',
-    (t) async {
-      await t.runAsync(() => w.setLaunchReading(false));
-      await phone(t);
-      final key = w.draftKey;
-      io.nodeFailure = 'failed';
-      await returnToApp(t);
-      await t.pumpAndSettle();
-      expect(w.displayReading, isNull);
-      expect(find.byType(ConnectPage), findsNothing);
-      expect(find.byType(RecoverySurface), findsOneWidget);
-      expect(find.textContaining('阅读行'), findsNothing);
-      expect(w.canSubmit, isFalse);
-      io.nodeFailure = null;
-      await t.tap(find.text('重试'));
-      await t.pumpAndSettle();
-      expect(w.draftKey, key);
-      expect(w.draft, '保留输入');
-      expect(io.writes, isEmpty);
-      await t.pumpWidget(const SizedBox.shrink());
-      await w.disconnect();
-    },
-  );
-
+  for (final phase in ['offline', 'changed', 'failed']) {
+    testWidgets(
+      'disabled previews keep only the retry target on a node failure $phase',
+      (t) async {
+        await t.runAsync(() => w.setLaunchReading(false));
+        await phone(t);
+        final key = w.draftKey;
+        io.nodeFailure = phase;
+        await returnToApp(t);
+        await t.pumpAndSettle();
+        expect(w.displayReading, isNull);
+        expect(find.byType(ConnectPage), findsNothing);
+        expect(find.byType(RecoverySurface), findsOneWidget);
+        expect(find.textContaining('阅读行'), findsNothing);
+        expect(w.canSubmit, isFalse);
+        io.nodeFailure = null;
+        await t.tap(find.text('重试'));
+        await t.pumpAndSettle();
+        expect(w.draftKey, key);
+        expect(w.draft, '保留输入');
+        expect(io.writes, isEmpty);
+        await t.pumpWidget(const SizedBox.shrink());
+        await w.disconnect();
+      },
+    );
+  }
   testWidgets('explicit disconnect cancels the pending foreground retry', (
     t,
   ) async {
@@ -527,7 +531,7 @@ void main() {
     expect(w.connected, isFalse);
     final page = w.displayReading!;
     expect(find.text('重试'), findsOneWidget);
-    expect(t.getCenter(find.byIcon(Icons.grid_view_rounded)), tool);
+    expect(t.getCenter(find.byKey(const ValueKey('composer-tools'))), tool);
     await t.tapAt(tool);
     await t.pump();
     expect(io.attempts, hasLength(1));
@@ -709,6 +713,125 @@ void main() {
     await t.pumpWidget(const SizedBox());
     await w.disconnect();
   });
+
+  testWidgets(
+    'system Back preserves a dismissed keyboard across the locked owner frame',
+    (t) async {
+      t.view.physicalSize = const Size(412, 820);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      await mount(t);
+      final field = find.byType(TextField).last;
+      final editor = t.widget<TextField>(field).controller!;
+      final editable = find.descendant(
+        of: field,
+        matching: find.byType(EditableText),
+      );
+      final node = t.widget<EditableText>(editable).focusNode;
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.showKeyboard(field);
+      t.view.viewInsets = const FakeViewPadding(bottom: 260);
+      await t.pumpAndSettle();
+      await t.tap(field);
+      editor.selection = const TextSelection(baseOffset: 3, extentOffset: 1);
+      await t.pumpAndSettle();
+      // Back dismisses the IME while the native editing client stays focused.
+      t.testTextInput.hide();
+      t.view.resetViewInsets();
+      await t.pumpAndSettle();
+      expect(node.hasPrimaryFocus, isTrue);
+      final before = t.getRect(field);
+      final gate = io.ownerGate = Completer<void>();
+      final state = t.binding.handleAppLifecycleStateChanged;
+      t.testTextInput.log.clear();
+      state(AppLifecycleState.inactive);
+      state(AppLifecycleState.hidden);
+      state(AppLifecycleState.paused);
+      state(AppLifecycleState.hidden);
+      state(AppLifecycleState.inactive);
+      state(AppLifecycleState.resumed);
+      await t.pump();
+      expect(node.hasPrimaryFocus, isFalse);
+      expect(t.widget<TextField>(field).readOnly, isTrue);
+      expect(w.canSubmit, isFalse);
+      gate.complete();
+      await t.pumpAndSettle();
+      expect(t.widget<TextField>(field).readOnly, isFalse);
+      expect(t.widget<TextField>(field).controller, same(editor));
+      expect(t.widget<EditableText>(editable).focusNode, same(node));
+      expect(
+        editor.selection,
+        const TextSelection(baseOffset: 3, extentOffset: 1),
+      );
+      expect(t.getRect(field), before);
+      expect(
+        t.testTextInput.log.map((e) => e.method),
+        isNot(contains('TextInput.show')),
+      );
+      expect(t.testTextInput.isVisible, isFalse);
+      await t.tap(field);
+      await t.pump();
+      expect(t.testTextInput.isVisible, isTrue);
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await w.disconnect();
+    },
+  );
+
+  testWidgets(
+    'keyboard dismissal cannot survive renewed editing or ambiguous Home events',
+    (t) async {
+      t.view.physicalSize = const Size(412, 820);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      final state = t.binding.handleAppLifecycleStateChanged;
+      state(AppLifecycleState.resumed);
+      await mount(t);
+      final field = find.byType(TextField).last;
+      final editor = t.widget<TextField>(field).controller!;
+      final node = t.widget<TextField>(field).focusNode!;
+      await t.showKeyboard(field);
+      for (final action in ['hardware', 'home', 'tap', 'edit', 'transfer']) {
+        if (action != 'hardware') {
+          t.view.viewInsets = const FakeViewPadding(bottom: 260);
+          await t.pumpAndSettle();
+        }
+        t.testTextInput.hide();
+        t.view.resetViewInsets();
+        // During Home the inset may disappear in the very same transition.
+        if (action != 'home') await t.pumpAndSettle();
+        if (action == 'tap') {
+          await t.tap(field);
+          await t.pump();
+        } else if (action == 'edit') {
+          await t.enterText(field, '键盘输入');
+          await t.pump();
+        } else if (action == 'transfer') {
+          node.unfocus();
+          await t.pump();
+          await t.showKeyboard(field);
+        }
+        final selection = editor.selection;
+        final gate = io.ownerGate = Completer<void>();
+        state(AppLifecycleState.inactive);
+        state(AppLifecycleState.hidden);
+        state(AppLifecycleState.paused);
+        state(AppLifecycleState.hidden);
+        state(AppLifecycleState.inactive);
+        state(AppLifecycleState.resumed);
+        await t.pump();
+        expect(t.widget<TextField>(field).readOnly, isTrue, reason: action);
+        gate.complete();
+        await t.pumpAndSettle();
+        expect(node.hasPrimaryFocus, isTrue, reason: action);
+        expect(t.widget<TextField>(field).focusNode, same(node));
+        expect(editor.selection, selection, reason: action);
+      }
+      expect(io.writes, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await w.disconnect();
+    },
+  );
 
   testWidgets(
     'keyboard hide and return preserve selection and the visible line',

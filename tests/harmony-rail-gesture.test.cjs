@@ -11,15 +11,25 @@ const read = path => readFileSync('mobile/harmony/entry/src/main/ets/' + path + 
 const online = read('services/OnlineReader');
 const tools = read('services/ProjectTools');
 const workspace = read('pages/WorkspacePage');
+const project = read('pages/ProjectPanel');
+const preferenceSource = read('services/WorkspacePreferences');
+const { storageIndex } = vm.runInNewContext(stripTypeScriptTypes(
+  preferenceSource.slice(preferenceSource.indexOf('class WorkspacePreferences'), preferenceSource.indexOf('  static columns(')) +
+  '}\nWorkspacePreferences'));
 const program = [
   online.slice(online.indexOf('function value('), online.indexOf('const pageRows')),
+  tools.slice(tools.indexOf('export class ProjectRequest'), tools.indexOf('export class ProjectDownload')),
   tools.slice(tools.indexOf('export class ProjectLayout')),
-  read('pages/Motion'), read('services/GatewayHttp'), read('services/RailGesture'), read('services/WorkspaceCatalog'),
+  project.split('  @Builder')[0].replace('@Component', '')
+    .replace(/struct TaskOutput[\s\S]*?export struct ProjectPanel/, 'class ProjectPanel')
+    .replace(/@(State|Prop) /g, '').replace(/@Watch[(]'(?:adaptTools|syncLock)'[)] /g, '') + '}',
+  read('pages/Motion'), read('services/GatewayHttp'), read('services/ReadRecovery'), read('services/RailGesture'), read('services/WorkspaceCatalog'),
   workspace.split('  @Builder')[0].replace('@Component','').replace('export struct WorkspacePage','class WorkspacePage').replace(/@Watch[(]'(?:connectionChanged|syncRail)'[)] /g,'')
     .replace(/@(State|Prop) /g, '') + '}'
 ].join('\n').replace(/^import .*;$/gm, '').replaceAll('export ', '');
-const { RailGesture, ProjectLayout, DirectorySnapshot, WorkspacePage } = vm.runInNewContext(
-  stripTypeScriptTypes(program) + '\n({ RailGesture, ProjectLayout, DirectorySnapshot, WorkspacePage })', {
+const { RailGesture, ProjectLayout, DirectorySnapshot, WorkspacePage, ProjectPanel } = vm.runInNewContext(
+  stripTypeScriptTypes(program) + '\n({ RailGesture, ProjectLayout, DirectorySnapshot, WorkspacePage, ProjectPanel })', {
+    WorkspacePreferences: { storageIndex }, ProjectGit: class { cancel() {} },
     SessionWindow: { current: null }, Scroller: class {}, clearTimeout, setTimeout, reducedMotion: () => false,
     GestureJudgeResult: { CONTINUE: 1, REJECT: 0 }, TouchType: { Down: 1, Cancel: 2, Up: 3 },
     SourceType: { TouchScreen: 1 }, SourceTool: { Pen: 2 }
@@ -128,6 +138,74 @@ test('A11 hiding and switching rails keep project tools mounted and respect moda
   assert.deepEqual(lifecycle, ['reader']); page.aboutToDisappear();
 });
 
+test('A07 a docked sidebar follows overlapping project locks and ignores an old panel retiring', async () => {
+  const { page } = fixture();
+  const session = key('recent'), opened = [];
+  page.measure(1272, 800);
+  page.proof = proof('recent'); page.selection = session;
+  page.showSessions(); page.reveal();
+  assert(page.panelOpen && page.sessionsVisible() && page.docked());
+  Object.assign(page.catalog, {entry: 'deepseek', host: 'local', clients: [{id: 'deepseek', create: true}]});
+  page.createChat = async (entry, host) => { opened.push([entry, host]); };
+  const mount = () => {
+    const panel = new ProjectPanel();
+    panel.reader = page.projectReader;
+    panel.registerLock = (reader, locked) => page.registerPaneLock(session, reader, locked);
+    panel.load = () => {};
+    // Drive only the watchers declared in the production component.
+    for (const [, field] of project.matchAll(/@State @Watch\('syncLock'\) (\w+):/g)) {
+      let value = panel[field];
+      Object.defineProperty(panel, field, {
+        get: () => value,
+        set(next) { if (next !== value) { value = next; panel.syncLock(); } }
+      });
+    }
+    panel.aboutToAppear();
+    return panel;
+  };
+  const locks = expected => {
+    assert.equal(page.paneBusy, expected);
+    assert.equal(page.paneLocked(), expected);
+    assert.equal(page.creationAvailable(), !expected);
+  };
+  const first = mount();
+  locks(false);
+  first.picking = true; locks(true);
+  first.uploadOpen = true; first.picking = false; locks(true);
+  await page.openCreation(); assert.deepEqual(opened, []);
+  first.preparing = true; first.stopUpload(); locks(true);
+  first.stopPreparing(); locks(false);
+  first.proof = {...page.proof, draftGateway: 'gateway'};
+  first.reader.projectReader = () => ({});
+  first.gitChoices = ['stage-all']; first.visible = () => true;
+  first.reviewGit('stage-all'); locks(true);
+  first.finishGit(first.gitTask, ''); locks(false);
+
+  const late = first.updateLock;
+  const next = mount();
+  next.preparing = true; locks(true);
+  first.aboutToDisappear(); late(false); late(true); locks(true);
+  page.registerPaneLock(session, {}, () => false)(false);
+  page.registerPaneLock(key('other'), page.projectReader, () => false)(false);
+  locks(true);
+  next.stopPreparing(); locks(false);
+  for (const flag of ['directoryBusy', 'loading', 'transferring', 'readingOnly', 'awaitingConnection']) {
+    page[flag] = true; assert(!page.creationAvailable(), flag);
+    await page.openCreation(); page[flag] = false;
+  }
+  page.catalog.clients[0].create = false;
+  assert(!page.creationAvailable()); await page.openCreation();
+  page.catalog.clients[0].create = true;
+  // A tap must recheck the actual lock even before its render notification.
+  next.gitTask = {cancel() {}};
+  assert(!page.creationAvailable()); await page.openCreation(); next.stopGit();
+  assert.deepEqual(opened, []);
+  await page.openCreation(); assert.deepEqual(opened, [['deepseek', 'local']]);
+  next.picking = true; locks(true);
+  page.disposePanel(); next.updateLock(false); locks(false);
+  next.aboutToDisappear(); page.aboutToDisappear();
+});
+
 test('A03 startup uses the exact notification key or latest readable root and respects empty startup', async () => {
   for (const [startup, notification, expected] of [['recent', '', 'recent'], ['empty', '', ''],
     ['empty', key('pin'), 'pin'], ['recent', key('missing'), ''], ['recent', key('child'), '']]) {
@@ -178,9 +256,169 @@ test('A03 directory uses one ellipsized line for multiline chat names while pres
   const full='  第一行\r\n\t第二行   '+ 'verylong'.repeat(250)+'末尾关键字';
   const data=Object.assign(new DirectorySnapshot(),{entry:'deepseek',host:'local',sessions:[{id:'long',title:full,cwd:'/project'}]});
   page.model.replace(data);
-  const item=page.model.rows('末尾关键字',false,'')[1];
+  const item=page.model.rows('末尾关键字')[1];
   assert.equal(item.title,full);assert.ok(item.listTitle().startsWith('第一行 第二行 verylong'));
   assert.doesNotMatch(item.listTitle(),/[\r\n\t]/);
   assert.match(workspace,/Text\(item.listTitle\(\)\)[\s\S]*?maxLines\(item.group \? undefined : 1\).*TextOverflow.Ellipsis/);
-  assert.match(read('pages/SidePanel'),/Text\(thread.title.replace[^\n]*\n[^\n]*maxLines\(1\).*TextOverflow.Ellipsis/);
+  assert.match(read('pages/SidePanel'),/SideChoice\(\{ singleLine: true, title: thread.title.replace/);
+  assert.match(read('pages/SideChoice'),/Text\(this.title\)[^\n]*\n[^\n]*maxLines\(this.singleLine \? 1 : undefined\).*TextOverflow.Ellipsis/);
+});
+
+// Execute the exact callbacks retained by the ArkUI child, including closures
+// captured by an older ForEach ticket. Stub only transport and the store edge.
+const captureArgs = workspace.match(/OfflinePanel\((\{ online: this\.online, transfers: this\.transfers, batch: this\.settings,[\s\S]*?close: \(\) => this\.closeCapture\(ticket\) \})\)/)[1];
+const readerPage = read('pages/ReadingPage');
+const captureSource = [
+  read('services/OfflineCapture'),
+  read('pages/OfflinePanel').split('  @Builder')[0].replace('@Component', '')
+    .replace('export struct OfflinePanel', 'class OfflinePanel').replaceAll('@State ', '') + '}',
+  'class CaptureReader {',
+  readerPage.slice(readerPage.indexOf('  private offlineSelection()'), readerPage.indexOf('  registerProjectReference:')),
+  readerPage.slice(readerPage.indexOf('  private workspaceProof()'), readerPage.indexOf('  private canOpenSummary(')),
+  '}',
+  'function captureChild(ticket: number) { return Object.assign(new OfflinePanel(), ' + captureArgs + '); }',
+  '({ captureChild, CaptureReader })'
+].join('\n').replace(/^import .*;$/gm, '').replaceAll('export ', '');
+const { captureChild, CaptureReader } = vm.runInNewContext(stripTypeScriptTypes(captureSource), {
+  OfflineStore: class {
+    constructor(access, session) { this.access = access; this.session = session; }
+    async begin() { this.access.begun.push(this.session); return true; }
+    async commit() { this.access.committed.push(this.session); }
+  }
+});
+
+async function captureFixture({ batch = false, pause = 0 } = {}) {
+  const { page } = fixture(), reader = new CaptureReader();
+  await page.load('deepseek', 'local', 0, true);
+  const session = page.selection, events = [], rejected = [], begun = [], committed = [];
+  assert.equal(session, key('recent'));
+  const row = { key: 'q', version: 'v', text: '本机副本', role: 'user', turn: 'turn',
+    bodyChunks: [], commandActions: [], changes: [], attachments: [] };
+  const display = { ...proof('recent'), page: { session, rows: [row], next: '', title: '测试' },
+    binding: {}, draftGateway: 'gateway', draftAccount: 'account', writerScope: 'writer',
+    attachEpoch: 1, sourceVersion: 'source' };
+  page.foreground = true; page.proof = { ...display };
+  Object.assign(reader, { initialProof: page.proof, proof: display, attached: true, revision: 1,
+    route: { mode: 'recent', session }, timeline: { rows: () => [row], olderCursor: () => '' } });
+  page.readerSnapshot = () => reader.workspaceProof();
+  page.readOffline = () => reader.offlineSelection();
+  page.reject = () => rejected.push('rejected');
+  const reached = Promise.withResolvers(), resume = Promise.withResolvers();
+  const remote = {
+    scope: 'gateway:account', calls: 0, result: { ...display },
+    async recent(id) {
+      assert.equal(id, session); events.push('recent');
+      if (++this.calls === pause) { reached.resolve(); await resume.promise; }
+      return this.result;
+    },
+    async offlineAccess(proof, current) {
+      events.push('access');
+      return { current, account: { id: 'account' }, archive: { captures: new Set(), serial: job => job() },
+        begun, committed };
+    },
+    cancel() { events.push('cancel read'); }
+  };
+  Object.assign(page.online, { offlineReader: () => remote, releaseScope: () => remote.scope, offlineSaved: async () => [] });
+  page.transfers = { cancel: () => events.push('cancel files'), stats: async () => ({ freeBytes: 1 << 25 }) };
+  if (batch) { page.settings = true; page.category = storageIndex; }
+  else { page.reveal(); }
+  const open = () => {
+    if (batch) { page.openCapture(true); } else { page.workspaceAction(session, 'save'); }
+    assert(page.captureTicket && page.transferring);
+    const panel = captureChild.call(page, page.captureTicket);
+    panel.files = false;
+    panel.aboutToAppear();
+    assert.equal(panel.valid(), true);
+    if (batch) {
+      assert(panel.options.some(item => item.key === session));
+      panel.choose(session, true);
+    }
+    return panel;
+  };
+  return { page, reader, session, remote, events, rejected, begun, committed, open, reached, resume };
+}
+
+test('P2 an old save ticket cannot close, rebind Back, reject or save in a reopened offline panel', async () => {
+  const { page, session, events, rejected, committed, open } = await captureFixture();
+  page.workspaceAction(key('pin'), 'save'); assert.equal(page.captureTicket, 0);
+  const old = open(), ticket = page.captureTicket;
+  page.openCapture(false); assert.equal(page.captureTicket, ticket);
+  page.back(); assert(!page.transferring && !page.captureTicket && page.panelOpen);
+  const next = open(), replacement = page.captureTicket;
+  assert(replacement > ticket);
+  old.registerBack(() => assert.fail('retired ticket hijacked Back')); old.reject(); old.close();
+  assert(!old.current()); assert.equal(old.selection(), null);
+  await old.start();
+  assert.deepEqual(events, []); assert.deepEqual(rejected, []); assert.deepEqual(committed, []);
+  assert.equal(page.captureTicket, replacement); assert(next.current());
+  page.back(); assert(!page.captureTicket && !page.transferring);
+  const final = open();
+  await final.start();
+  assert.deepEqual(committed, [session]); assert.equal(page.captureTicket, 0);
+  assert(!page.transferring && page.panelOpen);
+});
+
+test('P2 switching the computer, account or source invalidates both individual and batch save before access', async () => {
+  for (const batch of [false, true]) {
+    for (const [name, expire] of [
+      ['host', f => { f.page.catalog.host = 'other'; }],
+      ['entry', f => { f.page.catalog.entry = 'codex'; }],
+      ['session', f => { f.page.selection = key('pin'); }],
+      ['gateway', f => { f.remote.scope = 'another:account'; }],
+      ['revoked', f => { f.remote.scope = ''; }],
+      ['reconnected', f => { f.page.online = { ...f.page.online }; }],
+      ['store', f => { f.page.transfers = { ...f.page.transfers }; }],
+      ['refreshed', f => { f.page.generation++; }],
+      ['background', f => { f.page.foreground = false; }],
+      ['read only', f => { f.page.readingOnly = true; }],
+      ['disposed', f => { f.page.disposePanel(); }]
+    ]) {
+      const f = await captureFixture({ batch }), child = f.open();
+      expire(f);
+      assert(!child.valid(), name);
+      await child.start();
+      assert.deepEqual(f.events, [], name); assert.deepEqual(f.committed, [], name);
+    }
+  }
+});
+
+test('P2 revoke, change directory, replace the visible window or dismiss while checking cannot commit an offline copy', async () => {
+  for (const pause of [1, 2]) {
+    for (const [name, expire] of [
+      ['directory', f => { f.reader.proof = { ...f.reader.proof, directory: '/another' }; }],
+      ['server directory', f => { f.remote.result = { ...f.remote.result, directory: '/another' }; }],
+      ['swapped account', f => { f.reader.proof = { ...f.reader.proof, draftAccount: 'other' }; }],
+      ['writer lost', f => { f.page.proof.writerScope = ''; }],
+      ['refresh', f => { f.reader.revision++; }],
+      ['denied', f => { f.reader.proof.denied = true; }],
+      ['revoked', f => { f.remote.scope = ''; }],
+      ['host', f => { f.page.catalog.host = 'other'; }],
+      ['replaced', f => { f.page.closeCapture(f.page.captureTicket); f.replacement = f.open(); }]
+    ]) {
+      const f = await captureFixture({ pause }), panel = f.open();
+      const pending = panel.start();
+      await Promise.race([f.reached.promise, pending.then(() => assert.fail(name + ' did not reach check ' + pause))]);
+      expire(f); f.resume.resolve(); await pending;
+      assert.equal(f.begun.length, pause - 1, name);
+      assert.deepEqual(f.committed, [], name);
+      assert.equal(panel.saved.length, 0, name);
+      if (f.replacement) { assert(f.replacement.valid()); }
+    }
+  }
+});
+
+test('P2 Back cancels just the active save on first press and closes it on second press, even for a delayed batch', async () => {
+  for (const batch of [false, true]) {
+    const f = await captureFixture({ batch, pause: 2 }), panel = f.open();
+    const pending = panel.start();
+    await Promise.race([f.reached.promise, pending.then(() => assert.fail('final check not reached'))]);
+    const ticket = f.page.captureTicket;
+    f.page.back();
+    assert.equal(f.page.captureTicket, ticket);
+    assert(f.page.transferring && !panel.running && panel.valid());
+    assert.deepEqual(f.events.slice(-2), ['cancel read', 'cancel files']);
+    f.page.back(); assert(!f.page.transferring && !f.page.captureTicket);
+    f.resume.resolve(); await pending;
+    assert.deepEqual(f.committed, []); assert.equal(f.page.settings, batch);
+  }
 });

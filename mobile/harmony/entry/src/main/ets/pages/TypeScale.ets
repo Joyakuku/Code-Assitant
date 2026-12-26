@@ -2,6 +2,7 @@
 export class TypeScale {
   static readonly caption: number = 13;
   static readonly icon: number = 20;
+  static readonly sendIcon: number = 22;
   static readonly inlineIcon: number = 16;
   static readonly compactLine: string = '24fp';
   static readonly bodyLine: string = '25fp';
@@ -30,7 +31,17 @@ export class PageMetrics {
   static readonly touch: number = 48;
   static readonly small: number = 4;
   static readonly bubble: number = 18;
-  static readonly composerRest: number = 106;
+  static readonly shortReadingHeight: number = 560;
+  static readonly editorRest: number = 102;
+  static readonly composerTop: number = 4;
+  static readonly composerBottom: number = 7;
+  static readonly composerBorder: number = 1;
+
+  // Match the empty editor, action row and card insets before verification.
+  static composerRest(shortViewport: boolean): number {
+    return (shortViewport ? PageMetrics.touch : PageMetrics.editorRest) + PageMetrics.touch +
+      PageMetrics.composerTop + PageMetrics.composerBottom + 2 * PageMetrics.composerBorder;
+  }
   static readonly editorLimit: number = 160;
   static readonly pair: number = 8;
   static readonly control: number = 12;

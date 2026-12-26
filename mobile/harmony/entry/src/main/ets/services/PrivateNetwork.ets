@@ -84,11 +84,6 @@ export class PrivateNetwork {
     native.privateNet('stop');
     this.configure(1).catch(() => {});
   }
-  forget(context: common.UIAbilityContext): void {
-    if (this.running || native.privateNet('forget|' + context.filesDir) !== 'forgotten') {
-      throw new Error('请等待私网断开后重试');
-    }
-  }
   suspend(): void {
     if (this.parked) { return; }
     if (!this.running || (!this.granting && !this.resuming && !this.connected(this.selected))) { this.stop(); return; }
@@ -115,6 +110,12 @@ export class PrivateNetwork {
     this.granting = true;
     try { await context.startAbility({ action: 'ohos.want.action.viewData', uri: url }); }
     catch { this.granting = false; throw new Error('无法打开 Tailscale 授权页'); }
+  }
+  private retryable: boolean = false;
+  get retryTransport(): boolean { return this.retryable; }
+  private interrupted(message: string): Error {
+    this.retryable = true;
+    return new Error(message);
   }
   private failedBase: string = '';
   private failedRevision: number = -1;
@@ -172,6 +173,7 @@ export class PrivateNetwork {
   async open(context: common.UIAbilityContext, base: string, visible: () => boolean,
     message: (value: string) => void, deadline: number = Date.now() + 300000,
     retryCold?: () => boolean, rebuilt: boolean = false): Promise<boolean> {
+    this.retryable = false;
     if (!visible()) { return false; }
     this.failedBase = '';
     this.failedRevision = -1;
@@ -197,7 +199,7 @@ export class PrivateNetwork {
         revision = this.revision();
       }
       if (!current() || !visible()) { return false; }
-      if (Date.now() >= deadline) { throw new Error('私网连接超时'); }
+      if (Date.now() >= deadline) { throw this.interrupted('私网连接超时'); }
       let status = '';
       let previous = '';
       let startingOnly = !reuse;
@@ -248,7 +250,7 @@ export class PrivateNetwork {
             this.stage?.('节点重新建立');
             return await this.open(context, base, visible, message, deadline, undefined, true);
           }
-          throw new Error('私网连接超时');
+          throw this.interrupted('私网连接超时');
         }
         if (status !== 'starting') { startingOnly = false; }
         if (status === 'resuming') { message('正在核对私网连接…'); }
@@ -256,7 +258,7 @@ export class PrivateNetwork {
         else if (status === 'dialing') {
           if (previous !== status) { this.stage?.('尝试连接电脑'); message('正在连接电脑的私网 HTTPS 服务…'); }
         }
-        else if (status === 'offline') { throw new Error('无法连接电脑，请检查 Tailscale 在线状态和 Serve 设置'); }
+        else if (status === 'offline') { throw this.interrupted('无法连接电脑，请检查 Tailscale 在线状态和 Serve 设置'); }
         else if (status === 'missing') { throw new Error('私网中找不到该电脑，请核对账号、域名与访问权限'); }
         else if (status === 'storage' || status.startsWith('storage:')) {
           if (status === 'storage' && visible()) {
@@ -281,7 +283,7 @@ export class PrivateNetwork {
         revision = this.revision();
         status = native.privateNet('status');
       }
-      if (current()) { throw new Error('私网连接超时'); }
+      if (current()) { throw this.interrupted('私网连接超时'); }
       return false;
     } finally {
       if (current() && !this.connected(base)) { this.stop(); }

@@ -128,6 +128,24 @@ void main() {
       expect(changes, 1);
     },
   );
+  test(
+    'a failed source is reported separately from changed data and heartbeat',
+    () async {
+      final missing = <Set<int>>[];
+      final changes = await watchUpdates(
+        UpdateFrames(1),
+        () async => Stream.value(ascii.encode(heartbeat + failed + one)),
+        () => true,
+        unavailable: missing.add,
+      ).toList();
+      expect(missing, [
+        {0},
+      ]);
+      expect(changes, [
+        {0},
+      ]);
+    },
+  );
   test('late frames cannot cross connection epochs', () async {
     var active = true;
     final input = StreamController<List<int>>();

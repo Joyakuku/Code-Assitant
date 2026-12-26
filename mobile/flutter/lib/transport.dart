@@ -9,6 +9,8 @@ import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/services.dart';
 
+part 'transport_read.dart';
+
 typedef Json = Map<String, dynamic>;
 Json obj(dynamic value) => value is Json ? value : {};
 List<Json> rows(dynamic value) =>
@@ -62,17 +64,40 @@ abstract class Transport {
 }
 
 abstract interface class FrameTransport {
-  Stream<Set<int>> observedUpdates(List<Json> specs, void Function() observed);
+  Stream<Set<int>> observedUpdates(
+    List<Json> specs,
+    void Function() observed, {
+    void Function(Set<int>)? unavailable,
+  });
+}
+
+/// Only a wake-up hint. The listener cannot supply a route, identity,
+/// access grant or gateway address.
+abstract interface class ForegroundNetworkWake {
+  Stream<void> get networkReady;
 }
 
 abstract interface class SuspendableTransport {
   Future<void> park();
 }
 
+// Only a native route change proves that polling this proxy cannot recover
+// it. Other network errors stay on the usual read retry path.
+class PrivateRouteChanged extends PrivateFailure {
+  const PrivateRouteChanged() : super('网络已改变，请重新连接电脑', retryable: true);
+}
+
 class PrivateFailure implements Exception {
-  const PrivateFailure(this.reason, {this.retryable = false});
+  const PrivateFailure(
+    this.reason, {
+    this.retryable = false,
+    this.noRoute = false,
+  });
   final String reason;
   final bool retryable;
+  // Android has no default route. A tsnet 'offline' phase alone may also
+  // mean that only the remote computer or gateway is still restarting.
+  final bool noRoute;
 
   factory PrivateFailure.fromPhase(String phase) => PrivateFailure(
     switch (phase) {
@@ -82,7 +107,7 @@ class PrivateFailure implements Exception {
       'parked' => '私网节点已暂停，请重试',
       'closing' || 'closed' => '私网连接已关闭，请重试',
       'failed' => '私网节点启动或代理连接失败，请重试',
-      'offline' => '电脑暂时无法访问，请检查私网和电脑在线状态',
+      'offline' || 'route_offline' => '电脑暂时无法访问，请检查私网和电脑在线状态',
       'timeout' => '私网连接超时，请检查网络和设备授权',
       _ => '私网未就绪，请检查网络和设备授权',
     },
@@ -94,10 +119,12 @@ class PrivateFailure implements Exception {
       'failed',
       'changed',
       'offline',
+      'route_offline',
       'timeout',
       'dialing',
       'starting',
     }.contains(phase),
+    noRoute: phase == 'route_offline',
   );
 }
 
@@ -116,6 +143,8 @@ abstract interface class PreviewTransport {
 
 enum AuthFailure { protocol, version, incomplete, expired, entry, changed }
 
+enum NodeProbeFailure { changed, missing, offline, timeout, unavailable }
+
 class GatewayIdentityRejected extends StateError {
   final AuthFailure reason;
   GatewayIdentityRejected([this.reason = AuthFailure.changed])
@@ -125,23 +154,6 @@ class GatewayIdentityRejected extends StateError {
             : '身份核验失败，请重新连接电脑',
       );
 }
-
-class GatewayHttpFailure extends HttpException {
-  GatewayHttpFailure(this.status) : super('网关请求失败 ($status)');
-  final int status;
-  bool get denied => status == 401 || status == 403;
-}
-
-// Only positively identified connectivity failures may keep a reader.
-// Unknown schema, identity and permission errors fail closed.
-bool transientReadFailure(Object failure) =>
-    failure is TimeoutException ||
-    failure is SocketException ||
-    failure is GatewayHttpFailure &&
-        (failure.status >= 500 ||
-            failure.status == 408 ||
-            failure.status == 429) ||
-    failure is PrivateFailure && failure.retryable;
 
 class TerminalMissing implements Exception {}
 
@@ -181,16 +193,13 @@ Future<Json> decodeResponse(Uint8List bytes) async => bytes.length < 128 * 1024
     : compute(_decodeJson, bytes, debugLabel: 'gateway JSON');
 
 /// Cancel just this read, never the client's other sockets or chat streams.
-class NetworkProbeAttempt {
+class NetworkProbeAttempt extends _OpeningRequest {
   static const path = '/api/network/probe';
-  bool _closed = false;
-  HttpClientRequest? _request;
   StreamIterator<List<int>>? _body;
 
+  @override
   void cancel() {
-    _closed = true;
-    _request?.abort();
-    _request = null;
+    super.cancel();
     unawaited(_body?.cancel());
     _body = null;
   }
@@ -201,7 +210,7 @@ class NetworkProbeAttempt {
       throw StateError('连接已变化');
     }
     final epoch = io.authenticationEpoch;
-    final reply = await io._open(path, null, seconds: 2, probe: this);
+    final reply = await io._open(path, null, seconds: 2, attempt: this);
     _request = null;
     if (_closed) {
       await reply.data.listen(null).cancel();
@@ -236,7 +245,13 @@ class PrivateTransport
         DraftUsagePort,
         DraftDirectoryPort,
         FrameTransport,
+        ForegroundNetworkWake,
         SuspendableTransport {
+  @override
+  Stream<void> get networkReady => const EventChannel(
+    'code_assistant/network_ready',
+  ).receiveBroadcastStream().where((value) => value == true).map<void>((_) {});
+
   @override
   Future<Object?> archiveRequest(Json request) =>
       channel.invokeMethod<Object>('offline', request);
@@ -285,6 +300,21 @@ class PrivateTransport
   static const channel = MethodChannel('code_assistant/private');
   String _host = '', _cookie = '', _csrf = '';
   int _credentialRevision = 0;
+  NodeProbeFailure? _probeFailure;
+  NodeProbeFailure? get probeFailure => _probeFailure;
+  int _writeEpoch = 0;
+  bool _writesPaused = false;
+  bool _routeLost = false;
+  void Function()? onRouteChanged;
+
+  // Invalidate a write still waiting for a socket, even if a subsequent
+  // verified read has already lifted the pause by the time it connects.
+  void pauseWrites(bool paused) {
+    if (_writesPaused == paused) return;
+    _writesPaused = paused;
+    _writeEpoch++;
+  }
+
   // Scope in-flight reads without exposing either credential to the workbench.
   (int, int) get authenticationEpoch => (_epoch, _credentialRevision);
   HttpClient? _client;
@@ -346,6 +376,7 @@ class PrivateTransport
 
   int _epoch = 0, _port = 0;
   Future<({String phase, int? revision})> _phase(String method) async {
+    final epoch = _epoch;
     final value =
         await channel.invokeMethod<String>(method, {
           'host': _host,
@@ -354,10 +385,18 @@ class PrivateTransport
         '';
     final cut = value.indexOf('|');
     final revision = cut > 0 ? int.tryParse(value.substring(0, cut)) : null;
-    return (
-      phase: revision == null ? value : value.substring(cut + 1),
-      revision: revision,
-    );
+    final phase = revision == null ? value : value.substring(cut + 1);
+    // The native node closes when reporting changed. Remember it even if
+    // a diagnostic request was first to observe the transition.
+    if (method == 'status' &&
+        phase == 'changed' &&
+        !_routeLost &&
+        _client != null &&
+        epoch == _epoch) {
+      _routeLost = true;
+      onRouteChanged?.call();
+    }
+    return (phase: phase, revision: revision);
   }
 
   Future<void> _waitNode(
@@ -486,6 +525,7 @@ class PrivateTransport
   }
 
   void _withdraw() {
+    _routeLost = false;
     _reader = null;
     _authorization = null;
     resumeAuthorization();
@@ -568,12 +608,14 @@ class PrivateTransport
     resumeAuthorization();
     final ticket = ++_epoch;
     _host = serveHost('https://$host');
+    _probeFailure = null;
     final watch = Stopwatch()..start();
     var started = false;
     final retained = _parked;
     if (retained != null) {
       // This is the only retry boundary. No gateway HTTP has been issued.
       var ready = '';
+      var failure = NodeProbeFailure.unavailable;
       if (retained == _host && WidgetsBindingState.foreground) {
         report('正在复核私网节点');
         const limit = Duration(milliseconds: 3500);
@@ -597,6 +639,15 @@ class PrivateTransport
                   state != 'dialing' &&
                   state != 'starting' &&
                   state != 'parked') {
+                // Native probing has a shorter budget than this Dart watchdog.
+                // A failed dial alone says nothing about a route change.
+                failure = switch (state) {
+                  'changed' => NodeProbeFailure.changed,
+                  'missing' => NodeProbeFailure.missing,
+                  'offline' => NodeProbeFailure.offline,
+                  'timeout' => NodeProbeFailure.timeout,
+                  _ => NodeProbeFailure.unavailable,
+                };
                 break;
               }
               await _waitNode(observed.revision, 100, limit - watch.elapsed);
@@ -604,6 +655,7 @@ class PrivateTransport
           }
         } on TimeoutException {
           // Only the native probe can time out here, never an HTTP operation.
+          failure = NodeProbeFailure.timeout;
         } on PlatformException {
           // A disappeared route must be discarded before a fresh start.
         }
@@ -616,7 +668,10 @@ class PrivateTransport
         report('已复用私网节点');
         return _attach(ready, ticket, report);
       }
-      onRebuild?.call(watch.elapsed >= const Duration(milliseconds: 3500));
+      _probeFailure = watch.elapsed >= const Duration(milliseconds: 3500)
+          ? NodeProbeFailure.timeout
+          : failure;
+      onRebuild?.call(_probeFailure == NodeProbeFailure.timeout);
       report('正在重新建立私网');
       await channel.invokeMethod('stop');
       if (ticket != _epoch) throw StateError('连接已取消');
@@ -637,10 +692,22 @@ class PrivateTransport
         final phase = observed.phase;
         if (ticket != _epoch) break;
         if (phase != 'closing') {
-          final result = await channel.invokeMethod<Object>('start', {
-            'host': _host,
-            if (restoreOnly) 'restoreOnly': true,
-          });
+          final Object? result;
+          try {
+            result = await channel.invokeMethod<Object>('start', {
+              'host': _host,
+              if (restoreOnly) 'restoreOnly': true,
+            });
+          } on PlatformException catch (error) {
+            if (ticket != _epoch) break;
+            if (error.code == 'route_offline') {
+              throw PrivateFailure.fromPhase('route_offline');
+            }
+            if (error.code == 'route_changed') {
+              throw PrivateFailure.fromPhase('changed');
+            }
+            rethrow;
+          }
           if (ticket != _epoch) break;
           if (restoreOnly && result != true) {
             throw const PrivateFailure('请点按已保存的电脑重新授权');
@@ -723,21 +790,33 @@ class PrivateTransport
     String? ifRange,
     bool image = false,
     String? validator,
-    NetworkProbeAttempt? probe,
+    _OpeningRequest? attempt,
   }) async {
+    final opening = attempt ?? _OpeningRequest();
     final sample = networkTiming.begin(path, post: body != null);
     try {
-      final response = await _requestHeaders(
-        path,
-        body,
-        sample,
-        range: range,
-        ifRange: ifRange,
-        image: image,
-        validator: validator,
-        probe: probe,
-      ).timeout(Duration(seconds: seconds));
-      return (response: response, data: sample?.observe(response) ?? response);
+      final response =
+          await _requestHeaders(
+            path,
+            body,
+            sample,
+            range: range,
+            ifRange: ifRange,
+            image: image,
+            validator: validator,
+            opening: opening,
+          ).timeout(
+            Duration(seconds: seconds),
+            onTimeout: () {
+              opening.cancel();
+              throw TimeoutException('网关响应超时');
+            },
+          );
+      final data = (sample?.observe(response) ?? response).handleError(
+        (Object _) => throw const _NetworkInterruption(),
+        test: _networkHttpError,
+      );
+      return (response: response, data: data);
     } catch (_) {
       sample?.finish(TransferEnd.failed);
       rethrow;
@@ -752,10 +831,19 @@ class PrivateTransport
     String? ifRange,
     bool image = false,
     String? validator,
-    NetworkProbeAttempt? probe,
+    required _OpeningRequest opening,
   }) async {
     final client = _client;
+    final mutation =
+        body != null &&
+        !const {
+          '/api/updates',
+          '/api/activity',
+          '/api/session/resume',
+        }.contains(path);
+    final writeEpoch = _writeEpoch;
     if (client == null ||
+        mutation && _writesPaused ||
         !identical(Zone.current[_readerKey], _reader) ||
         _reader != null && !passiveRequest(path, body) ||
         !path.startsWith('/api/') ||
@@ -769,19 +857,38 @@ class PrivateTransport
     final uri = Uri.parse('https://$_host/api/v2/${path.substring(5)}');
     if (uri.host != _host ||
         uri.port != 443 ||
-        !uri.path.startsWith('/api/v2/') ||
-        (await _phase('status')).phase != 'ready:$_port' ||
-        probe?._closed == true ||
-        client != _client) {
+        !uri.path.startsWith('/api/v2/')) {
       throw StateError('路由已变化');
     }
-    final req = await client.openUrl(body == null ? 'GET' : 'POST', uri);
+    if (_routeLost) throw const PrivateRouteChanged();
+    final state = (await _phase('status')).phase;
+    if (client != _client) throw StateError('连接已切换');
+    if (_routeLost) throw const PrivateRouteChanged();
+    if (!opening._closed &&
+        const {
+          'offline',
+          'closed',
+          'closing',
+          'parked',
+          'failed',
+        }.contains(state)) {
+      throw PrivateFailure.fromPhase(state);
+    }
+    if (state != 'ready:$_port' || opening._closed) {
+      throw StateError('路由已变化');
+    }
+    final req = await _readHeaders(
+      client.openUrl(body == null ? 'GET' : 'POST', uri),
+    );
     req.followRedirects = false;
-    if (client != _client || probe?._closed == true) {
+    if (client != _client ||
+        _routeLost ||
+        opening._closed ||
+        mutation && writeEpoch != _writeEpoch) {
       req.abort();
       throw StateError('连接已切换');
     }
-    probe?._request = req;
+    opening._request = req;
     final sentCookie = _cookie.isNotEmpty;
     if (sentCookie) req.headers.set('Cookie', _cookie);
     // Cached history attachments also open through this authenticated route.
@@ -809,8 +916,12 @@ class PrivateTransport
     }
     final id = sample?.id;
     if (id != null) req.headers.set('X-Bridge-Sample', id);
-    final res = await req.close();
-    probe?._request = null;
+    final res = await _readHeaders(req.close());
+    opening._request = null;
+    if (opening._closed || client != _client) {
+      unawaited(res.listen(null).cancel());
+      throw StateError('读取已取消');
+    }
     if (sample != null) {
       sample.headers(
         res.statusCode,
@@ -859,6 +970,9 @@ class PrivateTransport
         rejected.add(chunk);
       }
       final failure = obj(jsonDecode(utf8.decode(rejected.takeBytes())));
+      if (failure['authStatus'] == 'revoked') {
+        throw GatewayHttpFailure(res.statusCode, revoked: true);
+      }
       if (client == _client && failure['error'] == UploadNameConflict.reason) {
         throw UploadNameConflict();
       }
@@ -878,9 +992,11 @@ class PrivateTransport
         sample?.received(chunk.length);
         reply.add(chunk);
       }
-      if (client == _client &&
-          obj(jsonDecode(utf8.decode(reply.takeBytes())))['code'] ==
-              'terminal_missing') {
+      final failure = obj(jsonDecode(utf8.decode(reply.takeBytes())));
+      if (failure['authStatus'] == 'revoked') {
+        throw GatewayHttpFailure(res.statusCode, revoked: true);
+      }
+      if (client == _client && failure['code'] == 'terminal_missing') {
         throw TerminalMissing();
       }
       throw const HttpException('会话不可用');
@@ -898,9 +1014,12 @@ class PrivateTransport
         : res.statusCode == 200 ||
               range != null && res.statusCode == 206 ||
               image && validator != null && res.statusCode == 304;
-    if (!accepted || client != _client) {
-      unawaited(res.listen(null).cancel());
-      throw GatewayHttpFailure(res.statusCode);
+    if (!accepted) {
+      throw await GatewayHttpFailure.fromResponse(
+        res,
+        sample,
+        identity: path == '/api/auth',
+      );
     }
     return res;
   }
@@ -988,15 +1107,46 @@ class PrivateTransport
     );
   }
 
+  static final _authGuard = Object();
+  int _authIssued = 0, _authReceived = 0;
+
+  // A response may arrive after the reader has changed on the same HTTPS
+  // connection. Check ownership before publishing either cookies or rejection.
+  Future<Json> scopedAuthentication(bool Function(Json?) valid) =>
+      runZoned(() => request('/api/auth'), zoneValues: {_authGuard: valid});
+
   @override
   Future<Json> request(String path, [Json? body]) async {
     final epoch = _epoch;
+    final auth = path == '/api/auth';
+    final requestId = auth ? ++_authIssued : 0;
+    final guard = Zone.current[_authGuard] as bool Function(Json?)?;
+    void checkAuth() {
+      if (epoch != _epoch ||
+          requestId < _authReceived ||
+          guard?.call(null) == false) {
+        throw StateError('认证已取消');
+      }
+    }
+
     final limit = path.startsWith('/api/releases/')
         ? 512 * 1024
         : Uri.parse(path).path.endsWith("/terminal")
         ? 2097152
         : 16777216;
-    final reply = await _open(path, body, seconds: 35);
+    final ({HttpClientResponse response, Stream<List<int>> data}) reply;
+    try {
+      reply = await _open(path, body, seconds: 35);
+    } catch (failure) {
+      if (auth) {
+        checkAuth();
+        if (failure is GatewayIdentityRejected ||
+            failure is GatewayHttpFailure && failure.denied) {
+          _authReceived = requestId;
+        }
+      }
+      rethrow;
+    }
     final res = reply.response;
     final bytes = BytesBuilder(copy: false);
     await for (final block in reply.data.timeout(const Duration(seconds: 25))) {
@@ -1008,28 +1158,35 @@ class PrivateTransport
     if (epoch != _epoch) throw StateError('会话已切换');
     final data = await decodeResponse(bytes.takeBytes());
     if (epoch != _epoch) throw StateError('会话已切换');
-    if (path == '/api/auth') {
+    if (auth) {
+      checkAuth();
+      _authReceived = requestId;
+      if (invalidAuthentication(data) case final reason?) {
+        throw GatewayIdentityRejected(reason);
+      }
       final csrf = str(data['csrf']);
-      if (csrf != _csrf) _credentialRevision++;
-      _csrf = csrf;
-      for (final c in res.cookies) {
-        if (c.name == data['cookieName'] && c.value.isNotEmpty) {
-          final cookie = '${c.name}=${c.value}';
-          if (cookie != _cookie) _credentialRevision++;
-          _cookie = cookie;
-          await save('cookie:$_host', _cookie);
-        }
-      }
-      if (data['authenticated'] != true) {
-        throw GatewayIdentityRejected(
-          data['authenticated'] == false
-              ? AuthFailure.expired
-              : AuthFailure.protocol,
-        );
-      }
-      if (_cookie.isEmpty || _csrf.isEmpty) {
+      final cookies = res.cookies
+          .where((c) => c.name == data['cookieName'] && c.value.isNotEmpty)
+          .toList();
+      final cookie = cookies.isEmpty
+          ? _cookie
+          : '${cookies.first.name}=${cookies.first.value}';
+      if (cookies.length > 1 || cookie.isEmpty || csrf.isEmpty) {
         throw GatewayIdentityRejected(AuthFailure.incomplete);
       }
+      // Invalid identity metadata is classified by Gateway. Never adopt a
+      // credential from a proof that the requesting owner cannot accept.
+      if (guard?.call(data) != false) {
+        if (cookie != _cookie) {
+          await save('cookie:$_host', cookie);
+          checkAuth();
+        }
+        if (cookie != _cookie || csrf != _csrf) _credentialRevision++;
+        _cookie = cookie;
+        _csrf = csrf;
+      }
+    } else if (data['authStatus'] == 'revoked') {
+      throw GatewayHttpFailure(res.statusCode, revoked: true);
     }
     return data;
   }
@@ -1038,15 +1195,23 @@ class PrivateTransport
   Stream<void> updates(List<Json> specs) => observedUpdates(specs, () {});
 
   @override
-  Stream<Set<int>> observedUpdates(List<Json> specs, void Function() observed) {
+  Stream<Set<int>> observedUpdates(
+    List<Json> specs,
+    void Function() observed, {
+    void Function(Set<int>)? unavailable,
+  }) {
     final epoch = _epoch;
     final parser = UpdateFrames(specs.length);
+    final opening = _OpeningRequest();
     return watchUpdates(
       parser,
       () async {
-        final reply = await _open('/api/updates', {
-          'specs': specs,
-        }, seconds: 25);
+        final reply = await _open(
+          '/api/updates',
+          {'specs': specs},
+          seconds: 25,
+          attempt: opening,
+        );
         final res = reply.response;
         if (epoch != _epoch ||
             res.headers.contentType?.mimeType != 'text/event-stream') {
@@ -1056,6 +1221,8 @@ class PrivateTransport
         return reply.data;
       },
       () => epoch == _epoch,
+      cancelOpening: opening.cancel,
+      unavailable: unavailable,
       includeUnavailable: specs.any((s) => s['kind'] == 'tasks'),
       observed: observed,
     );

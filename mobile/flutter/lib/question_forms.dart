@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'gateway.dart';
+import 'sketch_protocol.dart';
 import 'transport.dart';
 
 class ResponseDraft {
+  SketchSubmission? drawing;
   final choices = <String, Set<String>>{}, custom = <String, String>{};
   bool restore(Json prior, Json next, String removed) {
     final retained = rows(
@@ -57,6 +59,7 @@ class QuestionForms {
     card['tool'],
     card['params'],
     card['questions'],
+    if (card.containsKey('sketchProof')) card['sketchProof'],
   ]);
 
   void sync(Snapshot? snapshot, List<Json> cards) {
@@ -90,6 +93,29 @@ class QuestionForms {
   ResponseDraft open(Json card) => rows(card['questions']).isEmpty
       ? ResponseDraft()
       : _drafts.putIfAbsent(_key(card), ResponseDraft.new);
+
+  bool validAnswer(Json card, Json response, bool deep) {
+    if (!response.containsKey('sketch') &&
+        !response.containsKey('submission')) {
+      return validReply(card, response, deep);
+    }
+    final drawing = _drafts[_key(card)]?.drawing;
+    if (drawing == null ||
+        !drawing.verified ||
+        !drawing.matches(obj(card['sketchProof'])) ||
+        response.length != 3 ||
+        response['sketch'] != drawing.grant ||
+        response['submission'] != drawing.submission ||
+        !validReply(card, {'answers': response['answers']}, deep)) {
+      return false;
+    }
+    final question = rows(card['questions']).single;
+    final answer = obj(response['answers'])[question['id']];
+    final values = deep ? obj(answer)['answers'] : answer;
+    return values is List &&
+        values.length == 1 &&
+        str(values.single).startsWith(drawing.prefix);
+  }
 
   void accepted(Json card) {
     if (rows(card['questions']).isEmpty) return;

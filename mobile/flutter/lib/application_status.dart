@@ -18,8 +18,15 @@ class ApplicationStatus {
       : '';
 
   static String _status(Json row) {
-    if (row['enabled'] != true) return '未启用';
     final setup = row['setupStatus'], stage = row['connectionState'];
+    if (row['enabled'] != true) {
+      if (row['id'] == 'deepseek' &&
+          row['bindingMode'] != 'manual' &&
+          (setup == 'failed' || stage == 'error' || stage == 'timeout')) {
+        return '接入失败，尚未启用。请在电脑网关检查「连接 DSH」，再刷新侧栏。';
+      }
+      return '未启用';
+    }
     if (setup == 'recovery-required') return '需要恢复连接';
     if (setup == 'history-only') return '仅可读取本机历史';
     if (row['connected'] == true ||

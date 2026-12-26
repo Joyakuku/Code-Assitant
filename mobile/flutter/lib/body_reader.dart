@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'gateway.dart';
+import 'history_scan.dart';
 import 'passive_scope.dart';
 import 'reading.dart';
 import 'reply_files.dart';
@@ -352,12 +352,6 @@ class WindowedBody extends BodyLimit {
 
 class BodyCancelled implements Exception {}
 
-bool _transient(Object e) =>
-    e is TimeoutException ||
-    e is SocketException ||
-    e is HttpException &&
-        RegExp(r'^网关请求失败 \((408|429|502|503|504)\)$').hasMatch(e.message);
-
 /// Owns a continuous, versioned prefix. A retry can only request the exact
 /// next code-point offset. No partially checked file grants are published.
 class BodyRead {
@@ -409,6 +403,7 @@ class BodyRead {
     final page = await source.w.api.page(
       fresh.chat,
       'mode=range&start=$value&end=$value&limit=1',
+      prose: fresh.separateProse,
     );
     guard();
     final range = obj(page['range']);
@@ -530,7 +525,11 @@ class BodyRead {
           );
         } catch (e) {
           guard();
-          if (!_transient(e)) rethrow;
+          if (!transientReadFailure(e) ||
+              e is HistoryScanStopped ||
+              e is GatewayHttpFailure && const {429, 501}.contains(e.status)) {
+            rethrow;
+          }
           // Only retry an idempotent detail GET. Recheck the parent and
           // membership separately before retrying a side conversation.
           try {
@@ -545,7 +544,7 @@ class BodyRead {
             );
           } catch (second) {
             guard();
-            if (!_transient(second)) rethrow;
+            if (!transientReadFailure(second)) rethrow;
             if (_pages.isNotEmpty && _files == 0) {
               await checkSource();
               source.bodies._keep(
@@ -609,8 +608,22 @@ class BodyRead {
     } catch (e) {
       _reset();
       if (current && e is! BodyCancelled) {
+        if (e is GatewayHttpFailure) {
+          if (e.denied) {
+            source.w.rejectHistoryRead(
+              source.ticket,
+              source.snapshot.binding,
+              e,
+            );
+            if (e.sessionDenied && source.side != null) {
+              source.side!.invalid = true;
+            }
+          } else if (e.cursorChanged && source.mainChat) {
+            unawaited(source.w.refresh(directory: false, full: true));
+          }
+        }
         source.bodies._saved.remove(id);
-        if (!_transient(e)) {
+        if (!transientReadFailure(e)) {
           final key = displayBodyKey(source.snapshot, source.root);
           source.bodies._display.remove(key);
           source.bodies._wholeDisplay.remove(key);

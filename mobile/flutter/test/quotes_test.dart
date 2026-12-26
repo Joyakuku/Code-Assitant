@@ -250,16 +250,24 @@ void main() {
         final r = SideReader(space, (await space.directory()).find(id)!);
         await r.refresh();
         final answer = r.answers.values.single;
-        await r.quote('child', answer: answer);
-        await r.quote('drop', answer: answer);
+        await r.quote(
+          '建议',
+          answer: answer,
+          selection: const TextSelection(baseOffset: 0, extentOffset: 2),
+        );
+        await r.quote(
+          '当前对话',
+          answer: answer,
+          selection: const TextSelection(baseOffset: 5, extentOffset: 9),
+        );
         await r.removeQuote(r.quotes.items.last);
         if (id == SideFixture.temporary) {
-          expect(io.vault.values.join(), isNot(contains('"text":"child"')));
+          expect(io.vault.values.join(), isNot(contains('"text":"建议"')));
         }
         io.live = mode != 'send';
         await r.refresh();
         await r.act(r.view!, mode);
-        expect(io.bodies.last['text'], '> child');
+        expect(io.bodies.last['text'], '> 建议');
         expect(w.messageText, '> root');
         expect(r.messageText, isEmpty);
         expect(w.temporaryDrafts['quotes:${r.key}'], isNull);

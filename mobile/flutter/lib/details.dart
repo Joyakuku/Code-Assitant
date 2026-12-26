@@ -1,5 +1,4 @@
 import 'reading_position.dart';
-import 'activity_copy.dart';
 import 'history_image.dart';
 import 'activity_sections.dart';
 import 'process_groups.dart';
@@ -10,10 +9,19 @@ import 'answer_controls.dart';
 import 'package:flutter/material.dart';
 import 'conversation.dart';
 import 'reading.dart';
+import 'quote_reading.dart';
+import 'quote_selection.dart';
 import 'transport.dart';
 
 class DetailPage extends StatefulWidget {
-  const DetailPage(this.reading, this.row, {super.key, this.origin});
+  const DetailPage(
+    this.reading,
+    this.row, {
+    super.key,
+    this.origin,
+    this.commandDetail = false,
+  });
+  final bool commandDetail;
   final ProcessStepSource? origin;
   final Reading reading;
   final Json row;
@@ -189,21 +197,30 @@ class _DetailPageState extends State<DetailPage> {
                 },
           style: Theme.of(context).textTheme.titleMedium,
         ),
-        if (ActivityText(r).choices.isNotEmpty &&
-            (text.isNotEmpty || r['truncated'] == true))
-          ActivityCopy(widget.reading, r, key: ObjectKey(r), disabled: loading),
         if (planSource(r)) PlanList(r),
         if (rows(r['attachments']).isNotEmpty) images(origin),
         if (r['role'] == 'activity' && text.isNotEmpty)
-          ActivitySections(widget.reading, r)
+          ActivitySections(widget.reading, r, origin: origin)
         else
-          SelectableText(text, style: const TextStyle(height: 1.5)),
+          ReadingQuote(widget.reading, step: origin).wrap(
+            SelectableText(
+              text,
+              contextMenuBuilder: quoteToolbar,
+              style: const TextStyle(height: 1.5),
+            ),
+            text,
+          ),
         if (r['truncated'] == true)
           TextButton(
             onPressed: () => Navigator.push(
               context,
               MaterialPageRoute<void>(
-                builder: (_) => DetailPage(widget.reading, r, origin: origin),
+                builder: (_) => DetailPage(
+                  widget.reading,
+                  r,
+                  origin: origin,
+                  commandDetail: r['kind'] == 'commandExecution',
+                ),
               ),
             ),
             child: const Text('查看步骤全文'),
@@ -222,7 +239,13 @@ class _DetailPageState extends State<DetailPage> {
       final count = process ? groups.length : items.length;
       return Scaffold(
         appBar: AppBar(
-          title: Text(process ? '执行过程' : '步骤详情'),
+          title: Text(
+            process
+                ? '执行过程'
+                : widget.commandDetail
+                ? '命令详情'
+                : '步骤详情',
+          ),
           actions: [
             if (valid &&
                 !process &&
@@ -242,15 +265,6 @@ class _DetailPageState extends State<DetailPage> {
               ? const Center(child: Text('消息已更新，请返回重新打开'))
               : Column(
                   children: [
-                    if (!process &&
-                        items.isNotEmpty &&
-                        ActivityText(effectiveRow).choices.isNotEmpty)
-                      ActivityCopy(
-                        widget.reading,
-                        effectiveRow,
-                        shown: items.first,
-                        disabled: loading,
-                      ),
                     if (loading) const LinearProgressIndicator(),
                     if (failed)
                       TextButton.icon(
@@ -353,20 +367,30 @@ class _DetailPageState extends State<DetailPage> {
                                   ActivitySections(
                                     widget.reading,
                                     effectiveRow,
+                                    reveal: widget.commandDetail,
                                     page: r,
+                                    origin: widget.origin,
                                   )
                                 else
-                                  SelectableText(
-                                    text,
-                                    style: TextStyle(
-                                      fontSize: widget
-                                          .reading
-                                          .w
-                                          .preferences
-                                          .fontSize
-                                          .toDouble(),
-                                      height: 1.55,
+                                  ReadingQuote(
+                                    widget.reading,
+                                    step: widget.origin,
+                                    page: r,
+                                  ).wrap(
+                                    SelectableText(
+                                      text,
+                                      contextMenuBuilder: quoteToolbar,
+                                      style: TextStyle(
+                                        fontSize: widget
+                                            .reading
+                                            .w
+                                            .preferences
+                                            .fontSize
+                                            .toDouble(),
+                                        height: 1.55,
+                                      ),
                                     ),
+                                    text,
                                   ),
                             ],
                           );

@@ -2,6 +2,7 @@ import { ArchiveObject } from '../services/OfflineArchive';
 import { LengthMetrics } from '@kit.ArkUI';
 import { LocalReceipt, MessageQueue, QueuePage, QueuedMessage, queueTextFits } from '../services/MessageQueue';
 import { OnlineReader, ReaderSnapshot } from '../services/OnlineReader';
+import { MessageTabs } from './MessageTabs';
 import { ActionButton } from './ActionButton';
 import { TypeScale, PageMetrics } from './TypeScale';
 
@@ -11,6 +12,20 @@ export struct QueuePanel {
   journal: (proof: ReaderSnapshot, operation: string, attempt: string, previous: ArchiveObject | null,
     next: ArchiveObject | null) => Promise<string> = async () => '';
   proof: ReaderSnapshot | null = null;
+  initialSection: string = 'gateway';
+  openLocal: () => void = () => {};
+  @State section: string = 'gateway';
+  private selectSection(name: string): void {
+    if (!this.active || !this.current() || !this.connected || !this.presented || this.editing ||
+        this.busy || this.dirty || this.saving) { return; }
+    if (name === 'local') {
+      if (!this.proof?.sideParent) { this.openLocal(); }
+      return;
+    }
+    if (name !== 'gateway' && name !== 'review') { return; }
+    this.section = name; this.expanded = '';
+    this.scroll.scrollEdge(Edge.Top);
+  }
   reader: OnlineReader | null = null;
   current: () => boolean = () => false;
   close: () => void = () => {};
@@ -45,6 +60,7 @@ export struct QueuePanel {
   aboutToAppear(): void {
     if (!this.proof || !this.reader) { return; }
     this.active = true;
+    this.section = this.initialSection === 'review' ? 'review' : 'gateway';
     this.model = new MessageQueue(this.reader, this.proof, () => this.active && this.current());
     this.model.useJournal(this.journal);
     this.registerBack(() => { this.leave(); });
@@ -121,7 +137,7 @@ export struct QueuePanel {
     this.text = editor ? body['text'] as string : ''; this.dirty = false; this.tooLong = !queueTextFits(this.text);
   }
   private async begin(row: QueuedMessage): Promise<void> {
-    if (!this.active || !this.current() || this.busy || !this.model || this.editing) { return; }
+    if (!this.active || !this.presented || !this.connected || !this.current() || this.busy || !this.model || this.editing || this.section !== 'gateway') { return; }
     this.busy = true;
     try {
       await this.model.begin(row);
@@ -166,7 +182,7 @@ export struct QueuePanel {
     finally { this.busy = false; this.syncWatch(); }
   }
   private async finish(discard: boolean): Promise<void> {
-    if (!this.active || !this.current() || this.busy || !this.model || !this.editing) { return; }
+    if (!this.active || !this.presented || !this.connected || !this.current() || this.busy || !this.model || !this.editing) { return; }
     this.busy = true;
     try {
       if (discard) {
@@ -183,7 +199,8 @@ export struct QueuePanel {
       }
       this.syncEditor();
     } catch {
-      this.editable = false; this.warning = true; this.status = '编辑结果待核对，请刷新。不会自动重发。'; return;
+      this.editable = false; this.uncertain = this.model.editor?.['status'] === 'unknown';
+      this.warning = true; this.status = this.uncertain ? '编辑结果待核对，刷新不会重发。' : '原内容已失效，刷新只核对原记录。'; return;
     } finally { this.busy = false; this.syncWatch(); }
     await this.refresh();
   }
@@ -206,7 +223,7 @@ export struct QueuePanel {
     } finally { this.busy = false; this.syncWatch(); }
   }
   private async reviewLocal(row: LocalReceipt, ignore: boolean): Promise<void> {
-    if (this.busy || !this.active || !this.current() || !this.connected || this.editing ||
+    if (this.busy || !this.active || !this.current() || !this.presented || !this.connected || this.section !== 'review' || this.editing ||
         !this.model || !this.model.pending.includes(row) || !row.supported() || (ignore && !row.label())) { return; }
     this.busy = true;
     try {
@@ -227,7 +244,8 @@ export struct QueuePanel {
   }
   private async change(row: QueuedMessage, action: string, delta: number = 0): Promise<void> {
     const page = this.snapshot, model = this.model;
-    if (this.busy || !this.active || !this.current() || !page || !model || model.page !== page) { return; }
+    if (this.busy || !this.active || !this.current() || !this.connected || !this.presented || !page || !model ||
+        model.page !== page || this.section !== (action === 'ignore' ? 'review' : 'gateway')) { return; }
     this.busy = true;
     let submitted = false;
     try {
@@ -240,13 +258,14 @@ export struct QueuePanel {
           buttons: [{ text: '取消', color: $r('app.color.accent') }, { text: withdraw ? '撤回' : '忽略记录', color: $r('app.color.danger') }] });
         if (choice.index !== 1) { return; }
       }
-      if (!this.active || !this.current() || this.snapshot !== page) { return; }
+      if (!this.active || !this.current() || !this.presented || !this.connected || this.snapshot !== page) { return; }
       this.status = '正在核对队列'; submitted = true;
       await model.change(page, row, action, delta);
     } catch {
       if (submitted) {
         this.snapshot = null; this.revision++; this.warning = true;
-        this.status = '操作结果待确认，请刷新核对。不会自动重试。';
+        this.status = (action === 'withdraw' ? '撤回' : action === 'reorder' ? '排序' : '忽略') +
+          '结果待确认，请刷新队列核对。不会自动重试。';
       }
       return;
     } finally { this.busy = false; this.syncWatch(); }
@@ -300,8 +319,12 @@ export struct QueuePanel {
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
             ActionButton({ label: '返回', secondary: true, quiet: true, available: !this.busy, action: () => { this.leave(); } })
             Text(this.proof?.sideParent ? (this.proof.temporary ? '临时侧聊消息' : '侧聊消息') : '消息管理').wordBreak(WordBreak.BREAK_ALL).fontSize(TypeScale.section).lineHeight(TypeScale.sectionLine).fontWeight(TypeScale.bodyWeight).fontColor($r('app.color.ink'))
-            ActionButton({ label: '刷新', secondary: true, quiet: true, available: this.connected && !this.busy, action: () => { this.refresh(); } })
+            ActionButton({ label: this.uncertain ? '核对原发送记录' : '刷新队列', secondary: true, quiet: true, available: this.connected && !this.busy, action: () => { this.refresh(); } })
           }.width('100%')
+          if (!this.editing) {
+            MessageTabs({ selected: this.section, local: !this.proof?.sideParent, available: this.connected && !this.busy,
+              choose: (name: string) => this.selectSection(name) })
+          }
           if (!this.connected) {
             Text('连接中断，队列暂时只读。恢复后请刷新核对。').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
               .fontColor($r('app.color.subtle')).width('100%')
@@ -327,7 +350,7 @@ export struct QueuePanel {
               .fontColor($r('app.color.ink')).placeholderColor($r('app.color.subtle')).caretColor($r('app.color.accent')).enterKeyType(EnterKeyType.NEW_LINE)
                   .constraintSize({ minHeight: 96, maxHeight: 220 }).enabled(!this.busy).onChange((value: string) => this.write(value))
               } else {
-                Text(this.dirty ? '尚未保存，请复制保留修改' : this.uncertain ? '保存结果待确认，刷新只核对原记录' : '原消息已变化或暂时不可编辑，修改已保留')
+                Text(this.dirty ? '尚未保存，请复制保留修改' : this.uncertain ? '编辑结果待核对，刷新不会重发。' : '排队消息不可编辑，修改已保留。')
                   .fontSize(TypeScale.note).fontColor($r('app.color.subtle'))
                 Text(this.text).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontColor($r('app.color.ink')).wordBreak(WordBreak.BREAK_ALL)
                   .copyOption(CopyOptions.LocalDevice).width('100%')
@@ -348,57 +371,63 @@ export struct QueuePanel {
                 .fontColor($r('app.color.subtle')).width('100%').wordBreak(WordBreak.BREAK_ALL)
             }
           }
-          if (this.model && this.model.pending.length) {
-            ListItem() { this.group('本机待核对', this.model!.pending.length) }
-            ForEach(this.model!.pending, (row: LocalReceipt) => {
-              ListItem() {
-                Column({ space: PageMetrics.pair }) {
-                  Text(row.preview.length < row.text.length && this.expanded !== 'local' + row.token ?
-                    row.preview + '…' : row.text).fontSize(TypeScale.body).fontColor($r('app.color.ink'))
-                    .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice).width('100%')
-                  if (row.preview.length < row.text.length) {
-                    ActionButton({ label: this.expanded === 'local' + row.token ? '收起' : '查看全文', secondary: true,
-                      action: () => { this.expanded = this.expanded === 'local' + row.token ? '' : 'local' + row.token; } })
-                  }
-                  if (!row.supported() || row.label()) {
-                    Text(row.supported() ? row.label() : '请核对原发送记录')
-                      .fontSize(TypeScale.note).fontColor($r('app.color.subtle')).width('100%')
-                  }
-                  if (row.supported() && !this.editing) {
-                    Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-                      ActionButton({ label: '核对回执', secondary: true, available: this.connected && !this.busy,
-                        action: () => { this.reviewLocal(row, false); } })
-                      if (row.label()) {
-                        ActionButton({ label: '忽略本机记录', secondary: true, available: this.connected && !this.busy,
-                          action: () => { this.reviewLocal(row, true); } })
-                      }
-                    }.width('100%')
-                  }
-                }.width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: PageMetrics.control })
-              }
-            }, (row: LocalReceipt, index: number) => row.token || String(index))
-          }
-          ListItem() { this.group('网关待发送', this.snapshot!.queued.length) }
-          if (!this.snapshot!.queued.length) {
-            ListItem() { Text('当前没有网关待发消息').fontSize(TypeScale.body).fontColor($r('app.color.subtle')) }
-          }
-          ForEach(this.snapshot!.queued, (row: QueuedMessage, index: number) => {
-            ListItem() { this.item(row, index) }
-          }, (row: QueuedMessage) => row.id)
-          if (this.snapshot!.unknown.length) {
-            ListItem() { this.group('发送结果待确认', this.snapshot!.unknown.length) }
-            ForEach(this.snapshot!.unknown, (row: QueuedMessage, index: number) => {
+          if (this.section === 'review') {
+            if (!this.model?.pending.length && !this.snapshot!.unknown.length) {
+              ListItem() { Text('没有待核对的发送记录').fontSize(TypeScale.body).fontColor($r('app.color.subtle')) }
+            }
+            if (this.model && this.model.pending.length) {
+              ListItem() { this.group('本机待核对', this.model!.pending.length) }
+              ForEach(this.model!.pending, (row: LocalReceipt) => {
+                ListItem() {
+                  Column({ space: PageMetrics.pair }) {
+                    Text(row.preview.length < row.text.length && this.expanded !== 'local' + row.token ?
+                      row.preview + '…' : row.text).fontSize(TypeScale.body).fontColor($r('app.color.ink'))
+                      .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice).width('100%')
+                    if (row.preview.length < row.text.length) {
+                      ActionButton({ label: this.expanded === 'local' + row.token ? '收起' : '查看全文', secondary: true,
+                        action: () => { this.expanded = this.expanded === 'local' + row.token ? '' : 'local' + row.token; } })
+                    }
+                    if (!row.supported() || row.label()) {
+                      Text(row.supported() ? row.label() : '请核对原发送记录')
+                        .fontSize(TypeScale.note).fontColor($r('app.color.subtle')).width('100%')
+                    }
+                    if (row.supported() && !this.editing) {
+                      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+                        ActionButton({ label: '核对回执', secondary: true, available: this.connected && !this.busy,
+                          action: () => { this.reviewLocal(row, false); } })
+                        if (row.label()) {
+                          ActionButton({ label: '忽略本机记录', secondary: true, available: this.connected && !this.busy,
+                            action: () => { this.reviewLocal(row, true); } })
+                        }
+                      }.width('100%')
+                    }
+                  }.width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: PageMetrics.control })
+                }
+              }, (row: LocalReceipt, index: number) => row.token || String(index))
+            }
+            if (this.snapshot!.unknown.length) {
+              ListItem() { this.group('发送结果待确认', this.snapshot!.unknown.length) }
+              ForEach(this.snapshot!.unknown, (row: QueuedMessage, index: number) => {
+                ListItem() { this.item(row, index) }
+              }, (row: QueuedMessage) => row.id)
+            }
+          } else {
+            ListItem() { this.group('网关待发送', this.snapshot!.queued.length) }
+            if (!this.snapshot!.queued.length) {
+              ListItem() { Text('当前没有网关待发消息').fontSize(TypeScale.body).fontColor($r('app.color.subtle')) }
+            }
+            ForEach(this.snapshot!.queued, (row: QueuedMessage, index: number) => {
               ListItem() { this.item(row, index) }
             }, (row: QueuedMessage) => row.id)
-          }
-          if (this.snapshot!.desktopUnavailable) {
-            ListItem() { Text('暂时无法读取 Codex 的待发消息').fontSize(TypeScale.note).fontColor($r('app.color.subtle')) }
-          } else if (this.snapshot!.desktop.length) {
-            ListItem() { this.group('Codex 中待发送', this.snapshot!.desktop.length) }
-            ListItem() { Text('由电脑上的 Codex 发送，请在电脑端编辑、排序或撤回。').fontSize(TypeScale.note).fontColor($r('app.color.subtle')) }
-            ForEach(this.snapshot!.desktop, (row: QueuedMessage, index: number) => {
-              ListItem() { this.item(row, index) }
-            }, (row: QueuedMessage) => row.id)
+            if (this.snapshot!.desktopUnavailable) {
+              ListItem() { Text('暂时无法读取 Codex 的待发消息').fontSize(TypeScale.note).fontColor($r('app.color.subtle')) }
+            } else if (this.snapshot!.desktop.length) {
+              ListItem() { this.group('桌面队列 · 只读', this.snapshot!.desktop.length) }
+              ListItem() { Text('由电脑上的 Codex 发送，请在电脑端编辑、排序或撤回。').fontSize(TypeScale.note).fontColor($r('app.color.subtle')) }
+              ForEach(this.snapshot!.desktop, (row: QueuedMessage, index: number) => {
+                ListItem() { this.item(row, index) }
+              }, (row: QueuedMessage) => row.id)
+            }
           }
         }, (revision: number) => String(revision))
       }.layoutWeight(1).width('100%')

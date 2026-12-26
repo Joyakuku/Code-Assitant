@@ -1,3 +1,4 @@
+import 'agent_notice.dart';
 import 'side_chat.dart';
 import 'body_reader.dart';
 import 'dart:convert';
@@ -24,6 +25,7 @@ bool _completed(Json row) =>
 bool _annotation(Json row) =>
     row['role'] == 'event' ||
     isContextCompaction(row) ||
+    pureAgentNotice(row) ||
     row['role'] == 'fileChanges' && row['kind'] == 'fileChanges';
 
 // The original question establishes the start. Only an unbroken final prose

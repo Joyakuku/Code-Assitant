@@ -64,6 +64,15 @@ function isPlanTool(row: ReadingRow): boolean {
     ['update_plan', 'TodoWrite'].includes(row.toolName));
 }
 
+export class TurnRecord {
+  key: string;
+  title: string;
+  text: string;
+  constructor(key: string, title: string, text: string) {
+    this.key = key; this.title = title; this.text = text;
+  }
+}
+
 export class TurnReview {
   scope: string = '';
   turn: string = '';
@@ -72,6 +81,7 @@ export class TurnReview {
   added: number = 0;
   removed: number = 0;
   sources: ReadingRow[] = [];
+  records: TurnRecord[] = [];
   planKey: string = '';
   patchKey: string = '';
   constructor(proof: ReaderSnapshot | null) {
@@ -88,6 +98,18 @@ export class TurnReview {
     for (let i = rows.length - 1; i >= 0; i--) {
       const row = rows[i];
       if ((row.turn || row.responseTurn) !== turn) { break; }
+      // The transport marker is authoritative. Prose mentioning an approval
+      // or an ordinary command ending successfully is not a decision.
+      if (row.key && !row.truncated && !row.chunkFailure) {
+        const stamp = row.messageTime ? ' · ' + row.messageTime : '';
+        if (row.role === 'user' && row.response && row.responseTurn === turn && row.text.trim()) {
+          this.records.push(new TurnRecord(row.key + ':' + row.version, '已提交回答' + stamp, row.responseAnswer || row.text));
+        } else if (row.alert === 'approval' || row.kind === 'approval' ||
+            ['pendingApproval', 'waitingForApproval'].includes(row.status)) {
+          this.records.push(new TurnRecord(row.key + ':' + row.version, '审批记录' + stamp,
+            row.text || '请在原步骤中查看'));
+        }
+      }
       if (row.role === 'event' && row.kind === 'fileChanges') {
         events++;
         if (events !== 1 || !row.completed || !row.changes.length || row.turnError || last.turnError ||
@@ -99,6 +121,14 @@ export class TurnReview {
         this.sources.push(row);
       }
       if (row.originalQuestion) { break; }
+    }
+    this.records.reverse();
+    for (const row of proof.confirmedReviews || []) {
+      const id = fieldText(row, 'version'), title = fieldText(row, 'title');
+      if (row['turn'] === turn && title && /^[0-9a-f]{24}$/.test(id) &&
+          !this.records.some((item: TurnRecord) => item.key === 'reply:' + id)) {
+        this.records.push(new TurnRecord('reply:' + id, title, fieldText(row, 'text')));
+      }
     }
     if (this.change) {
       this.files = this.change.changes;
@@ -168,6 +198,7 @@ export class PatchLine {
 // the middle of a hunk header, a changed line or CRLF. Retain only its suffix.
 export class TurnPatch {
   lines: PatchLine[] = [];
+  limited: boolean = false;
   next: number = 0;
   private tail: string = '';
   private before: number = 0;
@@ -201,9 +232,15 @@ export class TurnPatch {
     const size = readingPoints(text);
     if (size < 0) { throw new Error('变更内容编码无效'); }
     if (size > 16000 || wire['next'] !== null && wire['next'] !== this.next + size) { return false; }
+    // Match the mobile patch reader's whole-file budget in Unicode code points.
+    // A malformed page is never allowed to masquerade as the end of a file.
+    if (this.next + size > 2000000) {
+      this.limited = true; this.next = -1; this.tail = ''; return false;
+    }
     const lines = (this.tail + text).split('\n');
     this.tail = lines.pop() || '';
     this.next = wire['next'] === null ? -1 : wire['next'] as number;
+    if (this.next === 2000000) { this.limited = true; this.next = -1; this.tail = ''; }
     if (this.next < 0 && this.tail) { lines.push(this.tail); this.tail = ''; }
     for (const line of lines) { this.append(line); }
     return true;

@@ -34,6 +34,7 @@ class Policy {
   seq: number = 0;
   digest: string = '';
   operation: string = '';
+  transfer: string = '';
   target: number = 0;
   next: number = 0;
   available: number = 0;
@@ -71,6 +72,7 @@ export class ReleaseView {
   busy: boolean = false;
   message: string = '';
   pending: boolean = false;
+  transfer: string = '';
 }
 
 // Only the pinned publication key can describe a candidate. The gateway
@@ -148,7 +150,10 @@ export class ReleaseFlow {
     this.stored = prefs.releaseState(this.scope);
     if (this.stored) {
       const p = JSON.parse(this.stored) as Policy;
-      if (typeof p.check !== 'boolean' || typeof p.download !== 'boolean' ||
+      if (p.transfer === undefined) { p.transfer = ''; }
+      if (!['', 'download', 'cancel', 'gateway-download'].includes(p.transfer) ||
+          (p.transfer && (!p.seq || !!p.operation)) ||
+          typeof p.check !== 'boolean' || typeof p.download !== 'boolean' ||
           ![p.seq, p.next, p.skip, p.target, p.available].every((v: number) => Number.isSafeInteger(v) && v >= 0) ||
           typeof p.operation !== 'string' || (p.operation && !/^[0-9a-f-]{36}$/i.test(p.operation)) ||
           typeof p.digest !== 'string' || (p.seq && !/^[a-f0-9]{64}$/.test(p.digest))) { throw new Error('policy'); }
@@ -160,7 +165,8 @@ export class ReleaseFlow {
     if (!this.current()) { return; }
     this.view.check = this.policy.check; this.view.download = this.policy.download;
     this.view.skipped = this.view.build > 0 && this.policy.skip === this.view.build;
-    this.view.pending = !!this.policy.operation;
+    this.view.transfer = this.policy.transfer;
+    this.view.pending = !!this.policy.operation || !!this.policy.transfer;
     this.change(JSON.parse(JSON.stringify(this.view)) as ReleaseView);
   }
   private async save(): Promise<void> {
@@ -175,7 +181,7 @@ export class ReleaseFlow {
       this.policy.operation = ''; this.policy.target = 0;
     }
     this.emit();
-    if (this.policy.operation) { this.request('status'); }
+    if (this.policy.operation || this.policy.transfer) { this.request('status'); }
     else if (this.policy.check && this.policy.next <= Date.now()) { this.request('check'); }
     else if (this.policy.check && this.policy.available > this.build && this.policy.skip !== this.policy.available) {
       this.request('status');
@@ -184,6 +190,7 @@ export class ReleaseFlow {
   private schedule(): void {
     clearTimeout(this.timer);
     if (!this.current()) { return; }
+    if (this.policy.transfer) { return; }
     if (this.opened && ['downloading', 'installing'].includes(this.view.state) && !this.view.message) {
       this.timer = setTimeout(() => this.request('status'), 1800);
     } else if (this.opened && this.view.computer.state === 'downloading' && !this.view.computer.issue && !this.policy.operation) {
@@ -199,7 +206,7 @@ export class ReleaseFlow {
   }
   close(): void { this.active = false; clearTimeout(this.timer); this.online.cancel(); }
   async option(name: string): Promise<void> {
-    if (this.view.busy || !this.current()) { return; }
+    if (this.view.busy || this.policy.operation || this.policy.transfer || !this.current()) { return; }
     this.view.busy = true; this.emit();
     const old = JSON.stringify(this.policy);
     try {
@@ -215,16 +222,22 @@ export class ReleaseFlow {
   async request(action: string, manual: boolean = false): Promise<void> {
     if (!this.current() || this.view.busy) { return; }
     const install = action === 'install', view = this.view, p = this.policy;
+    if ((p.operation || p.transfer) && action !== 'status') { return; }
+    const gatewayRecovery = action === 'status' && p.transfer === 'gateway-download';
+    if (gatewayRecovery) { action = 'gateway-status'; }
     const computer = action.startsWith('gateway-');
-    if (p.operation && action !== 'status') { return; }
     if (computer) {
-      if (!this.opened || !['gateway-check', 'gateway-download', 'gateway-status'].includes(action)) { return; }
+      if ((!this.opened && !gatewayRecovery) || !['gateway-check', 'gateway-download', 'gateway-status'].includes(action)) { return; }
       action = action.slice(8);
       if (action === 'download' && (!view.computer.compatible || view.computer.build <= view.computer.installed ||
-          !view.computer.installed || view.computer.seq !== p.seq)) { return; }
+          !view.computer.installed || view.computer.seq !== p.seq || view.computer.issue ||
+          !['idle', 'failed'].includes(view.computer.state))) { return; }
     }
     if (install && (view.message || !this.opened || !view.authorized || view.state !== 'ready' || !view.compatible || view.build <= this.build)) { return; }
-    if (!computer && action === 'download' && (!view.compatible || view.build <= this.build)) { return; }
+    if (!computer && action === 'download' && (!view.compatible || view.build <= this.build || view.seq !== p.seq ||
+        !!view.message || !['idle', 'failed'].includes(view.state))) { return; }
+    if (!computer && action === 'cancel' && (!this.opened || !view.compatible || view.seq !== p.seq ||
+        !!view.message || view.state !== 'downloading')) { return; }
     clearTimeout(this.timer); view.busy = true;
     if (computer) { view.computer.issue = ''; } else { view.message = ''; }
     this.emit();
@@ -234,6 +247,13 @@ export class ReleaseFlow {
       if ((manual || computer) && action === 'check') { fields['manual'] = true; }
       if (action === 'download' || action === 'cancel' || install) { fields['seq'] = computer ? view.computer.seq : view.seq; }
       if (action === 'status' && p.operation) { fields['operation'] = p.operation; }
+      // A transfer may already be running even if the HTTP response or the
+      // app is lost. Persist the intent before dispatch and reconcile by a
+      // read on return. Never turn an unknown result into another download.
+      if (action === 'download' || action === 'cancel') {
+        p.transfer = computer ? 'gateway-download' : action;
+        await this.save();
+      }
       if (install) {
         const usage = await this.online.archiveUsage();
         if (!this.current() || !this.opened || !this.idle() || !usage || usage['pending'] !== 0) {
@@ -247,6 +267,11 @@ export class ReleaseFlow {
         () => this.current() && (!install || this.opened && this.idle()), this.reject);
       const result = await verifiedRelease(raw, p.seq, p.digest, computer);
       if (!this.current()) { return; }
+      if (p.operation && (p.target !== result.build || p.seq !== result.seq)) { throw new Error('receipt'); }
+      if (p.transfer && (result.state === 'unknown' || (result.seq !== p.seq && action !== 'status'))) {
+        throw new Error('transfer');
+      }
+      p.transfer = '';
       if (result.seq !== p.seq) {
         p.digest = await Digest.sha256(new util.Base64Helper().decodeSync(raw['manifest'] as string));
         p.seq = result.seq;
@@ -267,10 +292,18 @@ export class ReleaseFlow {
       download = action === 'check' && p.download && p.skip !== result.build &&
         result.state === 'idle' && result.compatible && result.build > this.build;
     } catch (error) {
-      if (computer) { view.computer.issue = '无法核对网关更新，请重新检查。'; return; }
+      if (computer) {
+        view.computer.issue = p.transfer ? '网关下载结果待核对，请刷新下载状态。' :
+          (error as Error).message === 'no-release-service' ? '当前网关不支持更新，请先在电脑上升级。' : '无法核对网关更新，请重新检查。';
+        return;
+      }
       if (action === 'check') { p.next = Date.now() + 3600000; }
       view.message = p.operation ? '安装结果待核对。请检查设备版本，再查询原请求。' :
-        (error as Error).message === 'no-release-service' ? '请先在电脑上升级网关。' : '暂时无法验证更新，请检查电脑连接后重试。';
+        p.transfer ? (p.transfer === 'cancel' ? '取消下载结果待核对，请刷新下载状态。' : '下载结果待核对，请刷新下载状态。') :
+        (error as Error).message === 'no-release-service' ? '当前网关不支持版本更新，请先在电脑上升级。' :
+        (error as Error).message === 'signature' ? '更新清单签名未通过，请重新检查更新。' :
+        ['version', 'target', 'manifest'].includes((error as Error).message) ? '更新清单或版本已变化，请重新检查更新。' :
+          '暂时无法验证更新，请检查电脑连接后重试。';
     } finally {
       this.view.busy = false; this.emit(); this.schedule();
       if (download && this.current()) { this.request('download'); }

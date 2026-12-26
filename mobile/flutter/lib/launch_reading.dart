@@ -49,6 +49,8 @@ class LaunchReading {
   bool mayEdit = false;
   bool _partitionVerified = true;
   bool get editable => mayEdit && _partitionVerified;
+  bool _pendingMessage = false;
+  bool get writingNext => _pendingMessage && _partitionVerified;
   String get editorKey => jsonEncode([scope, binding]);
   String get chat => jsonDecode(binding)[0] as String;
   Json get journalData => {
@@ -185,6 +187,8 @@ class LaunchReading {
       'version': str(row['version']),
       'role': row['role'],
       'text': text,
+      if (row['turnId'] is String) 'turnId': row['turnId'],
+      if (row['phase'] == 'commentary') 'phase': 'commentary',
       ...decoration(source, text, warm: true),
       if (row['role'] == 'user') 'timestamp': row['timestamp'],
       if (delegatedInput(row)) 'kind': 'functionCallOutput',
@@ -229,7 +233,7 @@ class LaunchReading {
         ? ReadingPosition.at(owner)
         : w.location;
     if (w._journal != null) {
-      return _rolling(w, s, items, anchor);
+      return _rolling(w, s, layout, anchor);
     }
     final start = anchor == null ? -1 : items.indexWhere(anchor.matches);
     final list = <Json>[];
@@ -318,6 +322,7 @@ class LaunchReading {
                 r['timestamp'] is String && r['timestamp'].length <= 64))
           'timestamp': r['timestamp'],
         if (w.answers.containsKey(key) || legacyReply(r)) 'actions': true,
+        'changesAfter': ?layout.deferred[r],
         if (w._expanded.any((t) => t.$2 == key)) 'expanded': true,
         if (w._headers.containsKey(r['key'])) 'summary': w._headers[r['key']],
       });
@@ -339,13 +344,13 @@ class LaunchReading {
   static LaunchReading? _rolling(
     Workbench w,
     Snapshot s,
-    List<Json> items,
+    TurnLayout layout,
     ReadingPosition? anchor,
   ) {
     final projected = <Json>[];
     final gaps = <String>{};
     var gap = false;
-    for (final r in items) {
+    for (final r in layout.items) {
       gap = gap || w.session.timeline.gaps.contains(r['key']);
       final comments = w._screenComments[_groupKey(r)];
       for (final row in comments ?? [r]) {
@@ -389,25 +394,25 @@ class LaunchReading {
               if (w.answers.containsKey(r['key'])) 'answer': true,
             }
           : decoration(Reading(w, r), text, warm: false);
+      final partial =
+          (r['truncated'] == true && shown == null && body?.complete != true) ||
+          (s.active &&
+              identical(r, projected.last) &&
+              r['role'] == 'assistant');
       return {
         'key': r['key'],
         'role': r['role'],
         'text': text,
         'version': str(r['version']),
         ...meta,
-        if ((r['truncated'] == true &&
-                shown == null &&
-                body?.complete != true) ||
-            (s.active &&
-                identical(r, projected.last) &&
-                r['role'] == 'assistant'))
-          'partial': true,
+        if (partial) 'partial': true,
         if (delegatedInput(r)) 'kind': 'functionCallOutput',
         if (r['role'] == 'user' &&
             (r['timestamp'] is num ||
                 r['timestamp'] is String && r['timestamp'].length <= 64))
           'timestamp': r['timestamp'],
         if (w.answers.containsKey(r['key']) || legacyReply(r)) 'actions': true,
+        if (!partial) 'changesAfter': ?layout.deferred[r],
         if (w._expanded.any((t) => t.$2 == r['key'])) 'expanded': true,
         if (w._headers.containsKey(r['key'])) 'summary': w._headers[r['key']],
       };
@@ -580,6 +585,8 @@ class LaunchReading {
               (row['summary'] is! String || row['summary'].length > 96) ||
           row['expanded'] != null && row['expanded'] is! bool ||
           row['actions'] != null && row['actions'] is! bool ||
+          row.containsKey('changesAfter') &&
+              !TurnLayout.validSavedToolbar(row) ||
           row['timestamp'] != null &&
               row['timestamp'] is! num &&
               !(row['timestamp'] is String && row['timestamp'].length <= 64) ||
@@ -599,6 +606,7 @@ class LaunchReading {
               'bodyKey',
               'timestamp',
               'actions',
+              'changesAfter',
               'expanded',
               'kind',
             }.contains(k),
@@ -631,6 +639,7 @@ class LaunchReading {
 // can enter the encrypted launch record.
 final class WarmReading extends LaunchReading {
   Map<String, Json> retained = const {};
+  // Budget belongs to the mounted reader, not an individual socket attempt.
 
   WarmReading._(
     Workbench w,
@@ -683,14 +692,16 @@ final class WarmReading extends LaunchReading {
     return WarmReading._(w, s, point, cold)
       ..newTail = cold?.newTail ?? false
       .._retainVisible(w)
+      .._pendingMessage = w.recovery.compose && w.canCheckMessage
       ..mayEdit = editable;
   }
 
   // No disk limit or serialization on the warm rendering path. Project
   // unavailable rows to stable slots. Do not retain tool payloads or grants.
   void _retainVisible(Workbench w) {
+    final layout = w._visibleLayout;
     if (w.useDelta) {
-      final visible = w._visibleLayout.items.map((r) => r['key']).toSet();
+      final visible = layout.items.map((r) => r['key']).toSet();
       retained = RecentDelta.retain(
         w.view!,
         (row) => visible.contains(row['key']) && LaunchReading.publicRow(row),
@@ -702,13 +713,14 @@ final class WarmReading extends LaunchReading {
     fileNames = [for (final file in w.files) str(file.row['name'])];
     mountedGaps = w.session.timeline.gaps;
     mountedRows = [
-      for (final row in w._visibleLayout.items)
+      for (final row in layout.items)
         {
           'key': row['key'],
           'version': str(row['version']),
           'role': row['role'],
           if (LaunchReading.publicRow(row)) ...{
             ...LaunchReading.warmRow(Reading(w, row)),
+            'changesAfter': ?layout.deferred[row],
             if (w._headers.containsKey(row['key']))
               'summary': w._headers[row['key']],
             if (w._expanded.any((t) => t.$2 == row['key'])) 'expanded': true,
@@ -716,7 +728,16 @@ final class WarmReading extends LaunchReading {
             ...LaunchReading.decoration(Reading(w, row), '', warm: true),
           } else ...{
             'slot': true,
-            if (isProcess(row)) 'turnId': row['turnId'],
+            if (isProcess(row)) ...{
+              'turnId': row['turnId'],
+              // In-memory geometry only. Count the steps hidden by this
+              // mounted slot when a passive page folds prose into one group.
+              if (w.view!.separateProse &&
+                  row['processCursor'] == row['key'] &&
+                  row['processCount'] is int &&
+                  row['processCount'] > 0)
+                'processCount': row['processCount'],
+            },
             if (comments.containsKey(_groupKey(row)))
               'comments': comments[_groupKey(row)],
             'text':
@@ -904,6 +925,7 @@ extension ReadingRecovery on Workbench {
       messages,
       answers,
       complete: (row) => bodies.presentedComplete(s, row),
+      verified: (row) => bodies.complete(s, row),
     );
     session.record(layout);
     return layout;
@@ -941,6 +963,7 @@ extension ReadingRecovery on Workbench {
 
   LaunchReading? saveScreen() {
     _screenTimer?.cancel();
+    if (joiningWindow) return null;
     if (!localLaunchEnabled || _screenSuppressed == generation) return null;
     final LaunchReading? local;
     try {

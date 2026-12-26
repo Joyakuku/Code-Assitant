@@ -1,5 +1,11 @@
+import { ReadRecovery } from '../services/ReadRecovery';
 import { QuotaView } from '../services/ProviderQuota';
 import { QuotaShortcut, QuotaPanel } from './QuotaPanel';
+import { DiagnosticPanel } from './DiagnosticPanel';
+import { DisplayOption, DisplayToggle } from './DisplayPreference';
+import { HistoryTransfer } from '../services/HistoryTransfer';
+import { OfflineSelection } from '../services/OfflineCapture';
+import { OfflinePanel } from './OfflinePanel';
 import { ReleaseFlow, ReleaseView } from '../services/ReleaseFlow';
 import { ReleasePanel } from './ReleasePanel';
 import { NativePreferences } from '../services/NativePreferences';
@@ -10,6 +16,7 @@ import { WindowBackdrop } from './WindowBackdrop';
 import { GatewayHttp } from '../services/GatewayHttp';
 import { common } from '@kit.AbilityKit';
 import { DirectoryFeed } from '../services/DirectoryFeed';
+import { AnswerBranch } from '../services/AnswerBranch';
 import { SessionMenu } from './SessionMenu';
 import { SessionWindow } from '../services/SessionWindow';
 import { ReadingRow } from '../services/ArchiveReader';
@@ -20,23 +27,31 @@ import { DeliveryPanel } from './DeliveryPanel';
 import { SideTransfer } from '../services/SideTransfer';
 import { DisplayValues, WorkspacePreferences } from '../services/WorkspacePreferences';
 import { Approval } from '../services/Approval';
+import { WorkspaceIndex } from './WorkspaceIndex';
 import { ProjectPanel } from './ProjectPanel';
 import { ProjectDownload, ProjectBookmark, ProjectBookmarks, ProjectLayout } from '../services/ProjectTools';
 import { KeyCode } from '@kit.InputKit';
 import { MobileIdentity } from '../services/MobileIdentity';
 import { reducedMotion } from './MessageArrival';
 import { RailGesture } from '../services/RailGesture';
-import { AnimatorResult, LengthMetrics } from '@kit.ArkUI';
+import { AnimatorResult } from '@kit.ArkUI';
 import { ArchiveObject } from '../services/OfflineArchive';
-import { DirectorySnapshot, OnlineReader, ReaderSnapshot, SessionTarget } from '../services/OnlineReader';
-import { DirectoryItem, WorkspaceCatalog } from '../services/WorkspaceCatalog';
+import { DirectorySnapshot, OnlineReader, ReaderSnapshot, ReadingHint, SessionTarget } from '../services/OnlineReader';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { SessionFilters } from './SessionFilters';
+import { DirectoryItem, DirectoryFilter, WorkspaceCatalog } from '../services/WorkspaceCatalog';
 import { ReadingMetrics } from '../services/ReadingMetrics';
 import { ReadingPage } from '../services/ArchiveReader';
 import { StartupReading } from '../services/StartupReading';
 import { NativeReadingPage } from './ReadingPage';
-import { ActionButton, ReadingAction } from './ActionButton';
+import { ActionButton, MoreDots, ReadingAction } from './ActionButton';
+import { ArchivedPanel } from './ArchivedPanel';
 import { WindowPanel } from './WindowPanel';
 import { PageMetrics, TypeScale } from './TypeScale';
+
+// Only a direct choice clears a manual unread mark. Automatic location
+// has no cached body, unlike a verified startup preview.
+type ReadingIntent = 'manual' | 'preview' | 'located';
 
 class DirectorySource implements IDataSource {
   private listeners: DataChangeListener[] = [];
@@ -77,6 +92,8 @@ export struct WorkspacePage {
   journal: (proof: ReaderSnapshot, operation: string, attempt: string, previous: ArchiveObject | null,
     next: ArchiveObject | null) => Promise<string> = async () => '';
   online: OnlineReader | null = null;
+  transfers: HistoryTransfer | null = null;
+  cleanup: (() => void) | null = null;
   download: (proof: ReaderSnapshot, file: ProjectDownload) => void = () => {};
   respond: (proof: ReaderSnapshot, card: Approval, response: ArchiveObject) => Promise<string> = async () => 'blocked';
   webAction: (proof: ReaderSnapshot, action: string, fields: ArchiveObject) => Promise<string> = async () => 'blocked';
@@ -88,9 +105,9 @@ export struct WorkspacePage {
     visible: () => boolean) => Promise<string> = async () => 'blocked';
   terminalSlot: (route: ArchiveObject) => Promise<string> = async () => '';
   sideTransfer: (reader: OnlineReader, proof: ReaderSnapshot) => SideTransfer | null = () => null;
-  followSide: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot,
+  followSide: (session: string, changed: ReadingHint, proof: ReaderSnapshot,
     reader: OnlineReader, unavailable: () => void, latest: () => ReaderSnapshot | null) => () => void = () => () => {};
-  follow: (session: string, changed: (valid: boolean) => void, proof: ReaderSnapshot, attempt: string,
+  follow: (session: string, changed: ReadingHint, proof: ReaderSnapshot, attempt: string,
     latest: () => ReaderSnapshot | null) => () => void = () => () => {};
   @Prop computer: string = '';
   @Prop resumeAction: string = '';
@@ -114,6 +131,17 @@ export struct WorkspacePage {
   discardLaunch: () => void = () => {};
   cachePage: (proof: ReaderSnapshot, visible: ReadingRow[]) => void = () => {};
   startupPreview: () => boolean = () => false;
+  locateLaunch: (current: () => boolean) => Promise<string | null> = async () => null;
+  // Missing local previews may still have a verified location after login.
+  // A user action or suspension permanently ends this automatic handoff.
+  private launchUnchanged: boolean = true;
+  private launchGuarded: boolean = false;
+  private readingIntent: ReadingIntent = 'manual';
+  private canLocateLaunch(): boolean {
+    return this.launchUnchanged && this.foreground && !this.awaitingConnection && !this.readingOnly &&
+      !this.selection && !this.initialSession && !this.localPage && !this.startupPage &&
+      !this.sessionsVisible() && !this.settings && !this.moving && !this.transferring && this.startupPreview();
+  }
   @State private startupPage: ReadingPage | null = null;
   private startupRead: StartupReading | null = null;
   @State private bodyPreview: ReadingPage | null = null;
@@ -132,6 +160,9 @@ export struct WorkspacePage {
   private directoryReader: OnlineReader | null = null;
   @State private selectedItem: DirectoryItem | null = null;
   private directoryEpoch: number = 0;
+  private directoryRecovery: ReadRecovery = new ReadRecovery();
+  private openingRecovery: ReadRecovery = new ReadRecovery();
+  private pausedRead: (() => void) | null = null;
   @State private directoryBusy: boolean = false;
   @State private directoryError: string = '';
   private firstLoad: boolean = true;
@@ -140,6 +171,7 @@ export struct WorkspacePage {
   choose: () => void = () => {};
   reject: () => void = () => {};
   registerBack: (callback: () => void) => void = () => {};
+  alertReport: () => string = () => '';
   @Prop alertsEnabled: boolean = false;
   @Prop backgroundResult: string = '';
   @Prop savingAlerts: boolean = false;
@@ -169,8 +201,48 @@ export struct WorkspacePage {
       }
     } finally { if (this.settingsRevision === revision) { this.loadingOptions = false; } }
   }
+  private canChangeDisplay(): boolean {
+    return this.settings && !this.section && (this.category >= 0 || this.sideWidth > 0) &&
+      !this.writing && !this.loadingOptions && !this.readingOnly && !this.awaitingConnection &&
+      !!this.displayOptions && !!this.values['theme'];
+  }
+  private async manageDisplay(reset: boolean): Promise<void> {
+    const service = this.displayOptions;
+    if (!service || !this.foreground || this.pageIndex() !== 0 || !this.canChangeDisplay()) { return; }
+    const expected = this.values, context = this.settingsRevision;
+    const confirmation = await this.getUIContext().getPromptAction().showDialog({
+      title: reset ? '重置本机偏好？' : '清除启动预览？',
+      message: reset ? '恢复本机的启动连接、最近一屏和后台保持，重置当前电脑的启动页和当前账号的外观。保留账号、应用、草稿和离线记录。' :
+        '仅清除当前电脑的启动预览。保留本机草稿和离线记录。',
+      buttons: [{ text: '取消', color: $r('app.color.subtle') },
+        { text: reset ? '重置' : '清除', color: $r('app.color.accent') }]
+    }).catch(() => null);
+    if (confirmation?.index !== 1 || this.settingsRevision !== context || this.displayOptions !== service ||
+        this.values !== expected || !this.foreground || this.pageIndex() !== 0 || !this.canChangeDisplay()) { return; }
+    const revision = ++this.settingsRevision;
+    this.writing = true; this.preferenceMessage = reset ? '正在重置' : '正在清除';
+    try {
+      const result = reset ? await service.resetDisplay(expected) : await service.clearLaunchPreview();
+      if (this.settingsRevision !== revision || this.displayOptions !== service) { return; }
+      const values = await service.read();
+      if (this.settingsRevision !== revision || this.displayOptions !== service) { return; }
+      this.values = values;
+      this.preferenceMessage = result === 'applied' ? '' : result === 'blocked' ? '设置已变化，请核对后再选择' :
+        result === 'partial' ? '重置未全部确认，请核对当前设置' : '操作结果待确认，请刷新核对';
+      if (result === 'applied' && this.foreground) {
+        try {
+          this.getUIContext().getPromptAction().showToast({ message: reset ? '已重置本机偏好' : '已清除启动预览' });
+        } catch (_) { /* Window changed after confirmation. */ }
+      }
+    } catch {
+      if (this.settingsRevision === revision && this.displayOptions === service) {
+        this.values = {}; this.preferenceMessage = '操作结果待确认，请刷新核对';
+      }
+    } finally { if (this.settingsRevision === revision) { this.writing = false; } }
+  }
   private async modify(key: string, value: string): Promise<void> {
-    if (!this.settings || this.loadingOptions || this.writing || !this.displayOptions || !this.values['theme'] ||
+    const group = ['connect', 'preview', 'startup', 'background'].includes(key) ? 0 : 1;
+    if (!this.foreground || this.pageIndex() !== group || !this.canChangeDisplay() || !this.displayOptions ||
         this.values[key] === value ||
         !WorkspacePreferences.allowed(key, value)) { return; }
     const revision = ++this.settingsRevision;
@@ -254,6 +326,7 @@ export struct WorkspacePage {
   // reading a previously captured exclusion list.
   private loadingIcons: Map<string, boolean> | null = null;
   private iconChanged(id: string, visible: boolean): void {
+    this.launchUnchanged = false;
     this.loadingIcons?.set(id, visible);
     this.catalog.showIcon(id, visible);
   }
@@ -274,7 +347,7 @@ export struct WorkspacePage {
       ticket === this.quotaTicket && this.online === online && this.catalog.entry === entry && this.catalog.host === host &&
       (this.settings ? this.category === WorkspacePreferences.quotaIndex : this.sessionsVisible());
     if (!current()) { return; }
-    if (host !== 'local' && host !== entry) { this.quota = new QuotaView('当前远程接入不支持额度查询'); return; }
+    if (host !== 'local' && host !== entry) { this.quota = new QuotaView('当前远程接入不支持额度查询', true); return; }
     if (!online || !entry) { this.quota = new QuotaView('请先连接电脑并选择接入'); return; }
     this.quotaBusy = true;
     try {
@@ -414,8 +487,21 @@ export struct WorkspacePage {
   @State @Watch('syncRail') streamFocused: boolean = false;
   private streamReader: OnlineReader | null = null;
   private leaveStream: () => void = () => {};
+  private streamDevice(): boolean {
+    // Device class is stable across rotation, keyboard and split screen.
+    try { return deviceInfo.deviceType === 'tablet'; } catch { return false; }
+  }
+  private streamVisible(): boolean {
+    return this.streamDevice() && (this.catalog.windowStream || this.catalog.windowReason === 'hostUnavailable');
+  }
+  private streamReason(): string {
+    if (this.awaitingConnection || this.readingOnly || !this.online || !this.foreground) { return '电脑暂时离线'; }
+    if (!this.catalog.windowStream) { return '电脑端串流组件暂不可用'; }
+    return this.frameBusy ? '正在处理截图' : '';
+  }
   private openStream(): void {
-    if (!this.online || !this.foreground || !this.canNavigate() || this.moving || this.frameBusy) { return; }
+    if (!this.streamVisible() || this.streamReason() || !this.online || !this.foreground || !this.canNavigate() ||
+        !this.sessionsVisible() || this.moving || this.frameBusy) { return; }
     this.streamReader = this.online.projectReader();
     this.viewing = true;
   }
@@ -452,6 +538,18 @@ export struct WorkspacePage {
     } catch {} finally { this.frameBusy = false; }
   }
   private paneLocked: () => boolean = () => false;
+  @State private paneBusy: boolean = false;
+  // A docked panel can lock the still-visible sidebar. Its callback identity
+  // distinguishes remounts even if the same reader and selection survive.
+  private registerPaneLock(key: string, reader: OnlineReader | null, locked: () => boolean): (retire: boolean) => void {
+    if (!reader || !this.panelReady || this.selection !== key || this.projectReader !== reader) { return () => {}; }
+    this.paneLocked = locked; this.paneBusy = locked();
+    return (retire: boolean): void => {
+      if (!this.panelReady || this.selection !== key || this.projectReader !== reader || this.paneLocked !== locked) { return; }
+      if (retire) { this.paneLocked = () => false; }
+      this.paneBusy = this.paneLocked();
+    };
+  }
   private touch(event: TouchEvent): void {
     if (event.type === TouchType.Cancel || event.touches.length > 1) {
       this.origin = -1;
@@ -577,15 +675,22 @@ export struct WorkspacePage {
       if (key && revision === this.unreadRevision) { this.getUIContext().getPromptAction().showToast({ message: '未能保存本机未读标记' }); }
     }
   }
-  private showMenu(item: DirectoryItem, y: number): void {
+  private menuBranch: AnswerBranch | null = null;
+  private showMenu(item: DirectoryItem, y: number, workspace: boolean = false, answer: AnswerBranch | null = null): void {
     if (!this.canNavigate() || !this.online || this.directoryBusy || this.moving || item.group ||
-        !this.model.contains(item.key) || !this.sessionsVisible()) { return; }
+        !this.model.contains(item.key)) { return; }
+    if (answer) {
+      if (answer.session !== item.key || item.key !== this.selection || this.covering() ||
+          (this.panelOpen && !this.docked()) || !answer.matchesOwner(this.workspaceProof())) { return; }
+    } else if (workspace ? !this.panelOpen || !this.panelIndex || item.key !== this.selection ||
+        !this.workspaceProof() : !this.sessionsVisible()) { return; }
     const selected = this.model.detail(item.key);
-    if (!selected) { return; }
+    if (!selected || (answer && !selected.fork)) { return; }
+    this.menuBranch = answer;
     this.menuAnchor = y; this.menuReader = this.online.projectReader(); this.menuItem = selected;
   }
   private closeMenu(): void {
-    this.menuReader?.cancel(); this.menuReader = null; this.menuItem = null; this.menuBack = () => {};
+    this.menuBranch = null; this.menuReader?.cancel(); this.menuReader = null; this.menuItem = null; this.menuBack = () => {};
   }
   private finishMenu(kind: string, value: string): void {
     const item = this.menuItem;
@@ -631,6 +736,113 @@ export struct WorkspacePage {
   private leftSize(): number {
     return this.dockSessions ? ProjectLayout.sidebar(this.widthVp, this.heightVp, this.panelOpen) : 0;
   }
+  @State panelIndex: boolean = true;
+  @State showRecords: boolean = false;
+  @State toolMounted: boolean = false;
+  private firstTool: string = '';
+  private firstTask: string = '';
+  private changeTool: (tool: string, task: string) => void = () => {};
+  private readerSnapshot: () => ReaderSnapshot | null = () => null;
+  private addProjectReference: (proof: ReaderSnapshot, path: string, directory: boolean,
+    active: () => boolean) => Promise<boolean> = async () => false;
+  private async attachFile(key: string, proof: ReaderSnapshot, path: string, directory: boolean,
+    active: () => boolean): Promise<boolean> {
+    const reader = this.projectReader, use = this.addProjectReference;
+    const current = (): boolean => {
+      const owner = this.workspaceProof();
+      return !!owner && active() && !this.readingOnly && !this.awaitingConnection && !this.viewing &&
+        this.foreground && this.panelOpen && !this.panelIndex && this.toolMounted && this.selection === key &&
+        reader === this.projectReader && this.addProjectReference === use && owner.binding === proof.binding &&
+        owner.verifiedSession === key && proof.verifiedSession === key && owner.draftGateway === proof.draftGateway &&
+        owner.draftAccount === proof.draftAccount && owner.writerScope === proof.writerScope &&
+        owner.canCompose && owner.directory === proof.directory;
+    };
+    if (!current()) { return false; }
+    const accepted = await use(proof, path, directory, current);
+    if (accepted && current()) { this.hideProject(); }
+    return accepted;
+  }
+  private readerCommand: (action: string) => boolean = () => false;
+  private readOffline: () => OfflineSelection | null = () => null;
+  private captureBack: () => void = () => {};
+  private captureGuard: () => boolean = () => false;
+  private captureOptions: DirectoryItem[] = [];
+  private captureSequence: number = 0;
+  @State private captureTicket: number = 0;
+  private offlineSelection(): OfflineSelection | null {
+    const proof = this.workspaceProof(), selected = this.readOffline();
+    return proof && !proof.temporary && selected?.proof === proof &&
+      selected.proof.verifiedSession === this.selection && selected.current() ? selected : null;
+  }
+  private canCapture(batch: boolean): boolean {
+    if (!this.foreground || this.readingOnly || this.awaitingConnection || this.viewing || this.menuItem ||
+        this.details || !this.transfers || !this.online || this.moving || this.loading || this.directoryBusy ||
+        !this.catalog.entry || this.paneLocked()) { return false; }
+    return batch ? this.settings && this.category === WorkspacePreferences.storageIndex &&
+      !this.section && !this.writing && !this.savingDelivery : !this.settings && this.panelOpen &&
+      this.panelIndex && !this.showRecords && !!this.selection && !!this.workspaceProof();
+  }
+  private openCapture(batch: boolean): void {
+    if (this.captureTicket || this.transferring || !this.canCapture(batch)) { return; }
+    if (!batch && !this.offlineSelection()) {
+      this.getUIContext().getPromptAction().showToast({ message: '当前对话暂时无法保存，请在内容就绪后重试' });
+      return;
+    }
+    const key = this.selection, entry = this.catalog.entry, host = this.catalog.host;
+    const reader = this.online, transfers = this.transfers, generation = this.generation;
+    const ticket = ++this.captureSequence;
+    this.captureOptions = batch ? this.model.offlineRows() : [];
+    this.captureGuard = (): boolean => this.captureTicket === ticket && this.generation === generation &&
+      this.online === reader && this.transfers === transfers && this.catalog.entry === entry &&
+      this.catalog.host === host && this.selection === key && this.canCapture(batch);
+    this.captureBack = () => this.closeCapture(ticket);
+    this.captureTicket = ticket; this.transferring = true;
+  }
+  private closeCapture(ticket: number): void {
+    if (!ticket || ticket !== this.captureTicket) { return; }
+    this.captureTicket = 0; this.captureBack = () => {}; this.captureGuard = () => false;
+    this.captureOptions = []; this.transferring = false;
+    if (this.panelOpen && !this.settings) { this.focus('workspace-save'); }
+  }
+  private workspaceProof(): ReaderSnapshot | null {
+    const shown = this.readerSnapshot(), proof = this.proof;
+    if (!shown || !proof || !this.online || !this.selection || proof.denied || shown.denied ||
+        !proof.binding || proof.binding !== shown.binding || proof.verifiedSession !== this.selection ||
+        shown.verifiedSession !== this.selection || shown.page?.session !== this.selection ||
+        shown.sideParent || proof.directory !== shown.directory || proof.draftAccount !== shown.draftAccount ||
+        proof.draftGateway !== shown.draftGateway || proof.writerScope !== shown.writerScope) { return null; }
+    return shown;
+  }
+  private closeIndex(): void {
+    if (this.showRecords) { this.showRecords = false; return; }
+    this.hideProject();
+  }
+  private workspaceAction(key: string, action: string, task: string = ''): void {
+    const proof = this.workspaceProof();
+    if (!this.canNavigate() || !this.panelOpen || !this.panelIndex || key !== this.selection || !proof || this.moving) { return; }
+    if (action === 'details' && this.selectedItem?.key === key) {
+      const title = proof.page?.title || '';
+      this.originalTitle = title === this.selectedItem.title ? '' : title;
+      this.details = this.selectedItem; return;
+    }
+    if (action === 'menu' && this.selectedItem?.key === key) {
+      this.showMenu(this.selectedItem, this.heightVp / 2, true); return;
+    }
+    if (action === 'save') { this.openCapture(false); return; }
+    if (action === 'records') { this.showRecords = true; return; }
+    if (action === 'queue' || action === 'changes') {
+      if (this.readerCommand(action)) { this.hideProject(); }
+      else { this.getUIContext().getPromptAction().showToast({ message: '会话状态已更新，请返回重新打开' }); }
+      return;
+    }
+    if (!['files', 'git-status', 'side', 'terminal', 'agents'].includes(action) ||
+        (action === 'side' && !proof.sideChats) || (action === 'terminal' && !proof.terminal) ||
+        (action === 'agents' && !proof.tasks) || (task && (action !== 'agents' || proof.webVersion))) { return; }
+    this.panelIndex = false;
+    if (this.toolMounted) { this.changeTool(action, task); }
+    else { this.firstTool = action; this.firstTask = task; this.toolMounted = true; }
+    this.focus('project-toolbar');
+  }
   private reveal(): void {
     if (!this.canNavigate() || !this.proof?.page || !this.selection || this.proof.verifiedSession !== this.selection) { return; }
     this.clearMotion();
@@ -641,19 +853,35 @@ export struct WorkspacePage {
     }
     if (this.drawer) { this.dockSessions = false; }
     this.drawer = false;
+    this.showRecords = false; this.panelIndex = true;
     this.panelOpen = true;
-    this.focus('project-toolbar');
+    this.focus('workspace-close');
   }
   private disposePanel(): void {
     this.suspendProject(); this.suspendProject = () => {};
     this.projectReader?.cancel(); this.projectReader = null;
-    this.paneLocked = () => false;
+    this.paneLocked = () => false; this.paneBusy = false;
     this.panelOpen = false; this.panelReady = false; this.projectBack = () => {};
+    this.readerSnapshot = () => null; this.readerCommand = () => false; this.readOffline = () => null;
+    if (this.captureTicket) { this.closeCapture(this.captureTicket); }
+    this.addProjectReference = async () => false;
+    this.firstTool = ''; this.firstTask = ''; this.toolMounted = false; this.changeTool = () => {};
+    this.panelIndex = true; this.showRecords = false;
   }
   @State catalog: DirectorySnapshot = new DirectorySnapshot();
   @State search: string = '';
-  @State pinned: boolean = false;
-  @State source: string = '';
+  @State directoryFilter: DirectoryFilter = new DirectoryFilter();
+  private filterEpoch: number = 0;
+  @State archivesOpen: boolean = false;
+  private archiveReader: OnlineReader | null = null;
+  private archiveEntry: string = '';
+  private archiveHost: string = '';
+  private archiveEpoch: number = 0;
+  private archiveBusy: boolean = false;
+  private archiveDirty: boolean = false;
+  private archivePending: Set<string> = new Set<string>();
+  private filterEntry: string = '';
+  private filterHost: string = '';
   @State filters: boolean = false;
   @State empty: boolean = false;
   @State loading: boolean = false;
@@ -672,13 +900,18 @@ export struct WorkspacePage {
   private feed: DirectoryFeed | null = null;
   private railActive = (active: boolean): void => { if (!active) { this.keepFrame(null); } this.foreground = active; this.syncRail(); };
   private syncRail(): void {
+    if (!this.foreground || this.readingOnly || this.settings || this.transferring || this.sessionsVisible()) {
+      this.launchUnchanged = false;
+    }
+    this.syncOpening();
     if ((this.probe || this.networkSummary) && (!this.foreground || this.readingOnly || this.awaitingConnection || !this.settings)) {
       this.cancelNetworkTest();
     }
     if (!this.foreground || this.readingOnly || this.awaitingConnection || this.viewing ||
         (this.quotaBusy && !this.settings && !this.sessionsVisible())) { this.clearQuota(); }
     if (this.nativePreferences && (!this.foreground || this.readingOnly || !this.firstLoad)) { this.syncUpdates(); }
-    if (this.streamFocused || !this.foreground || !this.sessionsVisible() || this.settings || this.transferring || this.readingOnly ||
+    if (this.archivesOpen && !this.archiveCurrent()) { this.closeArchives(false); }
+    if (this.archivesOpen || this.streamFocused || !this.foreground || !this.sessionsVisible() || this.settings || this.transferring || this.readingOnly ||
         !this.online || this.directoryBusy || !this.catalog.entry) {
       this.feed?.stop(); this.feed = null; return;
     }
@@ -687,13 +920,41 @@ export struct WorkspacePage {
       this.feed = new DirectoryFeed(this.model, () => this.filter(), (fresh: DirectorySnapshot) => {
         // Keep the local icon preferences and the long-press target intact.
         fresh.excluded = this.catalog.excluded; fresh.clients = fresh.filterIcons();
-        if (this.catalog.entry !== fresh.entry || this.catalog.host !== fresh.host) { this.clearQuota(); }
+        if (this.archivesOpen) { return; }
+        if (this.catalog.entry !== fresh.entry || this.catalog.host !== fresh.host) { this.clearQuota(); this.reset(); }
         this.model.replace(fresh); fresh.sessions = []; this.catalog = fresh;
+        if (!this.model.sources.includes(this.directoryFilter.source)) { this.directoryFilter.source = ''; }
         if (this.selection && this.model.contains(this.selection)) { this.selectedItem = this.model.detail(this.selection); }
         this.filter(); this.syncRail();
       }, () => this.reject());
     }
     this.feed.open(this.online, this.catalog);
+  }
+  // A mounted reader has its own recovery. Here only the uncompleted
+  // read that would open the workspace or selected page can be resumed.
+  private syncOpening(): void {
+    if (this.foreground && !this.readingOnly && !this.awaitingConnection) {
+      const resume = this.pausedRead; this.pausedRead = null;
+      resume?.(); return;
+    }
+    if (this.pausedRead || !this.online) { return; }
+    if (this.directoryBusy && this.directoryReader && !this.selection && this.firstLoad) {
+      const epoch = ++this.directoryEpoch, entry = this.entry, host = this.host, offset = this.requestedOffset;
+      this.directoryRecovery.reset();
+      this.directoryReader.cancel(); this.directoryReader = null;
+      this.pausedRead = () => {
+        if (epoch === this.directoryEpoch && this.firstLoad && !this.selection) { this.load(entry, host, offset, true); }
+      };
+    } else if (this.loading && this.selection && !this.proof?.page && !this.directoryBusy) {
+      const revision = ++this.generation, key = this.selection, intent = this.readingIntent;
+      this.openingRecovery.reset();
+      this.online.cancel(); this.startupRead?.cancel(); this.startupRead = null;
+      this.pausedRead = () => {
+        if (revision === this.generation && this.selection === key && !this.proof?.page) {
+          this.read(key, intent, true);
+        }
+      };
+    }
   }
   aboutToAppear(): void {
     this.foreground = true;
@@ -717,10 +978,13 @@ export struct WorkspacePage {
         this.firstLoad = false; this.readOptions(); return;
       }
     }
-    this.load(entry, host, 0, true);
+    const locate = !openingKey && !this.launchGuarded && this.canLocateLaunch();
+    if (locate) { this.launchGuarded = true; }
+    this.load(entry, host, 0, true, locate);
   }
   aboutToDisappear(): void {
     this.railActive(false);
+    this.pausedRead = null; this.openingRecovery.reset(); this.directoryRecovery.reset();
     this.closeStream();
     this.unbindRail();
     this.closeMenu(); this.unreadRevision++;
@@ -730,8 +994,10 @@ export struct WorkspacePage {
     this.settingsRevision++; clearTimeout(this.focusTimer); this.disposePanel(); this.generation++; clearTimeout(this.searchTimer); this.online?.cancel(); this.registerBack(() => {});
   }
   private back(): void {
+    if (this.archivesOpen) { this.closeArchives(true); return; }
     if (this.viewing) { this.leaveStream(); return; }
     if (this.menuItem) { this.menuBack(); return; }
+    if (this.captureTicket) { this.captureBack(); return; }
     if (this.transferring) { return; }
     if (this.moving) { this.clearMotion(); return; }
     if (this.section === '版本更新') { this.updates?.open(false); }
@@ -753,11 +1019,11 @@ export struct WorkspacePage {
       if (this.filters) { this.filters = false; } else { this.hideSessions(); }
       return;
     }
-    if (this.panelOpen) { this.projectBack(); return; }
+    if (this.panelOpen) { if (this.panelIndex) { this.closeIndex(); } else { this.projectBack(); } return; }
     if (this.proof?.page) { this.childBack(); return; }
     if (this.selection) { this.dismiss(); return; }
     if (this.filters) { this.filters = false; return; }
-    if (this.search || this.source || this.pinned) { this.reset(); this.filter(); return; }
+    if (this.search || this.directoryFilter.active()) { this.reset(); this.filter(); return; }
     this.close();
   }
   private revoke(key: string): void {
@@ -767,6 +1033,8 @@ export struct WorkspacePage {
     this.load(this.catalog.entry, this.catalog.host, this.catalog.offset);
   }
   private dismiss(): void {
+    this.readingIntent = 'manual';
+    this.pausedRead = null; this.openingRecovery.reset();
     this.closeMenu();
     this.pendingCreated = '';
     this.clearPreview();
@@ -780,23 +1048,75 @@ export struct WorkspacePage {
     this.loading = false; this.error = ''; this.childBack = () => {};
   }
   private reset(): void {
-    clearTimeout(this.searchTimer); this.search = ''; this.source = ''; this.pinned = false; this.filters = false;
+    clearTimeout(this.searchTimer); this.search = ''; this.directoryFilter = new DirectoryFilter(); this.filters = false;
+  }
+  private archiveVisible(): boolean {
+    return !!this.online && !this.search.trim() && !this.directoryFilter.active() && !this.directoryError &&
+      /^(codex|deepseek|(codex|wsl|deepseek):[a-f0-9]{32})$/.test(this.catalog.entry);
+  }
+  private archiveCurrent(): boolean {
+    return this.archivesOpen && this.foreground && this.sessionsVisible() && this.canNavigate() &&
+      !this.directoryBusy && this.archiveEpoch === this.directoryEpoch && this.archiveEntry === this.catalog.entry &&
+      this.archiveHost === this.catalog.host && this.archiveVisible();
+  }
+  private openArchives(): void {
+    if (!this.online || !this.foreground || !this.sessionsVisible() || !this.canNavigate() || this.archivesOpen ||
+        this.directoryBusy || this.filters || !this.archiveVisible()) { return; }
+    this.feed?.stop(); this.feed = null;
+    this.archiveEntry = this.catalog.entry; this.archiveHost = this.catalog.host;
+    this.archiveEpoch = this.directoryEpoch; this.archiveReader = this.online.projectReader();
+    this.archiveDirty = false; this.archiveBusy = false; this.archivesOpen = true;
+  }
+  private closeArchives(resume: boolean): void {
+    if (!this.archivesOpen || (resume && this.archiveBusy)) { return; }
+    const update = resume && this.archiveDirty && this.archiveCurrent();
+    this.archivesOpen = false; this.archiveBusy = false; this.archiveDirty = false;
+    this.archiveReader?.cancel(); this.archiveReader = null;
+    if (update) { this.load(this.catalog.entry, this.catalog.host, this.catalog.offset); }
+    else if (resume) { this.syncRail(); }
+  }
+  private openFilter(): void {
+    if (!this.catalog.entry || !this.sessionsVisible() || this.filters || this.directoryBusy) { return; }
+    this.filterEntry = this.catalog.entry; this.filterHost = this.catalog.host; this.filterEpoch = this.directoryEpoch;
+    this.filters = true;
+  }
+  private applyFilter(filter: DirectoryFilter, host: string): void {
+    if (!this.filters) { return; }
+    this.filters = false;
+    if (!this.foreground || !this.canNavigate() || this.directoryBusy || this.filterEpoch !== this.directoryEpoch ||
+        !this.sessionsVisible() || this.filterEntry !== this.catalog.entry || this.filterHost !== this.catalog.host) { return; }
+    if (host !== this.catalog.host) {
+      if (this.foreground && this.canNavigate() && !this.directoryBusy && this.catalog.hosts.includes(host)) {
+        this.load(this.catalog.entry, host);
+      }
+      return;
+    }
+    if (filter.source && !this.model.sources.includes(filter.source)) { filter.source = ''; }
+    this.directoryFilter = filter; this.filter();
+    this.focus('sessions-filter');
   }
   private filter(): void {
-    const rows = this.model.rows(this.search, this.pinned, this.source);
-    for (const item of rows) { item.unread = !item.group && this.unreadKeys.has(item.key); }
+    const rows = this.model.rows(this.search, this.directoryFilter, this.unreadKeys);
     this.empty = !rows.length; this.list.replace(rows);
   }
-  private async load(entry: string, host: string, offset: number = 0, opening: boolean = false): Promise<void> {
+  private async load(entry: string, host: string, offset: number = 0, opening: boolean = false,
+    locate: boolean = false): Promise<void> {
     if (this.transferring || !this.online || this.paneLocked()) { return; }
+    if (this.archivesOpen) { this.closeArchives(false); }
     // Directory queries have their own lifetime. Refreshing a group or
     // looking at another source cannot cancel a live page or its tools.
     this.feed?.stop(); this.feed = null;
+    this.directoryRecovery.reset();
     const revision = ++this.directoryEpoch;
     const initialRead = opening && this.firstLoad;
     // A displayed local conversation owns the reading position. Directory
     // ordering must never navigate the tablet to a different conversation.
     const shown = initialRead && !this.initialSession ? this.startupPage?.session || '' : '';
+    const unspecified = initialRead && !entry && !host && !offset && !this.initialSession && !shown;
+    // This survives interruption before the first /clients reply. Only an
+    // explicit application choice may bypass a cancelled startup lookup.
+    const guarded = unspecified && this.launchGuarded;
+    let queried = false, confirmedEmpty = false;
     const options = opening ? this.readOptions() : null;
     this.directoryReader?.cancel();
     const reader = this.selection ? this.online.projectReader() : this.online;
@@ -806,6 +1126,7 @@ export struct WorkspacePage {
       this.reset(); this.list.replace([]); this.empty = false;
       const blank = new DirectorySnapshot();
       blank.clients = this.catalog.clients; blank.authorized = this.catalog.authorized;
+      blank.windowStream = this.catalog.windowStream; blank.windowReason = this.catalog.windowReason;
       blank.excluded = this.catalog.excluded;
       this.model.replace(blank); this.catalog = blank;
     }
@@ -821,7 +1142,27 @@ export struct WorkspacePage {
     const mark = this.metrics?.directory();
     let ready = false;
     try {
-      const data = await reader.directory(entry, host, offset, visibility, mark);
+      const active = (): boolean => revision === this.directoryEpoch && this.directoryReader === reader &&
+        this.foreground && !this.readingOnly && !this.awaitingConnection && !this.transferring;
+      const lookup = guarded ? async (valid: () => boolean): Promise<string | null> => {
+        if (!locate || queried) { return null; }
+        queried = true;
+        const current = (): boolean => valid() && active() && this.canLocateLaunch();
+        if (!current()) { return null; }
+        await options;
+        if (!current() || this.values['startup'] !== 'recent') { return null; }
+        const key = await this.locateLaunch(current);
+        if (!current()) { return null; }
+        // Only an authenticated absence permits the single-source default.
+        confirmedEmpty = key === '';
+        return key;
+      } : undefined;
+      let data = await reader.directory(entry, host, offset, visibility, mark, lookup);
+      while (data?.retryRead && !data.denied && !queried &&
+        await this.directoryRecovery.wait(active, data.retryBusy)) {
+        if (!active()) { return; }
+        data = await reader.directory(entry, host, offset, visibility, mark, lookup);
+      }
       if (revision !== this.directoryEpoch) { return; }
       if (!data || data.denied) {
         if (initialRead && data?.denied) { this.clearPreview(); }
@@ -830,15 +1171,22 @@ export struct WorkspacePage {
         return;
       }
       if (data.message) { this.directoryError = data.message; return; }
-      if (data.entry !== entry) { this.reset(); }
-      changes.forEach((visible: boolean, key: string) => data.showIcon(key, visible));
+      if (guarded && data.entry && (!this.canLocateLaunch() || (!confirmedEmpty && !data.locatedSession))) {
+        const unselected = new DirectorySnapshot();
+        unselected.clients = data.clients; unselected.authorized = data.authorized; unselected.excluded = data.excluded;
+        unselected.windowStream = data.windowStream; unselected.windowReason = data.windowReason;
+        data = unselected;
+      }
+      if (data.entry !== entry || data.host !== host) { this.reset(); }
+      const directory = data;
+      changes.forEach((visible: boolean, key: string) => directory.showIcon(key, visible));
       this.model.replace(data);
       if (this.selection && this.model.contains(this.selection)) { this.selectedItem = this.model.detail(this.selection); }
       if (initialRead) { this.unread(); }
       data.sessions = [];
       if (this.catalog.entry !== data.entry || this.catalog.host !== data.host) { this.clearQuota(); }
       this.catalog = data;
-      if (!this.model.sources.includes(this.source)) { this.source = ''; }
+      if (!this.model.sources.includes(this.directoryFilter.source)) { this.directoryFilter.source = ''; }
       this.filter(); ready = true;
       if (shown && !this.model.contains(shown)) {
         this.clearPreview();
@@ -867,22 +1215,35 @@ export struct WorkspacePage {
     if (revision === this.directoryEpoch && (this.sessionsVisible() || this.settings)) { this.syncUpdates(); }
     if (revision !== this.directoryEpoch || this.selection || this.settings || this.details ||
         this.sessionsVisible() || this.moving || this.transferring) { return; }
-    const key = this.initialSession || (this.values['startup'] === 'recent' ? shown || this.model.mostRecent() : '');
-    if (key && this.model.contains(key)) { await this.read(key, !this.initialSession && !offset); }
+    // A located session is a navigation hint only. Never substitute the
+    // newest row, publish a cached body, or confer any write permissions.
+    const exact = guarded && !confirmedEmpty;
+    if ((unspecified && !this.launchUnchanged) || (exact && !this.catalog.locatedSession) ||
+        (guarded && (!this.canLocateLaunch() || this.values['startup'] !== 'recent'))) {
+      this.clearPreview(); this.syncUpdates(); return;
+    }
+    const key = exact ? this.catalog.locatedSession :
+      this.initialSession || (this.values['startup'] === 'recent' ? shown || this.model.mostRecent() : '');
+    if (key && this.model.contains(key)) {
+      await this.read(key, exact ? 'located' : !this.initialSession && !offset ? 'preview' : 'manual');
+    }
     else {
       this.clearPreview();
       if (this.initialSession) { this.directoryError = '当前列表中没有这条通知对应的会话'; }
-      else if (shown && key) { this.directoryError = '原对话暂不可用，请从会话列表选择'; }
+      else if ((shown || exact) && key) { this.directoryError = '原对话暂不可用，请从会话列表选择'; }
     }
     this.syncUpdates();
   }
-  private async read(key: string, opening: boolean = false): Promise<void> {
+  private async read(key: string, intent: ReadingIntent = 'manual', continuing: boolean = false): Promise<void> {
     if (!this.canNavigate() || this.directoryBusy || !this.model.contains(key)) { return; }
     this.directoryEpoch++;
     this.metrics?.probe?.open();
     const operation = GatewayHttp.begin('open');
+    const opening = intent === 'preview';
     const cached = opening && this.startupPage?.session === key ? this.startupPage : null;
-    this.dismiss();
+    if (continuing && this.selection === key && !this.proof?.page) { this.openingRecovery.reset(); }
+    else { this.dismiss(); }
+    this.readingIntent = intent;
     if (cached) { this.startupPage = cached; }
     const revision = this.generation;
     this.loading = true; this.selection = key; this.selectedItem = this.model.detail(key);
@@ -899,13 +1260,23 @@ export struct WorkspacePage {
           this.startupPage = page;
         };
       }
-      const response = await this.online!.recent(key, this.catalog.offset, this.startupRead || undefined, false,
+      const reader = this.online!, offset = this.catalog.offset;
+      const active = (): boolean => revision === this.generation && this.selection === key && reader === this.online &&
+        offset === this.catalog.offset && this.foreground && !this.readingOnly && !this.awaitingConnection &&
+        !this.transferring && this.model.contains(key);
+      const fetchPage = (): Promise<ReaderSnapshot | null> => reader.recent(key, offset, this.startupRead || undefined, false,
         (page: ReadingPage) => {
           if (revision !== this.generation || !this.loading || this.selection !== key || page.session !== key ||
               this.proof || this.startupPage || this.awaitingConnection || !this.model.contains(key)) { return; }
           this.metrics?.probe?.event(3, page.rows.length);
           this.bodyPreview = page; operation?.mark('preview');
         }, operation);
+      let response = await fetchPage();
+      while (response?.retryRecent && !response.page && !response.denied &&
+          await this.openingRecovery.wait(active, response.retryBusy)) {
+        if (!active()) { return; }
+        response = await fetchPage();
+      }
       if (revision !== this.generation || this.selection !== key) { return; }
       if (!response || response.denied) {
         if (response?.identityRejected) { this.reject(); } else { this.error = '无法确认当前会话，请重新选择'; }
@@ -922,7 +1293,7 @@ export struct WorkspacePage {
         this.metrics?.probe?.event(4, response.page.rows.length);
         operation?.mark('ready'); this.metrics?.mark('在线页已核对', this.attempt);
         this.registerSelection(key);
-        if (!opening) { this.unread(key); }
+        if (intent === 'manual') { this.unread(key); }
 
       }
       this.proof = response;
@@ -940,8 +1311,7 @@ export struct WorkspacePage {
   }
   private showInfo(license: boolean): void {
     try {
-      const traffic = license ? '' : GatewayHttp.traffic();
-      this.content = license ? this.licenses() : GatewayHttp.report() + (traffic ? '\n' + traffic : '') + '\n\n' + (this.metrics?.report() || '暂无运行耗时记录');
+      this.content = license ? this.licenses() : '';
       this.section = license ? '开源许可' : '本次运行耗时';
     } catch { this.getUIContext().getPromptAction().showToast({ message: '无法打开，请重试' }); }
   }
@@ -949,9 +1319,11 @@ export struct WorkspacePage {
     return !!this.catalog.entry && (this.catalog.host === 'local' || this.catalog.host === this.catalog.entry) &&
       this.catalog.clients.some((item: ArchiveObject) => item['id'] === this.catalog.entry && item['create'] === true);
   }
+  private creationAvailable(): boolean {
+    return !this.paneBusy && !this.directoryBusy && !this.loading && this.mayCreate() && this.canNavigate();
+  }
   private async openCreation(): Promise<void> {
-    if (this.transferring || this.loading || this.directoryBusy || !this.mayCreate()) { return; }
-    if (!this.canNavigate()) { return; }
+    if (!this.creationAvailable()) { return; }
     this.transferring = true;
     const revision = this.generation, entry = this.catalog.entry, host = this.catalog.host;
     try {
@@ -966,23 +1338,46 @@ export struct WorkspacePage {
   // submit a second creation or silently choose the most recent conversation.
   private pendingCreated: string = '';
   private async openCreated(key: string): Promise<void> {
-    if (!key || !this.canNavigate() || this.directoryBusy || !this.online) { return; }
+    if (!key || !this.foreground || !this.canNavigate() || this.directoryBusy || !this.online) { return; }
     const target = new SessionTarget(key);
     if (target.entry !== this.catalog.entry || target.host !== this.catalog.host) { return; }
     this.dismiss(); this.reset(); this.initialSession = ''; this.firstLoad = false;
     this.pendingCreated = key;
     const revision = this.generation, epoch = this.directoryEpoch + 1;
     await this.load(target.entry, target.host);
+    // A docked rail can stay alongside the new conversation. A covering
+    // drawer or gesture started during this list read keeps navigation.
     if (revision !== this.generation || epoch !== this.directoryEpoch || this.pendingCreated !== key ||
-        this.selection || this.sessionsVisible() || !this.canNavigate()) { return; }
+        this.selection || !this.foreground || this.covering() || this.moving || !this.canNavigate() ||
+        this.catalog.entry !== target.entry || this.catalog.host !== target.host) { return; }
     if (this.directoryError || !this.model.contains(key)) {
       this.error = '对话已创建，列表尚未同步。请重试打开。'; return;
     }
     await this.read(key);
   }
-  private name(): string {
-    const entry = this.catalog.authorized.find((item: ArchiveObject) => item['id'] === this.catalog.entry);
-    return entry ? entry['name'] as string : '选择应用';
+  private name(session: string = ''): string {
+    // The sidebar can browse another app while the current conversation stays open.
+    let id = this.catalog.entry;
+    if (session) {
+      try { id = new SessionTarget(session).entry; } catch { return ''; }
+    }
+    const entry = this.catalog.authorized.find((item: ArchiveObject) => item['id'] === id);
+    return entry ? this.applicationName(entry) : '选择应用';
+  }
+  private applicationName(app: ArchiveObject): string {
+    const name = String(app['name']);
+    if (app['id'] === 'codex' && !/codex/i.test(name)) { return 'Codex · ' + name; }
+    if (app['family'] === 'deepseek' && !/DSH/i.test(name)) {
+      return /^DeepSeek Harness$/i.test(name) ? 'DSH' : 'DSH · ' + name;
+    }
+    return name;
+  }
+  private async switchApplication(id: string): Promise<void> {
+    // A tap can race a directory refresh or a sidebar preference change.
+    // Reload only the directory. The reader and its draft keep their owner.
+    if (!this.foreground || !this.sessionsVisible() || !this.canNavigate() || this.directoryBusy ||
+        id === this.catalog.entry || !this.catalog.clients.some((app: ArchiveObject) => app['id'] === id)) { return; }
+    await this.load(id, '');
   }
   private stamp(time: number): string {
     const date = new Date(time);
@@ -993,82 +1388,109 @@ export struct WorkspacePage {
   }
   @Builder
   private row(item: DirectoryItem) {
-    Button({ type: ButtonType.Normal }) {
-      Column({ space: 4 }) {
-        Row({ space: PageMetrics.pair }) {
-          Stack() {
-            if (item.group) {
-              Image($r('app.media.rail_disclosure')).width(PageMetrics.railIcon).height(PageMetrics.railIcon)
-                .fillColor($r('app.color.subtle')).rotate({ angle: item.expanded ? 90 : 0 }).animation(Motion.timing(Motion.selection)).accessibilityLevel('no')
-            } else if (item.pinned) {
-              Image($r('app.media.rail_pin')).width(PageMetrics.railIcon).height(PageMetrics.railIcon)
+    Row() {
+      Button({ type: ButtonType.Normal }) {
+        Column({ space: 4 }) {
+          Row({ space: PageMetrics.pair }) {
+            if (item.group || item.pinned) {
+              Image(item.group ? $r('app.media.rail_folder') : $r('app.media.rail_pin'))
+                .width(PageMetrics.railIcon).height(PageMetrics.railIcon)
                 .fillColor($r('app.color.subtle')).accessibilityLevel('no')
             }
-          }.width(PageMetrics.railIcon).height(TypeScale.compactLine)
-          Text(item.listTitle()).fontSize(TypeScale.body)
-            .maxLines(item.group ? undefined : 1).textOverflow({ overflow: item.group ? TextOverflow.None : TextOverflow.Ellipsis })
-            .lineHeight(TypeScale.compactLine)
-            .fontWeight(item.group || item.unread || item.key === this.selection ? FontWeight.Medium : FontWeight.Regular)
-            .fontColor(item.key === this.selection ? $r('app.color.accent') : $r('app.color.ink'))
-            .layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
-          if (item.running) {
-            Row({ space: PageMetrics.small }) {
-              if (this.viewing || reducedMotion()) {
-                Row().width(11).height(11).borderRadius(6).border({ color: $r('app.color.accent'), width: 2 })
-              } else {
-                LoadingProgress().width(15).height(15).color($r('app.color.accent'))
-              }
-              if (item.group) { Text(String(item.running)).fontSize(TypeScale.caption).fontColor($r('app.color.accent')) }
-            }.height(TypeScale.compactLine).accessibilityLevel('no')
-          }
-          if (item.awaiting) {
-            Text(item.group ? '! ' + item.awaiting : '!').fontSize(TypeScale.note).fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.waiting')).lineHeight(TypeScale.compactLine).accessibilityLevel('no')
-          }
-          if (item.unread) {
-            Row().width(8).height(8).borderRadius(4).backgroundColor($r('app.color.accent')).margin({ top: 8 }).accessibilityLevel('no')
-          }
-          if (item.group || item.time) {
-            Text(item.group ? String(item.count) : this.stamp(item.time))
-              .fontSize(TypeScale.caption)
+            Text(item.listTitle()).fontSize(15)
+              .maxLines(item.group ? undefined : 1).textOverflow({ overflow: item.group ? TextOverflow.None : TextOverflow.Ellipsis })
               .lineHeight(TypeScale.compactLine)
-              .fontFeature('tnum').fontColor($r('app.color.subtle')).textAlign(TextAlign.End)
-              .constraintSize({ maxWidth: '36%' }).wordBreak(WordBreak.BREAK_ALL)
+              .fontWeight(item.group || item.unread || item.key === this.selection ? FontWeight.Medium : FontWeight.Regular)
+              .fontColor(item.key === this.selection ? $r('app.color.accent') : $r('app.color.ink'))
+              .layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
+            if (item.running) {
+              Row({ space: PageMetrics.small }) {
+                if (this.viewing || reducedMotion()) {
+                  Row().width(11).height(11).borderRadius(6).border({ color: $r('app.color.accent'), width: 2 })
+                } else {
+                  LoadingProgress().width(15).height(15).color($r('app.color.accent'))
+                }
+                if (item.group) { Text(String(item.running)).fontSize(TypeScale.caption).fontColor($r('app.color.accent')) }
+              }.height(TypeScale.compactLine).accessibilityLevel('no')
+            }
+            if (item.awaiting) {
+              Text(item.group ? String(item.awaiting) + ' 待回应' : '待回应').fontSize(TypeScale.caption)
+                .fontColor($r('app.color.waiting')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 }).borderRadius(13).backgroundColor('#18DE8A10')
+                .constraintSize({ maxWidth: '36%' }).accessibilityLevel('no')
+            }
+            if (item.unread) {
+              Row().width(8).height(8).borderRadius(4).backgroundColor($r('app.color.accent')).accessibilityLevel('no')
+            }
+            if (item.group) {
+              Text(String(item.count)).fontSize(TypeScale.caption)
+                .lineHeight(TypeScale.compactLine).fontFeature('tnum').fontColor($r('app.color.subtle'))
+              Image($r('app.media.rail_disclosure')).width(14).height(14)
+                .fillColor($r('app.color.subtle')).rotate({ angle: item.expanded ? 90 : 0 })
+                .animation(Motion.timing(Motion.selection)).accessibilityLevel('no')
+            }
+          }.width('100%').alignItems(VerticalAlign.Center)
+          if (item.subtitle) {
+            Text(item.subtitle).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).wordBreak(WordBreak.BREAK_ALL)
+              .fontColor($r('app.color.subtle')).width('100%').padding({ left: PageMetrics.railIcon + PageMetrics.railGap })
           }
-        }.width('100%').alignItems(VerticalAlign.Top)
-        if (item.subtitle) {
-          Text(item.subtitle).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).wordBreak(WordBreak.BREAK_ALL)
-            .fontColor($r('app.color.subtle')).width('100%').padding({ left: PageMetrics.railIcon + PageMetrics.railGap })
-        }
-      }.width('100%').alignItems(HorizontalAlign.Start)
-    }.width('100%').constraintSize({ minHeight: 48 }).borderRadius(PageMetrics.corner)
-      .padding({ top: PageMetrics.pair, bottom: PageMetrics.pair, left: PageMetrics.railGap, right: PageMetrics.railGap })
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }.layoutWeight(1).constraintSize({ minHeight: 50 }).borderRadius(PageMetrics.corner)
+        .padding({ top: PageMetrics.pair, bottom: PageMetrics.pair, left: 12, right: item.group ? 12 : 0 })
+        .backgroundColor(Color.Transparent)
+        .enabled(!this.transferring && !this.directoryBusy)
+        .accessibilityText(item.title + (item.time ? '，' + this.stamp(item.time) : '') + (item.running ? '，运行中' + (item.group ? item.running : '') : '') +
+          (item.awaiting ? '，待回应' + (item.group ? item.awaiting : '') : '') + (item.unread ? '，未读' : '') + (item.key === this.selection ? '，已选' : '') + (item.pinned ? '，已置顶' : '') + (item.group ? (item.expanded ? '，已展开' : '，已折叠') : ''))
+        .onClick(() => {
+          if (!item.group) { this.chooseSession(item.key); }
+          else if (!this.search.trim() && !this.directoryFilter.active()) { this.model.toggle(item.key); this.filter(); }
+        })
+        .gesture(LongPressGesture({ repeat: false }).onAction((event: GestureEvent) => {
+          this.showMenu(item, event.fingerList[0]?.globalY || this.heightVp / 2);
+        }))
+      if (!item.group) {
+        Button({ type: ButtonType.Circle }) {
+          MoreDots()
+        }.width(48).height(48).backgroundColor(Color.Transparent).padding(0)
+          .enabled(!this.transferring && !this.directoryBusy)
+          .accessibilityText('会话操作，' + item.title)
+          .onClick((event: ClickEvent) => this.showMenu(item, event.windowY || this.heightVp / 2))
+      }
+    }.width('100%').borderRadius(PageMetrics.corner)
       .backgroundColor(item.key === this.selection ? $r('app.color.selection') : Color.Transparent)
-      .enabled(!this.transferring && !this.directoryBusy)
-      .accessibilityText(item.title + (item.running ? '，运行中' + (item.group ? item.running : '') : '') +
-        (item.awaiting ? '，待回应' + (item.group ? item.awaiting : '') : '') + (item.unread ? '，未读' : '') + (item.key === this.selection ? '，已选' : '') + (item.pinned ? '，已置顶' : '') + (item.group ? (item.expanded ? '，已展开' : '，已折叠') : ''))
-      .onClick(() => {
-        if (!item.group) { this.chooseSession(item.key); }
-        else if (!this.search.trim() && !this.pinned && !this.source) { this.model.toggle(item.key); this.filter(); }
-      })
-      .gesture(LongPressGesture({ repeat: false }).onAction((event: GestureEvent) => {
-        this.showMenu(item, event.fingerList[0]?.globalY || this.heightVp / 2);
-      }))
   }
   @Builder
   private applicationIcon(app: ArchiveObject) {
     Button({ type: ButtonType.Normal }) {
-      Image($rawfile('generated/client-icons/' + app['family'] + '.png'))
-        .width(30).height(30).objectFit(ImageFit.Contain)
-    }.width(48).height(48).borderRadius(PageMetrics.corner)
-      .backgroundColor(this.catalog.entry === app['id'] ? $r('app.color.selection') : Color.Transparent)
-      .bindTips(String(app['name']))
-      .accessibilityText(String(app['name']) + (this.catalog.entry === app['id'] ? '，已选择' : ''))
-      .onClick(() => {
-        if (app['id'] !== this.catalog.entry && this.catalog.clients.some((item: ArchiveObject) => item['id'] === app['id'])) {
-          this.load(app['id'] as string, '');
+      Row({ space: PageMetrics.small }) {
+        Image($rawfile('generated/client-icons/' + app['family'] + '.png'))
+          .width(20).height(20).objectFit(ImageFit.Contain).accessibilityLevel('no')
+        Text(this.applicationName(app)).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+          .fontWeight(this.catalog.entry === app['id'] ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor(this.catalog.entry === app['id'] ? $r('app.color.accent') : $r('app.color.ink'))
+      }
+    }.constraintSize({ minHeight: PageMetrics.touch, minWidth: PageMetrics.touch }).padding({ left: 10, right: 10, top: 4, bottom: 4 })
+      .borderRadius(99).border({ width: 1, color: this.catalog.entry === app['id'] ? $r('app.color.accent') : Color.Transparent })
+      .backgroundColor(this.catalog.entry === app['id'] ? $r('app.color.paper') : Color.Transparent)
+      .accessibilitySelected(this.catalog.entry === app['id'])
+      .accessibilityText(this.applicationName(app) + (this.catalog.entry === app['id'] ? '，已选择' : ''))
+      .onClick(() => { this.switchApplication(app['id'] as string); })
+  }
+  @Builder
+  private applications() {
+    if (this.catalog.clients.length) {
+      Scroll() {
+        Row({ space: PageMetrics.small }) {
+          ForEach(this.catalog.clients, (app: ArchiveObject) => {
+            this.applicationIcon(app)
+          }, (app: ArchiveObject) => JSON.stringify([app['id'], app['name'], app['family']]))
         }
-      })
+      }.scrollable(ScrollDirection.Horizontal).width('100%').align(Alignment.Start).scrollBar(BarState.Off)
+        .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { event.stopPropagation(); } })
+    }
+    if (this.catalog.entry && this.catalog.host !== 'local' && this.catalog.host !== this.catalog.entry) {
+      Text(this.catalog.host).fontSize(TypeScale.note).fontColor($r('app.color.subtle')).wordBreak(WordBreak.BREAK_ALL)
+    }
   }
   @Builder
   private streamPanel() {
@@ -1079,85 +1501,110 @@ export struct WorkspacePage {
       capture: (png, gateway) => { if (this.viewing && this.foreground && gateway) { this.keepFrame(png, gateway); } } })
   }
   @Builder
+  private sessionSearch() {
+    Row() {
+      Search({ value: this.search, placeholder: '搜索对话' }).id('sessions-search')
+        .layoutWeight(1).constraintSize({ minHeight: 48 }).backgroundColor(Color.Transparent)
+        .accessibilityText('搜索对话').accessibilityDescription('搜索已载入的对话')
+        .onChange((term: string) => {
+          this.search = term; clearTimeout(this.searchTimer);
+          this.searchTimer = setTimeout(() => { this.filter(); }, 100);
+        })
+      Divider().vertical(true).height(20).color($r('app.color.separator')).accessibilityLevel('no')
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.square_and_pencil')).fontSize(TypeScale.icon)
+          .fontColor([$r('app.color.accent')]).accessibilityLevel('no')
+      }.id('sessions-new').width(48).height(48).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityText('新建对话')
+        .enabled(this.creationAvailable())
+        .onClick(() => { this.openCreation(); })
+    }.id('sessions-search-capsule').width('100%').constraintSize({ minHeight: 48 })
+      .padding({ left: 2, right: 2 }).backgroundColor($r('app.color.paper'))
+      .borderRadius(99).border({ width: 0.5, color: $r('app.color.separator') })
+      .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { event.stopPropagation(); } })
+  }
+  @Builder
+  private archiveSheet() {
+    ArchivedPanel({ entry: this.archiveEntry, host: this.archiveHost, reader: this.archiveReader, pending: this.archivePending,
+      current: () => this.archiveCurrent(), reject: () => { this.closeArchives(false); this.reject(); },
+      changed: () => { this.archiveDirty = true; }, writing: (busy: boolean) => { this.archiveBusy = busy; } })
+  }
+  @Builder
+  private filterSheet() {
+    SessionFilters({ initial: this.directoryFilter, sources: this.model.sources,
+      hosts: this.catalog.hosts, host: this.catalog.host,
+      apply: (filter, host) => this.applyFilter(filter, host) })
+  }
+  @Builder
+  private navigationHead() {
+    Row({ space: PageMetrics.small }) {
+      Image($r('app.media.activity_command')).width(20).height(20).fillColor($r('app.color.accent')).accessibilityLevel('no')
+      Text('Code Assitant').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (this.catalog.entry) {
+        Button({ type: ButtonType.Circle }) {
+          Image($r('app.media.rail_filter')).width(22).height(22)
+            .fillColor(this.directoryFilter.active() ? $r('app.color.accent') : $r('app.color.ink')).accessibilityLevel('no')
+        }.width(48).height(48).padding(0).backgroundColor(Color.Transparent).id('sessions-filter')
+          .accessibilityText(this.directoryFilter.active() ? '筛选对话，已应用' : '筛选对话')
+          .enabled(!this.directoryBusy).onClick(() => this.openFilter())
+          .bindSheet(this.filters, this.filterSheet(), {
+            height: SheetSize.FIT_CONTENT, showClose: true, dragBar: true, backgroundColor: $r('app.color.paper'),
+            onWillDismiss: (request: DismissSheetAction) => { this.filters = false; request.dismiss(); }
+          })
+      }
+      ReadingAction({ label: '刷新列表', icon: $r('sys.symbol.arrow_clockwise'),
+        spinning: this.directoryBusy && !this.viewing, available: !this.directoryBusy,
+        action: () => this.load(this.catalog.entry, this.catalog.host, this.catalog.offset) })
+    }.width('100%').padding({ left: 6 })
+  }
+  @Builder
+  private navigationFoot() {
+    Row() {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 8 }) {
+          Image($r('app.media.rail_computer')).width(20).height(20).fillColor($r('app.color.ink')).accessibilityLevel('no')
+          Column({ space: 2 }) {
+            Text(this.computer).fontSize(TypeScale.body).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+              .width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text('切换电脑').fontSize(TypeScale.caption).fontColor($r('app.color.subtle'))
+              .width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        }.width('100%')
+      }.layoutWeight(1).constraintSize({ minHeight: 48 }).padding({ left: 6, right: 4 })
+        .backgroundColor(Color.Transparent).accessibilityText('切换电脑，' + this.computer).onClick(() => this.choose())
+      if (this.streamVisible()) {
+        ReadingAction({ label: '应用串流', icon: $r('sys.symbol.square_grid_2x2'),
+          available: !this.streamReason(), action: () => this.openStream() })
+          .id('sessions-stream').accessibilityDescription(this.streamReason())
+          .bindContentCover(this.viewing, this.streamPanel(), {
+            enableSafeArea: true, backgroundColor: $r('app.color.paper'), transition: Motion.enter(Motion.cover, 0, 18),
+            onWillDismiss: () => this.leaveStream()
+          })
+      }
+      Stack({ alignContent: Alignment.TopEnd }) {
+        ReadingAction({ label: this.newer() ? '设置，有更新' : '设置', icon: $r('sys.symbol.gearshape'),
+          action: () => this.openPreferences() }).id('sessions-settings')
+        if (this.newer()) {
+          Circle().width(7).height(7).fill($r('app.color.accent')).margin({ top: 7, right: 7 })
+            .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
+        }
+      }
+      QuotaShortcut({ view: this.quota, busy: this.quotaBusy, open: () => this.openPreferences(true) })
+    }.width('100%')
+    if (this.streamVisible() && this.streamReason()) {
+      Text('串流 · ' + this.streamReason()).fontSize(TypeScale.caption).fontColor($r('app.color.subtle'))
+        .width('100%').textAlign(TextAlign.End)
+    }
+  }
+  @Builder
   private navigation() {
     Column({ space: PageMetrics.pair }) {
       Scroll() {
         Column({ space: PageMetrics.pair }) {
-          Row({ space: PageMetrics.small }) {
-            if (this.catalog.clients.length === 1) {
-              ForEach(this.catalog.clients, (app: ArchiveObject) => {
-                this.applicationIcon(app)
-              }, (app: ArchiveObject) => JSON.stringify([app['id'], app['name'], app['family']]))
-            }
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: PageMetrics.pair }) {
-                Text(this.computer).fontSize(TypeScale.section).lineHeight(TypeScale.sectionLine).fontWeight(TypeScale.bodyWeight)
-                  .wordBreak(WordBreak.BREAK_ALL).fontColor($r('app.color.ink')).layoutWeight(1)
-                Text('切换').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.accent'))
-                  .constraintSize({ maxWidth: '36%' }).wordBreak(WordBreak.BREAK_ALL)
-              }.width('100%')
-            }.layoutWeight(1).constraintSize({ minHeight: 48 }).padding(PageMetrics.pair).borderRadius(PageMetrics.corner)
-              .backgroundColor(Color.Transparent).accessibilityText('切换电脑，' + this.computer).onClick(() => this.choose())
-          ReadingAction({ label: '刷新', icon: $r('sys.symbol.arrow_clockwise'), spinning: this.directoryBusy && !this.viewing, available: !this.directoryBusy,
-          action: () => this.load(this.catalog.entry, this.catalog.host, this.catalog.offset) })
-          }.width('100%')
-          if (this.catalog.clients.length > 1) {
-            Scroll() {
-              Row({ space: 4 }) {
-                ForEach(this.catalog.clients, (app: ArchiveObject) => {
-                  this.applicationIcon(app)
-                }, (app: ArchiveObject) => JSON.stringify([app['id'], app['name'], app['family']]))
-              }
-            }.scrollable(ScrollDirection.Horizontal).width('100%').align(Alignment.Start)
-              .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { event.stopPropagation(); } })
-          }
-          if (this.catalog.entry) {
-            if (this.catalog.clients.length > 1 || this.catalog.host !== 'local') {
-              Text(this.name() + (this.catalog.host !== 'local' && this.catalog.entry !== this.catalog.host ? ' · ' + this.catalog.host : ''))
-              .fontSize(TypeScale.note).fontColor($r('app.color.subtle')).wordBreak(WordBreak.BREAK_ALL)
-            }
-            Row({ space: 4 }) {
-              Search({ value: this.search, placeholder: '搜索会话' }).layoutWeight(1).constraintSize({ minHeight: 48 })
-                .backgroundColor($r('app.color.paper')).borderRadius(PageMetrics.corner).accessibilityText('搜索已载入会话')
-                .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { event.stopPropagation(); } })
-                .onChange((term: string) => {
-                  this.search = term; clearTimeout(this.searchTimer);
-                  this.searchTimer = setTimeout(() => { this.filter(); }, 100);
-                })
-              if (this.mayCreate()) {
-                Button({ type: ButtonType.Normal }) {
-                  Image($r('app.media.rail_add')).width(22).height(22).fillColor($r('app.color.accent')).accessibilityLevel('no')
-                }.constraintSize({ minWidth: 48, minHeight: 48 }).padding(4).backgroundColor(Color.Transparent)
-                  .accessibilityText('新建对话').enabled(!this.directoryBusy && !this.loading).onClick(() => { this.openCreation(); })
-              }
-              Button({ type: ButtonType.Normal }) {
-                if (this.filters) {
-                  Text('完成').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).wordBreak(WordBreak.BREAK_ALL).fontColor($r('app.color.accent'))
-                } else {
-                  Image($r('app.media.rail_filter')).width(22).height(22)
-                    .fillColor(this.source || this.pinned ? $r('app.color.accent') : $r('app.color.ink')).accessibilityLevel('no')
-                }
-              }.constraintSize({ minWidth: 48, minHeight: 48, maxWidth: '30%' }).padding(4)
-                .accessibilityText(this.filters ? '完成筛选' : this.source || this.pinned ? '筛选会话，已应用' : '筛选会话')
-                .id('sessions-filter').backgroundColor(Color.Transparent).onClick(() => { this.filters = !this.filters; })
-            }.width('100%')
-            if (this.filters) {
-              Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-                ActionButton({ label: '仅置顶', secondary: !this.pinned, action: () => { this.pinned = !this.pinned; this.filter(); } })
-                ForEach(this.model.sources, (name: string) => {
-                  ActionButton({ label: name, secondary: this.source !== name, action: () => {
-                    this.source = this.source === name ? '' : name; this.filter();
-                  } })
-                })
-                if (this.catalog.hosts.length > 1) {
-                  ForEach(this.catalog.hosts, (host: string) => {
-                    ActionButton({ label: host === 'local' ? '本机' : host, secondary: this.catalog.host !== host,
-                      action: () => this.load(this.catalog.entry, host) })
-                  })
-                }
-              }.width('100%')
-            }
-          }
+          this.navigationHead()
+          this.applications()
+          if (this.catalog.entry) { this.sessionSearch() }
         }.width('100%').alignItems(HorizontalAlign.Start)
       }.width('100%').constraintSize({ maxHeight: '49%' })
       List({ scroller: this.scroll }) {
@@ -1181,7 +1628,8 @@ export struct WorkspacePage {
           }
         } else if (!this.directoryBusy && this.empty) {
           ListItem() {
-            Text(this.catalog.entry ? '没有匹配的会话' : (this.catalog.clients.length ? '选择上方应用查看会话' : '当前没有可浏览的应用'))
+            Text(this.catalog.entry ? (this.search.trim() || this.directoryFilter.active() ? '没有匹配的对话' : '暂无对话') :
+              (this.catalog.clients.length ? '选择上方应用查看会话' : '当前没有可浏览的应用'))
               .fontSize(TypeScale.body).fontColor($r('app.color.subtle')).padding(PageMetrics.control)
           }
         }
@@ -1191,24 +1639,25 @@ export struct WorkspacePage {
         }, (item: DirectoryItem) => item.signature())
         if (this.catalog.more) {
           ListItem() {
-            ActionButton({ label: '载入更多会话', secondary: true, available: !this.directoryBusy,
+            ActionButton({ label: '加载更多对话', secondary: true, quiet: true, available: !this.directoryBusy,
               action: () => this.load(this.catalog.entry, this.catalog.host, this.catalog.offset + 100) })
           }
         }
+        if (this.archiveVisible()) {
+          ListItem() {
+            ActionButton({ label: '已归档对话', symbol: $r('sys.symbol.archivebox'), quiet: true,
+              available: !this.directoryBusy, action: () => this.openArchives() })
+          }
+        }
       }.layoutWeight(1).width('100%').cachedCount(4)
+        .bindSheet(this.archivesOpen, this.archiveSheet(), {
+          height: SheetSize.MEDIUM, showClose: true, dragBar: true, backgroundColor: $r('app.color.paper'),
+          onWillDismiss: (request: DismissSheetAction) => {
+            if (!this.archiveBusy) { this.closeArchives(true); request.dismiss(); }
+          }
+        })
       Divider().color($r('app.color.separator'))
-      Row() {
-        ActionButton({ label: this.newer() ? '设置 · 有更新' : '设置', symbol: $r('sys.symbol.gearshape'), focusKey: 'sessions-settings',
-          secondary: true, quiet: true, action: () => this.openPreferences() }).layoutWeight(1)
-        ActionButton({ label: '应用串流', symbol: $r('sys.symbol.square_grid_2x2'), focusKey: 'sessions-stream',
-          secondary: true, quiet: true, available: !!this.online && !this.awaitingConnection && !this.frameBusy,
-          action: () => this.openStream() }).layoutWeight(1.4)
-          .bindContentCover(this.viewing, this.streamPanel(), {
-            enableSafeArea: true, backgroundColor: $r('app.color.paper'), transition: Motion.enter(Motion.cover, 0, 18),
-            onWillDismiss: () => this.leaveStream()
-          })
-        QuotaShortcut({ view: this.quota, busy: this.quotaBusy, open: () => this.openPreferences(true) })
-      }.width('100%')
+      this.navigationFoot()
     }.height('100%').width(this.navWidth()).padding(PageMetrics.control)
       .backgroundColor($r('app.color.navigation'))
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
@@ -1217,19 +1666,6 @@ export struct WorkspacePage {
       .enabled(!this.readingOnly && this.sessionsVisible() && !this.settings && !this.menuItem && !this.details && !this.transferring)
       .hitTestBehavior(this.moving ? HitTestMode.Block : HitTestMode.Default)
       .accessibilityLevel(this.settings || this.menuItem || this.details || !this.sessionsVisible() ? 'no-hide-descendants' : 'auto')
-  }
-  @Builder
-  private option(group: string, key: string, value: string, label: string) {
-    Button({ type: ButtonType.Normal }) {
-      Text(label).fontSize(TypeScale.body).lineHeight(TypeScale.bodyLine).fontWeight(this.values[key] === value ? FontWeight.Medium : FontWeight.Regular)
-        .fontColor(this.values[key] === value ? $r('app.color.accent') : $r('app.color.ink'))
-        .wordBreak(WordBreak.BREAK_ALL).textAlign(TextAlign.Center)
-    }.constraintSize({ minWidth: 48, minHeight: 48, maxWidth: '100%' }).borderRadius(PageMetrics.corner)
-      .backgroundColor(this.values[key] === value ? $r('app.color.selection') : Color.Transparent)
-      .padding(PageMetrics.control).enabled(!this.writing && !this.loadingOptions)
-      .accessibilitySelected(this.values[key] === value)
-      .accessibilityText(group + '，' + label + (this.values[key] === value ? '，已选' : ''))
-      .onClick(() => this.modify(key, value))
   }
   @Builder
   private subheading(label: string) {
@@ -1252,52 +1688,63 @@ export struct WorkspacePage {
     }
     if (this.pageIndex() === 0) {
       if (this.values['theme']) {
-        this.subheading('启动时')
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(PageMetrics.pair) } }) {
-          this.option('启动时', 'startup', 'empty', '空白页')
-          this.option('启动时', 'startup', 'recent', '最近活动的对话')
-        }.width('100%')
-        if (!this.values['startup']) {
-          Text('没有可用的启动偏好，将显示空白页').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle'))
-        }
-        this.subheading('后台保持')
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(PageMetrics.pair) } }) {
-          this.option('后台保持', 'background', 'off', '关闭')
-          this.option('后台保持', 'background', 'smart', '智能保持')
-          this.option('后台保持', 'background', 'always', '持久在线')
+        Column() {
+          DisplayToggle({ title: '启动时连接上次的电脑', value: this.values['connect'] || '',
+            available: this.canChangeDisplay(), changed: (v: string) => { this.modify('connect', v); } })
+          DisplayToggle({ title: '启动时显示最近一屏', value: this.values['preview'] || '',
+            available: this.canChangeDisplay(), changed: (v: string) => { this.modify('preview', v); } })
+          DisplayOption({ title: '启动时', icon: $r('sys.symbol.clock'), value: this.values['startup'],
+            choices: ['empty', 'recent'], labels: ['空白页', '最近活动的对话'],
+            available: this.canChangeDisplay(), changed: (v: string) => { this.modify('startup', v); } })
+          DisplayOption({ title: '后台保持', icon: $r('sys.symbol.moon'), value: this.values['background'] || '',
+            choices: ['off', 'smart', 'always'], labels: ['关闭', '智能保持', '持久在线'],
+            available: this.canChangeDisplay(), changed: (v: string) => { this.modify('background', v); } })
+          DisplayOption({ title: '清除当前电脑的启动预览', icon: $r('sys.symbol.trash'),
+            available: this.canChangeDisplay(), changed: () => { this.manageDisplay(false); } })
+          DisplayOption({ title: '重置本机偏好', icon: $r('sys.symbol.arrow_counterclockwise'),
+            available: this.canChangeDisplay() && !!this.values['background'] && !!this.values['connect'] && !!this.values['preview'],
+            changed: () => { this.manageDisplay(true); } })
         }.width('100%')
         Text(!this.values['background'] ? '无法核对选择，已暂停后台保持。请重新选择。' :
-          this.values['background'] === 'off' ? '转入后台即断开，回到前台再同步。' :
-          this.values['background'] === 'smart' ? '有任务运行时尝试保持连接。当前系统限制后台联网，回到前台再同步。' :
-          '空闲时也尝试保持连接，更耗电。当前系统限制后台联网，回到前台再同步。')
+          this.values['background'] === 'off' ? '离开应用后暂停连接，回来时同步。' :
+          this.values['background'] === 'smart' ? '任务进行时尝试后台同步。当前系统限制后台联网，回到前台再同步。' :
+          '系统允许时持续进行只读同步。当前系统限制后台联网，回到前台再同步。')
           .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
         if (this.backgroundResult) {
           Text('上次退到后台：' + this.backgroundResult)
             .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
         }
+        if (!this.values['connect'] || !this.values['preview']) {
+          Text('启动选项待核对，请重新打开应用后确认。').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
+            .fontColor($r('app.color.subtle')).width('100%')
+        }
       }
     } else if (this.pageIndex() === 1) {
       if (this.values['theme']) {
-        this.subheading('对话字号')
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(PageMetrics.pair) } }) {
-          this.option('对话字号', 'fontSize', '15', '小')
-          this.option('对话字号', 'fontSize', '17', '标准')
-          this.option('对话字号', 'fontSize', '20', '大')
-          if (!['15', '17', '20'].includes(this.values['fontSize'])) {
-            Text('当前 ' + this.values['fontSize'] + ' fp').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
-              .fontColor($r('app.color.subtle')).constraintSize({ minHeight: PageMetrics.touch })
-          }
+        Column() {
+          DisplayOption({ title: '主题', icon: $r('sys.symbol.moon'), value: this.values['theme'],
+            choices: ['system', 'light', 'dark'], labels: ['跟随系统', '浅色', '深色'],
+            available: this.canChangeDisplay(), changed: (v: string) => { this.modify('theme', v); } })
+          DisplayOption({ title: '对话字号', icon: $r('sys.symbol.ellipsis_bubble'), value: this.values['fontSize'],
+            choices: ['15', '17', '20'], labels: ['小', '标准', '大'],
+            available: this.canChangeDisplay(), changed: (v: string) => { this.modify('fontSize', v); } })
         }.width('100%')
-        this.subheading('主题')
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(PageMetrics.pair) } }) {
-          this.option('主题', 'theme', 'system', '跟随系统')
-          this.option('主题', 'theme', 'light', '浅色')
-          this.option('主题', 'theme', 'dark', '深色')
+        Text('阅读预览').fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.ink'))
+          .fontWeight(TypeScale.bodyWeight).margin({ top: PageMetrics.control })
+        Text('切换分支时，保留当前的滚动位置。').fontSize(Number(this.values['fontSize'])).fontColor($r('app.color.ink'))
+          .wordBreak(WordBreak.BREAK_ALL).padding(14).width('100%').backgroundColor($r('app.color.panel')).borderRadius(16)
+        Column() {
+          DisplayToggle({ title: '代码块自动换行', value: this.values['wrapBlocks'],
+            available: this.canChangeDisplay(), changed: (v: string) => { this.modify('wrapBlocks', v); } })
+          DisplayToggle({ title: '默认展开连续操作', value: this.values['expandActivities'],
+            available: this.canChangeDisplay(), changed: (v: string) => { this.modify('expandActivities', v); } })
         }.width('100%')
       }
     } else if (this.pageIndex() === 2) {
       PreferenceRow({ label: '电脑管理', detail: this.computer,
         action: () => this.choose() })
+      PreferenceRow({ label: '连接诊断', detail: '查看连接阶段、耗时和提醒状态',
+        action: () => { this.section = '连接诊断'; } })
       this.subheading('网络质量')
       Text('测试本机到当前电脑的私网往返延迟和波动，不测 Wi-Fi 信号格数或带宽。')
         .fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.subtle')).width('100%')
@@ -1324,11 +1771,21 @@ export struct WorkspacePage {
       DeliveryPanel({ online: this.online, preferences: this.displayOptions, saving: $savingDelivery,
         localBusy: this.savingAlerts, reject: this.reject })
     } else if (this.pageIndex() === WorkspacePreferences.quotaIndex) {
-      QuotaPanel({ view: this.quota, busy: this.quotaBusy, refresh: () => { this.showQuota(true); } })
+      QuotaPanel({ view: this.quota, busy: this.quotaBusy, refresh: () => { this.showQuota(true); },
+        manage: () => this.selectCategory(3) })
     } else if (this.pageIndex() === WorkspacePreferences.storageIndex) {
       this.usageGroup('本机加密归档', 'archive')
+      if (this.transfers) {
+        PreferenceRow({ label: '批量保存离线记录', detail: '从当前已加载的对话中选择',
+          available: this.canCapture(true) && !this.transferring, action: () => this.openCapture(true) })
+      }
       PreferenceRow({ label: '管理离线记录', detail: '查看会话、草稿和清理选项',
         action: () => this.records() })
+      if (this.cleanup) {
+        PreferenceRow({ label: '清理本机数据', detail: '核对当前电脑与清理范围',
+          available: !this.readingOnly && !this.awaitingConnection && !this.transferring,
+          action: () => { if (this.foreground && !this.readingOnly && !this.transferring) { this.cleanup?.(); } } })
+      }
       this.usageGroup('显示偏好占用', 'site')
       this.usageGroup('网关传输', 'gateway')
       ActionButton({ label: this.checkingUsage ? '正在刷新' : '刷新统计', secondary: true, available: !this.checkingUsage,
@@ -1411,19 +1868,14 @@ export struct WorkspacePage {
         } else {
           SurfaceMessage({ message: '请重新连接当前电脑后检查更新。' })
         }
+      } else if (this.section === '本次运行耗时' || this.section === '连接诊断') {
+        DiagnosticPanel({ metrics: this.metrics, alerts: this.alertReport,
+          openSettings: () => {
+            if (this.settings && !this.writing && !this.savingDelivery) {
+              this.section = ''; this.content = ''; this.selectCategory(5);
+            }
+          } }).layoutWeight(1).width('100%')
       } else if (this.section) {
-        if (this.section === '本次运行耗时') {
-          Text('本次保留最近 96 条记录。详细档另列最近 30 个完整秒的接收字节。切档清空。')
-            .fontSize(TypeScale.note).fontColor($r('app.color.ink')).width('100%').padding(PageMetrics.inset)
-          Flex({ wrap: FlexWrap.Wrap }) {
-            ForEach(['关闭并清空', '轻量', '详细'], (label: string, level: number) => {
-              ActionButton({ label: label, secondary: true, action: () => {
-                GatewayHttp.diagnostics(level); this.showInfo(false);
-              } })
-            })
-            ActionButton({ label: '刷新记录', secondary: true, action: () => this.showInfo(false) })
-          }.width('100%').padding({ left: PageMetrics.inset, right: PageMetrics.inset })
-        }
         Scroll() {
           Text(this.content).fontColor($r('app.color.ink')).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
             .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice).width('100%').padding(PageMetrics.inset)
@@ -1503,14 +1955,16 @@ export struct WorkspacePage {
                 }, initialPage: this.bodyPreview || this.startupPage, readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap,
                   verified: !!this.proof?.page, verifiedProof: () => this.verifiedReader(key),
                   verifiedOnline: () => this.verifiedReader(key) ? this.online : null,
-                  verifiedAttempt: () => this.attempt, canCreate: () => this.mayCreate(),
+                  verifiedAttempt: () => this.attempt, canCreate: this.mayCreate(),
+                  directorySubtitle: this.selectedItem?.key === key && this.selectedItem.project ?
+                    this.name(key) + '  ·  ' + this.selectedItem.project : this.catalog.entry ? this.name(key) : '',
                   connectionNote: this.awaitingConnection ? (this.launchOffline ? '离线 · 显示本机记录' : '正在连接') :
                     (this.previewOffline ? '同步暂不可用 · 显示本机记录' : this.bodyPreview ? '正在读取完整正文' : '正在同步'),
                   connectionAction: this.awaitingConnection ? (this.launchOffline ? '重新连接' : '取消连接') :
                     (this.previewOffline ? '重试' : ''),
                   connectionTap: () => {
                     if (this.awaitingConnection) { this.connectionTap(); }
-                    else if (this.previewOffline && this.selection) { this.read(this.selection, true); }
+                    else if (this.previewOffline && this.selection) { this.read(this.selection, 'preview'); }
                     else if (this.previewOffline) { this.load(this.entry, this.host, this.requestedOffset, true); }
                   },
                   streamFocused: this.streamFocused, presented: !this.viewing && !this.covering() && !(this.panelOpen && !this.docked()) && !this.settings && !this.menuItem && !this.details && !this.transferring,
@@ -1519,15 +1973,36 @@ export struct WorkspacePage {
                   },
                   display: this.startupPage?.display || this.values, watchQueue: this.watchQueue, journal: this.journal,
                   initialProof: this.verifiedReader(key),
+                  openSessions: () => {
+                    if (this.selection !== key) { return; }
+                    if (this.sessionsVisible()) { this.hideSessions(); } else { this.showSessions(); }
+                  },
+                  canForkAnswer: this.selectedItem?.key === key && this.selectedItem.fork &&
+                    !this.readingOnly && !this.awaitingConnection && !this.directoryBusy && !this.paneBusy,
+                  forkAnswer: (target: AnswerBranch) => {
+                    if (this.selectedItem?.key === key && target.session === key) {
+                      this.showMenu(this.selectedItem, this.heightVp / 2, false, target);
+                    }
+                  },
+                  openAgent: (task: string) => {
+                    const current = this.workspaceProof();
+                    if (this.selection !== key || !current?.tasks || current.webVersion || !this.canNavigate()) { return; }
+                    this.reveal(); this.workspaceAction(key, 'agents', task);
+                  },
+                  openProject: () => {
+                    if (this.selection !== key || !this.workspaceProof()) { return; }
+                    if (this.panelOpen && this.panelIndex) { this.hideProject(); } else { this.reveal(); }
+                  },
                   newChat: () => { if (this.selection === key) { this.openCreation(); } },
                   respond: this.respond, webAction: this.webAction, stopTask: this.stopTask, verifyEditor: this.verifyEditor, editable: this.editable, openComposer: this.openComposer, follow: this.follow, online: this.verifiedReader(key) ? this.online : null, metrics: this.metrics, initialAttempt: this.attempt,
                   registerBack: (back: () => void) => { if (this.selection === key) { this.childBack = back; } },
                   directoryTitle: this.selectedItem?.key === key ? this.selectedItem.title : '',
-                  showDetails: (title: string) => {
-                    if (this.canNavigate() && this.selectedItem?.key === key) {
-                      this.originalTitle = title === this.selectedItem.title ? '' : title;
-                      this.details = this.selectedItem;
-                    }
+                  registerProjectReference: use => { if (this.selection === key) { this.addProjectReference = use; } },
+                  registerOffline: (read: () => OfflineSelection | null) => {
+                    if (this.selection === key) { this.readOffline = read; }
+                  },
+                  registerWorkspace: (current: () => ReaderSnapshot | null, command: (action: string) => boolean) => {
+                    if (this.selection === key) { this.readerSnapshot = current; this.readerCommand = command; }
                   },
                   unavailable: () => this.revoke(key), close: () => this.close(), reject: () => this.reject() }).layoutWeight(1).width('100%')
               }, (key: string) => key)
@@ -1541,7 +2016,7 @@ export struct WorkspacePage {
                       .id('workspace-home').focusable(true)
                     ActionButton({ label: '重试', secondary: true, action: () => {
                       if (this.pendingCreated) { this.openCreated(this.pendingCreated); }
-                      else if (this.selection && this.model.contains(this.selection)) { this.read(this.selection); }
+                      else if (this.selection && this.model.contains(this.selection)) { this.read(this.selection, this.readingIntent); }
                       else { this.load(this.entry, this.host, this.requestedOffset, this.firstLoad); }
                     } })
                     ActionButton({ label: '切换电脑', secondary: true, quiet: true, action: () => this.choose() })
@@ -1613,15 +2088,33 @@ export struct WorkspacePage {
           }
           Column() {
             ForEach([this.selection], (key: string) => {
-              ProjectPanel({ readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap, webAction: this.webAction, liveSideVersion: this.liveSideVersion, landscape: this.widthVp > this.heightVp, display: this.values, watchQueue: this.watchQueue, journal: this.journal, reader: this.projectReader, terminalSlot: this.terminalSlot,
-                streamFocused: this.streamFocused, presented: !this.viewing && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring, proof: this.proof, bookmark: this.bookmark, download: this.download,
+              if (this.panelIndex) {
+                WorkspaceIndex({ title: this.selectedItem?.title || this.proof?.page?.title || '',
+                  project: this.selectedItem?.project || '', origin: this.name(key), records: this.showRecords,
+                  presented: this.panelOpen && !this.readingOnly && !this.menuItem && !this.details && !this.viewing,
+                  online: this.online, current: () => this.workspaceProof(), queue: this.readerCommand('can-queue'),
+                  save: !!this.transfers && !!this.proof && !this.proof.temporary && !this.proof.sideParent,
+                  menu: this.selectedItem?.key === key && this.model.contains(key), details: this.selectedItem?.key === key,
+                  choose: (action: string) => this.workspaceAction(key, action), close: () => this.closeIndex() })
+              }
+              if (this.toolMounted) {
+                ProjectPanel({ initialTool: this.firstTool, initialTask: this.firstTask,
+                returnMain: () => { if (this.selection === key) { this.hideProject(); } },
+                attachReference: (proof, path, directory, current) => this.attachFile(key, proof, path, directory, current),
+                registerTool: (show: (tool: string, task: string) => void) => { if (this.selection === key) { this.changeTool = show; } },
+                readingOnly: this.readingOnly, resumeAction: this.resumeAction, resumeTap: this.resumeTap, webAction: this.webAction, liveSideVersion: this.liveSideVersion, landscape: this.widthVp > this.heightVp, display: this.values, watchQueue: this.watchQueue, journal: this.journal, reader: this.projectReader, terminalSlot: this.terminalSlot,
+                streamFocused: this.streamFocused, presented: !this.viewing && !this.panelIndex && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring, proof: this.proof, bookmark: this.bookmark, download: this.download,
                 sideLifecycle: this.sideLifecycle, followSide: this.followSide, sideTransfer: this.sideTransfer, editableRoot: this.editable,
-                visible: () => !this.viewing && this.selection === key && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring,
-                registerLock: (locked: () => boolean) => { if (this.selection === key) { this.paneLocked = locked; } },
+                visible: () => !this.viewing && !this.panelIndex && this.selection === key && this.panelOpen && !this.settings && !this.menuItem && !this.details && !this.transferring,
+                registerLock: (reader: OnlineReader | null, locked: () => boolean) => this.registerPaneLock(key, reader, locked),
                 registerSuspend: (stop: () => void) => { if (this.selection === key) { this.suspendProject = stop; } },
                 registerBack: (back: () => void) => { if (this.selection === key) { this.projectBack = back; } },
-                close: () => this.hideProject(), reject: () => this.reject(),
+                close: () => { this.panelIndex = true; this.focus('workspace-close'); }, reject: () => this.reject(),
                 expired: () => this.revoke(key) })
+                .visibility(this.panelIndex ? Visibility.None : Visibility.Visible)
+                .enabled(!this.panelIndex)
+                .accessibilityLevel(this.panelIndex ? 'no-hide-descendants' : 'auto')
+              }
             }, (key: string) => key)
           }.width(this.panelSize()).height('100%')
         }.height('100%').width(this.panelSize() + (this.docked() ? 12 : 0))
@@ -1640,15 +2133,27 @@ export struct WorkspacePage {
           .align(Alignment.TopStart).accessibilityVirtualNode(this.accessibleNavigation.bind(this))
       }
       if (this.menuItem && this.menuReader) {
-        SessionMenu({ item: this.menuItem, anchor: this.menuAnchor, viewportHeight: this.heightVp, viewportWidth: this.widthVp,
+        SessionMenu({ item: this.menuItem, answerBranch: this.menuBranch, anchor: this.menuAnchor, viewportHeight: this.heightVp, viewportWidth: this.widthVp,
           reader: this.menuReader, listOffset: this.catalog.offset, display: this.values,
           current: () => !!this.menuItem && !this.readingOnly && !this.awaitingConnection && !this.directoryBusy &&
-            !this.paneLocked() && this.model.contains(this.menuItem.key),
+            !this.paneLocked() && this.model.contains(this.menuItem.key) && (!this.menuBranch ||
+              (this.menuItem.key === this.selection && this.menuBranch.matchesOwner(this.workspaceProof()))),
           register: (back: () => void) => { this.menuBack = back; },
           finish: (kind: string, value: string) => this.finishMenu(kind, value) })
       }
       if (this.settings || this.details) { WindowBackdrop() }
       if (this.settings) { this.preferences() }
+      if (this.captureTicket) {
+        WindowBackdrop()
+        ForEach([this.captureTicket], (ticket: number) => {
+          OfflinePanel({ online: this.online, transfers: this.transfers, batch: this.settings,
+            selection: () => this.captureTicket === ticket ? this.offlineSelection() : null,
+            candidates: this.captureOptions, current: () => ticket === this.captureTicket && this.captureGuard(),
+            registerBack: (back: () => void) => { if (ticket === this.captureTicket) { this.captureBack = back; } },
+            reject: () => { if (ticket === this.captureTicket) { this.reject(); } },
+            close: () => this.closeCapture(ticket) })
+        }, (ticket: number) => String(ticket))
+      }
       if (this.details) {
         Scroll() {
           Column({ space: PageMetrics.group }) {

@@ -25,6 +25,17 @@ Json reply(String text, {bool completed = false}) => {
 };
 
 void main() {
+  test('only sealed nonblank blocks count towards a faster fade', () {
+    const stream = '首段\n\n\n次段\n\n~~~dart\n\ncode\n\n';
+    final c = ParagraphCursor(0)
+      ..advance(stream, complete: false, animate: true);
+    expect(c.catchingUp(stream, complete: false), isFalse);
+    expect(c.catchingUp('$stream~~~\n', complete: false), isTrue);
+    expect(c.catchingUp(stream, complete: true), isTrue);
+    expect(c.shown, '首段\n\n'.length);
+    expect(c.entering, 0);
+  });
+
   test(
     'incremental blocks preserve fences, loose lists, formulas and tables',
     () {
@@ -192,6 +203,7 @@ void main() {
       expect(t.getTopLeft(text(initial)).dy, closeTo(firstY, .01));
       final rendered = <int>{}, faded = <int>{}, moved = <int>{};
       final resting = <int, double>{};
+      final fadeFrames = <int, int>{};
       var previous = scroll.offset;
       for (var frame = 0; frame < 400 && scroll.playback.presenting; frame++) {
         final c = scroll.playback.current!;
@@ -215,6 +227,7 @@ void main() {
         }
         if (progress > 0 && progress < 1) {
           faded.add(index);
+          fadeFrames.update(index, (v) => v + 1, ifAbsent: () => 1);
           final y = t.getTopLeft(part).dy;
           expect(y, closeTo(resting.putIfAbsent(index, () => y), .01));
         }
@@ -224,6 +237,8 @@ void main() {
       }
       expect(rendered.toList(), List.generate(10, (i) => i));
       expect(faded, rendered);
+      expect(fadeFrames[7], lessThan(fadeFrames[8]!));
+      expect(fadeFrames[8], fadeFrames[9]);
       expect(moved, rendered);
       expect(scroll.playback.presenting, isFalse);
       expect(scroll.position.extentAfter, lessThan(.5));

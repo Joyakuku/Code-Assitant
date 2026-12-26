@@ -3,6 +3,7 @@ part of 'workbench.dart';
 extension DraftFiles on Workbench {
   bool get canSubmit =>
       connected &&
+      !onlineActionsPaused &&
       !suspended &&
       !pickerPaused &&
       !outbox.occupied &&
@@ -160,6 +161,7 @@ extension DraftFiles on Workbench {
         }
         final path = intent.route(fresh, post: true);
         await _saveFiles([...files, intent], ticket, key);
+        if (!projectWriteCurrent) throw StateError('提交前会话已变化');
         try {
           final result = await (io as BinaryTransport).upload(path, bytes);
           await _confirmFile(intent, result, ticket, key);

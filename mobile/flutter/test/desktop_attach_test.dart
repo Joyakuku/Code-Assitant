@@ -173,6 +173,33 @@ void main() {
     },
   );
 
+  test(
+    'desktop unavailable after dispatch cannot establish non-delivery',
+    () async {
+      await prepareSend();
+      io.rejection = 409;
+      io.rejectionCode = 'desktop_unavailable';
+      expect(await w.sendFromComposer(w.view!), isFalse);
+      expect(w.pending, startsWith('attach:'));
+      expect(w.canSubmit, isFalse);
+      expect(io.writes, hasLength(1));
+    },
+  );
+
+  test(
+    '409 after a confirmed activation preserves the marker until verified',
+    () async {
+      await prepareSend();
+      io.afterRejection = 409;
+      expect(await w.sendFromComposer(w.view!), isFalse);
+      expect(w.pending, startsWith('attach:'));
+      expect(io.vault.values, contains(w.pending));
+      expect(io.writes, hasLength(1));
+      expect(w.canSubmit, isFalse);
+      expect(w.draft, '离线时写下的问题');
+    },
+  );
+
   test('second tap during activation does not dispatch twice', () async {
     await prepareSend();
     io.receipt = Completer();

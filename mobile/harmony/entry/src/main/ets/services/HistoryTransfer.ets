@@ -44,8 +44,23 @@ export class HistoryTransfer {
     if (clear.length) { return 'cleared'; } return current.revision === event['clearRevision'] ? null : 'revision';
   }
   private async retain(account: ArchiveAccount, event: ArchiveObject): Promise<void> {
+    const owner = String(event['copyOwner'] || '');
+    if (owner) {
+      const session = String(event['sessionId']);
+      const existing = await this.archive.db.rows('SELECT f.owner FROM items i LEFT JOIN offline_files f USING(account,version,session,turn) ' +
+        'WHERE i.account=? AND i.version=? AND i.session=? AND i.turn=?', [account.id, String(event['version']), session, String(event['turnId'])]);
+      const job = await this.archive.db.rows("SELECT 1 FROM offline_jobs WHERE account=? AND session=? AND owner=? AND job<>''",
+        [account.id, session, owner]);
+      if (!/^[a-f0-9]{64}$/.test(owner) || !job.length || existing.length && existing[0][0] !== owner) {
+        throw new Error('附件归属已变化');
+      }
+    }
     await this.archive.db.run('INSERT OR IGNORE INTO items VALUES(?,?,?,?,?,?)', [account.id, event['version'] as string, event['sessionId'] as string,
       event['turnId'] as string, event['questionTime'] as number, JSON.stringify(event)]);
+    if (owner) {
+      await this.archive.db.run('INSERT OR IGNORE INTO offline_files VALUES(?,?,?,?,?)', [account.id, String(event['version']),
+        String(event['sessionId']), String(event['turnId']), owner]);
+    }
   }
   private async chunk(account: ArchiveAccount, version: string, index: number): Promise<Uint8Array | null> {
     if (!/^[a-f0-9]{64}$/.test(version) || !Number.isSafeInteger(index) || index < 0) { throw new Error('无效传输块'); }
@@ -182,7 +197,8 @@ export class HistoryTransfer {
     }
     throw new Error('不支持的传输命令');
   }
-  async commit(account: ArchiveAccount, event: ArchiveObject, attachment: boolean, current: () => boolean): Promise<ArchiveObject> {
+  async commit(account: ArchiveAccount, event: ArchiveObject, attachment: boolean, current: () => boolean,
+    verifyOnly: boolean = false): Promise<ArchiveObject> {
     if (!current()) { return this.outcome('permission'); }
     const reason = await this.archive.serial(() => this.admission(account, event)); if (reason) { return this.outcome(reason as string); }
     const count = Math.ceil((event['bytes'] as number) / HistoryTransfer.CHUNK), md = cryptoFramework.createMd('SHA256'); let bytes = 0;
@@ -193,6 +209,7 @@ export class HistoryTransfer {
       bytes += chunk.length; await md.update({ data: chunk });
     }
     if (bytes !== event['bytes'] || Digest.hex((await md.digest()).data) !== event['version']) { return this.outcome('integrity'); }
+    if (verifyOnly) { return this.outcome(attachment && current() ? null : 'permission'); }
     if (!attachment) {
       const expected = this.expected(event), seen: Set<string> = new Set(); let index = 0;
       const decoder = util.TextDecoder.create('utf-8', { fatal: true, ignoreBOM: true });
@@ -244,11 +261,7 @@ export class HistoryTransfer {
       if (!current()) { throw new Error('permission'); }
       const reason = await this.admission(account, event); if (reason) { throw new Error(reason); }
       if (attachment) {
-        const key = event['attachmentKey'] || event['path'] || event['key'];
-        if (typeof key !== 'string' || !key.length || key.length > 4096 || !/^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(event['mediaType'] as string)) { throw new Error('无效附件'); }
-        const item = JSON.parse(JSON.stringify(event)) as ArchiveObject; item['committed'] = true;
-        await this.archive.db.run('INSERT INTO items VALUES(?,?,?,?,?,?) ON CONFLICT(account,version,session,turn) DO UPDATE SET content=excluded.content', [account.id, event['version'] as string, event['sessionId'] as string, event['turnId'] as string, event['questionTime'] as number, JSON.stringify(item)]);
-        await this.archive.db.run('INSERT OR REPLACE INTO attachment_keys VALUES(?,?,?,?,?)', [account.id, event['version'] as string, event['sessionId'] as string, event['turnId'] as string, key]);
+        await this.linkVerified(account, event);
       } else {
         await this.archive.db.run('DELETE FROM items WHERE account=? AND version=? AND session=? AND turn=?', [account.id, event['version'] as string, event['sessionId'] as string, event['turnId'] as string]);
         await this.archive.db.run('DELETE FROM chunks WHERE account=? AND version=? AND NOT EXISTS(SELECT 1 FROM items WHERE account=? AND version=?)', [account.id, event['version'] as string, account.id, event['version'] as string]);
@@ -256,6 +269,16 @@ export class HistoryTransfer {
       return null;
     });
     return this.outcome(null);
+  }
+  // Called inside the archive transaction only after the full file digest
+  // passed. An interrupted download cannot replace a committed alias.
+  async linkVerified(account: ArchiveAccount, event: ArchiveObject): Promise<void> {
+    if (event['copyOwner']) { await this.retain(account, event); }
+    const key = event['attachmentKey'] || event['path'] || event['key'];
+    if (typeof key !== 'string' || !key.length || key.length > 4096 || !/^[a-zA-Z0-9.+-]+\/[a-zA-Z0-9.+-]+$/.test(event['mediaType'] as string)) { throw new Error('无效附件'); }
+    const item = JSON.parse(JSON.stringify(event)) as ArchiveObject; item['committed'] = true;
+    await this.archive.db.run('INSERT INTO items VALUES(?,?,?,?,?,?) ON CONFLICT(account,version,session,turn) DO UPDATE SET content=excluded.content', [account.id, event['version'] as string, event['sessionId'] as string, event['turnId'] as string, event['questionTime'] as number, JSON.stringify(item)]);
+    await this.archive.db.run('INSERT OR REPLACE INTO attachment_keys VALUES(?,?,?,?,?)', [account.id, event['version'] as string, event['sessionId'] as string, event['turnId'] as string, key]);
   }
   async attachment(account: ArchiveAccount, event: ArchiveObject): Promise<ArchiveObject> {
     await this.archive.current(account, false);

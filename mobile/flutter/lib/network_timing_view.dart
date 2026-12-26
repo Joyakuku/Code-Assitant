@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'network_timing.dart';
+import 'choice_strip.dart';
 
 class NetworkTimingView extends StatelessWidget {
   const NetworkTimingView(this.log, this.changed, {super.key});
@@ -14,22 +15,15 @@ class NetworkTimingView extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('网络诊断', style: text.titleMedium),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            for (final level in NetworkLevel.values)
-              ChoiceChip(
-                label: Text(level.label),
-                selected: log.level == level,
-                onSelected: (_) {
-                  log.select(level);
-                  changed();
-                },
-              ),
-          ],
+        ChoiceStrip<NetworkLevel>(
+          options: {
+            for (final level in NetworkLevel.values) level: level.label,
+          },
+          value: log.level,
+          onChanged: (level) {
+            log.select(level);
+            changed();
+          },
         ),
         const SizedBox(height: 6),
         Text(switch (log.level) {
@@ -53,9 +47,6 @@ class NetworkTimingView extends StatelessWidget {
               children: [for (final request in requests) _RequestRow(request)],
             ),
         ],
-        const Divider(height: 30),
-        Text('操作耗时', style: text.titleMedium),
-        const SizedBox(height: 6),
       ],
     );
   }

@@ -22,14 +22,29 @@ export struct ReleasePanel {
         .layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
       Toggle({ type: ToggleType.Switch, isOn: enabled })
         .constraintSize({ minWidth: PageMetrics.touch, minHeight: PageMetrics.touch })
-        .enabled(!this.view.busy).accessibilityText(label)
+        .enabled(!this.view.busy && !this.view.pending).accessibilityText(label)
         .onChange((on: boolean) => { if (on !== enabled) { this.perform(key); } })
     }.width('100%').constraintSize({ minHeight: PageMetrics.touch })
   }
 
+  private checkStatus(): boolean {
+    return this.view.pending || this.view.state === 'unknown' || this.view.state === 'installing' ||
+      (this.view.build > this.installed && this.view.compatible && this.view.state === 'ready' && !this.view.authorized);
+  }
+  private checkLabel(): string {
+    if (this.view.transfer === 'gateway-download') { return '核对网关下载'; }
+    if (this.view.transfer) { return this.view.transfer === 'cancel' ? '核对取消结果' : '核对下载结果'; }
+    if (this.view.pending || this.view.state === 'unknown') { return '核对安装结果'; }
+    if (this.view.state === 'installing') { return '核对签名和安装'; }
+    if (this.view.build > this.installed && this.view.compatible && this.view.state === 'ready' && !this.view.authorized) {
+      return '核对授权结果';
+    }
+    return '检查更新';
+  }
   private status(): string {
     if (this.view.message) { return this.view.message; }
-    if (this.view.state === 'installing') { return '电脑正在签名并安装。应用可能会关闭，重新打开后可核对版本。'; }
+    if (this.view.transfer) { return this.view.transfer === 'cancel' ? '正在核对取消下载结果' : '正在核对电脑下载结果'; }
+    if (this.view.state === 'installing') { return '电脑正在使用原密钥签名并通过 HDC 安装。重新打开应用后可核对版本。'; }
     if (this.view.pending || this.view.state === 'unknown') { return '安装结果待核对，请检查本机版本。'; }
     if (this.view.busy && !this.view.state) { return '正在检查更新…'; }
     if (this.view.state === 'installed') { return '电脑已确认安装，请重新打开应用核对。'; }
@@ -37,7 +52,9 @@ export struct ReleasePanel {
     if (!this.view.seq) { return '通过当前电脑检查更新。'; }
     if (!this.view.compatible) { return '当前协议不兼容，请先在电脑上核对网关版本。'; }
     if (this.view.state === 'failed') { return '准备失败，请在电脑上核对下载、原签名和 HDC 连接。'; }
-    if (this.view.state === 'ready') { return '安装包已在电脑上校验完成。'; }
+    if (this.view.state === 'ready') {
+      return this.view.authorized ? '安装包已在电脑上校验完成。' : '需要电脑授权。请使用原密钥为此设备授权签名。';
+    }
     if (this.view.state === 'downloading') { return '电脑正在下载 ' +
       WorkspacePreferences.bytes(this.view.received) + ' / ' + WorkspacePreferences.bytes(this.view.size); }
     return this.view.skipped ? '已跳过此版本' : '有新版本可用';
@@ -76,8 +93,8 @@ export struct ReleasePanel {
         Text('当前版本 ' + MobileIdentity.version() + '（' + this.installed + '）')
           .fontColor($r('app.color.ink')).fontSize(TypeScale.section).lineHeight(TypeScale.sectionLine)
         this.note(this.status())
-        ActionButton({ label: this.view.pending ? '核对安装结果' : '检查更新', secondary: true,
-          available: !this.view.busy, action: () => this.perform(this.view.pending ? 'status' : 'check') })
+        ActionButton({ label: this.checkLabel(), secondary: true, available: !this.view.busy,
+          action: () => this.perform(this.checkStatus() ? 'status' : 'check') })
         if (this.view.build > this.installed) {
           Divider().color($r('app.color.separator'))
           Text('新版本 ' + this.view.version + '（' + this.view.build + '）')
@@ -85,9 +102,13 @@ export struct ReleasePanel {
           this.note(WorkspacePreferences.bytes(this.view.size))
           if (this.view.state === 'downloading') {
             Progress({ value: this.view.received, total: this.view.size, type: ProgressType.Linear }).width('100%')
-            ActionButton({ label: '取消下载', secondary: true, available: !this.view.busy, action: () => this.perform('cancel') })
+            if (!this.view.pending && this.view.compatible) {
+              ActionButton({ label: '取消下载', secondary: true, available: !this.view.busy && !this.view.message,
+                action: () => this.perform('cancel') })
+            }
           } else if (this.view.compatible && !this.view.pending && ['idle', 'failed'].includes(this.view.state)) {
-            ActionButton({ label: '下载到电脑', prominent: true, available: !this.view.busy,
+            ActionButton({ label: this.view.state === 'failed' ? '重新下载' : '下载到电脑', prominent: true,
+              available: !this.view.busy && !this.view.message,
               action: () => this.perform('download') })
           } else if (this.view.compatible && !this.view.pending && this.view.state === 'ready') {
             ActionButton({ label: '安装更新', prominent: true, available: !this.view.busy && this.view.authorized && !this.view.message,

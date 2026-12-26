@@ -9,7 +9,7 @@ out=../../.tmp/android-preview
 mkdir -p "$out"
 flutter build apk --no-pub --debug --target-platform android-x64 -t test/preview.dart
 device install -r build/app/outputs/flutter-apk/app-debug.apk
-device shell am start -S -n io.github.try2love.code_assistant/.MainActivity
+device shell am start -S -n io.github.try2love.code_assistant.preview/io.github.try2love.code_assistant.MainActivity
 sleep 5
 capture() { sleep 2; device exec-out screencap -p > "$out/$1.png"; }
 rotation=$(device shell settings get system user_rotation | tr -d '\r')

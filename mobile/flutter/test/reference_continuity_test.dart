@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:code_assistant/reference_inline.dart';
 import 'package:code_assistant/body_reader.dart';
 import 'package:code_assistant/draft_usage.dart';
 import 'package:code_assistant/main.dart';
@@ -294,7 +295,7 @@ void main() {
         old.complete();
         await t.pumpAndSettle();
         expect(badge, findsNothing);
-        expect(find.text('查看引用路径'), findsOneWidget);
+        expect(find.text('查看引用路径'), findsNothing);
         expect(image, findsNothing);
         expect(io.reads, isEmpty);
         expect(w.bodies.lookup(w.view!, w.messages.last)?.files, isEmpty);
@@ -485,23 +486,17 @@ void main() {
           await w.connect(machine);
           await mount(t, w);
           await t.pumpAndSettle();
-          final paths = find.text('查看引用路径');
+          final paths = find.byType(InlineDocumentIcon).first;
+          expect(find.text('查看引用路径'), findsNothing);
+          expect(find.byType(InlineDocumentIcon), findsNWidgets(5));
           final changes = find.byType(ChangeSummary);
           List<Rect> frame() => [
-            for (final f in [
-              badge.at(0),
-              changes,
-              paths,
-              badge.at(1),
-              badge.at(2),
-              field,
-            ])
+            for (final f in [badge.at(0), changes, paths, badge.at(1), field])
               t.getRect(f),
           ];
-          expect(badge, findsNWidgets(3));
+          expect(badge, findsNWidgets(2));
           expect(t.widgetList<ReplyBadge>(badge).map((v) => v.label.name), [
             'private-name.png',
-            long,
             'atlas.png',
           ]);
           final before = frame();
@@ -569,27 +564,33 @@ void main() {
         await w.connect(machine);
         await t.pumpWidget(MaterialApp(home: SidePage(SideSpace(w))));
         await t.pumpAndSettle();
+        if (temporary) {
+          await t.tap(find.text('临时侧聊'));
+          await t.pumpAndSettle();
+        }
         await t.tap(find.text(temporary ? '临时验证方案' : '对比两种缓存策略'));
         await t.pumpAndSettle();
-        final original = t.getRect(badge);
-        expect(find.text('cache.md'), findsOneWidget);
-        expect(t.widget<ReplyBadge>(badge).onTap, isNotNull);
+        final inline = find.byType(InlineDocumentIcon);
+        final original = t.getRect(inline);
+        expect(find.textContaining('缓存策略', findRichText: true), findsWidgets);
+        expect(badge, findsNothing);
         await w.disconnect(pause: true);
         await t.pump();
-        expect(t.getRect(badge), original);
-        expect(t.widget<ReplyBadge>(badge).onTap, isNull);
+        expect(t.getRect(inline), original);
         expect(
           w.timing.events.map((e) => e.stage),
           contains(Stage.referenceFrame),
         );
-        await t.tapAt(t.getCenter(badge));
+        await t.tapAt(t.getCenter(inline));
+        await t.pump();
+        expect(find.byType(BottomSheet), findsNothing);
         w.suspended = false;
         await w.connect(machine, resuming: true);
         await t.pump();
-        expect(t.getRect(badge), original);
+        expect(t.getRect(inline), original);
         await t.pumpAndSettle();
-        expect(t.getRect(badge), original);
-        expect(t.widget<ReplyBadge>(badge).onTap, isNotNull);
+        expect(t.getRect(inline), original);
+        expect(inline, findsOneWidget);
         expect(io.calls.where((p) => p.contains('/files/')), isEmpty);
         expect(io.writes, isEmpty);
         await t.pumpWidget(const SizedBox());

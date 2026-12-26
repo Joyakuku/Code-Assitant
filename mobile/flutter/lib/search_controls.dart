@@ -37,6 +37,67 @@ class SearchCursor extends ReadingPosition {
   }
 }
 
+Future<bool> searchIssue(
+  BuildContext context, {
+  String title = '搜索结果已变化',
+  String detail = '消息已变化，请重新搜索',
+  String? action = '重新搜索',
+}) async {
+  FocusScope.of(context).unfocus();
+  return await showModalBottomSheet<bool>(
+        context: context,
+        useSafeArea: true,
+        isScrollControlled: true,
+        builder: (context) => SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(18, 10, 18, 14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '关闭',
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                  ],
+                ),
+                Text(detail),
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Row(
+                    children: [
+                      if (action != null)
+                        Expanded(
+                          child: FilledButton.tonal(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: Text(action),
+                          ),
+                        ),
+                      Expanded(
+                        child: TextButton(
+                          onPressed: () => Navigator.pop(context),
+                          child: const Text('返回'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ) ==
+      true;
+}
+
 class SearchControls extends StatelessWidget {
   const SearchControls(
     this.mark, {
@@ -45,12 +106,14 @@ class SearchControls extends StatelessWidget {
     required this.onMove,
     required this.onClose,
     this.onReturn,
+    this.onSearch,
   });
   final ReadingPosition? mark;
   final List<Json>? Function() messages;
   final ValueChanged<ReadingPosition> onMove;
   final VoidCallback onClose;
   final bool Function()? onReturn;
+  final ValueChanged<String>? onSearch;
 
   @override
   Widget build(BuildContext context) {
@@ -59,7 +122,7 @@ class SearchControls extends StatelessWidget {
       return const SizedBox.shrink();
     }
     final count = cursor.results.length, number = cursor.index + 1;
-    void move(int step) {
+    Future<void> move(int step) async {
       if (!context.mounted ||
           ModalRoute.of(context)?.isCurrent != true ||
           context.widget != this) {
@@ -70,6 +133,15 @@ class SearchControls extends StatelessWidget {
       final next = cursor.move(step, rows);
       if (next != null) {
         onMove(next);
+      } else if (onSearch != null) {
+        if (await searchIssue(context, detail: '匹配的消息已变化，请重新搜索。') &&
+            context.mounted &&
+            context.widget is SearchControls &&
+            (context.widget as SearchControls).mark == cursor &&
+            ModalRoute.of(context)?.isCurrent == true &&
+            messages() != null) {
+          onSearch!(cursor.term);
+        }
       } else {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()

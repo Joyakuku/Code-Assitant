@@ -2,20 +2,30 @@ part of 'reply_files.dart';
 
 // Keep raw citation escapes until the attributes have been checked. This
 // syntax is only used for display and never creates a file grant.
+md.InlineSyntax citationSyntax(md.Node Function(String path) render) =>
+    _Citation(render);
+
 class _Citation extends md.InlineSyntax {
-  _Citation() : super(r':codex-file-citation\{([^{}\r\n]{1,8192})\}');
+  final md.Node Function(String path)? render;
+  _Citation([this.render])
+    : super(r':codex-file-citation\{([^{}\r\n]{1,8192})\}');
   static final field = RegExp(
     r'(path|artifact_kind|purpose)="((?:[^"\\]|\\.)*)"(?=\s|$)',
   );
   @override
   bool onMatch(md.InlineParser parser, Match match) {
     final attrs = match[1]!.trim();
+    bool literal() {
+      if (render != null) parser.addNode(md.Text(match[0]!));
+      return true;
+    }
+
     final keys = <String>{};
     String? path;
     int offset = 0;
     while (offset < attrs.length) {
       final token = field.matchAsPrefix(attrs, offset);
-      if (token == null || !keys.add(token[1]!)) return true;
+      if (token == null || !keys.add(token[1]!)) return literal();
       if (token[1] == 'path') {
         path = token[2]!.replaceAllMapped(RegExp(r'\\(["\\])'), (m) => m[1]!);
       }
@@ -24,9 +34,15 @@ class _Citation extends md.InlineSyntax {
         offset++;
       }
     }
-    if (path != null && path.trim() == path) {
-      parser.addNode(md.Element.empty('citation')..attributes['path'] = path);
+    if (path == null ||
+        path.trim() != path ||
+        (render != null && displayReference(path).isEmpty)) {
+      return literal();
     }
+    parser.addNode(
+      render?.call(path) ??
+          (md.Element.empty('citation')..attributes['path'] = path),
+    );
     return true;
   }
 }
@@ -49,7 +65,9 @@ Set<String> _displayPaths(String text, List<md.Node>? shared) {
       'citation' => node.attributes['path'],
       _ => null,
     };
-    if (value != null) {
+    // An explicit Markdown destination like www.example.org has no scheme.
+    // Keep it out of the local path sheet without changing the grant parser.
+    if (value != null && (node.tag != 'a' || browserAddress(value) == null)) {
       final path = displayReference(value);
       if (path.isNotEmpty) result.add(path);
     }

@@ -113,7 +113,7 @@ export struct ApplicationPanel {
   }
   build() {
     Column({ space: PageMetrics.pair }) {
-      this.note('这里设置侧栏图标。应用接入和实例请在电脑上管理。')
+      this.note('只有已启用且允许显示的应用才能在侧栏切换。应用接入和实例请在电脑网关管理。')
       ForEach(this.groups, (group: ApplicationGroup) => {
         this.application(group)
       }, (group: ApplicationGroup) => JSON.stringify([group.id, group.name, group.visible, group.entries]))

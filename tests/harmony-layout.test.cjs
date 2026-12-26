@@ -19,7 +19,7 @@ test('Harmony text actions grow with labels and keep a minimum touch target', ()
 });
 
 test('Harmony panels scroll in short windows and use only the native workspace', () => {
-  for (const flag of ['choosingComputer && !this.diagnostics && !this.privatePage && !this.renaming', 'diagnostics', 'recordsOpen && !this.reading', 'privatePage',
+  for (const flag of ['choosingComputer && !this.diagnostics && !this.privatePage && !this.renaming', 'diagnostics', 'recordsOpen && !this.reading',
     'privateMessage', 'renaming']) {
     assert.ok(index.includes('if (this.' + flag + ') {\n        Scroll() {'), flag);
   }
@@ -28,6 +28,9 @@ test('Harmony panels scroll in short windows and use only the native workspace',
   assert.match(index, /WorkspacePage\(\{/);
   assert.match(index, /NativeReadingPage\(\{/);
   assert.match(offline, /Scroll\(\)/);
+  assert.match(index, /private addAddress\(\) \{\s*Scroll\(\)/);
+  assert.match(index, /bindSheet\(this.privatePage && !this.privateMessage, this.addAddress\(\)/);
+  assert.match(offline, /private tools\(\) \{\s*Scroll\(\)/);
 });
 
 test('Harmony file approval displays all literal paths in order and retains structured changes untouched', () => {

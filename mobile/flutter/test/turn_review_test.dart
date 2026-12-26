@@ -174,7 +174,12 @@ void main() {
       await t.pumpAndSettle();
     }
 
-    await tap('本轮变更 · 2 个文件');
+    expect(find.text('已编辑 2 个文件'), findsOneWidget);
+    expect(find.text('projects.dart'), findsOneWidget);
+    expect(find.text('projects_test.dart'), findsOneWidget);
+    expect(find.text('+5 -1'), findsOneWidget);
+    expect(find.text('撤销'), findsNothing);
+    await tap('查看变更');
     await tap('lib/projects.dart');
     await tap('继续读取变更');
     expect(find.text('+  final next = await load();'), findsOneWidget);

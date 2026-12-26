@@ -16,18 +16,24 @@ class OfflineDraftPage extends StatefulWidget {
     this.w,
     this.ticket, {
     this.fontSize,
+    this.embedded = false,
+    this.onReady,
+    this.loadingHeight = 0,
     super.key,
   });
   final OfflineShelf shelf;
   final OfflineEntry entry;
   final Workbench w;
   final int? fontSize;
+  final bool embedded;
+  final VoidCallback? onReady;
+  final double loadingHeight;
   final int ticket;
   @override
-  State<OfflineDraftPage> createState() => _OfflineDraftState();
+  State<OfflineDraftPage> createState() => OfflineDraftState();
 }
 
-class _OfflineDraftState extends State<OfflineDraftPage>
+class OfflineDraftState extends State<OfflineDraftPage>
     with WidgetsBindingObserver {
   final text = TextEditingController();
   LocalDraft? draft;
@@ -186,6 +192,17 @@ class _OfflineDraftState extends State<OfflineDraftPage>
     }
   }
 
+  // A quote or the full editor must not race an inline checkpoint.
+  Future<bool> releaseEditor() async {
+    if (!current || held || saving || tooLong || (error.isNotEmpty && dirty)) {
+      return false;
+    }
+    if (!dirty && !staging) return true;
+    final initial = text.value;
+    final ok = await flush();
+    return ok && current && !saving && !held && text.value == initial;
+  }
+
   Future<void> load() async {
     try {
       final session = disconnected
@@ -197,12 +214,14 @@ class _OfflineDraftState extends State<OfflineDraftPage>
       final data = session?.original ?? await widget.shelf.draft(widget.entry);
       if (!current) return;
       setState(() {
+        edit = null;
         draft = data;
         text.value =
             session?.restored ?? DraftCursor.value(data.text, data.cursor);
         recovered = session?.restored != null;
         edit = session;
       });
+      widget.onReady?.call();
     } catch (_) {
       if (current) setState(() => error = '无法核对原会话，请返回重新打开');
     }
@@ -303,7 +322,27 @@ class _OfflineDraftState extends State<OfflineDraftPage>
     }
   }
 
-  Future<void> save() async {
+  Future<void> clearText() async {
+    final token = visit;
+    final value = text.text;
+    if (value.isEmpty ||
+        !active(token) ||
+        saving ||
+        !await confirm(context, '清除草稿正文？', '仅清除当前正文，保留技能、附件和引用。', '清除正文') ||
+        !active(token) ||
+        saving ||
+        text.text != value) {
+      return;
+    }
+    setState(text.clear);
+    if (dirty) {
+      await save(confirmedClear: true);
+    } else if (edit != null) {
+      await flush(discard: true);
+    }
+  }
+
+  Future<void> save({bool confirmedClear = false}) async {
     final token = visit;
     final original = draft;
     final editor = edit;
@@ -319,6 +358,7 @@ class _OfflineDraftState extends State<OfflineDraftPage>
     }
     final value = text.value;
     if (value.text.isEmpty &&
+        !confirmedClear &&
         !await confirm(context, '清除草稿正文？', '仍会保留技能、附件和引用。', '清除正文')) {
       return;
     }
@@ -347,7 +387,12 @@ class _OfflineDraftState extends State<OfflineDraftPage>
           ModalRoute.of(context)?.isCurrent != true) {
         return;
       }
-      Navigator.pop(context);
+      if (widget.embedded) {
+        await load();
+        if (!mounted || !active(token)) return;
+      } else {
+        Navigator.pop(context);
+      }
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('草稿已保存到本机')));
@@ -362,6 +407,9 @@ class _OfflineDraftState extends State<OfflineDraftPage>
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.w,
     builder: (context, _) {
+      if (widget.embedded && (!current || held)) {
+        return const Icon(Icons.lock_outline);
+      }
       if (held) {
         return const Scaffold(body: Center(child: Icon(Icons.lock_outline)));
       }
@@ -373,6 +421,143 @@ class _OfflineDraftState extends State<OfflineDraftPage>
       }
       final readOnly =
           !disconnected || draft?.locked != false || error.isNotEmpty;
+      if (widget.embedded &&
+          draft == null &&
+          error.isEmpty &&
+          widget.loadingHeight > 0) {
+        return SizedBox(
+          height: widget.loadingHeight,
+          child: const Center(child: LinearProgressIndicator()),
+        );
+      }
+      final fields = <Widget>[
+        Text(
+          widget.embedded ? '本机草稿' : widget.entry.title,
+          style: widget.embedded
+              ? Theme.of(context).textTheme.titleSmall
+              : Theme.of(context).textTheme.titleLarge,
+        ),
+        if (!widget.embedded) const SizedBox(height: 12),
+        if (!widget.embedded || draft?.locked == true)
+          Text(
+            draft?.locked == true
+                ? '这条消息的发送结果待核对，草稿暂时只读。'
+                : widget.w.connected
+                ? '已连接，请在原对话中编辑。'
+                : '仅保存在本机。重新连接原账号和对话后可继续编辑，不会自动发送。',
+          ),
+        if (error.isNotEmpty)
+          Text(
+            error,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        if (draft == null && error.isEmpty) const LinearProgressIndicator(),
+        if (draft != null) ...[
+          for (final item in draft!.extras) Text(item),
+          if (draft!.quotes.items.isNotEmpty)
+            QuoteBar(
+              draft!.quotes,
+              text.text,
+              current: () => current && !held && draft != null,
+              changes: widget.w,
+              latest: () => draft?.quotes ?? const DraftQuotes.empty(),
+              remove:
+                  readOnly ||
+                      saving ||
+                      tooLong ||
+                      (widget.entry.draftOnly &&
+                          dirty &&
+                          draft!.text.isEmpty &&
+                          draft!.quotes.items.length == 1 &&
+                          draft!.extras.length == 1 &&
+                          !draft!.box.occupied)
+                  ? null
+                  : removeQuote,
+            ),
+          SizedBox(height: widget.embedded ? 8 : 16),
+          TextField(
+            controller: text,
+            style: TextStyle(
+              fontSize: (widget.fontSize ?? widget.w.preferences.fontSize)
+                  .toDouble(),
+            ),
+            minLines: widget.embedded ? 3 : 4,
+            maxLines: widget.embedded ? 6 : 12,
+            readOnly: readOnly || saving,
+            onChanged: (_) => setState(() {}),
+            decoration: widget.embedded
+                ? InputDecoration(
+                    hintText: '撰写本机草稿',
+                    filled: true,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      borderSide: BorderSide.none,
+                    ),
+                  )
+                : const InputDecoration(
+                    labelText: '草稿正文',
+                    border: OutlineInputBorder(),
+                  ),
+          ),
+          if (dirty && !readOnly)
+            Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 8),
+              child: Text(
+                tooLong
+                    ? '超过 10 万个字符，暂时无法保存，请缩短正文。'
+                    : recovered
+                    ? '已恢复上次离线编辑。保存后才会更新原草稿。'
+                    : staging
+                    ? '正在暂存…'
+                    : '已在本机暂存。保存后才会更新原草稿。',
+                style: TextStyle(
+                  color: tooLong
+                      ? Theme.of(context).colorScheme.error
+                      : Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          if (!readOnly && widget.embedded)
+            Wrap(
+              children: [
+                TextButton(
+                  onPressed: saving || !dirty || tooLong ? null : save,
+                  child: const Text('保存草稿'),
+                ),
+                TextButton(
+                  onPressed: saving || text.text.isEmpty ? null : clearText,
+                  child: const Text('清除正文'),
+                ),
+                if (draft!.canStore(text.text))
+                  TextButton(
+                    onPressed: saving ? null : () => mail(),
+                    child: const Text('存入待发'),
+                  ),
+              ],
+            )
+          else if (!readOnly) ...[
+            if (draft!.canStore(text.text))
+              FilledButton.tonal(
+                onPressed: saving ? null : () => mail(),
+                child: const Text('存入待发'),
+              ),
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: saving || !dirty || tooLong ? null : save,
+              child: const Text('保存草稿'),
+            ),
+          ],
+          if (draft!.box.occupied) ...[
+            if (dirty && !readOnly) const Text('请先保存正文，再编辑或移除待发消息。'),
+            const SizedBox(height: 16),
+            OutboxPanel(
+              draft!.box,
+              enabled: !readOnly && !saving && !dirty,
+              change: mail,
+            ),
+          ],
+        ],
+      ];
       return PopScope<void>(
         canPop: !dirty && !saving,
         onPopInvokedWithResult: (popped, _) async {
@@ -408,116 +593,26 @@ class _OfflineDraftState extends State<OfflineDraftPage>
             });
           }
         },
-        child: Scaffold(
-          appBar: AppBar(title: const Text('本机草稿')),
-          body: SafeArea(
-            child: ListView(
-              padding: const EdgeInsets.all(18),
-              children: [
-                Text(
-                  widget.entry.title,
-                  style: Theme.of(context).textTheme.titleLarge,
+        child: widget.embedded
+            ? Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: 8,
                 ),
-                const SizedBox(height: 12),
-                Text(
-                  draft?.locked == true
-                      ? '这条消息的发送结果待核对，草稿暂时只读。'
-                      : widget.w.connected
-                      ? '已连接，请在原对话中编辑。'
-                      : '仅保存在本机。重新连接原账号和对话后可继续编辑，不会自动发送。',
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: fields,
                 ),
-                if (error.isNotEmpty)
-                  Text(
-                    error,
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
+              )
+            : Scaffold(
+                appBar: AppBar(title: const Text('本机草稿')),
+                body: SafeArea(
+                  child: ListView(
+                    padding: const EdgeInsets.all(18),
+                    children: fields,
                   ),
-                if (draft == null && error.isEmpty)
-                  const LinearProgressIndicator(),
-                if (draft != null) ...[
-                  for (final item in draft!.extras) Text(item),
-                  if (draft!.quotes.items.isNotEmpty)
-                    QuoteBar(
-                      draft!.quotes,
-                      text.text,
-                      current: () => current && !held && draft != null,
-                      changes: widget.w,
-                      latest: () => draft?.quotes ?? const DraftQuotes.empty(),
-                      remove:
-                          readOnly ||
-                              saving ||
-                              tooLong ||
-                              (widget.entry.draftOnly &&
-                                  dirty &&
-                                  draft!.text.isEmpty &&
-                                  draft!.quotes.items.length == 1 &&
-                                  draft!.extras.length == 1 &&
-                                  !draft!.box.occupied)
-                          ? null
-                          : removeQuote,
-                    ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: text,
-                    style: TextStyle(
-                      fontSize:
-                          (widget.fontSize ?? widget.w.preferences.fontSize)
-                              .toDouble(),
-                    ),
-                    minLines: 4,
-                    maxLines: 12,
-                    readOnly: readOnly || saving,
-                    onChanged: (_) => setState(() {}),
-                    decoration: const InputDecoration(
-                      labelText: '草稿正文',
-                      border: OutlineInputBorder(),
-                    ),
-                  ),
-                  if (dirty && !readOnly)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8, bottom: 8),
-                      child: Text(
-                        tooLong
-                            ? '超过 10 万个字符，暂时无法保存，请缩短正文。'
-                            : recovered
-                            ? '已恢复上次离线编辑。保存后才会更新原草稿。'
-                            : staging
-                            ? '正在暂存…'
-                            : '已在本机暂存。保存后才会更新原草稿。',
-                        style: TextStyle(
-                          color: tooLong
-                              ? Theme.of(context).colorScheme.error
-                              : Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  if (!readOnly) ...[
-                    if (draft!.canStore(text.text))
-                      FilledButton.tonal(
-                        onPressed: saving ? null : () => mail(),
-                        child: const Text('存入待发'),
-                      ),
-                    const SizedBox(height: 16),
-                    FilledButton(
-                      onPressed: saving || !dirty || tooLong ? null : save,
-                      child: const Text('保存草稿'),
-                    ),
-                  ],
-                  if (draft!.box.occupied) ...[
-                    if (dirty && !readOnly) const Text('请先保存正文，再编辑或移除待发消息。'),
-                    const SizedBox(height: 16),
-                    OutboxPanel(
-                      draft!.box,
-                      enabled: !readOnly && !saving && !dirty,
-                      change: mail,
-                    ),
-                  ],
-                ],
-              ],
-            ),
-          ),
-        ),
+                ),
+              ),
       );
     },
   );

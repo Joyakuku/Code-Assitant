@@ -11,12 +11,20 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
+import io.flutter.plugin.common.BasicMessageChannel
+import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.StandardMessageCodec
+import io.flutter.plugin.common.StringCodec
 import org.json.JSONObject
 
-class ReadingFactory : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
-    override fun create(context: Context, viewId: Int, args: Any?): PlatformView =
-        ReadingView(context, args as Map<*, *>)
+class ReadingFactory(private val messenger: BinaryMessenger) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+    override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
+        val params = args as Map<*, *>
+        val attempt = (params["attempt"] as Number).toLong()
+        // Native to Flutter only. The local page never sees a channel or an identifier.
+        val status = BasicMessageChannel(messenger, "code_assistant/preview/$attempt", StringCodec.INSTANCE)
+        return ReadingView(context, params) { ok -> status.send(if (ok) "ready" else "failed") }
+    }
 }
 
 private const val origin = "https://reading-preview.invalid/"
@@ -25,7 +33,11 @@ private const val frame = origin + "mermaid-render-shell"
 
 /** One disposable, local-only renderer. There is no JavaScript interface. */
 @SuppressLint("SetJavaScriptEnabled")
-private class ReadingView(context: Context, args: Map<*, *>) : PlatformView {
+private class ReadingView(
+    context: Context,
+    args: Map<*, *>,
+    private val report: (Boolean) -> Unit
+) : PlatformView {
     private val box = FrameLayout(context)
     private val label = TextView(context)
     private val dark = args["dark"] == true
@@ -47,6 +59,7 @@ private class ReadingView(context: Context, args: Map<*, *>) : PlatformView {
         try {
             check(source.isNotBlank() && source.length <= (if (diagram) 16384 else 4096))
             check(diagram || args["kind"] == "math")
+            check(!diagram || !Regex("""%%\s*\{|^\s*---\s*$""", RegexOption.MULTILINE).containsMatchIn(source))
             val view = WebView(context)
             web = view
             view.visibility = View.INVISIBLE
@@ -137,9 +150,10 @@ private class ReadingView(context: Context, args: Map<*, *>) : PlatformView {
             web?.visibility = View.VISIBLE
         } else {
             label.visibility = View.VISIBLE
-            label.text = "无法显示预览\n返回后可查看或复制源码"
+            label.text = "无法显示预览"
             release()
         }
+        report(success)
     }
     private fun release() {
         web?.let { box.removeView(it); it.destroy() }

@@ -10,12 +10,25 @@ import 'package:code_assistant/transport.dart';
 
 class _Indexed extends RootFeedFixture implements FrameTransport {
   Set<int> indices = {1};
+  Set<int> missingSources = {};
+  bool routeLost = false;
+  @override
+  Future<Json> request(String path, [Json? body]) {
+    if (routeLost && Uri.parse(path).path == '/api/sessions') {
+      routeLost = false;
+      throw const PrivateRouteChanged();
+    }
+    return super.request(path, body);
+  }
+
   @override
   Stream<Set<int>> observedUpdates(
     List<Json> specs,
-    void Function() observed,
-  ) => updates(specs).map((_) {
+    void Function() observed, {
+    void Function(Set<int>)? unavailable,
+  }) => updates(specs).map((_) {
     observed();
+    if (missingSources.isNotEmpty) unavailable?.call(missingSources);
     return indices;
   });
 }
@@ -30,6 +43,76 @@ void main() {
     await t.pump(delay);
     await t.pump();
   }
+
+  testWidgets(
+    'source outage rechecks only the affected scope once, without redial',
+    (t) async {
+      final source = _Indexed()..indices = {};
+      final model = Workbench(source);
+      try {
+        await model.connect(machine);
+        await model.edit('保留输入');
+        final auths = source.auths, reads = source.reads;
+        final directory = source.directoryReads;
+        source.missingSources = {0};
+        source.signal(30);
+        await step(t, const Duration(milliseconds: 520));
+        expect(source.directoryReads, directory + 1);
+        expect(source.reads, reads);
+        expect(source.auths, auths);
+        expect(model.canSubmit, isTrue);
+        source.missingSources = {1};
+        source.signal(40);
+        await t.pump();
+        expect(model.canSubmit, isFalse);
+        await step(t);
+        expect(model.canSubmit, isTrue);
+        expect(source.auths, auths + 1);
+        expect(source.reads, reads + 1);
+        source.signal(15);
+        await step(t);
+        expect(source.auths, auths + 1);
+        source.missingSources = {};
+        source.indices = {1};
+        source.signal();
+        await step(t);
+        source.missingSources = {1};
+        source.indices = {};
+        source.signal();
+        await step(t);
+        expect(source.auths, auths + 2);
+        expect(source.feeds, hasLength(1));
+        expect(model.showRecoveryNotice, isFalse);
+        expect(model.draft, '保留输入');
+        expect(source.writes, isEmpty);
+      } finally {
+        model.dispose();
+        await source.shutdown();
+      }
+    },
+  );
+
+  testWidgets('directory route loss repairs the private node once', (t) async {
+    final source = _Indexed()..indices = {0};
+    final model = Workbench(source);
+    try {
+      await model.connect(machine);
+      await model.edit('仍在原页');
+      final connection = model.connection;
+      source.routeLost = true;
+      source.signal(9);
+      await step(t, const Duration(milliseconds: 540));
+      expect(model.connection, greaterThan(connection));
+      expect(model.connected, isTrue);
+      expect(model.draft, '仍在原页');
+      expect(model.canSubmit, isTrue);
+      expect(source.feeds, hasLength(2));
+      expect(source.writes, isEmpty);
+    } finally {
+      model.dispose();
+      await source.shutdown();
+    }
+  });
 
   void check(
     String label,
@@ -549,7 +632,7 @@ void main() {
         expect(find.textContaining('访问已失效'), findsOneWidget);
         expect(find.text('主会话原文'), findsNothing);
         expect(find.text('私有输入'), findsNothing);
-        expect(find.text('连接电脑'), findsOneWidget);
+        expect(find.text('选择电脑'), findsOneWidget);
       } finally {
         await t.pumpWidget(const SizedBox());
         store.dispose();

@@ -1,6 +1,6 @@
 # Code Assitant 安装与覆盖升级
 
-主线 v0.13.3 沿用 HarmonyOS 2.6.1（150）的原始未签名 HAP。已装同版无需重复安装。升级时请先核对[设备签名授权](../../docs/private-releases.md#首次授权本机签名)和当前构建号。
+主线 v0.13.4 提供 HarmonyOS 2.6.2（151）未签名 HAP。升级时请先核对[设备签名授权](../../docs/private-releases.md#首次授权本机签名)和当前构建号。
 
 ## 首次安装
 

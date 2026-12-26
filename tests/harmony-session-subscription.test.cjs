@@ -94,3 +94,11 @@ test('A06 A13 diagnostic stages distinguish connection, retry, first frame and d
  assert.deepEqual(f.stages,['原生订阅开始连接','原生订阅重连','原生订阅开始连接','原生订阅拒绝']);
  f.empty();assert.deepEqual(f.identity,[false]);
 });
+
+test('A06 one heartbeat after an unavailable source requests one verified read on that same stream',()=>{
+ const f=setup(),first=f.calls[0];first.ready();
+ first.feed(bytes(frame+'data: {"changed":[],"unavailable":[0]}\n\n'));
+ first.feed(bytes(': heartbeat\n\n: heartbeat\n\n'));
+ assert.deepEqual(f.events,[true,false,true]);
+ assert.equal(f.calls.length,1);f.stream.cancel();f.empty();
+});

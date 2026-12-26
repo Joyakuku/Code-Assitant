@@ -9,7 +9,7 @@ import 'package:code_assistant/transport.dart';
 import 'package:code_assistant/workbench.dart';
 import 'package:code_assistant/answers.dart';
 import 'package:code_assistant/draft_usage.dart';
-import 'package:code_assistant/message_header.dart';
+import 'package:code_assistant/context_compaction.dart';
 import 'startup_fixture.dart';
 import 'fixture.dart';
 
@@ -120,7 +120,7 @@ for case in ['long','two','mixed','paged','files','burst','commands','rollover',
             current['messages'][-1]['text']='reading-marker'
             cmds=[dict(id='cmd'+str(k),role='activity',kind='commandExecution',title='run',text='echo '+str(k),
                        output='line one\nline two',status='inProgress' if not i else 'completed')
-                  for k in range(1 if case=='commands' else 8+i)]
+                  for k in range(1 if case=='commands' else 13+i)]
             current['messages'][2:2]=cmds
         elif case=='long':
             turns.insert(0,turn('old','中'*2000+'EXTRA_BODY'))
@@ -402,12 +402,7 @@ for case in ['long','two','mixed','paged','files','burst','commands','rollover',
         final scroll = position();
         final offset = scroll.pixels;
         if (rolloverCase) expect(offset, greaterThan(0));
-        final actions = find.byType(ActivityCopy);
-        expect(actions, findsWidgets);
-        expect(
-          t.widgetList<ActivityCopy>(actions).every((a) => !a.disabled),
-          isTrue,
-        );
+        expect(find.byType(ActivityCopy), findsNothing);
         io.barrier = Completer<void>();
         io.update = 1;
         await w.refresh(directory: false);
@@ -420,11 +415,7 @@ for case in ['long','two','mixed','paged','files','burst','commands','rollover',
           );
           expect(position(), same(scroll));
           expect(scroll.pixels, closeTo(offset, .1));
-          expect(actions, findsWidgets);
-          expect(
-            t.widgetList<ActivityCopy>(actions).every((a) => a.disabled),
-            isTrue,
-          );
+          expect(find.byType(ActivityCopy), findsNothing);
         }
         io.barrier!.complete();
         for (int i = 0; i < 20; i++) {
@@ -437,10 +428,7 @@ for case in ['long','two','mixed','paged','files','burst','commands','rollover',
           expect(position(), same(scroll));
           expect(scroll.pixels, closeTo(offset, .1));
         }
-        expect(
-          t.widgetList<ActivityCopy>(actions).every((a) => !a.disabled),
-          isTrue,
-        );
+        expect(find.byType(ActivityCopy), findsNothing);
         expect(io.processesRead, 2);
         expect(io.writes, isEmpty);
         await t.pumpWidget(const SizedBox());
@@ -606,7 +594,7 @@ for case in ['long','two','mixed','paged','files','burst','commands','rollover',
           ),
         );
         await t.pumpAndSettle();
-        final header = find.text('执行 1 条命令');
+        final header = find.text('已运行 1 条命令');
         final first = find.text('stable-comment', findRichText: true);
         final last = find.text('writing0', findRichText: true);
         expect(find.text('正在输出'), findsOneWidget);
@@ -789,7 +777,7 @@ for case in ['long','two','mixed','paged','files','burst','commands','rollover',
     await t.pumpAndSettle();
     final progress = find.text('stable-comment', findRichText: true);
     expect(progress, findsOneWidget);
-    expect(find.textContaining('展开思考与执行'), findsNothing);
+    expect(find.byKey(const ValueKey('展开思考与执行')), findsNothing);
     io.update = 1;
     io.overrides.addAll({'status': 'idle', 'liveActivity': null});
     await w.refresh(directory: false);
@@ -797,55 +785,67 @@ for case in ['long','two','mixed','paged','files','burst','commands','rollover',
     expect(io.deltas, 1);
     expect(w.messages.last['role'], 'fileChanges');
     expect(find.text('改好了', findRichText: true), findsOneWidget);
-    expect(find.textContaining('本轮变更'), findsOneWidget);
+    expect(find.text('已编辑 1 个文件'), findsOneWidget);
     expect(progress, findsNothing);
     expect(find.byTooltip('复制完整答复'), findsOneWidget);
     expect(await w.answers.values.single.resolve(w, w.generation), '改好了');
     expect(io.processesRead, 1);
-    await t.tap(find.textContaining('展开思考与执行'));
+    await t.tap(find.byKey(const ValueKey('展开思考与执行')));
     await t.pumpAndSettle();
     expect(progress, findsOneWidget);
+    expect(find.text('flutter test'), findsNothing);
+    await t.tap(find.byTooltip('展开过程预览'));
+    await t.pumpAndSettle();
     expect(find.text('flutter test'), findsOneWidget);
-    await t.tap(find.textContaining('收起思考与执行'));
+    await t.tap(find.byKey(const ValueKey('收起思考与执行')));
     await t.pumpAndSettle();
     expect(progress, findsNothing);
-    expect(find.textContaining('本轮变更'), findsOneWidget);
+    expect(find.text('已编辑 1 个文件'), findsOneWidget);
     expect(io.writes, isEmpty);
     await t.pumpWidget(const SizedBox());
     w.dispose();
     await io.events.close();
   });
-  testWidgets('compaction is a status and preserves the complete answer', (
-    t,
-  ) async {
-    final w = Workbench(StartupFixture());
-    const common = {'turnId': 't', 'turnStatus': 'completed'};
-    const event = <String, dynamic>{
-      ...common,
-      'role': 'activity',
-      'kind': 'contextCompaction',
-      'key': 'c',
-      'text': '',
-      'title': '已整理上下文',
-    };
-    const answer = <String, dynamic>{
-      ...common,
-      'role': 'assistant',
-      'phase': 'final_answer',
-      'text': '正文',
-      'key': 'a',
-    };
-    final found = collectAnswers([
-      {...common, 'role': 'user', 'key': 'q'},
-      answer,
-      event,
-    ]);
-    expect(found['a']!.parts, [answer]);
-    await t.pumpWidget(MaterialApp(home: Scaffold(body: Message(w, event))));
-    expect(find.byType(ContextCompaction), findsOneWidget);
-    expect(find.text('已整理上下文'), findsOneWidget);
-    expect(find.byType(IconButton), findsNothing);
-    expect(find.byType(ChatBody), findsNothing);
-    w.dispose();
-  });
+  testWidgets(
+    'context compaction can collapse and expand without changing the complete answer',
+    (t) async {
+      final w = Workbench(StartupFixture());
+      const common = {'turnId': 't', 'turnStatus': 'completed'};
+      const event = <String, dynamic>{
+        ...common,
+        'role': 'activity',
+        'kind': 'contextCompaction',
+        'key': 'c',
+        'text': '',
+        'title': '已整理上下文',
+      };
+      const answer = <String, dynamic>{
+        ...common,
+        'role': 'assistant',
+        'phase': 'final_answer',
+        'text': '正文',
+        'key': 'a',
+      };
+      final found = collectAnswers([
+        {...common, 'role': 'user', 'key': 'q'},
+        answer,
+        event,
+      ]);
+      expect(found['a']!.parts, [answer]);
+      await t.pumpWidget(MaterialApp(home: Scaffold(body: Message(w, event))));
+      await t.pumpAndSettle();
+      expect(find.byType(ContextCompaction), findsOneWidget);
+      expect(find.text('上下文已自动压缩'), findsOneWidget);
+      expect(find.text('较早的对话已压缩，为后续消息腾出空间。'), findsNothing);
+      await t.tap(find.text('上下文已自动压缩'));
+      await t.pumpAndSettle();
+      expect(find.text('较早的对话已压缩，为后续消息腾出空间。'), findsOneWidget);
+      await t.tap(find.text('上下文已自动压缩'));
+      await t.pumpAndSettle();
+      expect(find.text('较早的对话已压缩，为后续消息腾出空间。'), findsNothing);
+      expect(find.byType(IconButton), findsNothing);
+      expect(find.byType(ChatBody), findsNothing);
+      w.dispose();
+    },
+  );
 }

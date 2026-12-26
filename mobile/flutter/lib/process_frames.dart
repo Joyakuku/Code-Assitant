@@ -48,7 +48,8 @@ class ProcessFrames {
         slot.label = part.summary;
         slot.empty = _emptySummary(part);
         slot.warning = _warning(part);
-        slot.expanded = expanded[part.key] ?? choice ?? turnOpen;
+        slot.expanded =
+            expanded[part.key] ?? _showSteps(part, choice, turnOpen);
       } else if (part.kind == TimelineKind.commentary &&
           item['kind'] == 'agentMessage' &&
           item['interaction'] == null &&

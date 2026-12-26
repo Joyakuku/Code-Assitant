@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'model_directory.dart';
+import 'sketch_protocol.dart';
+import 'history_scan.dart';
 import 'package:uuid/uuid.dart';
 import 'delivery.dart';
 import 'transport.dart';
@@ -230,6 +233,8 @@ class Snapshot {
   }
   final Chat chat;
   final Json meta, wire;
+  bool get separateProse =>
+      wire['separateProse'] is int && wire['separateProse'] == 1;
   Json get caps => obj(meta['capabilities']);
   Json get access => obj(meta['access']);
   String get account => str(meta['draftAccountIdentity']);
@@ -246,6 +251,39 @@ class Snapshot {
   bool get deep => chat.entry.deep;
   bool actionAllowed(String key) =>
       !meta.containsKey('actions') || obj(meta['actions'])[key] == true;
+  String get stateVersion => str(obj(meta['web'])['version']);
+  bool get requiresVersion =>
+      deep &&
+      (meta.containsKey('web') ||
+          caps['optimisticLock'] == true ||
+          obj(obj(wire['session'])['capabilities'])['optimisticLock'] == true ||
+          chat.row['webProfile'] == true);
+  bool get _deepWritable {
+    final session = obj(wire['session']);
+    final local = obj(session['capabilities']);
+    for (final source in [caps, local]) {
+      if (source.containsKey('optimisticLock') &&
+          source['optimisticLock'] is! bool) {
+        return false;
+      }
+    }
+    return caps['send'] == true &&
+        local['send'] != false &&
+        obj(caps['sendModes'])['send'] != false &&
+        meta['connected'] == true &&
+        session['connected'] != false &&
+        (session['draftAccountIdentity'] == null ||
+            session['draftAccountIdentity'] == account) &&
+        meta['runtimeKnown'] != false &&
+        meta['connectionState'] == 'ready' &&
+        str(meta['cwd']).isNotEmpty &&
+        meta['requests'] is List &&
+        (active || meta['status'] == 'idle') &&
+        (!requiresVersion ||
+            RegExp(r'^[0-9a-f]{24}$').hasMatch(stateVersion) &&
+                obj(meta['web'])['live'] == true);
+  }
+
   bool get writable =>
       RegExp(r'^[a-f0-9]{64}$').hasMatch(account) &&
       !chat.readOnly &&
@@ -267,10 +305,7 @@ class Snapshot {
       ].any((k) => meta[k] == true) &&
       access['readOnly'] != true &&
       (deep
-          ? caps['send'] == true &&
-                meta['connected'] == true &&
-                meta['runtimeKnown'] != false &&
-                !['detached', 'closed'].contains(meta['connectionState'])
+          ? _deepWritable
           : meta['connected'] == true && access['canSend'] == true);
   bool get idle =>
       writable &&
@@ -327,9 +362,12 @@ class Snapshot {
     meta['linuxPermissionChecks'],
     meta['cliPermissionChecks'],
     meta['goalRuntimeAvailable'],
+    access['canUseGoal'],
+    meta['archived'],
     obj(meta['goal'])['status'],
     obj(meta['goal'])['objective'],
     if (deep) ...[
+      if (requiresVersion) stateVersion,
       obj(meta['goal'])['goalId'],
       obj(meta['goal'])['revision'],
       caps['attachments'],
@@ -414,7 +452,9 @@ class Snapshot {
             meta['attachedParent'] == null &&
             str(params['planContent']).trim().isNotEmpty &&
             str(params['planContent']).length <= 99000) {
-          result.add({...r, ...p, 'id': id, 'params': params});
+          result.add(
+            {...r, ...p, 'id': id, 'params': params}..remove('sketchProof'),
+          );
         }
         continue;
       }
@@ -431,13 +471,34 @@ class Snapshot {
       if (questions.isEmpty && params.isEmpty && str(r['text']).isEmpty) {
         continue;
       }
-      result.add({
+      final card = <String, dynamic>{
         ...r,
         ...p,
         'id': id,
         'params': params,
         'questions': questions,
-      });
+      }..remove('sketchProof');
+      if (questions.length == 1 && versions.length == 1) {
+        final sketch = projectSketch(
+          r,
+          versions.single,
+          questions,
+          web: deep,
+          eligible:
+              meta['attachedParent'] == null &&
+              meta['temporary'] != true &&
+              (deep
+                  ? chat.entry.id == 'deepseek' &&
+                        requiresVersion &&
+                        obj(meta['web'])['live'] == true &&
+                        obj(meta['web'])['sketchV1'] == true
+                  : chat.entry.codex &&
+                        !chat.entry.wsl &&
+                        access['runtime'] == 'desktop'),
+        );
+        if (sketch != null) card['sketchProof'] = sketch;
+      }
+      result.add(card);
     }
     return result;
   }
@@ -456,21 +517,60 @@ class Gateway {
   // request cannot withdraw a replacement session on the same gateway.
   final GatewayAuthScope Function()? authScope;
   String identity = '', gatewayId = '';
+  // The gateway binds its one-use resume windows to the authenticated
+  // session. A stable computer identity alone cannot resume that session.
+  String? resumeLogin;
   List<Entry> entries = [];
   bool supportsQuota = false,
       supportsWallet = false,
       supportsKeyQuota = false,
       supportsReleases = false,
       supportsResume = false,
+      supportsResumeScan = false,
       supportsContinuity = false,
+      _separateProse = false,
       supportsBackground = false;
   Set<String> discoveredTopics = const {};
   ({Object key, Future<Json> proof})? _readingAuth;
 
+  AuthFailure? _invalidProof(Json a, GatewayAuthScope? scope) {
+    final sync = obj(a['sessionSync']);
+    final enabled = a['enabledClients'];
+    final next = jsonEncode([sync['gatewayId'], sync['identity']]);
+    if (invalidAuthentication(a) case final reason?) return reason;
+    if (enabled is! List ||
+        enabled.any((id) => id is! String || id.isEmpty) ||
+        enabled.toSet().length != enabled.length ||
+        sync['version'] != 1 ||
+        a.containsKey('sessionResume') &&
+            (a['sessionResume'] is! int ||
+                !const [0, 1].contains(a['sessionResume']))) {
+      return AuthFailure.protocol;
+    }
+    if (str(sync['gatewayId']).isEmpty || str(sync['identity']).isEmpty) {
+      return AuthFailure.incomplete;
+    }
+    if (identity.isNotEmpty && identity != next) return AuthFailure.changed;
+    if (scope?.entry != null && !enabled.contains(scope?.entry)) {
+      return AuthFailure.entry;
+    }
+    return null;
+  }
+
+  Future<Json> _issueProof(GatewayAuthScope? scope) {
+    final transport = io;
+    if (transport is! PrivateTransport) return io.request('/api/auth');
+    return transport.scopedAuthentication(
+      (data) =>
+          (scope?.owner == null || scope?.owner == authScope?.call().owner) &&
+          (data == null || _invalidProof(data, scope) == null),
+    );
+  }
+
   // Only simultaneous passive readers may join. An auth response can issue
   // credentials, so never cache it, retry it here or share a write preflight.
-  Future<Json> _proof(Object owner) async {
-    if (identity.isEmpty) return io.request('/api/auth');
+  Future<Json> _proof(Object owner, GatewayAuthScope? scope) async {
+    if (identity.isEmpty) return _issueProof(scope);
     final transport = io;
     final epoch = transport is PrivateTransport
         ? transport.authenticationEpoch
@@ -485,7 +585,7 @@ class Gateway {
       }
       return data;
     }
-    final pending = io.request('/api/auth');
+    final pending = _issueProof(scope);
     _readingAuth = (key: key, proof: pending);
     try {
       return await pending;
@@ -497,21 +597,33 @@ class Gateway {
   Future<List> authenticate({
     void Function(Set<String>)? updateSupport,
     bool passive = false,
+  }) async =>
+      (await _authenticated(
+            updateSupport: updateSupport,
+            passive: passive,
+          ))['enabledClients']
+          as List;
+
+  Future<Json> _authenticated({
+    void Function(Set<String>)? updateSupport,
+    bool passive = false,
   }) async {
     final scope = authScope?.call();
     final owner = passive ? scope?.owner : null;
     void checkOwner() {
-      if (owner != null && owner != authScope?.call().owner) {
+      if (scope?.owner != null && scope?.owner != authScope?.call().owner) {
         throw StateError('读取已取消');
       }
     }
 
     final Json a;
     try {
-      a = owner == null ? await io.request('/api/auth') : await _proof(owner);
+      a = owner == null ? await _issueProof(scope) : await _proof(owner, scope);
     } on GatewayHttpFailure catch (error) {
-      checkOwner();
-      if (error.status == 404 || error.status == 426) {
+      if (scope?.owner != null && scope?.owner != authScope?.call().owner) {
+        rethrow;
+      }
+      if (!error.denied && (error.status == 404 || error.status == 426)) {
         scope?.reject(AuthFailure.version);
         throw GatewayIdentityRejected(AuthFailure.version);
       }
@@ -524,30 +636,11 @@ class Gateway {
     }
     checkOwner();
     final sync = obj(a['sessionSync']);
-    final enabled = a['enabledClients'];
     final next = jsonEncode([sync['gatewayId'], sync['identity']]);
-    Never reject(AuthFailure reason) {
-      scope?.reject(reason);
-      throw GatewayIdentityRejected(reason);
-    }
-
-    if (a['authenticated'] == false) reject(AuthFailure.expired);
-    if (a['authenticated'] != true ||
-        enabled is! List ||
-        enabled.any((id) => id is! String || id.isEmpty) ||
-        enabled.toSet().length != enabled.length ||
-        sync['version'] != 1 ||
-        a.containsKey('sessionResume') &&
-            (a['sessionResume'] is! int ||
-                !const [0, 1].contains(a['sessionResume']))) {
-      reject(AuthFailure.protocol);
-    }
-    if (str(sync['gatewayId']).isEmpty || str(sync['identity']).isEmpty) {
-      reject(AuthFailure.incomplete);
-    }
-    if (identity.isNotEmpty && identity != next) reject(AuthFailure.changed);
-    if (scope?.entry != null && !enabled.contains(scope?.entry)) {
-      reject(AuthFailure.entry);
+    final failure = _invalidProof(a, scope);
+    if (failure != null) {
+      scope?.reject(failure);
+      throw GatewayIdentityRejected(failure);
     }
     supportsQuota = a['online'] != false && a['accountQuota'] == 1;
     supportsWallet = supportsQuota && a['walletQuota'] == 1;
@@ -555,7 +648,19 @@ class Gateway {
     supportsReleases =
         a['online'] != false && a['releases'] is int && a['releases'] == 1;
     supportsResume = a['sessionResume'] == 1;
+    supportsResumeScan =
+        supportsResume &&
+        a['sessionResumeScan'] is int &&
+        a['sessionResumeScan'] == 1;
+    final login = str(a['listCacheIdentity']);
+    resumeLogin =
+        supportsResumeScan &&
+            login.length == 64 &&
+            RegExp(r'^[a-f0-9]{64}$').hasMatch(login)
+        ? login
+        : null;
     supportsContinuity = a['sessionContinuity'] == 1;
+    _separateProse = a['sessionProse'] is int && a['sessionProse'] == 1;
     identity = next;
     gatewayId = sync['gatewayId'];
     final topics = a['updateTopics'];
@@ -570,7 +675,7 @@ class Gateway {
           ? topics.whereType<String>().toSet()
           : const <String>{},
     );
-    return enabled;
+    return a;
   }
 
   Future<DeliverySettings> deliverySettings({
@@ -592,15 +697,8 @@ class Gateway {
 
     Future<void> authenticateNotifications() async {
       guard();
-      final auth = await io.request('/api/auth');
+      final auth = await _authenticated();
       guard();
-      final sync = obj(auth['sessionSync']);
-      if (auth['authenticated'] != true ||
-          sync['version'] != 1 ||
-          sync['gatewayId'] != expectedGateway ||
-          sync['identity'] != jsonDecode(expectedIdentity)[1]) {
-        throw StateError('请重新连接电脑');
-      }
       if (auth['notifications'] != true || auth['online'] == false) {
         throw StateError('当前网关未启用通知服务');
       }
@@ -730,12 +828,13 @@ class Gateway {
     bool archived = false,
   }) {
     if (data['pending'] == true ||
-        data['sessions'] is! List ||
         data['complete'] == false ||
-        !entry.deep && data['complete'] != true ||
         data['connected'] == false && data['readOnly'] != true ||
         (data['unavailableHosts'] as List?)?.isNotEmpty == true) {
-      throw StateError('会话列表暂不可用');
+      throw TimeoutException('会话列表暂不可用');
+    }
+    if (data['sessions'] is! List || !entry.deep && data['complete'] != true) {
+      throw StateError('会话列表格式无效');
     }
     final sessions = rows(data['sessions']);
     if (entry.wsl && sessions.any((row) => !entry.matchesWsl(row))) {
@@ -745,11 +844,26 @@ class Gateway {
       throw StateError('会话标识重复');
     }
     final limit = entry.deep ? sessions.length : offset + 100;
+    // The host-scoped Codex directory projects SQLite's 0/1 integer.
+    // DSH has a boolean wire contract and must never inherit that coercion.
+    bool scope(Json r) {
+      final flag = r['archived'];
+      if (archived) {
+        return (flag == true || entry.codex && flag is int && flag == 1) &&
+            (entry.deep
+                ? r['host'] == null || r['host'] == 'local'
+                : r['host'] == entry.host);
+      }
+      return flag == null ||
+          flag == false ||
+          entry.codex && flag is int && flag == 0;
+    }
+
     final chats = [
       for (final r in sessions.take(limit))
         if (str(r['id']).isNotEmpty &&
             (member.isEmpty || r['id'] == member) &&
-            (archived ? r['archived'] == true : r['archived'] != true) &&
+            scope(r) &&
             r['temporary'] != true &&
             r['sideChat'] != true &&
             r['attachedParent'] == null &&
@@ -762,7 +876,11 @@ class Gateway {
             (entry.deep ||
                 RegExp(r'^[a-f0-9-]{36}$').hasMatch(str(r['id'])) &&
                     (r['host'] ?? entry.host) == entry.host))
-          Chat(entry, {...r, if (data['readOnly'] == true) 'readOnly': true}),
+          Chat(entry, {
+            ...r,
+            if (archived) 'archived': true,
+            if (data['readOnly'] == true) 'readOnly': true,
+          }),
     ];
     return (chats: chats, more: sessions.length > limit && offset < 9900);
   }
@@ -797,20 +915,62 @@ class Gateway {
     return result.chats.singleOrNull;
   }
 
-  Future<Json> page(Chat chat, String query) async {
-    final path = '${chat.route('sync')}&$query';
-    var data = await io.request(path);
-    final scans = <String>{};
-    while (str(data['scan']).isNotEmpty) {
-      final scan = str(data['scan']);
-      if (!scans.add(scan) || scans.length > 32) throw StateError('历史分页失败');
-      data = await io.request('$path&scan=${encode(scan)}');
+  // A prose cursor and a mixed process cursor refer to different indexes.
+  // Negotiate only on the authenticated local Codex reader. Body reads,
+  // watches, background routes, receipts and writes keep their own contracts.
+  bool separateProse(Chat chat) =>
+      _separateProse && chat.entry.id == 'codex' && chat.entry.host == 'local';
+
+  Future<Json> page(
+    Chat chat,
+    String query, {
+    bool Function()? current,
+    bool? prose,
+  }) async {
+    final mode = query.split('&').first;
+    final projected =
+        !query.contains('background=') &&
+        !query.contains('deliveryId=') &&
+        const [
+          'mode=recent',
+          'mode=older',
+          'mode=range',
+          'mode=process',
+        ].contains(mode);
+    final separate = projected && separateProse(chat);
+    // Every cursor belongs to the projection which produced it. A capability
+    // change calls for a new recent page, never an old cursor on a new index.
+    if (projected && prose != null && prose != separate) {
+      throw StateError('正文与执行记录的分页格式已变化');
     }
-    return data;
+    final path = '${chat.route('sync')}&$query${separate ? '&prose=1' : ''}';
+    if (!chat.entry.deep) {
+      final data = await io.request(path);
+      if (projected &&
+          data['pending'] != true &&
+          data['reset'] != true &&
+          (separateProse(chat) != separate ||
+              (separate
+                  ? data['separateProse'] is! int || data['separateProse'] != 1
+                  : data['separateProse'] != null))) {
+        throw StateError('正文与执行记录的分页格式已变化');
+      }
+      return data;
+    }
+    final owner = authScope?.call().owner;
+    final originalIdentity = identity;
+    bool active() =>
+        (current?.call() ?? true) &&
+        identity == originalIdentity &&
+        (owner == null || owner == authScope?.call().owner);
+    return HistoryScan().read(
+      (token) => io.request(token == null ? path : '$path&scan=$token'),
+      current: active,
+    );
   }
 
-  Future<Snapshot> recent(Chat c) async =>
-      Snapshot(c, await page(c, 'mode=recent&limit=50'));
+  Future<Snapshot> recent(Chat c, {bool Function()? current}) async =>
+      Snapshot(c, await page(c, 'mode=recent&limit=50', current: current));
   Future<List<Json>> projects(Entry e) async {
     final data = await io.request(
       e.deep ? e.base('projects') : '/api/projects${e.suffix}',

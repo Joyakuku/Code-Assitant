@@ -18,6 +18,7 @@ export struct DeliveryPanel {
   @State busy: boolean = false;
   @State changed: string = '';
   @State message: string = '';
+  @State pendingReview: boolean = false;
   private reader: OnlineReader | null = null;
   aboutToAppear(): void {
     this.reader = this.online?.projectReader() || null;
@@ -41,12 +42,15 @@ export struct DeliveryPanel {
       }, async () => current() && !!this.preferences && await this.preferences.deliveryIdle() && current(),
         prior, key, enabled);
       if (!current()) { return; }
-      this.data = next; this.message = key ? '已在网关保存' : '';
+      this.data = next; this.pendingReview = false; this.message = key ? '已在网关保存' : '';
       if (!next.channels.some((item: DeliveryChannel) => item.id === this.expanded)) { this.expanded = ''; }
     } catch (error) {
       if (current()) {
         this.data = null; this.expanded = '';
-        this.message = (!key && reader.settingsIssue) || (error as Error)?.message || (key ? '保存结果待确认，请刷新查看' : '暂时无法读取通知设置，请刷新重试');
+        const message = (error as Error)?.message || '';
+        if (key) { this.pendingReview = !message || message.includes('待确认'); }
+        this.message = this.pendingReview ? '保存结果待确认，请刷新通知设置核对。' :
+          (!key && reader.settingsIssue) || message || '暂时无法读取通知设置，请刷新重试';
       }
     } finally {
       if (current()) { this.busy = false; this.saving = false; this.changed = ''; }
@@ -112,6 +116,9 @@ export struct DeliveryPanel {
         this.note('单独设置过的会话沿用各自的选择。')
         this.heading('第三方通知')
         this.setting('thirdPartyEnabled', '网关自动投递', '关闭后保留全部渠道配置，本机提醒不受影响。')
+        if (!this.data.channels.some((item: DeliveryChannel) => item.configured)) {
+          this.note('尚未配置，渠道地址和密钥需在电脑上设置。')
+        }
         ForEach(this.data.channels, (item: DeliveryChannel) => {
           this.channel(item)
         }, (item: DeliveryChannel) => item.id + JSON.stringify([item.title, item.configured, item.enabled]))

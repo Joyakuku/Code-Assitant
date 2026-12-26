@@ -284,9 +284,13 @@ void main() {
           ..live = true
           ..phase = 'output'
           ..mixed = true;
+        if (temporary) {
+          await t.tap(find.text('临时侧聊'));
+          await t.pumpAndSettle();
+        }
         await t.tap(find.text(temporary ? '临时验证方案' : io.title));
         await t.pumpAndSettle();
-        final header = find.text('执行 1 条命令');
+        final header = find.text('已运行 1 条命令');
         final progress = find.text(
           SideResumeFixture.progress,
           findRichText: true,
@@ -349,6 +353,10 @@ void main() {
         t.platformDispatcher.textScaleFactorTestValue = scale;
         addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
         await mount(t);
+        if (temporary) {
+          await t.tap(find.text('临时侧聊'));
+          await t.pumpAndSettle();
+        }
         final target = find.text(temporary ? '临时验证方案' : io.title);
         await t.ensureVisible(target);
         await t.tap(target);
@@ -393,9 +401,73 @@ void main() {
 
   for (final temporary in [false, true]) {
     testWidgets(
+      'side Back keeps the IME dismissed during revalidation temporary=$temporary',
+      (t) async {
+        t.view.physicalSize = const Size(412, 820);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.reset);
+        final state = t.binding.handleAppLifecycleStateChanged;
+        state(AppLifecycleState.resumed);
+        await mount(t, archive: true);
+        if (temporary) {
+          await t.tap(find.text('临时侧聊'));
+          await t.pumpAndSettle();
+        }
+        await t.tap(find.text(temporary ? '临时验证方案' : io.title));
+        await t.pumpAndSettle();
+        final field = find.byType(TextField).last;
+        await t.enterText(field, '保持侧聊选区');
+        final editor = t.widget<TextField>(field).controller!;
+        final node = t.widget<TextField>(field).focusNode!;
+        editor.selection = const TextSelection(baseOffset: 4, extentOffset: 1);
+        t.view.viewInsets = const FakeViewPadding(bottom: 260);
+        await t.pumpAndSettle();
+        t.testTextInput.hide();
+        t.view.resetViewInsets();
+        await t.pumpAndSettle();
+        expect(node.hasPrimaryFocus, isTrue);
+        t.testTextInput.log.clear();
+        state(AppLifecycleState.inactive);
+        state(AppLifecycleState.hidden);
+        await w.disconnect(pause: true);
+        state(AppLifecycleState.paused);
+        state(AppLifecycleState.hidden);
+        state(AppLifecycleState.inactive);
+        state(AppLifecycleState.resumed);
+        final gate = (io as ArchivedSideResumeFixture).ownerCheck =
+            Completer<void>();
+        final running = w.resumeSession();
+        await t.pump();
+        expect(t.widget<TextField>(field).readOnly, isTrue);
+        gate.complete();
+        await running;
+        await t.pumpAndSettle();
+        expect(t.widget<TextField>(field).readOnly, isFalse);
+        expect(t.widget<TextField>(field).controller, same(editor));
+        expect(t.widget<TextField>(field).focusNode, same(node));
+        expect(
+          editor.selection,
+          const TextSelection(baseOffset: 4, extentOffset: 1),
+        );
+        expect(
+          t.testTextInput.log.map((e) => e.method),
+          isNot(contains('TextInput.show')),
+        );
+        await t.tap(field);
+        await t.pump();
+        expect(t.testTextInput.isVisible, isTrue);
+        expect(io.writes, isEmpty);
+        await close(t);
+      },
+    );
+    testWidgets(
       'side editor waits for owner verification temporary=$temporary',
       (t) async {
         await mount(t, archive: true);
+        if (temporary) {
+          await t.tap(find.text('临时侧聊'));
+          await t.pumpAndSettle();
+        }
         await t.tap(find.text(temporary ? '临时验证方案' : io.title));
         await t.pumpAndSettle();
         final input = find.byType(TextField).last;
@@ -428,6 +500,10 @@ void main() {
       'side offline keeps reading and edits through retry, temporary=$temporary',
       (t) async {
         await mount(t, archive: true);
+        if (temporary) {
+          await t.tap(find.text('临时侧聊'));
+          await t.pumpAndSettle();
+        }
         await t.tap(find.text(temporary ? '临时验证方案' : io.title));
         await t.pumpAndSettle();
         final input = find.byType(TextField).last;
@@ -486,6 +562,10 @@ void main() {
     testWidgets('resume rejects changed side $reason', (t) async {
       await mount(t);
       final temp = reason == 'removed';
+      if (temp) {
+        await t.tap(find.text('临时侧聊'));
+        await t.pumpAndSettle();
+      }
       await t.tap(find.text(temp ? '临时验证方案' : io.title));
       await t.pumpAndSettle();
       await t.drag(find.byType(CustomScrollView), const Offset(0, 440));
@@ -541,20 +621,30 @@ void main() {
     await close(t);
   });
 
-  testWidgets('stream access denied clears directory and cancels stale reads', (
-    t,
-  ) async {
-    await mount(t);
-    final wait = io.slow = Completer<void>();
-    await event(t);
-    io.streams.single.addError(GatewayHttpFailure(403));
-    await t.pumpAndSettle();
-    expect(find.text(io.title), findsNothing);
-    wait.complete();
-    await t.pumpAndSettle();
-    expect(find.text(io.title), findsNothing);
-    expect(find.textContaining('访问已失效'), findsOneWidget);
-    expect(io.streams, hasLength(1));
-    await close(t);
-  });
+  for (final code in [null, 'session_denied']) {
+    testWidgets(
+      'stream denial $code clears directory and cancels stale reads',
+      (t) async {
+        await mount(t);
+        final wait = io.slow = Completer<void>();
+        await event(t);
+        io.streams.single.addError(GatewayHttpFailure(403, code: code));
+        await t.pumpAndSettle();
+        expect(find.text(io.title), findsNothing);
+        wait.complete();
+        await t.pumpAndSettle();
+        expect(find.text(io.title), findsNothing);
+        if (code == null) {
+          expect(w.connected, isFalse);
+          expect(w.canSubmit, isFalse);
+          expect(w.error, contains('访问已失效'));
+        } else {
+          expect(w.connected, isTrue);
+          expect(find.textContaining('访问已失效'), findsOneWidget);
+        }
+        expect(io.streams, hasLength(1));
+        await close(t);
+      },
+    );
+  }
 }

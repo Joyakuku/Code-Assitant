@@ -68,7 +68,186 @@ class _ReadySignal {
   }
 }
 
+// One foreground recovery owns a single finite budget. A network signal
+// spends one opportunity, not the remaining service checks.
+final class _ResumeBudget {
+  _ResumeBudget({this.used = 0, this.woke = false, this.pending});
+  final int used;
+  final bool woke;
+  ({HistoryScan scan, Json request, String? login})? pending;
+
+  _ResumeBudget next({bool wake = false}) =>
+      _ResumeBudget(used: used + 1, woke: woke || wake, pending: pending);
+}
+
+typedef _ResumeOpportunity = ({
+  Duration? delay,
+  ForegroundNetworkWake? network,
+  _ResumeBudget next,
+  bool park,
+});
+
+/// One delay per interrupted foreground read. A temporarily inactive
+/// Activity defers the same opportunity until focus returns.
+final class _WarmRetry {
+  _WarmRetry(this.delay, this.run, {this.network});
+  final Duration? delay;
+  final ForegroundNetworkWake? network;
+  final void Function() run;
+  Timer? _timer;
+  StreamSubscription<void>? _watch;
+  bool _due = false;
+  void cancel() {
+    _timer?.cancel();
+    unawaited(_watch?.cancel().catchError((Object _) {}));
+    _watch = null;
+    _due = false;
+  }
+
+  void start() {
+    cancel();
+    if (network case final source?) {
+      // Long outages do not create an endless poll. Only the first Android
+      // network-ready event can spend a foreground opportunity.
+      _watch = source.networkReady
+          .take(1)
+          .listen(
+            (_) => _ready(),
+            onError: (Object _) => cancel(),
+            cancelOnError: true,
+          );
+    } else {
+      _timer = Timer(delay!, _ready);
+    }
+  }
+
+  void _ready() {
+    _due = true;
+    focus();
+  }
+
+  void focus() {
+    if (!_due || !WidgetsBindingState.foreground) return;
+    _due = false;
+    run();
+  }
+}
+
 extension SessionResume on Workbench {
+  void readerDrawer(bool open) {
+    if (open) {
+      _resumeRetry?.cancel();
+    } else {
+      _resumeRetry?.start();
+    }
+  }
+
+  // Only an absent default route can depend on a future Android callback.
+  // A restarted gateway has the same route, so keep one bounded slow tier.
+  // Delays are measured from the end of each attempt. No overlapping probes.
+  static const _serviceDelays = [
+    1400,
+    3500,
+    4500,
+    7000,
+    9000,
+    10000,
+    15000,
+    20000,
+    30000,
+    45000,
+  ];
+  static const _offlineDelays = [1400, 3500, 4500, 10000];
+
+  _ResumeOpportunity? _resumeOpportunity(
+    Object failure,
+    _ResumeBudget budget,
+    String? owner,
+  ) {
+    final attempt = budget.used;
+    final route = interruptedNetwork(failure);
+    if (launchReading is! WarmReading &&
+            (owner == null || !route && _resume?.binding == null) ||
+        _disposed ||
+        suspended ||
+        runtime.hidden ||
+        attempt >= _serviceDelays.length ||
+        budget.pending?.scan.permits() == false ||
+        failure is HistoryScanStopped ||
+        !transientReadFailure(failure) ||
+        failure is GatewayHttpFailure &&
+            const {429, 501, 505, 511}.contains(failure.status)) {
+      return null;
+    }
+    // A validated Android route may precede tsnet or the gateway. After
+    // that single wake even another route loss uses the remaining slow
+    // checks. Repeated Android callbacks cannot refresh either budget.
+    final offline =
+        !budget.woke &&
+        failure is PrivateFailure &&
+        failure.noRoute &&
+        io is ForegroundNetworkWake;
+    if (offline && attempt >= _offlineDelays.length) {
+      return (
+        delay: null,
+        network: io as ForegroundNetworkWake,
+        next: budget.next(wake: true),
+        park: false,
+      );
+    }
+    final ms = offline
+        ? _offlineDelays[attempt]
+        : failure is TimeoutException && attempt == 0
+        ? 3000
+        : _serviceDelays[attempt];
+    final delay = Duration(milliseconds: ms);
+    if (budget.pending?.scan.permits(delay) == false) return null;
+    return (
+      delay: delay,
+      network: null,
+      next: budget.next(),
+      park: failure is GatewayHttpFailure,
+    );
+  }
+
+  void _scheduleResumeRetry(_ResumeOpportunity opportunity, String? owner) {
+    final local = launchReading;
+    final ticket = connection, intent = runtime.intent, computer = host;
+    _resumeRetry?.cancel();
+    _resumeRetry = _WarmRetry(opportunity.delay, () {
+      _resumeRetry = null;
+      if (_disposed ||
+          suspended ||
+          connected ||
+          runtime.hidden ||
+          phase.isNotEmpty ||
+          picking ||
+          opportunity.next.pending?.scan.permits() == false ||
+          ticket != connection ||
+          intent != runtime.intent ||
+          computer != host ||
+          !identical(launchReading, local)) {
+        return;
+      }
+      if (local is WarmReading && _resume == null) {
+        _resume = (
+          scope: local.scope,
+          chat: local.chat,
+          binding: local.binding,
+          questions: null,
+        );
+      }
+      unawaited(
+        _connect(
+          'https://$computer',
+          resuming: true,
+          startupOwner: _resume?.binding == null ? owner : null,
+          budget: opportunity.next,
+        ),
+      );
+    }, network: opportunity.network)..start();
+  }
+
   Chat? _resumeTarget(String key, List enabled) {
     final parts = jsonDecode(key);
     if (parts is! List || parts.length != 3) throw ReadingRevoked();
@@ -157,6 +336,7 @@ extension SessionResume on Workbench {
     String binding,
     int ticket,
     void Function(Stage) mark,
+    _ResumeBudget budget,
   ) async {
     final local = launchReading;
     final held = local is WarmReading && local.binding == binding && useDelta
@@ -164,6 +344,8 @@ extension SessionResume on Workbench {
         : const <String, Json>{};
     final anchor =
         (local?.moved == true ? local?.currentMark : local?.mark)?.key ?? '';
+    final scanEnabled = target.entry.deep && api.supportsResumeScan;
+    final pending = budget.pending;
     final request = <String, dynamic>{
       'entry': target.entry.id,
       'host': target.entry.host,
@@ -172,19 +354,61 @@ extension SessionResume on Workbench {
       'identity': jsonDecode(api.identity)[1],
       'binding': sha256.convert(utf8.encode(binding)).toString(),
       'known': [for (final r in held.values) "${r['key']}:${r['version']}"],
-      'anchor': anchor.length <= 128 ? anchor : '',
+      // Local scrolling is independent of the immutable server scan scope.
+      'anchor':
+          pending?.request['anchor'] ??
+          (anchor.length <= 128 &&
+                  !(api.separateProse(target) && anchor.startsWith('process-'))
+              ? anchor
+              : ''),
       'limit': 50,
+      if (scanEnabled) 'scanWindow': 1,
       if (api.supportsContinuity && target.entry.id == 'codex') 'continuity': 1,
     };
+    if (pending != null &&
+        (!scanEnabled || jsonEncode(pending.request) != jsonEncode(request))) {
+      throw HistoryScanStopped();
+    }
     final epoch = generation;
+    final login = api.resumeLogin;
     bool current() =>
         ticket == connection &&
         epoch == generation &&
         !_disposed &&
         !suspended &&
+        (!scanEnabled || login == api.resumeLogin) &&
         _resume?.binding == binding;
-    Future<Json> read() async {
-      final result = await io.request('/api/session/resume', request);
+    Future<Json> window(String? scan) async {
+      final Json result;
+      try {
+        result = await io.request(
+          '/api/session/resume',
+          scan == null ? request : {...request, 'scan': scan},
+        );
+      } on GatewayHttpFailure catch (error) {
+        if (current() && error.cursorChanged) {
+          return {
+            'entry': target.entry.id,
+            'host': target.entry.host,
+            'status': 'preparing',
+            'reason': 'reload',
+          };
+        }
+        if (!current() ||
+            error.denied ||
+            error.status != 409 && !(scan != null && error.status == 503) ||
+            !transientReadFailure(error)) {
+          rethrow;
+        }
+        // A known desktop outage can use the existing event-driven wait
+        // without rebuilding a healthy private network or authentication.
+        return {
+          'entry': target.entry.id,
+          'host': target.entry.host,
+          'status': 'preparing',
+          'reason': 'unavailable',
+        };
+      }
       if (!current()) throw StateError('恢复已取消');
       if (result['entry'] != target.entry.id ||
           result['host'] != target.entry.host ||
@@ -194,14 +418,29 @@ extension SessionResume on Workbench {
       return result;
     }
 
+    final windows = scanEnabled ? pending?.scan ?? HistoryScan() : null;
+    Future<Json> read() => windows == null
+        ? window(null)
+        : windows.read(window, current: current, resume: true);
     mark(Stage.resumeRead);
-    var result = await _whenReady(
-      target,
-      await read(),
-      (r) => r['status'] != 'preparing' || r['reason'] == 'reload',
-      read,
-      current,
-    );
+    Json result;
+    try {
+      result = await _whenReady(
+        target,
+        await read(),
+        (r) => r['status'] != 'preparing' || r['reason'] == 'reload',
+        read,
+        current,
+      );
+    } catch (_) {
+      // Keep only a genuine continuation, never turn an ordinary directory
+      // outage into a 45-second cap on the service recovery schedule.
+      if (windows != null && windows.started && current()) {
+        budget.pending = (scan: windows, request: request, login: login);
+      }
+      rethrow;
+    }
+    budget.pending = null;
     if (!current()) throw StateError('恢复已取消');
     final recheck =
         result['status'] == 'missing' ||
@@ -231,7 +470,11 @@ extension SessionResume on Workbench {
       if (!current()) throw StateError('恢复已取消');
       if (member == null) throw TimeoutException('目录仍在核对');
       if (member.key != target.key) throw ReadingRevoked();
-      final page = await api.page(member, 'mode=recent&limit=50');
+      final page = await api.page(
+        member,
+        'mode=recent&limit=50',
+        current: current,
+      );
       result = {'member': member.row, 'page': page};
       if (!current()) throw StateError('恢复已取消');
     }
@@ -279,7 +522,11 @@ extension SessionResume on Workbench {
     }
     if (fresh.binding != binding) {
       // A runtime transition never inherits an old delta or editor scope.
-      final full = await api.page(chat, 'mode=recent&limit=50');
+      final full = await api.page(
+        chat,
+        'mode=recent&limit=50',
+        current: current,
+      );
       if (!current()) throw StateError('恢复已取消');
       final replaced = verify(full);
       if (fresh.binding != replaced.binding) throw ReadingRevoked();
@@ -294,12 +541,27 @@ extension SessionResume on Workbench {
       if (held.isNotEmpty && (merged.wire['unchanged'] as List).isNotEmpty) {
         mark(Stage.deltaHit);
       }
+      if (merged.separateProse != api.separateProse(chat)) {
+        // /session/resume proves the member but cannot negotiate prose.
+        // Verify even an apparently all-public tail before using its older
+        // cursor. A process may first appear on an earlier page.
+        final projected = await api.refreshPage(
+          chat,
+          useDelta ? merged : null,
+          current,
+          retained: held,
+          observe: true,
+        );
+        if (!current()) throw StateError('恢复已取消');
+        if (projected.binding != merged.binding) throw ReadingRevoked();
+        return verify(projected.wire);
+      }
       return merged;
     }
     if (held.isEmpty || !current()) throw ReadingRevoked();
     timing.network.recordResume(held.length, 0);
     mark(Stage.deltaRepair);
-    final full = await api.page(chat, 'mode=recent&limit=50');
+    final full = await api.page(chat, 'mode=recent&limit=50', current: current);
     if (!current()) throw StateError('恢复已取消');
     return RecentDelta.resume(verify(full), const {}) ??
         (throw ReadingRevoked());
@@ -348,14 +610,20 @@ extension SessionResume on Workbench {
     unawaited(requestDirectory());
   }
 
-  Future<void> requestDirectory({bool forAlert = false}) async {
+  Future<void> requestDirectory({
+    bool forAlert = false,
+    bool refreshApps = false,
+  }) async {
     final chat = selected;
-    if (!connected || !forAlert && !_targeted || suspended || pickerPaused) {
+    if (!connected ||
+        !forAlert && !refreshApps && !_targeted ||
+        suspended ||
+        pickerPaused) {
       return;
     }
     final active = _discovering;
     if (active != null) return active;
-    final task = _completeSidebar(api, generation, entry, chat);
+    final task = _completeSidebar(api, generation, entry, chat, refreshApps);
     _discovering = task;
     try {
       await task;
@@ -369,6 +637,7 @@ extension SessionResume on Workbench {
     int ticket,
     Entry? active,
     Chat? chat,
+    bool refreshApps,
   ) async {
     bool current() =>
         !_disposed &&
@@ -394,8 +663,10 @@ extension SessionResume on Workbench {
         entries[index] = active;
       }
       gateway.entries = entries;
+      if (directoryError == '侧栏暂时无法更新') directoryError = '';
       _sidebarChanged();
-      if (current() && _rails.isNotEmpty && chat != null) {
+      // Manual refresh also rechecks the active directory through refreshOnline.
+      if (!refreshApps && current() && _rails.isNotEmpty && chat != null) {
         await _checkDirectory(chat.entry, chat, current, publish: true);
       }
     } catch (e) {

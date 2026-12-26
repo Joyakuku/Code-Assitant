@@ -14,9 +14,7 @@ extension QueueActions on Workbench {
       attachmentsReady(view!, files);
   bool get canCheckMessage =>
       (view?.deep != true || pending.startsWith('send:')) &&
-      RegExp(
-        r'^(send|steer|queue):[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
-      ).hasMatch(pending);
+      pendingAction == PendingAction.send;
 
   Future<MessageQueue> loadQueue(
     Snapshot snapshot,
@@ -63,14 +61,18 @@ extension QueueActions on Workbench {
     if (page.fingerprint != previous.fingerprint) throw StateError('队列已变化，请刷新');
     final key = draftKey, marker = 'change:${uuid.v4()}';
     await io.save('pending:$key', marker);
-    if (ticket != generation ||
+    if (!projectWriteCurrent ||
+        ticket != generation ||
         view?.binding != s.binding ||
         view?.rootWriter != true) {
-      await io.save('pending:$key', null);
+      if (await io.read('pending:$key') == marker) {
+        await io.save('pending:$key', null);
+      }
       throw StateError('会话已变化');
     }
     try {
       final result = await io.request(s.chat.route('message-management'), body);
+      if (!projectWriteCurrent) throw StateError('队列操作待核对');
       final next = MessageQueue(s, result);
       if (!previous.confirms(next, body)) throw StateError('结果待核对');
       await io.save('pending:$key', null);
@@ -132,8 +134,37 @@ extension QueueActions on Workbench {
     }
   }
 
+  bool _nextMatches(NextDraft next) =>
+      session.editor.next == next &&
+      next.text.isNotEmpty &&
+      view != null &&
+      recovery.compose &&
+      pending.isEmpty &&
+      draft.isEmpty &&
+      files.isEmpty &&
+      quotes.items.isEmpty;
+
+  // A rejected or manually unlocked message retains its options. Removing
+  // the plan chip stores an explicit default even in a plan-mode session.
+  bool canUseNextDraft(NextDraft next) =>
+      !busy &&
+      !projectBusy &&
+      _nextMatches(next) &&
+      composition.skills.isEmpty &&
+      !composition.plan(view!);
+
+  Future<void> useNextDraft(NextDraft next) async {
+    if (canUseNextDraft(next)) await _adoptNext(next);
+  }
+
+  Future<void> _adoptNext(NextDraft next) {
+    final text = next.text, selection = next.selection;
+    session.editor.next = NextDraft();
+    return edit(text, selection: selection);
+  }
+
   Future<String> checkMessage() async {
-    final revision = session.editor.revision;
+    final document = session.editor, revision = document.revision;
     if (!canCheckMessage || busy || projectBusy || view == null) {
       throw StateError('无法查询此回执');
     }
@@ -141,6 +172,10 @@ extension QueueActions on Workbench {
     final mode = marker.split(':').first, id = marker.split(':').last;
     void guard() {
       if (generation != ticket ||
+          !connected ||
+          suspended ||
+          pickerPaused ||
+          draftKey != key ||
           pending != marker ||
           view?.binding != s.binding) {
         throw StateError('会话已变化');
@@ -155,7 +190,9 @@ extension QueueActions on Workbench {
       String status;
       if (mode == 'send') {
         final data = await io.request(deliveryPath(fresh, id, api.gatewayId));
-        if (data['account'] != fresh.account || data['deliveryVersion'] != 1) {
+        if (data['account'] != fresh.account ||
+            data['deliveryVersion'] != 1 ||
+            data.containsKey('id') && data['id'] != id) {
           throw StateError('回执身份已变化');
         }
         status = str(data['status']);
@@ -166,8 +203,11 @@ extension QueueActions on Workbench {
         status = messageReceipt(fresh, data, id);
       }
       guard();
+      if (await io.read('pending:$key') != marker) throw StateError('原发送记录已变化');
+      guard();
+      var cleared = false;
       if (acceptedMessage.contains(status)) {
-        await _clearSent(key, ticket, revision);
+        cleared = await _clearSent(key, ticket, revision);
         guard();
       } else if (!rejectedMessage.contains(status)) {
         return status == 'notFound' ? '未找到回执，仍可能已送达' : '结果仍待核对';
@@ -175,6 +215,12 @@ extension QueueActions on Workbench {
       await io.save('pending:$key', null);
       guard();
       pending = '';
+      if (cleared &&
+          session.editor == document &&
+          composition.encoded == null &&
+          _nextMatches(document.next)) {
+        await _adoptNext(document.next);
+      }
       return acceptedMessage.contains(status) ? '网关已接收消息' : '网关没有继续投递，已保留草稿';
     } finally {
       busy = false;

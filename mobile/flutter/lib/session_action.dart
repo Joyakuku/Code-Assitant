@@ -25,12 +25,14 @@ enum SessionAction {
         row['access'] is! Json ||
         access['readOnly'] == true ||
         row['host'] != c.entry.host ||
-        row['archived'] == true ||
         row['temporary'] == true ||
         row['available'] == false ||
         row['readable'] == false ||
         access['readable'] == false) {
       return false;
+    }
+    if (row['archived'] == true || row['archived'] == 1) {
+      return this == archive && _canRestoreCodex(c);
     }
     if (this == pin) return row['bridgePinned'] is bool;
     if (this == rename) return access['canConfigure'] == true;
@@ -47,6 +49,46 @@ enum SessionAction {
     }
     return this != fork || access['canEditMessages'] == true;
   }
+}
+
+bool _canRestoreCodex(Chat chat) {
+  final row = chat.row,
+      access = obj(row['access']),
+      caps = obj(row['capabilities']);
+  if (!chat.entry.codex ||
+      !_id.hasMatch(chat.id) ||
+      row['archived'] != true ||
+      access['readOnly'] != false ||
+      chat.entry.wsl && !chat.entry.matchesWsl(row) ||
+      row['readOnly'] != null && row['readOnly'] != false ||
+      row['capabilities'] != null && row['capabilities'] is! Json ||
+      caps.containsKey('unarchive') && caps['unarchive'] != true ||
+      access.containsKey('canUnarchive') && access['canUnarchive'] != true ||
+      row['attachedParent'] != null ||
+      row['parentId'] != null ||
+      row['attachedParentId'] != null ||
+      [
+        'sideChat',
+        'orphanedSideChat',
+        'running',
+        'notFullyIdle',
+        'awaitingResponse',
+        'pending',
+      ].any((key) => row[key] != null && row[key] != false) ||
+      [
+        'active',
+        'running',
+        'inProgress',
+        'waiting',
+        'awaiting',
+      ].contains(row['status'])) {
+    return false;
+  }
+  for (final name in ['queued', 'requests']) {
+    final items = row[name];
+    if (items != null && (items is! List || items.isNotEmpty)) return false;
+  }
+  return true;
 }
 
 final _id = RegExp(r'^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$');
@@ -76,6 +118,7 @@ String sessionLabel(SessionAction action, Chat c) =>
 class SessionIntent {
   SessionIntent(this.w, this.chat, this.action, {this.sourceValid, this.source})
     : ticket = w.generation,
+      _permit = w.writePermit,
       key = 'session-action:${jsonEncode([w.scope, chat.key])}';
   final Workbench w;
   final bool Function()? sourceValid;
@@ -83,6 +126,7 @@ class SessionIntent {
   final Chat chat;
   final SessionAction action;
   final int ticket;
+  final Object? _permit;
   final String key;
   bool posted = false, consumed = false;
   Json? _preview;
@@ -90,15 +134,38 @@ class SessionIntent {
   List<Json> points = [];
   Json get preview => _preview ?? {};
   bool get current =>
-      w.connected &&
+      _permit != null &&
+      _permit == w.writePermit &&
       w.entry == chat.entry &&
       w.generation == ticket &&
       sourceValid?.call() != false;
   Chat? branch;
   bool get deep => chat.entry.deep;
   String get path => chat.route(action.route);
+  // A rejection can arrive after the final preflight, including on the
+  // mutation itself. Withdraw only the matching reader. Do not acknowledge
+  // or repeat a posted operation whose receipt has not been verified.
+  Future<T> _checked<T>(Future<T> operation, {String? memberId}) async {
+    try {
+      return await operation;
+    } on GatewayHttpFailure catch (failure) {
+      if (failure.denied && current) {
+        final visible = w.view;
+        if (visible != null &&
+            visible.chat.entry == chat.entry &&
+            visible.chat.id == (memberId ?? chat.id)) {
+          w.rejectHistoryRead(ticket, visible.binding, failure);
+        } else {
+          w.rejectUnscopedRead(ticket, failure);
+        }
+      }
+      rethrow;
+    }
+  }
+
   void _active() => _check(
     current &&
+        (chat.row['archived'] != true || w.recovery.compose) &&
         action.allowed(chat) &&
         (deep ? _deepId(chat.id) : _id.hasMatch(chat.id)),
   );
@@ -108,18 +175,33 @@ class SessionIntent {
     final enabled = await w.api.authenticate();
     _active();
     _check(enabled.contains(chat.entry.id));
-    final member = await w.api.member(
-      chat.entry,
-      chat.id,
-      offset: deep ? 0 : w.directoryOffset,
-      archived: chat.row['archived'] == true,
+    final member = await _checked(
+      w.api.member(
+        chat.entry,
+        chat.id,
+        offset: deep ? 0 : w.directoryOffset,
+        archived: chat.row['archived'] == true,
+      ),
     );
     _active();
     _check(member != null && member.key == chat.key && action.allowed(member));
     for (final field in [
       'cwd',
       'origin',
-      if (deep) ...['backend', 'host', 'archived', 'mode', 'connectionState'],
+      if (deep || chat.row['archived'] == true) ...[
+        'backend',
+        'host',
+        'archived',
+        'mode',
+        'connectionState',
+      ],
+      if (chat.row['archived'] == true) ...[
+        'draftAccountIdentity',
+        'projectId',
+        'projectKey',
+        'webProfile',
+        'account',
+      ],
       'owner',
       'provider',
       'auth',
@@ -134,7 +216,7 @@ class SessionIntent {
     // Only a command issued from the active editor has a snapshot to match.
     // Sidebar actions may refer to another conversation entirely.
     if (source != null) {
-      final recent = await w.api.recent(member!);
+      final recent = await _checked(w.api.recent(member!));
       _active();
       _check(
         recent.proof == source!.proof &&
@@ -151,7 +233,7 @@ class SessionIntent {
     _active();
     if (deep) return _inspectDeep(member);
     if (action == SessionAction.fork) {
-      final s = await w.api.recent(member);
+      final s = await _checked(w.api.recent(member));
       _active();
       _check(
         !s.active &&
@@ -181,7 +263,7 @@ class SessionIntent {
     if (action != SessionAction.delete && action != SessionAction.project) {
       return {};
     }
-    final data = await w.io.request(path);
+    final data = await _checked(w.io.request(path));
     _active();
     _check(data['id'] == member.id);
     if (action == SessionAction.project) {
@@ -249,7 +331,8 @@ class SessionIntent {
       final Json body;
       switch (action) {
         case SessionAction.resume:
-          body = {'id': id};
+          if (deep) _check(jsonEncode(preview) == jsonEncode(fresh));
+          body = {'id': id, if (deep) ...fresh};
         case SessionAction.pin:
           body = {'pinned': chat.row['bridgePinned'] != true};
         case SessionAction.rename:
@@ -303,12 +386,13 @@ class SessionIntent {
                   'text': null,
                 };
       }
-      await w.io.save(
-        key,
-        jsonEncode({'id': id, 'action': sessionLabel(action, chat)}),
-      );
-      if (!current) {
-        await w.io.save(key, null);
+      final marker = jsonEncode({
+        'id': id,
+        'action': sessionLabel(action, chat),
+      });
+      await w.io.save(key, marker);
+      if (!current || !w.projectWriteCurrent) {
+        if (await w.io.read(key) == marker) await w.io.save(key, null);
         throw StateError('会话已切换');
       }
       posted = true;
@@ -318,7 +402,7 @@ class SessionIntent {
         await w.io.save(key, null);
         return result;
       }
-      final result = await w.io.request(path, body);
+      final result = await _checked(w.io.request(path, body));
       _active();
       _check(result['host'] == chat.entry.host);
       if (action == SessionAction.fork) {
@@ -337,7 +421,8 @@ class SessionIntent {
           SessionAction.pin => result['bridgePinned'] == body['pinned'],
           SessionAction.rename => result['title'] == body['title'],
           SessionAction.archive =>
-            result['status'] == 'confirmed' && result['archived'] == true,
+            result['status'] == 'confirmed' &&
+                result['archived'] == body['archived'],
           SessionAction.project =>
             result['status'] == 'confirmed' &&
                 result.containsKey('projectId') &&

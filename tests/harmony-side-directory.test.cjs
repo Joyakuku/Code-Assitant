@@ -189,3 +189,68 @@ test('a visible side directory cancels its subscription on transport loss and re
   assert.equal(streams[0].active(),false);assert.equal(streams[1].active(),true);
   panel.aboutToDisappear();
 });
+
+function activeSide(temporary=false) {
+  const rows=[thread('saved'),thread('temp','temporary')];
+  const {panel,calls}=directory(rows);
+  panel.attached=true;panel.bookmark.side={session:temporary?'temp':'saved'};
+  panel.proof={verifiedSession:panel.bookmark.side.session,temporary,sideParent:'parent'};
+  panel.child={cancel(){calls.push('cancel');}};
+  panel.reader={allowsStream:()=>false,sideDirectory:async()=>({items:rows,message:''})};
+  panel.flushChild=async()=>{calls.push('save');return true;};
+  panel.open=async item=>{calls.push('open:'+item.session);};
+  panel.getUIContext=()=>({getPromptAction:()=>({showToast(){}})});
+  return {panel,calls,rows};
+}
+test('P1 75/86/87 switches a verified side only after saving its draft and never creates one on a tab click',async()=>{
+  for(const temp of [false,true]){
+    const {panel,calls}=activeSide(temp);
+    await panel.navigate(temp?'saved':'temporary');
+    assert.deepEqual(calls,['save','cancel',temp?'open:saved':'open:temp']);
+  }
+  const {panel,calls}=activeSide();
+  await panel.navigate('new');assert.equal(panel.options,'new');panel.back();
+  assert.deepEqual(calls,[]);assert.equal(panel.proof.verifiedSession,'saved');
+  panel.flushChild=async()=>false;
+  for(const key of ['list','temporary','create'])await panel.navigate(key);
+  assert.deepEqual(calls,[]);assert.equal(panel.proof.verifiedSession,'saved');
+});
+test('P1 75/135 a stale switch does not close the new side or accept a changed temporary grant',async()=>{
+  for(const mode of ['replaced','hidden','new-version','same-version']){
+    const {panel,calls,rows}=activeSide(true);let release;
+    panel.flushChild=()=>new Promise(resolve=>release=resolve);
+    const waiting=panel.navigate('end');
+    if(mode==='replaced')panel.proof={...panel.proof,verifiedSession:'new'};
+    if(mode==='hidden')panel.presented=false;
+    if(mode==='new-version')rows[1]={...rows[1],closeVersion:'b'.repeat(24)};
+    release(true);await waiting;
+    if(mode==='same-version'){
+      assert.equal(calls[0],'cancel');assert.equal(calls[1][0],'end-temporary');assert.equal(calls[1][1],'temp');
+    }else if(mode==='new-version'){
+      assert.deepEqual(calls,['cancel']);assert.match(panel.error,/已变化/);
+    }else{assert.deepEqual(calls,[]);}
+  }
+});
+test('P1 211/273 an expired temporary chat is not replaced; failed reads preserve the list but revoke actions until refresh',async()=>{
+  const {panel,calls,rows}=activeSide();
+  rows.pop();await panel.navigate('temporary');
+  assert.equal(panel.issue,'expired');assert.equal(panel.options,'');assert.deepEqual(calls,['save','cancel']);
+  panel.reader.sideDirectory=async()=>({items:[],message:'offline'});
+  await panel.list();
+  assert.equal(panel.threads.getData(0).session,'saved');assert.equal(panel.canManage(),false);
+  assert.equal(panel.issue,'interrupted');panel.chooseCreation();assert.equal(panel.options,'');
+  panel.reader.sideDirectory=async()=>({items:rows,message:''});await panel.list();
+  assert.equal(panel.issue,'');assert(panel.canManage());assert.equal(panel.error,'');
+  panel.reader.sideDirectory=async()=>({denied:true});await panel.list();
+  assert.equal(panel.threads.totalCount(),0);assert(!panel.canManage());
+});
+test('P1 212 a read-only side opens explicitly for reading and restoration does not show another sheet',async()=>{
+  for(const resume of [false,true]){
+    const item=thread('saved'),{panel,calls}=directory([item]);
+    panel.bookmark.side={session:'saved'};
+    panel.reader={sideReader:()=>({recent:async()=>({sideParent:'parent',temporary:false,page:{},verifiedSession:'saved',sideEditable:false})})};
+    await panel.open(item,resume);
+    assert.equal(panel.proof.verifiedSession,'saved');
+    assert.equal(panel.issue,resume?'':'readonly');assert.deepEqual(calls,[]);
+  }
+});

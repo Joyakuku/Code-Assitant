@@ -1,5 +1,6 @@
 import '../test/index_preview.dart' show seedLegacy;
 import '../test/device_startup_fixture.dart';
+import 'package:code_assistant/reference_inline.dart';
 import 'package:code_assistant/reading_position.dart';
 import 'package:code_assistant/search_mark.dart';
 import 'package:code_assistant/retained_page.dart';
@@ -300,7 +301,8 @@ void main() {
           expect(find.text('核对列表后再提交'), findsOneWidget);
           await w.disconnect();
         } else {
-          expect(find.text('连接电脑'), findsOneWidget);
+          expect(find.text('添加电脑'), findsOneWidget);
+          expect(find.text('连接电脑'), findsNothing);
           expect(io.attempts, isEmpty);
           expect(io.calls, isEmpty);
         }
@@ -359,7 +361,7 @@ void main() {
     }
 
     io.content = markdownContent;
-    await tap(find.text('notes.md'));
+    await tap(find.byType(InlineDocumentIcon).first);
     expect(find.text('验证步骤', findRichText: true), findsOneWidget);
     await tap(find.text('查看源文件', findRichText: true));
     expect(find.text('  runApp(const Atlas());'), findsOneWidget);
@@ -387,6 +389,7 @@ void main() {
     io.content = base64Decode(samplePng);
     await openSettings(tester);
     await tap(find.text('外观'));
+    await tap(find.text('主题'));
     await tap(find.text('深色'));
     expect(
       tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
@@ -463,6 +466,7 @@ void main() {
     await tap(find.text('取消'));
     expect(io.writes, isEmpty);
     await tap(find.byTooltip('对话工具'));
+    await tap(find.text('工作模式 · 默认'));
     await tap(find.text('计划模式'));
     await tap(find.byTooltip('对话工具'));
     await tap(find.text('选择技能'));
@@ -477,7 +481,9 @@ void main() {
     expect(io.bodies.single['workMode'], 'plan');
     expect(io.bodies.single['skills'], [io.catalog.first['id']]);
     expect(find.text('继续检查'), findsOneWidget);
-    await tester.tap(find.byTooltip('项目工作台'));
+    await tester.tap(find.byTooltip('会话详情与工作区'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('项目文件'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('README.md'));
     await tester.pumpAndSettle();
@@ -537,9 +543,8 @@ void main() {
     expect(find.byType(InputChip), findsNothing);
     io.populate();
     await tap(find.byTooltip('对话工具'));
-    await tap(find.text('消息队列'));
+    await tap(find.text('消息管理'));
     expect(find.text('桌面队列 · 只读'), findsOneWidget);
-    await tap(find.byTooltip('消息操作 · 2'));
     await tap(find.text('上移'));
     expect(io.queued.first['text'], '再检查浅色和深色主题');
     await tester.pageBack();
@@ -588,11 +593,15 @@ void main() {
       expect(find.byType(InteractiveViewer), findsOneWidget);
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tap(find.byTooltip('添加附件'));
+      expect(find.byTooltip('添加附件'), findsNothing);
+      await tap(find.byTooltip('对话工具'));
+      expect(find.text('选择图片'), findsOneWidget);
+      expect(find.text('上传本机文件'), findsNothing);
       expect(find.text('选择文件'), findsNothing);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       await tap(find.byTooltip('对话工具'));
+      await tap(find.text('工作模式 · 默认'));
       await tap(find.text('计划模式'));
       await tap(find.byTooltip('对话工具'));
       await tap(find.text('选择技能'));
@@ -662,7 +671,9 @@ void main() {
     expect(tester.widget<ListTile>(archivedTile).onTap, isNotNull);
     await tester.tap(archivedTile.hitTestable());
     await tester.pumpAndSettle();
-    expect(find.byTooltip('刷新归档'), findsOneWidget, reason: io.reads.toString());
+    final refresh = find.widgetWithText(TextButton, '刷新归档');
+    expect(refresh, findsOneWidget, reason: io.reads.toString());
+    expect(tester.widget<TextButton>(refresh).onPressed, isNotNull);
     await tap(other);
     await tap(find.text('恢复对话'));
     await tap(find.text('恢复'));
@@ -715,7 +726,7 @@ void main() {
       await tap(find.byTooltip('会话详情与工作区'));
       await tap(find.text('侧聊'));
       await tap(find.text('对比两种缓存策略'));
-      await tap(find.text('cache.md'));
+      await tap(find.byType(InlineDocumentIcon).first);
       await tap(find.byTooltip('复制路径'));
       expect(
         (await Clipboard.getData(Clipboard.kTextPlain))?.text,
@@ -751,7 +762,8 @@ void main() {
             .hitTestable(),
         findsOneWidget,
       );
-      await tap(find.byTooltip('搜索侧聊内容'));
+      await tap(find.text('侧聊操作'));
+      await tap(find.text('搜索侧聊内容'));
       await tester.enterText(find.byType(TextField), '更早');
       await tester.pumpAndSettle();
       await tap(find.text('更早的问题', findRichText: true));
@@ -760,8 +772,8 @@ void main() {
         isNotEmpty,
       );
       expect(w.draft, '保留主聊草稿');
-      await tap(find.byTooltip('侧聊消息队列'));
-      await tap(find.byTooltip('消息操作 · 2'));
+      await tap(find.text('侧聊操作'));
+      await tap(find.text('侧聊消息队列'));
       await tap(find.text('上移'));
       expect(io.bodies.single['action'], 'queue-change');
       await back();
@@ -789,12 +801,13 @@ void main() {
       await back();
       io.paged = true;
       await tap(find.text('临时侧聊'));
+      await tap(find.text('新建临时侧聊'));
       await tap(find.text('新建'));
       expect(find.text('临时侧聊 · 结束后清除'), findsOneWidget);
       expect(find.text('展开正文'), findsNothing);
       expect(find.textContaining('继续加载正文'), findsNothing);
       expect(find.textContaining('也能控制内存占用', findRichText: true), findsWidgets);
-      await tap(find.text('cache.md'));
+      await tap(find.byType(InlineDocumentIcon).first);
       expect(find.text('存储位置', findRichText: true), findsOneWidget);
       expect(
         io.calls.where((p) => p.contains('/${SideFixture.created}/files/')),
@@ -816,7 +829,7 @@ void main() {
       );
       await back();
       await tap(find.byTooltip('结束临时侧聊 · 新建的侧聊'));
-      await tap(find.text('结束'));
+      await tap(find.text('结束并清除'));
       expect(find.text('新建的侧聊'), findsNothing);
       expect(w.temporaryDrafts, isEmpty);
       await back();
@@ -1021,6 +1034,7 @@ void main() {
     await tap(find.text('切换电脑'));
     io.calls.clear();
     io.offline = true;
+    await tap(find.byTooltip('电脑操作').first);
     await tap(find.text('离线记录 · studio'));
     await tap(find.text('修复分支切换时的闪烁'));
     await tap(find.text('项目概览.png'));
@@ -1111,6 +1125,7 @@ void main() {
     await returnToChat(tester);
     await openSidebar(tester);
     await tap(find.text('切换电脑'));
+    await tap(find.byTooltip('电脑操作').first);
     await tap(find.text('重命名电脑'));
     await tester.enterText(find.byType(TextFormField), '书房');
     await tap(find.text('保存'));
@@ -1136,19 +1151,24 @@ void main() {
     );
     await tester.pumpAndSettle();
     Future<void> tap(String label) async {
-      final f = find.text(label);
+      final f = label.endsWith('思考与执行')
+          ? find.byKey(ValueKey(label))
+          : find.text(label);
       await tester.ensureVisible(f);
       await tester.tap(f);
       await tester.pumpAndSettle();
     }
 
     expect(find.text('计划记录 · 已完成 3/3'), findsNothing);
-    expect(find.text('本轮变更 · 2 个文件'), findsOneWidget);
+    expect(find.text('已编辑 2 个文件'), findsOneWidget);
+    expect(find.text('projects.dart'), findsOneWidget);
+    expect(find.text('projects_test.dart'), findsOneWidget);
+    expect(find.text('+5 -1'), findsOneWidget);
     await tap('展开思考与执行');
     expect(find.text('计划记录 · 已完成 3/3'), findsOneWidget);
     await tap('收起思考与执行');
     expect(find.text('计划记录 · 已完成 3/3'), findsNothing);
-    await tap('本轮变更 · 2 个文件');
+    await tap('查看变更');
     await tap('lib/projects.dart');
     await tap('继续读取变更');
     expect(find.text('+  final next = await load();'), findsOneWidget);
@@ -1305,7 +1325,37 @@ void main() {
     expect(find.byTooltip('回到最新消息'), findsNothing);
     await tap(find.text('检查了草稿存储逻辑'));
     expect(find.text('flutter test'), findsOneWidget);
-    await tap(find.text('复制输出'));
+    await tap(find.text('flutter test'));
+    expect(find.text('命令详情'), findsOneWidget);
+    await tap(find.textContaining('继续读取步骤'));
+    expect(find.text('运行结果'), findsOneWidget);
+    expect(find.text('复制输出'), findsNothing);
+    final output = find.byWidgetPredicate(
+      (widget) => widget is EditableText && widget.controller.text == '通过 🌙',
+    );
+    await tester.ensureVisible(output);
+    await tester.pumpAndSettle();
+    await tester.longPress(output);
+    await tester.pumpAndSettle();
+    final field = tester.state<EditableTextState>(output);
+    final copy = MaterialLocalizations.of(
+      tester.element(output),
+    ).copyButtonLabel;
+    field.hideToolbar();
+    field.userUpdateTextEditingValue(
+      field.textEditingValue.copyWith(
+        selection: TextSelection(
+          baseOffset: 0,
+          extentOffset: field.textEditingValue.text.length,
+        ),
+      ),
+      SelectionChangedCause.longPress,
+    );
+    await tester.pumpAndSettle();
+    field.showToolbar();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(copy).hitTestable());
+    await tester.pumpAndSettle();
     expect((await Clipboard.getData(Clipboard.kTextPlain))?.text, '通过 🌙');
     await Clipboard.setData(const ClipboardData(text: ''));
     await tester.binding.handlePopRoute();
@@ -1356,7 +1406,11 @@ void main() {
       await tap(find.byTooltip('会话操作 · ${w.chats[1].title}'));
       await tap(find.text('在只读窗口中打开'));
       final window = find.byType(SessionWindow);
-      await tap(find.descendant(of: window, matching: find.text('notes.md')));
+      await tap(
+        find
+            .descendant(of: window, matching: find.byType(InlineDocumentIcon))
+            .first,
+      );
       await tap(find.byTooltip('复制路径'));
       expect(
         (await Clipboard.getData(Clipboard.kTextPlain))?.text,
@@ -1413,21 +1467,26 @@ void main() {
       await w.refresh();
       await t.pumpAndSettle();
       expect(find.text('flutter test'), findsNothing);
-      await t.tap(find.textContaining('展开思考与执行').hitTestable());
+      await t.tap(find.byKey(const ValueKey('展开思考与执行')).hitTestable());
+      await t.pumpAndSettle();
+      expect(find.text('flutter test'), findsNothing);
+      await t.tap(find.byTooltip('展开过程预览').hitTestable());
       await t.pumpAndSettle();
       expect(find.text('flutter test').hitTestable(), findsOneWidget);
-      await t.tap(find.byTooltip('完整详情').hitTestable());
+      expect(find.text('全部通过'), findsNothing);
+      await t.tap(find.text('flutter test').hitTestable());
       await t.pumpAndSettle();
+      expect(find.text('命令详情'), findsOneWidget);
+      expect(find.text('运行结果'), findsOneWidget);
       expect(find.text('全部通过'), findsOneWidget);
-      await t.tap(find.text('输出').hitTestable());
+      expect(find.text('复制输出'), findsNothing);
+      await t.binding.handlePopRoute();
       await t.pumpAndSettle();
       expect(find.text('全部通过'), findsNothing);
       expect(find.text('flutter test'), findsOneWidget);
-      await t.tap(find.text('输出').hitTestable());
+      await t.tap(find.byTooltip('收起过程预览').hitTestable());
       await t.pumpAndSettle();
-      expect(find.text('全部通过'), findsOneWidget);
-      await t.binding.handlePopRoute();
-      await t.pumpAndSettle();
+      expect(find.text('flutter test'), findsNothing);
       expect(w.draft, '保留输入');
       expect(io.writes, isEmpty);
       await t.pumpWidget(const SizedBox.shrink());
@@ -1500,16 +1559,18 @@ void main() {
       expect(workbench.view, isNotNull, reason: workbench.error);
       expect(find.text('复查构建与截图'), findsOneWidget);
       await tap(find.text('复查构建与截图'));
+      await tap(find.text('完整详情'));
       await photo();
       await tap(find.text('查看步骤全文').first);
       await tap(find.textContaining('继续读取步骤'));
       expect(find.text('全部通过 🌙'), findsOneWidget);
-      expect(find.text('复制输出'), findsOneWidget);
+      expect(find.text('运行结果'), findsOneWidget);
+      expect(find.text('复制输出'), findsNothing);
       await back();
       await back();
       io.revealInBody = true;
       io.onlyPicture = true;
-      await tap(find.text('复查构建与截图'));
+      await tap(find.text('完整详情'));
       expect(find.text('验收结果.png'), findsNothing);
       await tap(find.text('查看步骤全文').last);
       await photo();
@@ -1529,6 +1590,7 @@ void main() {
       await tap(find.text('切换电脑'));
       io.calls.clear();
       io.offline = true;
+      await tap(find.byTooltip('电脑操作').first);
       await tap(find.text('离线记录 · studio'));
       await tap(find.text('修复分支切换时的闪烁'));
       expect(find.text('展开执行详情'), findsOneWidget);
@@ -1536,7 +1598,7 @@ void main() {
       await tap(find.byTooltip('查找离线内容'));
       await t.enterText(find.byType(TextField), '全部通过');
       await t.pumpAndSettle();
-      await tap(find.text('执行记录'));
+      await tap(find.textContaining('全部通过', findRichText: true).last);
       expect(find.text('全部通过 🌙').hitTestable(), findsOneWidget);
       expect(
         t.renderObject<SearchPaint>(find.byType(SearchMark)).highlights,
@@ -1580,12 +1642,17 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('工作区'), findsOneWidget);
     expect(io.calls, isEmpty);
+    await t.ensureVisible(find.text('会话详情'));
+    await t.tap(find.text('会话详情'));
+    await t.pumpAndSettle();
     final copy = find.byTooltip('复制会话 ID');
     await t.ensureVisible(copy);
     await t.pumpAndSettle();
     await t.tap(copy.hitTestable());
     await t.pumpAndSettle();
     expect((await Clipboard.getData(Clipboard.kTextPlain))?.text, first);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
     await t.binding.handlePopRoute();
     await t.pumpAndSettle();
     expect(find.text('工作区'), findsNothing);
@@ -1800,7 +1867,7 @@ void main() {
       await t.pumpAndSettle();
       expect(w.selected!.id, second);
       expect(w.pending, startsWith('attach:'));
-      await tap('操作结果待核对 · 不会自动重发');
+      await tap('核对操作');
       await tap('已核对');
       expect(w.pending, isEmpty);
       expect(io.writes, hasLength(2));
@@ -1988,7 +2055,8 @@ void main() {
       await t.pumpWidget(MaterialApp(home: SideConversation(r)));
       await t.pumpAndSettle();
       expect(find.byType(InlineBody), findsOneWidget);
-      expect(find.text('cache.md'), findsOneWidget);
+      expect(find.byType(InlineDocumentIcon), findsOneWidget);
+      expect(find.text('cache.md'), findsNothing);
       expect(io.offsets, [0, io.firstPart.runes.length]);
       await t.tap(find.byTooltip('复制完整答复'));
       await t.pumpAndSettle();
@@ -2281,7 +2349,12 @@ void main() {
         await t.pumpAndSettle();
       }
 
-      await tap(find.byTooltip('新建对话'));
+      Future<void> openCreation() async {
+        await openSidebar(t);
+        await tap(find.byTooltip('新建对话'));
+      }
+
+      await openCreation();
       expect(find.text('Atlas'), findsNWidgets(2));
       await t.enterText(find.byType(TextFormField).last, 'docs');
       await t.pumpAndSettle();
@@ -2291,7 +2364,7 @@ void main() {
       expect(io.bodies.single['project'], 'proj-b');
       final id = await w.creationReceipt(w.entry!);
       expect(id, io.bodies.single['id']);
-      await tap(find.byTooltip('新建对话'));
+      await openCreation();
       expect(find.text('创建'), findsNothing);
       await tap(find.text('已核对会话列表'));
       await tap(find.text('取消'));
@@ -2343,8 +2416,7 @@ void main() {
         }
 
         await tap(find.text('打开队列'));
-        await tap(find.byTooltip('消息操作 · 1').first);
-        await tap(find.text('编辑'));
+        await tap(find.text('编辑').first);
         await t.enterText(find.byType(TextFormField), '核对图片与原文 🎯');
         await t.pumpAndSettle();
         await t.pageBack();
@@ -2434,7 +2506,7 @@ void main() {
         await t.pumpAndSettle();
       }
 
-      await tap(find.text('GPT-5 · high'));
+      await tap(find.text('GPT-5 · 高'));
       expect(find.text('1 / 3'), findsOneWidget);
       final search = find.widgetWithText(TextField, '搜索模型名称或编号');
       await tap(search);
@@ -2459,7 +2531,7 @@ void main() {
         'account': io.account,
       });
       expect(io.catalogReads, hasLength(3));
-      expect(find.text('sample/review · xhigh'), findsOneWidget);
+      expect(find.text('代码审查 · 极高'), findsOneWidget);
       expect(w.pending, isEmpty);
       expect(w.draft, '保留这段草稿');
     } finally {
@@ -2504,7 +2576,8 @@ void main() {
           await t.pumpAndSettle();
         }
 
-        await tap('查看队列与本机记录');
+        await tap('查看队列');
+        await tap('待核对');
         await tap('核对回执');
         expect(find.text('网关已接收'), findsOneWidget);
         expect(await io.read(key), marker);
@@ -2512,7 +2585,14 @@ void main() {
         await tap('取消');
         expect(await io.read(key), marker);
         await tap('忽略本机记录');
-        await tap('忽略记录');
+        final confirm = find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.widgetWithText(FilledButton, '忽略记录'),
+        );
+        await t.ensureVisible(confirm);
+        await t.pumpAndSettle();
+        await t.tap(confirm);
+        await t.pumpAndSettle();
         expect(await io.read(key), isNull);
         expect(
           io.calls.where(
@@ -2570,6 +2650,7 @@ void main() {
           await t.pumpAndSettle();
         }
 
+        await tap(find.byTooltip('电脑操作').first);
         await tap(find.text('离线记录 · studio'));
         await tap(find.text('修复分支切换时的闪烁'));
         await tap(find.text(io.filename));
@@ -2939,7 +3020,8 @@ void main() {
         }
 
         await tap(find.text(record.title));
-        await tap(find.text('查看引用路径'));
+        expect(find.text('查看引用路径'), findsNothing);
+        await tap(find.byType(InlineDocumentIcon).first);
         await tap(find.text('复制路径'));
         expect(
           (await Clipboard.getData(Clipboard.kTextPlain))?.text,
@@ -2947,7 +3029,7 @@ void main() {
         );
         await t.binding.handlePopRoute();
         await t.pumpAndSettle();
-        await tap(find.text('文档', findRichText: true));
+        await tap(find.byType(InlineDocumentIcon).last);
         await tap(find.text('复制路径'));
         expect(
           (await Clipboard.getData(Clipboard.kTextPlain))?.text,
@@ -2999,7 +3081,7 @@ void main() {
         await t.pumpAndSettle();
         expect(find.text('由 ChatGPT 发来'), findsOneWidget);
         expect(find.textContaining('15:42'), findsOneWidget);
-        final file = find.text('notes.md');
+        final file = find.byType(InlineDocumentIcon).first;
         await t.ensureVisible(file);
         await t.pumpAndSettle();
         await t.tap(file);
@@ -3250,7 +3332,8 @@ void main() {
         expect(find.text('main.dart'), findsOneWidget);
       }
 
-      await tap(find.byTooltip('项目工作台'));
+      await tap(find.byTooltip('会话详情与工作区'));
+      await tap(find.text('项目文件'));
       await t.enterText(find.widgetWithText(TextField, '在此目录搜索'), 'README');
       await tap(find.byTooltip('搜索文件'));
       await jump();
@@ -3265,14 +3348,14 @@ void main() {
       expect(find.text('README.md'), findsOneWidget);
       await t.pageBack();
       await t.pumpAndSettle();
-      await tap(find.byTooltip('添加附件'));
+      await tap(find.byTooltip('对话工具'));
       await tap(find.text('引用项目文件'));
       expect(find.byTooltip('上传到项目'), findsNothing);
       await jump();
       await tap(find.text('引用此文件夹'));
       expect(w.files.single.path, 'lib');
       expect(find.widgetWithText(InputChip, 'lib'), findsOneWidget);
-      await tap(find.byTooltip('添加附件'));
+      await tap(find.byTooltip('对话工具'));
       await tap(find.text('引用项目文件'));
       await tap(find.text('lib'));
       await tap(find.text('main.dart'));
@@ -3402,17 +3485,17 @@ void main() {
         );
         await t.pumpAndSettle();
         await tap('本机待发 1 条 · 手动处理');
-        await tap('存入待发');
+        await tap('将当前草稿存入待发');
         expect(await io.read('draft:$key'), isNull);
-        expect(find.text('待发 2 / 2'), findsOneWidget);
-        await tap('编辑待发');
+        expect(find.text('编辑'), findsNWidgets(2));
+        await t.tap(find.text('编辑').last);
+        await t.pumpAndSettle();
         await t.enterText(find.byType(TextField), '修改后的第二条 🐾');
         await t.pumpAndSettle();
         await tap('保存修改');
-        expect(find.text('待发 2 / 2'), findsOneWidget);
-        await tap('上一条');
+        expect(find.text('修改后的第二条 🐾'), findsOneWidget);
         io.lose = true;
-        await tap('发送这条待发');
+        await tap('手动发送');
         expect(io.writes, hasLength(1));
         expect(find.text('核对回执'), findsOneWidget);
         await t.pageBack();
@@ -3431,8 +3514,9 @@ void main() {
         expect(w.outbox.items.single.text, '修改后的第二条 🐾');
         expect(io.writes, hasLength(1));
         expect(io.bodies.single['text'], '第一条');
-        await tap('移除待发');
         await tap('移除');
+        await t.tap(find.text('移除').last);
+        await t.pumpAndSettle();
         expect(await io.read('outbox:$key'), isNull);
         expect(await io.read('draft:$key'), '独立草稿');
         expect(t.takeException(), isNull);
@@ -3527,7 +3611,8 @@ void main() {
         await t.pumpAndSettle();
       }
 
-      await tap(find.byTooltip('项目工作台'));
+      await tap(find.byTooltip('会话详情与工作区'));
+      await tap(find.text('项目文件'));
       final list = find.descendant(
         of: find.byType(ProjectPage),
         matching: find.byType(ListView),
@@ -3579,7 +3664,8 @@ void main() {
         io.calls.where((p) => p.contains('/workspace/git-status')),
         hasLength(2),
       );
-      await tap(find.byTooltip('项目工作台'));
+      await tap(find.byTooltip('会话详情与工作区'));
+      await tap(find.text('项目文件'));
       expect(t.widget<TextField>(search).controller!.text, 'atlas');
       expect(offset(), closeTo(files, 1));
       await tap(find.byTooltip('刷新项目内容'));
@@ -3707,6 +3793,7 @@ void main() {
         await t.pumpAndSettle();
         expect(io.reads, 2);
         for (final temporary in [false, true]) {
+          if (temporary) await tap(find.text('临时侧聊'));
           await tap(find.text(temporary ? '临时验证方案' : io.title));
           expect(io.streams.last.hasListener, false);
           final history = find.descendant(
@@ -3755,7 +3842,12 @@ void main() {
   testWidgets('verified side streams merge bursts and revoke late responses', (
     t,
   ) async {
-    for (final temporary in [false, true]) {
+    for (final (temporary, scoped) in const [
+      (false, true),
+      (true, true),
+      (false, false),
+      (true, false),
+    ]) {
       final io = ChildFeedFixture();
       final w = Workbench(io);
       try {
@@ -3791,16 +3883,33 @@ void main() {
         io.feeds.single.add(null);
         await t.pump(const Duration(milliseconds: 320));
         expect(io.reads, 3);
-        io.feeds.single.addError(GatewayHttpFailure(403));
+        io.feeds.single.addError(
+          GatewayHttpFailure(403, code: scoped ? 'session_denied' : null),
+        );
         await t.pumpAndSettle();
-        expect(find.textContaining('侧聊访问已失效'), findsOneWidget);
+        if (scoped) {
+          expect(find.textContaining('侧聊访问已失效'), findsOneWidget);
+          expect(w.connected, isTrue);
+          expect(w.draft, '主聊独立草稿');
+        } else {
+          expect(find.textContaining('主聊已变化'), findsOneWidget);
+          expect(w.error, contains('访问已失效'));
+          expect(w.connected, isFalse);
+          expect(w.draft, isEmpty);
+          expect(io.vault.values, contains('主聊独立草稿'));
+        }
+        expect(
+          find.textContaining('来自原侧聊的新答复', findRichText: true),
+          findsNothing,
+        );
+        expect(find.textContaining('侧聊未发送'), findsNothing);
         expect(find.byType(TextField), findsNothing);
         gate.complete();
         await t.pumpAndSettle();
         expect(reader.invalid, true);
         expect(reader.messages.single['text'], isNot(io.reply));
         expect(io.feeds.single.hasListener, false);
-        expect(w.draft, '主聊独立草稿');
+        expect(w.draft, scoped ? '主聊独立草稿' : '');
         expect(io.writes, isEmpty);
       } finally {
         await t.pumpWidget(const SizedBox());
@@ -3961,7 +4070,8 @@ void main() {
         io.reject(403);
         await t.pumpAndSettle();
         expect(find.textContaining('访问已失效'), findsOneWidget);
-        expect(find.text('连接电脑'), findsOneWidget);
+        expect(find.byTooltip('故障排查'), findsOneWidget);
+        expect(find.text('选择电脑'), findsOneWidget);
         gate.complete();
         await t.pumpAndSettle();
         expect(w.messages, isEmpty);
@@ -4017,7 +4127,8 @@ void main() {
         await t.pumpAndSettle();
       }
 
-      await tap(find.byTooltip('项目工作台'));
+      await tap(find.byTooltip('会话详情与工作区'));
+      await tap(find.text('项目文件'));
       await tap(find.text('README.md'));
       await tap(find.text('查看入口', findRichText: true));
       expect(find.text('第 2 行'), findsOneWidget);
@@ -4031,7 +4142,8 @@ void main() {
       expect(find.byType(ProjectPage), findsNothing);
       expect(w.draft, '回到原对话');
       io.calls.clear();
-      await tap(find.byTooltip('项目工作台'));
+      await tap(find.byTooltip('会话详情与工作区'));
+      await tap(find.text('项目文件'));
       expect(find.text('第 2 行'), findsOneWidget);
       expect(
         io.calls.where((s) => s.contains('/workspace/preview')),
@@ -4100,6 +4212,7 @@ void main() {
         await tap(find.byTooltip('会话详情与工作区'));
         await tap(find.text('侧聊'));
         for (final temporary in [false, true]) {
+          if (temporary) await tap(find.text('临时侧聊'));
           await tap(find.text(temporary ? '临时验证方案' : io.title));
           expect(io.streams.last.hasListener, false);
           final history = find.descendant(
@@ -4846,7 +4959,7 @@ void main() {
         }
 
         await tap(find.text(entry.title));
-        await tap(find.byTooltip('引用到本机草稿'));
+        await tap(find.byTooltip('更多离线答复操作'));
         await tap(find.text('引用完整答复'));
         await tap(find.byTooltip('本机草稿'));
         expect(find.text('未保存的正文'), findsOneWidget);
@@ -4910,6 +5023,15 @@ void main() {
         expect(await io.read('draft:$key'), '锁定的原文');
         await tap(find.byTooltip('清除锁定账号的离线内容'));
         await tap(find.text('清除离线内容'));
+        // A cleared draft precedes the verified denial marker. The native
+        // worker may still be busy after Flutter has settled its frames.
+        final removed = find.text('已清除锁定账号的离线内容');
+        for (var i = 0; i < 100 && removed.evaluate().isEmpty; i++) {
+          expect(find.text(title), findsNothing);
+          expect(find.textContaining('锁定的原文'), findsNothing);
+          await t.pump(const Duration(milliseconds: 50));
+        }
+        expect(removed, findsOneWidget);
         expect(await io.read('draft:$key'), isNull);
         expect(find.text(host), findsNothing);
         await expectLater(

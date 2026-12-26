@@ -1,10 +1,12 @@
 import { Motion } from './Motion';
+import { EditorCursor } from './EditorCursor';
 import { SketchBoard } from './SketchBoard';
 import { GatewayHttp } from '../services/GatewayHttp';
 import { CommandMenu } from './CommandMenu';
 import { commandName, commandArgument, commandMatches } from '../services/ComposerCommands';
 import { LengthMetrics } from '@kit.ArkUI';
-import { ComposerChoice, ComposerSheetTitle, ComposerSend } from './ComposerControls';
+import { ComposerSheetTitle, ComposerSend, ComposerQuote } from './ComposerControls';
+import { SideChoice } from './SideChoice';
 import { effortName } from '../services/NativeDraft';
 import { ModelPicker } from './ModelPicker';
 import { common } from '@kit.AbilityKit';
@@ -12,7 +14,7 @@ import { SelectedAttachment } from '../services/SelectedAttachment';
 import { DraftFile, ModelCatalog } from '../services/NativeDraft';
 import { SideTransfer } from '../services/SideTransfer';
 import { ArchiveObject } from '../services/OfflineArchive';
-import { ActionButton, ReadingAction } from './ActionButton';
+import { ActionButton } from './ActionButton';
 import { PageMetrics, TypeScale } from './TypeScale';
 
 @Component
@@ -21,6 +23,8 @@ export struct SideComposer {
   acceptPng: (use: (data: ArrayBuffer) => Promise<boolean>) => void = () => {};
   visible: () => boolean = () => false;
   done: (message: string) => void = () => {};
+  registerFollowing?: (adopt: (take: () => boolean) => boolean) => void;
+  followingRoom?: (empty: boolean) => void;
   @Prop paused: boolean = false;
   @Prop resumeAction: string = '';
   @Prop pendingReview: boolean = false;
@@ -28,26 +32,34 @@ export struct SideComposer {
   resumeTap: () => void = () => {};
   @Prop canManage: boolean = false;
   @Prop canStop: boolean = false;
-  manage: () => void = () => {};
+  manage: (section?: string) => void = () => {};
+  @Prop approvals: boolean = false;
+  @Prop questions: boolean = false;
+  sideAction: (action: string) => void = () => {};
+  queryReceipt: () => void = () => {};
+  registerFlush?: (flush: () => Promise<boolean>) => void;
   stop: () => void = () => {};
   writing: (active: boolean) => void = () => {};
   private focused: boolean = false;
   refresh: () => void = () => {};
-  registerInput: (update: (dirty: boolean) => void, quote: (text: string, key: string) => void,
+  registerInput: (update: (dirty: boolean) => void, quote: (text: string, key: string) => boolean,
     back: () => boolean) => void = () => {};
   @State modes: string[] = [];
   @State modelLabel: string = '';
   @State effortLabel: string = '';
   @State uploadAvailable: boolean = false;
   private activity(): void { this.writing(this.focused || this.toolsOpen || this.modelOpen); }
-  private quote(text: string, key: string): void {
-    if (!this.model || !this.active || this.busy || !this.visible()) { return; }
-    if (!text.trim() || text.length > 100000 || this.quotes.length >= 8) {
-      this.notice = '最多引用 8 段，每段不超过 100000 字符'; return;
+  private quote(text: string, key: string): boolean {
+    if (this.paused || !this.model || !this.active || this.busy || this.board || !this.visible()) { return false; }
+    try { this.model.fields.addQuote(text, key, 'codex'); }
+    catch (error) {
+      try { this.getUIContext().getPromptAction().showToast({ message: (error as Error).message }); }
+      catch { /* Selection can disappear with the window. */ }
+      return false;
     }
-    this.model.fields.quotes.push({ 'text': text, 'source': key.slice(0, 500), 'provider': 'codex' } as ArchiveObject);
-    this.quoteVersion++; this.quotes = this.quotes.concat([text]); this.changed();
+    this.quoteVersion++; this.expanded = -1; this.quotes = this.quotes.concat([text]); this.changed();
     try { this.getUIContext().getFocusController().requestFocus('side-draft'); } catch { /* Already retained. */ }
+    return true;
   }
   @State text: string = '';
   @State quotes: string[] = [];
@@ -60,13 +72,15 @@ export struct SideComposer {
     const model = this.model;
     this.modes = model.modes.slice();
     this.modelLabel = model.readModels ? model.currentModel || '模型' : '';
-    this.effortLabel = model.readModels ? effortName(model.currentEffort) || model.currentEffort || '强度' : '';
+    this.effortLabel = model.readModels ? effortName(model.currentEffort) || model.currentEffort || '' : '';
     this.uploadAvailable = model.canUpload;
+    this.followingRoom?.(!this.text && !this.files.length && !this.quotes.length);
     if (this.modelOpen && !model.readModels) { this.closeSheet(); }
   }
   @State notice: string = '';
   @State modelOpen: boolean = false;
   @State toolsOpen: boolean = false;
+  @State attachmentOpen: boolean = false;
   @State board: boolean = false;
   private sourcePng: ArrayBuffer | null = null;
   private leaveBoard: () => void = () => {};
@@ -82,19 +96,49 @@ export struct SideComposer {
   @State effortStep: boolean = false;
   private closeSheet(notify: boolean = true): void {
     if (this.busy) { return; }
-    this.toolsOpen = false; this.modelOpen = false;
+    this.toolsOpen = false; this.modelOpen = false; this.attachmentOpen = false;
     if (notify) { this.activity(); }
   }
   private openTool(tool: string): void {
     if (this.paused) { return; }
     if (!this.active || !this.visible() || this.busy || !this.model) { return; }
     this.closeSheet(false);
-    if (tool === 'tools' && (this.model.canUpload || this.canManage)) { this.toolsOpen = true; }
+    if (tool === 'tools') { this.toolsOpen = true; }
+    else if (tool === 'attachments' && this.model.canUpload) { this.toolsOpen = true; this.attachmentOpen = true; }
     else if (tool === 'upload' && this.model.canUpload) { this.attachment('add'); }
     else if ((tool === 'model' || tool === 'effort') && this.model.readModels && !this.checking) {
       this.effortFirst = tool === 'effort'; this.effortStep = this.effortFirst; this.modelOpen = true;
     }
     this.activity();
+  }
+  private chooseAction(action: string): void {
+    if (!this.active || !this.visible() || !this.model || this.busy || this.paused || !this.toolsOpen || this.attachmentOpen) { return; }
+    this.closeSheet();
+    if (action === 'manage' && this.canManage) { this.manage('gateway'); }
+    else if (action === 'receipt' && this.canManage) { this.queryReceipt(); }
+    else if (action === 'stop' && this.canStop && !this.checking) { this.stop(); }
+    else if (action === 'search' || action === 'approvals' && this.approvals || action === 'questions' && this.questions) {
+      this.sideAction(action);
+    } else if (action === 'review' && this.pendingReview) { this.reviewReturned(); }
+  }
+  private async flushBeforeLeave(): Promise<boolean> {
+    const editor = this.model, ticket = this.generation;
+    if (!editor || !this.active || !this.visible() || this.busy || this.board || this.toolsOpen || this.modelOpen) { return false; }
+    this.busy = true;
+    try {
+      const saved = await editor.save();
+      if (!this.active || ticket !== this.generation || editor !== this.model || !this.visible()) { return false; }
+      this.unsaved = !saved;
+      if (!saved) { this.notice = '尚未保存，请保留正文并核对原侧聊'; }
+      return saved;
+    } finally { if (this.active && editor === this.model) { this.busy = false; } }
+  }
+  private toolsHeight(): number {
+    if (this.modelOpen) { return this.effortStep ? 448 : 324; }
+    if (this.attachmentOpen) { return 208; }
+    return 112 + 52 * (1 + Number(!!this.modelLabel) + Number(this.uploadAvailable) + 2 * Number(this.canManage) +
+      Number(this.approvals) + Number(this.questions) + Number(this.canStop) +
+      Number(this.pendingReview && !this.questions && !this.approvals));
   }
   @State busy: boolean = false;
   preparing: (model: SideTransfer, mode: string) => void = () => {};
@@ -108,11 +152,19 @@ export struct SideComposer {
   private generation: number = 0;
   private selectionTimer: number = -1;
   private controller: TextAreaController = new TextAreaController();
+  private cursor: EditorCursor | null = null;
   aboutToAppear(): void {
     if (!this.model) { return; }
     this.acceptPng(data => this.attachment('add', '', data));
+    this.registerFlush?.(() => this.flushBeforeLeave());
     this.active = true; this.syncFiles(); this.text = this.model.fields.text;
     this.quotes = this.model.fields.quotes.map((q: ArchiveObject) => q['text'] as string);
+    this.registerFollowing?.(take => {
+      const model = this.model;
+      if (!this.active || !model || this.paused || this.text || this.busy || this.unsaved || this.toolsOpen ||
+          this.modelOpen || this.board || !this.visible() || !take()) { return false; }
+      this.text = model.fields.text; this.restore = true; this.changed(); return true;
+    });
     this.registerInput(() => this.syncFiles(), (text, key) => this.quote(text, key), () => {
       if (this.busy) { return true; }
       if (this.modelOpen || this.toolsOpen) { this.closeSheet(); return true; }
@@ -120,23 +172,38 @@ export struct SideComposer {
     });
   }
   aboutToDisappear(): void {
+    this.cursor?.close(); this.cursor = null;
     this.active = false; this.generation++; clearTimeout(this.selectionTimer);
+  }
+  private editorFocused(): void {
+    if (this.active && this.model) {
+      const fields = this.model.fields;
+      if (!this.cursor) { this.cursor = new EditorCursor(); }
+      this.cursor.focus(true, fields, this.controller, () => this.active && this.model?.fields === fields &&
+        this.text === fields.text && !this.busy && !this.board && !this.toolsOpen && !this.modelOpen,
+        () => this.getUIContext().getFocusController().requestFocus('side-draft'));
+    }
+    this.focus();
   }
   private focus(): void {
     this.focused = true; this.activity();
     if (!this.model || !this.restore) { return; }
     this.restore = false;
-    const start = this.model.fields.start, end = this.model.fields.end, ticket = this.generation;
+    const fields = this.model.fields, start = fields.start, end = fields.end, ticket = this.generation;
     this.selectionTimer = setTimeout(() => {
-      if (this.active && ticket === this.generation) { this.controller.setTextSelection(start, end); }
+      if (this.active && this.focused && ticket === this.generation && this.model?.fields === fields &&
+          (!this.cursor || this.cursor.initialSelection())) {
+        this.controller.setTextSelection(Math.min(start, end), Math.max(start, end));
+      }
     }, 0);
   }
   private changed(): void {
     this.generation++;
+    this.followingRoom?.(!this.text && !this.files.length && !this.quotes.length);
     if (!this.unsaved) { this.notice = ''; }
   }
   private remove(index: number): void {
-    if (!this.active || this.busy || !this.model || !this.quotes[index]) { return; }
+    if (this.paused || !this.active || this.busy || !this.model || !this.visible() || !this.quotes[index]) { return; }
     this.model.fields.quotes.splice(index, 1); this.quoteVersion++;
     this.quotes = this.model.fields.quotes.map((q: ArchiveObject) => q['text'] as string);
     this.expanded = -1; this.changed();
@@ -268,7 +335,8 @@ export struct SideComposer {
   @Builder
   private composerSheet() {
     Column() {
-      ComposerSheetTitle({ title: this.modelOpen ? (this.effortStep ? '思考强度' : '选择模型') : '添加附件', available: !this.paused && !this.busy,
+      ComposerSheetTitle({ title: this.modelOpen ? (this.effortStep ? '思考强度' : '选择模型') :
+        this.attachmentOpen ? '添加侧聊附件' : '侧聊操作', available: !this.busy,
         close: () => this.closeSheet() })
       Scroll() {
         Column() {
@@ -278,18 +346,43 @@ export struct SideComposer {
               readModels: this.model.readModels, effortFirst: this.effortFirst, applyLabel: '应用',
               applyModel: (catalog: ModelCatalog, id: string, effort: string) => { this.applyModel(catalog, id, effort); } })
               .enabled(!this.busy)
-          } else if (this.toolsOpen && this.model?.canUpload) {
+          } else if (this.toolsOpen && this.attachmentOpen && this.model?.canUpload) {
             ActionButton({ label: '草图绘制', secondary: true, quiet: true,
                 available: this.files.length < 10 && this.model.remainingBytes() > 0, action: () => this.beginBoard(null) })
             ActionButton({ label: '上传本机文件', secondary: true, quiet: true,
               available: !this.paused && !this.busy && this.files.length < 10 && this.model.remainingBytes() > 0,
               action: () => this.openTool('upload') })
+          } else if (this.toolsOpen && !this.attachmentOpen) {
+            if (this.modelLabel) {
+              SideChoice({ title: '侧聊模型和思考强度', icon: $r('sys.symbol.gearshape'),
+                detail: this.modelLabel + (this.effortLabel ? ' · ' + this.effortLabel : ''),
+                available: !this.checking, action: () => this.openTool('model') })
+            }
+            SideChoice({ title: '搜索侧聊内容', icon: $r('sys.symbol.magnifyingglass'), action: () => this.chooseAction('search') })
+            if (this.uploadAvailable) {
+              SideChoice({ title: '添加侧聊附件', icon: $r('sys.symbol.link'), action: () => this.openTool('attachments') })
+            }
+            if (this.canManage) {
+              SideChoice({ title: '侧聊消息队列', icon: $r('sys.symbol.ellipsis_bubble'), action: () => this.chooseAction('manage') })
+            }
+            if (this.approvals) {
+              SideChoice({ title: '查看侧聊审批', icon: $r('sys.symbol.list_bullet'), action: () => this.chooseAction('approvals') })
+            }
+            if (this.questions) {
+              SideChoice({ title: '回答侧聊问题', icon: $r('sys.symbol.square_and_pencil'), action: () => this.chooseAction('questions') })
+            }
+            if (this.pendingReview && !this.questions && !this.approvals) {
+              SideChoice({ title: '查看待回答的问题或审批', icon: $r('sys.symbol.bell'), action: () => this.chooseAction('review') })
+            }
+            if (this.canManage) {
+              SideChoice({ title: '查询侧聊发送回执', icon: $r('sys.symbol.arrow_clockwise'), action: () => this.chooseAction('receipt') })
+            }
+            if (this.canStop) {
+              SideChoice({ title: '停止侧聊任务', icon: $r('sys.symbol.xmark'),
+                available: !this.checking, action: () => this.chooseAction('stop') })
+            }
           }
-          if (this.toolsOpen && this.canManage) {
-            ActionButton({ label: '消息管理', secondary: true, quiet: true,
-              action: () => { this.closeSheet(false); this.manage(); this.activity(); } })
-          }
-        }.width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: PageMetrics.inset })
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: PageMetrics.inset }).enabled(!this.paused && !this.busy)
       }.layoutWeight(1).width('100%').align(Alignment.TopStart)
     }.height('100%').width('100%').padding({ left: PageMetrics.group, right: PageMetrics.group })
   }
@@ -298,18 +391,19 @@ export struct SideComposer {
     if (this.text.startsWith('/') && commandName(this.text)) {
       ActionButton({ label: '打开', secondary: true, available: !this.paused && !this.busy && !this.checking,
         action: () => this.chooseCommand(commandName(this.text), this.text) })
-    } else if (this.model && !this.checking && this.modes.includes('send')) {
-      ComposerSend({ available: this.text !== '/' && !this.busy && (!!this.text.trim() || !!this.quotes.length || !!this.files.length),
+    } else if (this.model && this.modes.includes('send')) {
+      ComposerSend({ available: this.text !== '/' && !this.busy && !this.checking &&
+        (!!this.text.trim() || !!this.quotes.length || !!this.files.length),
         action: () => { this.finish('send'); } })
-    } else if (this.model && !this.checking && this.modes.length &&
-        (!!this.text.trim() || !!this.quotes.length || !!this.files.length)) {
-      Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End, space: { main: LengthMetrics.vp(PageMetrics.pair) } }) {
-        ForEach(this.modes, (mode: string) => {
-          ActionButton({ label: mode === 'queue' ? '排队发送' : '补充当前任务',
-            secondary: mode === 'steer', available: !this.paused && !this.busy, action: () => { this.finish(mode); } })
-        }, (mode: string) => mode)
-      }.width('100%')
     }
+  }
+  @Builder
+  private quickAction(title: string, enabled: boolean, run: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Text(title).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.link'))
+    }.constraintSize({ minHeight: PageMetrics.touch }).backgroundColor(Color.Transparent)
+      .padding({ left: PageMetrics.control, right: PageMetrics.control }).enabled(enabled)
+      .accessibilityText(title).onClick(() => { if (enabled) { run(); } })
   }
   build() {
     Scroll() {
@@ -321,77 +415,70 @@ export struct SideComposer {
         if (this.notice) {
           Text(this.notice).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine).fontColor($r('app.color.danger')).wordBreak(WordBreak.BREAK_ALL)
         }
+        if (this.quotes.length) {
+          Scroll() {
+            Column() {
+              ForEach(this.quotes, (quote: string, index: number) => {
+                ComposerQuote({ numberLabel: index + 1, text: quote, expanded: this.expanded === index,
+                  removable: !this.paused && !this.busy,
+                  toggle: () => { this.expanded = index === this.expanded ? -1 : index; },
+                  remove: () => { if (this.quotes[index] === quote) { this.remove(index); } } })
+              }, (_quote: string, index: number) => String(this.quoteVersion) + ':' + String(index))
+            }.width('100%')
+          }.width('100%').constraintSize({ maxHeight: '22%' }).align(Alignment.TopStart)
+        }
         if (!this.paused && this.commandRows().length) {
           CommandMenu({ names: this.commandRows(), query: this.text, choose: (name, query) => this.chooseCommand(name, query) })
         }
-        Column() {
-          TextArea({ text: this.text, controller: this.controller, placeholder: this.paused ? '正在恢复连接，可继续撰写' : '回复侧聊' })
-            .id('side-draft').maxLength(100000).width('100%').constraintSize({ minHeight: PageMetrics.touch, maxHeight: PageMetrics.editorLimit })
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+          this.quickAction('侧聊操作', !this.paused && !this.busy, () => this.openTool('tools'))
+          ForEach(this.modes.filter(mode => mode === 'queue' || mode === 'steer'), (mode: string) => {
+            this.quickAction(mode === 'queue' ? '排队发送' : '补充当前任务',
+              !this.paused && !this.busy && !this.checking && this.text !== '/' &&
+              (!!this.text.trim() || !!this.quotes.length || !!this.files.length), () => { this.finish(mode); })
+          }, (mode: string) => mode)
+        }.width('100%')
+        Row({ space: PageMetrics.pair }) {
+          TextArea({ text: this.text, controller: this.controller, placeholder: '撰写侧聊消息' })
+            .id('side-draft').maxLength(100000).layoutWeight(1).constraintSize({ minHeight: PageMetrics.touch, maxHeight: PageMetrics.editorLimit })
             .animation(Motion.timing(Motion.press))
             .padding({ left: PageMetrics.group, right: PageMetrics.group, top: PageMetrics.control, bottom: PageMetrics.control })
             .fontSize(TypeScale.body).lineHeight(TypeScale.compactLine).fontColor($r('app.color.ink'))
-            .placeholderColor($r('app.color.subtle')).caretColor($r('app.color.accent')).backgroundColor(Color.Transparent)
+            .placeholderColor($r('app.color.subtle')).caretColor($r('app.color.accent')).backgroundColor($r('app.color.panel'))
+            .borderWidth(1).borderColor($r('app.color.separator')).borderRadius(PageMetrics.inset)
             .enabled(!this.busy).enterKeyType(EnterKeyType.NEW_LINE)
-            .accessibilityText('回复侧聊，回车换行').onFocus(() => this.focus())
-            .onBlur(() => { this.focused = false; this.activity(); })
-            .onChange((text: string) => {
+            .accessibilityText('撰写侧聊消息，回车换行').onFocus(() => this.editorFocused())
+            .onBlur(() => { clearTimeout(this.selectionTimer); this.cursor?.blur(); this.focused = false; this.activity(); })
+            .onTouch((event: TouchEvent) => { if (event.type === TouchType.Down) { this.cursor?.touch(); } })
+            .onEditChange((editing: boolean) => { if (!editing) { this.cursor?.stopEditing(); } })
+            .onChange((text: string, preview?: PreviewText) => {
+              this.cursor?.edit(this.text !== text, preview);
               if (!this.active || !this.model || this.busy || this.text === text) { return; }
               this.text = text; this.model.fields.text = text;
               this.model.fields.select(this.model.fields.start, this.model.fields.end); this.changed();
             })
             .onTextSelectionChange((start: number, end: number) => {
               if (!this.active || !this.model || this.busy || start < 0 || end < 0) { return; }
+              if (this.cursor && !this.cursor.selection(start, end)) { return; }
               const fields = this.model.fields;
               if (fields.start !== start || fields.end !== end) { fields.select(start, end); this.changed(); }
             })
-          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, space: { main: LengthMetrics.vp(2) } }) {
-            if (this.uploadAvailable || this.canManage) {
-              ReadingAction({ label: '添加附件与工具', icon: $r('sys.symbol.plus'), available: !this.paused && !this.busy,
-                action: () => this.openTool('tools') })
-            }
-            if (this.modelLabel && !this.checking) {
-              ComposerChoice({ label: '选择侧聊模型', text: this.modelLabel, available: !this.paused && !this.busy,
-                action: () => this.openTool('model') })
-              ComposerChoice({ label: '思考强度', text: this.effortLabel,
-                available: !this.paused && !this.busy, action: () => this.openTool('effort') })
-            }
-            if (this.pendingReview && !this.paused) {
-              ActionButton({ label: '查看', quiet: true, secondary: true, action: this.reviewReturned })
-                .accessibilityText('查看待回答的问题或审批')
-            }
-            Blank().flexGrow(1)
-            if (!this.paused && this.canStop && !this.text.trim() && !this.quotes.length && !this.files.length) {
-              ActionButton({ label: '停止', danger: true, quiet: true, action: this.stop })
-            }
-            if (this.paused) {
+          if (this.paused) {
+            if (this.resumeAction) {
               Button(this.resumeAction).fontSize(TypeScale.note).fontColor($r('app.color.accent'))
-                .backgroundColor(Color.Transparent).width(PageMetrics.touch).height(PageMetrics.touch)
+                .backgroundColor(Color.Transparent).constraintSize({ minWidth: PageMetrics.touch, minHeight: PageMetrics.touch })
                 .padding(0).onClick(this.resumeTap)
-            } else { this.onlineActions() }
-          }.width('100%').padding({ left: PageMetrics.small, right: PageMetrics.pair, bottom: PageMetrics.pair })
-        }.width('100%').backgroundColor($r('app.color.composer')).borderRadius(PageMetrics.inset)
-        .borderWidth(1).borderColor($r('app.color.separator'))
+            } else { ComposerSend({ available: false, recovering: true }) }
+          } else { this.onlineActions() }
+        }.width('100%').alignItems(VerticalAlign.Bottom)
           .bindContentCover(this.board, this.drawing(), {
             enableSafeArea: true, backgroundColor: $r('app.color.paper'), transition: Motion.enter(Motion.cover, 0, 18),
             onWillDismiss: () => this.leaveBoard(), onDisappear: () => this.closeBoard()
           })
           .bindSheet(this.toolsOpen || this.modelOpen, this.composerSheet(), {
-            height: this.modelOpen ? (this.effortStep ? 448 : 324) : 112 + 56 * (2 * Number(this.uploadAvailable) + Number(this.canManage)), showClose: false, dragBar: false, backgroundColor: $r('app.color.paper'),
+            height: this.toolsHeight(), showClose: false, dragBar: false, backgroundColor: $r('app.color.paper'),
             onWillDismiss: (request: DismissSheetAction) => { if (!this.busy) { this.closeSheet(); request.dismiss(); } }
           })
-        ForEach(this.quotes, (quote: string, index: number) => {
-          Column({ space: PageMetrics.pair }) {
-            Text(this.expanded === index ? quote : quote.slice(0, /[\uD800-\uDBFF]/.test(quote.charAt(159)) ? 159 : 160)).fontSize(TypeScale.note).lineHeight(TypeScale.noteLine)
-              .fontColor($r('app.color.subtle')).wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
-            Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(PageMetrics.pair), cross: LengthMetrics.vp(PageMetrics.pair) } }) {
-              if (quote.length > 160) {
-                ActionButton({ label: this.expanded === index ? '收起引用' : '展开引用', secondary: true,
-                  action: () => { this.expanded = this.expanded === index ? -1 : index; } })
-              }
-              ActionButton({ label: '移除引用', secondary: true, quiet: true, available: !this.paused && !this.busy, action: () => { this.remove(index); } })
-            }.width('100%')
-          }.width('100%').alignItems(HorizontalAlign.Start)
-        }, (quote: string, index: number) => String(index) + '-' + this.quoteVersion)
         if (this.progress) {
           LoadingProgress().width(18).height(18).color($r('app.color.accent')).accessibilityLevel('no')
             .transition(Motion.enter(Motion.selection))

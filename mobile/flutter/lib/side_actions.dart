@@ -55,6 +55,31 @@ extension SideQueue on SideReader {
     );
   });
 
+  String pendingLabel(String marker) {
+    try {
+      final record = obj(jsonDecode(marker));
+      if (_id.hasMatch(str(record['id']))) {
+        switch (record['action']) {
+          case 'model-choice':
+            return '侧聊模型结果待核对';
+          case 'reply-request':
+            return '侧聊审批或回答待核对';
+          case 'interrupt-turn':
+            return '侧聊停止结果待确认';
+          case 'queue-change':
+            return '侧聊队列操作待核对';
+          case 'send':
+          case 'steer':
+          case 'queue':
+            return '侧聊发送结果待确认';
+        }
+      }
+    } catch (_) {
+      // Unsupported or older local records stay locked for manual review.
+    }
+    return '侧聊操作待核对';
+  }
+
   bool canCheck(String marker) {
     try {
       final m = obj(jsonDecode(marker));
@@ -228,7 +253,11 @@ extension SideFiles on SideReader {
         "${thread.parent.route('draft-upload')}&version=$version&id=${f.id}&child=${thread.chat.id}&temporary=${thread.temporary}";
     if (bytes != null) await saveFiles([...files, f]);
     guard();
-    _check(files.contains(f) && view?.proof == v.proof);
+    _check(
+      files.contains(f) &&
+          view?.proof == v.proof &&
+          (bytes == null || w.projectWriteCurrent),
+    );
     try {
       final data = bytes == null
           ? await w.io.request(path)

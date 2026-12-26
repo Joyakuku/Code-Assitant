@@ -8,6 +8,10 @@ Status: implemented
 
 ## Decision
 
+独立插件 v2 给出显式的发送和乐观锁能力。两端在同一网关、目标会话、目录和账号核对完成后才启用文字发送。普通手动档案使用现有投递回执，声明了锁或带有旧 Web 状态的档案还需要完整的版本证据，冲突时关闭写入。把版本必填应用于所有档案会使普通手动接入失去输入能力。通过附件权限推断新协议可发送会放宽授权。项目新建单独读取目录的创建能力，空会话依靠服务端历史完整标记。下文记载 Web 档案的专有行为。
+
+参见[鸿蒙会话核对](../../../../mobile/harmony/entry/src/main/ets/services/OnlineReader.ets)与[安卓会话核对](../../../../mobile/flutter/lib/gateway.dart)。2026-12-26 已验证安卓模拟器合成草稿、鸿蒙真机普通手动档案的输入区及新建页。真实发送和真实带锁档案升级待验。
+
 继续走[个人私网](2026-12-13-private-only.md)与已认证的本机回环插件。手动绑定 web 档案，保留电脑端对进程和账号的管理权。遵循[独立插件源码边界](https://github.com/Joyakuku/codex-mobile-bridge/blob/4419d1ad3a3d73db5b8526401a8e4d57dabb3ca6/.agents/notes/implemented/architecture/2026-10-29-dsh-plugin-source-boundary.md)与[安装来源登记](https://github.com/Joyakuku/codex-mobile-bridge/blob/4419d1ad3a3d73db5b8526401a8e4d57dabb3ca6/.agents/notes/implemented/architecture/2026-12-09-dsh-installation-provenance.md)。在协议 11 上增加可探测的 webProtocol，缺少原生状态的档案不显示新版操作。
 
 历史以原生分页为准。当前会话按需观察 follow 和 control，版本缺口结束本次观察，下次从新基线开始。停止只针对重新核对过的当前轮次，编辑和插话同时核对条目摘要。Jobs 输出使用 readAt，保留模型读取位置。写入身份由绑定实例、渠道和配置摘要确定。发送沿用原投递回执，其余控制在加密记录中先登记请求，回执不明不自动重放。

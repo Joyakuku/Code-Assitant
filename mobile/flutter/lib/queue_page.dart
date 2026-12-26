@@ -1,8 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'answer_controls.dart' show noticeAnswer;
 import 'composer.dart';
+import 'input_choices.dart';
+import 'outbox_page.dart';
+import 'pending_action.dart';
 import 'queue_journal.dart';
 import 'side_chat.dart';
+import 'slash_input.dart';
 import 'package:flutter/material.dart';
 import 'dialogs.dart';
 import 'gateway.dart';
@@ -10,17 +15,58 @@ import 'message_queue.dart';
 import 'workbench.dart';
 import 'transport.dart';
 
+enum MessageSection { queue, local, review }
+
+Future<void> showMessageManager(
+  BuildContext context,
+  Workbench w,
+  Snapshot snapshot,
+  int ticket, {
+  MessageSection section = MessageSection.queue,
+}) async {
+  if (w.generation != ticket ||
+      !w.connected ||
+      w.view?.binding != snapshot.binding ||
+      w.suspended ||
+      w.pickerPaused ||
+      w.busy ||
+      w.projectBusy) {
+    return;
+  }
+  if (!snapshot.rootWriter || w.view?.rootWriter != true) {
+    if (section == MessageSection.local &&
+        (snapshot.writable || w.outbox.occupied)) {
+      await showOutbox(context, w);
+    }
+    return;
+  }
+  FocusScope.of(context).unfocus();
+  await Navigator.push<void>(
+    context,
+    MaterialPageRoute(
+      builder: (_) => QueuePage(w, snapshot, ticket, section: section),
+    ),
+  );
+}
+
 class QueuePage extends StatefulWidget {
-  const QueuePage(this.w, this.snapshot, this.ticket, {super.key})
-    : resumedSide = null,
-      reader = null,
-      shown = null;
+  const QueuePage(
+    this.w,
+    this.snapshot,
+    this.ticket, {
+    this.section = MessageSection.queue,
+    super.key,
+  }) : resumedSide = null,
+       reader = null,
+       shown = null;
   QueuePage.side(SideReader side, SideView view, {this.resumedSide, super.key})
-    : reader = side,
+    : section = MessageSection.queue,
+      reader = side,
       shown = view,
       w = side.w,
       snapshot = side.space.root,
       ticket = side.space.ticket;
+  final MessageSection section;
   final ValueNotifier<SideReader?>? resumedSide;
   final SideReader? reader;
   final SideView? shown;
@@ -39,6 +85,26 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   late int activeTicket = widget.ticket;
   late Snapshot activeSnapshot = widget.snapshot;
   late final String originalKey;
+  late MessageSection section = widget.section;
+  bool get switchingAllowed =>
+      current &&
+      !editing &&
+      !loading &&
+      !saving &&
+      !submitting &&
+      !w.busy &&
+      !w.projectBusy;
+  void selectSection(MessageSection next) {
+    if (!switchingAllowed || next == section) return;
+    stopObservation();
+    setState(() {
+      section = next;
+      reviewedMarker = reviewedStatus = null;
+      note = '';
+    });
+    if (next != MessageSection.local) load();
+  }
+
   void resumeQueue() {
     if (activeTicket == w.generation ||
         !w.resumedTarget(originalKey) ||
@@ -68,7 +134,7 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
     reviewedMarker = reviewedStatus = null;
     foregroundRevision++;
     missed = true;
-    if (loading || page == null) {
+    if (section != MessageSection.local && (loading || page == null)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && current) load();
       });
@@ -83,6 +149,7 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
 
   bool get eligible =>
       mounted &&
+      section == MessageSection.queue &&
       current &&
       foreground &&
       visible &&
@@ -670,7 +737,11 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
       side?.thread.temporary == true,
       () => mounted && current,
     );
-    load();
+    if (section == MessageSection.local) {
+      loading = false;
+    } else {
+      load();
+    }
   }
 
   Future<void> load([String notice = '']) async {
@@ -686,6 +757,7 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
       await journal.restore();
       if (!mounted || !current || generation != w.generation) return;
       localText = journal.text;
+      if (editing) section = MessageSection.queue;
       editEpoch++;
       final side = activeSide;
       if (side == null) {
@@ -780,28 +852,59 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
       },
       if (row.kind == 'unknown') 'ignore': '忽略记录',
     };
-    return ListTile(
-      leading: Text('${index + 1}'),
-      title: Text(row.summary, maxLines: 4, overflow: TextOverflow.ellipsis),
-      subtitle: row.attachments.isEmpty
-          ? null
-          : Text(row.attachments.join(' · ')),
-      onTap: () => details(
-        row.kind == 'desktop' ? '桌面排队消息' : '消息详情',
-        [row.text, ...row.attachments].join('\n'),
-      ),
-      trailing: actions.isEmpty
-          ? null
-          : PopupMenuButton<String>(
-              tooltip: '消息操作 · ${index + 1}',
-              enabled:
-                  !editing && !loading && !w.busy && !w.projectBusy && !locked,
-              onSelected: (op) => change(row, op),
-              itemBuilder: (_) => [
-                for (final a in actions.entries)
-                  PopupMenuItem(value: a.key, child: Text(a.value)),
+    final enabled =
+        !editing && !loading && !w.busy && !w.projectBusy && !locked;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ListTile(
+            minTileHeight: 44,
+            contentPadding: EdgeInsets.zero,
+            horizontalTitleGap: 0,
+            minLeadingWidth: 20,
+            leading: const Icon(Icons.arrow_right, size: 20),
+            title: Text(
+              row.summary,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: row.attachments.isEmpty
+                ? null
+                : Text(row.attachments.join(' · ')),
+            onTap: () => details(
+              row.kind == 'desktop' ? '桌面排队消息' : '消息详情',
+              [row.text, ...row.attachments].join('\n'),
+            ),
+          ),
+          if (actions.isNotEmpty)
+            Wrap(
+              children: [
+                for (final action in actions.entries)
+                  TextButton(
+                    key: ValueKey((row.kind, index, action.key)),
+                    onPressed: enabled ? () => change(row, action.key) : null,
+                    child: Text(action.value),
+                  ),
               ],
             ),
+          const Divider(height: 1),
+        ],
+      ),
+    );
+  }
+
+  Widget pendingReview() {
+    final marker = localMarker;
+    if (marker != null && page != null) return localReceipt(marker);
+    final kind = w.pendingAction;
+    return ListTile(
+      title: Text(kind.title),
+      subtitle: Text(kind.note),
+      onTap: w.busy || w.projectBusy || loading
+          ? null
+          : () => inspectPending(context, w, queueShown: true),
     );
   }
 
@@ -826,24 +929,25 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
         },
         child: Scaffold(
           appBar: AppBar(
-            title: Text(activeSide == null ? '消息队列' : '侧聊消息队列'),
+            title: Text(activeSide == null ? '消息管理' : '侧聊消息队列'),
             actions: [
-              IconButton(
-                tooltip: '刷新队列',
-                onPressed: !current || loading || saving || submitting
-                    ? null
-                    : () async {
-                        if (dirty) {
-                          setState(() => saving = true);
-                          await flush();
-                          if (!mounted) return;
-                          setState(() => saving = false);
-                          if (dirty) return;
-                        }
-                        if (current) await load();
-                      },
-                icon: const Icon(Icons.refresh),
-              ),
+              if (section != MessageSection.local)
+                IconButton(
+                  tooltip: '刷新队列',
+                  onPressed: !current || loading || saving || submitting
+                      ? null
+                      : () async {
+                          if (dirty) {
+                            setState(() => saving = true);
+                            await flush();
+                            if (!mounted) return;
+                            setState(() => saving = false);
+                            if (dirty) return;
+                          }
+                          if (current) await load();
+                        },
+                  icon: const Icon(Icons.refresh),
+                ),
             ],
           ),
           body: Visibility(
@@ -852,44 +956,140 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
             child: !current && !checking
                 ? const Center(child: Text('已离开原会话'))
                 : SafeArea(
-                    child: ListView(
-                      controller: scroll,
+                    child: Column(
                       children: [
-                        if (loading) const LinearProgressIndicator(),
-                        if (note.isNotEmpty) ListTile(title: Text(note)),
-                        if (interrupted && !editing)
-                          ListTile(
-                            leading: const Icon(Icons.sync_problem_outlined),
-                            title: const Text('队列更新中断，正在显示上次结果'),
-                            subtitle: Text(
-                              periodic ? '可手动刷新，稍后也会自动重试' : '请手动刷新队列',
-                            ),
+                        if (activeSide == null)
+                          InputChoices(
+                            const {
+                              MessageSection.queue: '网关待发送',
+                              MessageSection.local: '本机待发',
+                              MessageSection.review: '待核对',
+                            },
+                            section,
+                            switchingAllowed ? selectSection : null,
                           ),
-                        if (!denied && editing) editor(),
-                        if (activeSide?.thread.temporary == true)
-                          const ListTile(title: Text('临时队列随侧聊结束或网关重启而清除。')),
-                        if (data != null && localMarker != null)
-                          localReceipt(localMarker!)
-                        else if (!denied && locked)
-                          const ListTile(
-                            leading: Icon(Icons.info_outline),
-                            title: Text('上次操作待核对，暂时只能查看'),
-                          ),
-                        if (data != null) ...[
-                          header('等待发送 · ${data.queued.length}'),
-                          if (data.queued.isEmpty)
-                            const ListTile(title: Text('没有排队消息')),
-                          for (final (i, row) in data.queued.indexed)
-                            item(row, i),
-                          if (data.unknown.isNotEmpty) header('发送结果待确认'),
-                          for (final (i, row) in data.unknown.indexed)
-                            item(row, i),
-                          if (data.desktopUnavailable)
-                            const ListTile(title: Text('桌面队列暂时不可用')),
-                          if (data.desktop.isNotEmpty) header('桌面队列 · 只读'),
-                          for (final (i, row) in data.desktop.indexed)
-                            item(row, i),
-                        ],
+                        Expanded(
+                          child: section == MessageSection.local
+                              ? OutboxBody(
+                                  w,
+                                  activeTicket,
+                                  originalKey,
+                                  embedded: true,
+                                )
+                              : ListView(
+                                  controller: scroll,
+                                  children: [
+                                    if (loading)
+                                      const LinearProgressIndicator(),
+                                    if (note.isNotEmpty)
+                                      ListTile(title: Text(note)),
+                                    if (interrupted && !editing)
+                                      ListTile(
+                                        leading: const Icon(
+                                          Icons.sync_problem_outlined,
+                                        ),
+                                        title: const Text('队列更新中断，正在显示上次结果'),
+                                        subtitle: Text(
+                                          periodic
+                                              ? '可手动刷新，稍后也会自动重试'
+                                              : '请手动刷新队列',
+                                        ),
+                                      ),
+                                    if (!denied && editing) editor(),
+                                    if (activeSide?.thread.temporary == true)
+                                      const ListTile(
+                                        title: Text('临时队列随侧聊结束或网关重启而清除。'),
+                                      ),
+                                    if (section == MessageSection.review) ...[
+                                      if (!denied && w.pending.isNotEmpty)
+                                        pendingReview(),
+                                      if (data != null && !denied) ...[
+                                        if (w.pending.isEmpty &&
+                                            data.unknown.isEmpty)
+                                          const ListTile(
+                                            title: Text('没有待核对记录'),
+                                          ),
+                                        for (final (i, row)
+                                            in data.unknown.indexed)
+                                          item(row, i),
+                                      ],
+                                    ] else ...[
+                                      if (activeSide != null &&
+                                          data != null &&
+                                          localMarker != null)
+                                        localReceipt(localMarker!)
+                                      else if (!denied && locked)
+                                        ListTile(
+                                          leading: const Icon(
+                                            Icons.info_outline,
+                                          ),
+                                          title: const Text('上次操作待核对，暂时只能查看'),
+                                          trailing:
+                                              activeSide != null ||
+                                                  localMarker == null ||
+                                                  w.messageText.isEmpty ||
+                                                  denied ||
+                                                  data == null
+                                              ? null
+                                              : TextButton(
+                                                  onPressed: () {
+                                                    final marker = localMarker;
+                                                    final text = w.messageText;
+                                                    details(
+                                                      '当前草稿',
+                                                      text,
+                                                      stillValid: () =>
+                                                          marker ==
+                                                              localMarker &&
+                                                          text == w.messageText,
+                                                    );
+                                                  },
+                                                  child: const Text('查看全文'),
+                                                ),
+                                          onTap:
+                                              activeSide == null &&
+                                                  switchingAllowed
+                                              ? () => selectSection(
+                                                  MessageSection.review,
+                                                )
+                                              : null,
+                                        ),
+                                      if (data != null) ...[
+                                        header('等待发送 · ${data.queued.length}'),
+                                        if (data.queued.isEmpty)
+                                          const ListTile(title: Text('没有排队消息')),
+                                        for (final (i, row)
+                                            in data.queued.indexed)
+                                          item(row, i),
+                                        if (data.queued.isNotEmpty)
+                                          const Padding(
+                                            padding: EdgeInsets.symmetric(
+                                              horizontal: 18,
+                                              vertical: 8,
+                                            ),
+                                            child: Text('当前任务结束后按顺序处理。'),
+                                          ),
+                                        if (activeSide != null &&
+                                            data.unknown.isNotEmpty) ...[
+                                          header('发送结果待确认'),
+                                          for (final (i, row)
+                                              in data.unknown.indexed)
+                                            item(row, i),
+                                        ],
+                                        if (data.desktopUnavailable)
+                                          const ListTile(
+                                            title: Text('桌面队列暂时不可用'),
+                                          ),
+                                        if (data.desktop.isNotEmpty)
+                                          header('桌面队列 · 只读'),
+                                        for (final (i, row)
+                                            in data.desktop.indexed)
+                                          item(row, i),
+                                      ],
+                                    ],
+                                  ],
+                                ),
+                        ),
                       ],
                     ),
                   ),
@@ -900,60 +1100,193 @@ class _QueuePageState extends State<QueuePage> with WidgetsBindingObserver {
   );
 }
 
-class LiveSend extends StatelessWidget {
-  const LiveSend(this.w, this.s, {super.key});
+/// The original task and draft own both the menu and its confirmation.
+/// A resumed connection or a changed draft cannot inherit a pending selection.
+bool canOfferLiveSend(Workbench w, Snapshot s) =>
+    s.active &&
+    w.writePermit != null &&
+    !w.picking &&
+    w.view?.proof == s.proof &&
+    !SlashInput(w.draft).reserved &&
+    w.readyDraft &&
+    s.liveModes(w.composition).isNotEmpty;
+
+Future<void> chooseLiveSend(
+  BuildContext context,
+  Workbench w,
+  Snapshot s,
+) async {
+  if (!canOfferLiveSend(w, s)) return;
+  final permit = w.writePermit,
+      ticket = w.generation,
+      text = w.draft,
+      quotes = w.quotes,
+      files = w.files,
+      option = w.composition,
+      outbox = w.outbox,
+      modes = s.liveModes(w.composition);
+  bool current() =>
+      context.mounted &&
+      permit != null &&
+      w.writePermit == permit &&
+      w.generation == ticket &&
+      text == w.draft &&
+      quotes == w.quotes &&
+      files == w.files &&
+      option == w.composition &&
+      outbox == w.outbox &&
+      canOfferLiveSend(w, s);
+  if (!current()) return;
+  final local = w.canStoreMessage;
+  final mode = await showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    useSafeArea: true,
+    builder: (ctx) => ActionSheet('发送方式', [
+      if (modes.contains('steer'))
+        sheetChoice(ctx, 'steer', Icons.arrow_upward_rounded, '引导当前任务'),
+      if (modes.contains('queue'))
+        sheetChoice(ctx, 'queue', Icons.forum_outlined, '加入消息队列'),
+      if (local) sheetChoice(ctx, 'local', Icons.outbox_outlined, '存入待发'),
+    ]),
+  );
+  if (mode == null || !context.mounted || !current()) return;
+  if (mode == 'local') {
+    if (!local || !w.canStoreMessage) return;
+    try {
+      await w.storeMessage(ticket, outbox);
+    } catch (_) {
+      if (context.mounted && w.writePermit == permit) {
+        noticeAnswer(context, '存入结果待核对，请查看本机待发');
+      }
+    }
+    return;
+  }
+  if (!modes.contains(mode)) return;
+  final queue = mode == 'queue';
+  if (!await confirm(
+    context,
+    queue ? '加入队列？' : '补充当前任务？',
+    queue ? '当前任务结束后将按顺序发送。' : '发送给当前正在执行的任务，可能改变它接下来的操作。',
+    queue ? '加入队列' : '立即补充',
+  )) {
+    return;
+  }
+  if (current() && w.view!.liveModes(option).contains(mode)) {
+    await w.act(s, mode);
+  }
+}
+
+class PendingActionBar extends StatelessWidget {
+  const PendingActionBar(this.w, this.s, {super.key});
   final Workbench w;
   final Snapshot s;
+
   @override
   Widget build(BuildContext context) {
-    final modes = s.liveModes(w.composition);
-    if (modes.isEmpty || !w.readyDraft) return const SizedBox.shrink();
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          const SizedBox(width: 16),
-
-          if (w.readyDraft)
-            for (final mode in modes)
-              TextButton(
-                onPressed: () async {
-                  final queue = mode == 'queue';
-                  final ticket = w.generation,
-                      text = w.draft,
-                      quotes = w.quotes,
-                      files = w.files,
-                      option = w.composition;
-                  if (!await confirm(
-                    context,
-                    queue ? '加入队列？' : '补充当前任务？',
-                    queue ? '当前任务结束后将按顺序发送。' : '发送给当前正在执行的任务，可能改变它接下来的操作。',
-                    queue ? '加入队列' : '立即补充',
-                  )) {
-                    return;
-                  }
-                  if (context.mounted &&
-                      w.generation == ticket &&
-                      text == w.draft &&
-                      quotes == w.quotes &&
-                      files == w.files &&
-                      option == w.composition) {
-                    await w.act(s, mode);
-                  }
-                },
-                child: Text(mode == 'queue' ? '排队发送' : '补充任务'),
+    final colors = Theme.of(context).colorScheme;
+    final action = w.pendingAction;
+    final ticket = w.generation;
+    final blocked =
+        w.busy ||
+        w.projectBusy ||
+        w.onlineActionsPaused ||
+        w.pickerPaused ||
+        w.suspended;
+    final message = w.canCheckMessage;
+    final label = switch (action) {
+      PendingAction.stop => '核对任务',
+      PendingAction.approval || PendingAction.approvalMismatch => '核对原请求',
+      PendingAction.send when message => '核对回执',
+      _ => '核对操作',
+    };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+      child: Material(
+        color: colors.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(16),
+        child: _PendingLayout(
+          title: Padding(
+            padding: const EdgeInsets.only(left: 12),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                action.title,
+                style: Theme.of(context).textTheme.bodySmall,
               ),
-        ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: blocked ? null : () => inspectPending(context, w),
+              child: Text(label),
+            ),
+            if (s.rootWriter)
+              TextButton(
+                onPressed: blocked
+                    ? null
+                    : () => showMessageManager(context, w, s, ticket),
+                child: const Text('查看队列'),
+              ),
+          ],
+        ),
       ),
     );
   }
 }
 
-Future<void> inspectPending(BuildContext context, Workbench w) async {
+class _PendingLayout extends StatelessWidget {
+  const _PendingLayout({required this.title, required this.actions});
+  final Widget title;
+  final List<Widget> actions;
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final large = MediaQuery.textScalerOf(context).scale(14) > 18;
+      if (large || constraints.maxWidth < 320) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            title,
+            Wrap(children: actions),
+          ],
+        );
+      }
+      return Row(
+        children: [
+          Expanded(child: title),
+          ...actions,
+        ],
+      );
+    },
+  );
+}
+
+Future<void> inspectPending(
+  BuildContext context,
+  Workbench w, {
+  bool queueShown = false,
+}) async {
   final ticket = w.generation, marker = w.pending;
-  String note = marker.startsWith('attach:')
-      ? '连接结果未知。请先在电脑上检查原会话是否已连接。'
-      : '上次操作结果未知。请先在电脑上确认是否已执行。';
+  final shown = w.view;
+  final action = w.pendingAction;
+  bool current() =>
+      context.mounted &&
+      ticket == w.generation &&
+      shown != null &&
+      w.view?.binding == shown.binding &&
+      marker.isNotEmpty &&
+      marker == w.pending &&
+      !w.busy &&
+      !w.projectBusy &&
+      w.connected &&
+      !w.pickerPaused &&
+      !w.suspended &&
+      !w.onlineActionsPaused;
+  if (!current()) return;
+  String note = action.note;
   if (w.canCheckMessage) {
     try {
       note = await w.checkMessage();
@@ -966,21 +1299,27 @@ Future<void> inspectPending(BuildContext context, Workbench w) async {
       return;
     }
   }
-  if (marker.startsWith('change:') && w.view != null && context.mounted) {
-    await Navigator.push<void>(
-      context,
-      MaterialPageRoute(builder: (_) => QueuePage(w, w.view!, ticket)),
-    );
+  if (!queueShown &&
+      action == PendingAction.queue &&
+      context.mounted &&
+      current() &&
+      shown!.rootWriter) {
+    await showMessageManager(context, w, shown, ticket);
   }
-  if (!context.mounted || ticket != w.generation || marker != w.pending) return;
+  if (!context.mounted || !current()) return;
   if (await confirm(
         context,
-        '已核对原会话？',
-        '$note\n解除锁定不会重发，请勿重复提交已经送达的消息。',
+        action.title,
+        '$note\n确认后仅解除本机锁定，不会重发。请先核对，再解除锁定。',
         '已核对',
       ) &&
-      ticket == w.generation &&
-      marker == w.pending) {
-    await w.acknowledge();
+      current()) {
+    try {
+      await w.acknowledge();
+    } catch (_) {
+      if (context.mounted && ticket == w.generation) {
+        noticeAnswer(context, '原操作记录已变化，请重新核对。');
+      }
+    }
   }
 }

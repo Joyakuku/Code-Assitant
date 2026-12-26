@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:code_assistant/transport.dart';
 import 'body_fixture.dart';
@@ -78,7 +77,7 @@ class TailFixture extends BodyFixture {
     if (!path.contains('known=')) return data;
     await pending?.future;
     if (reject != null && path.contains('tailFrom=')) {
-      throw HttpException('网关请求失败 ($reject)');
+      throw GatewayHttpFailure(reject!);
     }
     final result = tailDelta(data, path, full);
     alterDelta?.call(result);

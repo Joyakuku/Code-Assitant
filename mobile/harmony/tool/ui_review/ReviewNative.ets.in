@@ -1,0 +1,6 @@
+// Imported only by the disposable project. No native library is built.
+export default class ReviewNative {
+  static privateNet(command: string): string { return 'disabled'; }
+  static async waitPhase(revision: number, millis: number): Promise<void> { throw new Error('本地样例没有私网'); }
+  static windowPlayer(op: string, ...fields: string[]): string { return 'disabled'; }
+}

@@ -1,6 +1,8 @@
 import 'question_forms.dart';
 import 'return_positions.dart';
 import 'draft_quotes.dart';
+import 'quote_reading.dart';
+import 'quote_selection.dart';
 import 'draft_cursor.dart';
 import 'package:flutter/services.dart' show TextSelection;
 import 'model_directory.dart';
@@ -268,10 +270,10 @@ class SideSpace {
     _check(w.recovery.compose);
     _check(await pending(name) == null, '请先核对上次操作');
     guard();
-    _check(valid());
+    _check(valid() && w.projectWriteCurrent);
     final value = jsonEncode(marker);
     await w.io.save('pending:$name', value);
-    if (!current || !valid()) {
+    if (!current || !w.projectWriteCurrent || !valid()) {
       if (await w.io.read('pending:$name') == value) {
         await w.io.save('pending:$name', null);
       }
@@ -280,6 +282,7 @@ class SideSpace {
     try {
       final result = await post();
       guard();
+      _check(w.projectWriteCurrent);
       _check(await pending(name) == value);
       await w.io.save('pending:$name', null);
       return result;
@@ -570,6 +573,10 @@ class SideReader {
   }
 
   int _revision = 0;
+  int _loss = 0, _verified = 0;
+  bool get interrupted => _loss != _verified;
+  bool get actionsPaused => interrupted || w.onlineActionsPaused;
+  void interrupt() => _loss++;
   List<DraftAttachment> files = [];
   Future<Snapshot> verifyReading() async => (await _read()).snapshot;
   bool get current => !closed && space.current;
@@ -628,6 +635,7 @@ class SideReader {
 
   Future<void> refresh() async {
     final ticket = ++_revision;
+    final loss = _loss;
     final SideView next;
     var advertised = false;
     try {
@@ -639,6 +647,7 @@ class SideReader {
       if (ticket == _revision &&
           (failure.denied || const [400, 404, 410].contains(failure.status))) {
         invalid = true;
+        if (current) w.rejectUnscopedRead(space.ticket, failure);
       }
       rethrow;
     } on StateError {
@@ -652,6 +661,7 @@ class SideReader {
         samePayload(view!.snapshot.wire, next.snapshot.wire) &&
         samePayload(view!.snapshot.meta, next.snapshot.meta) &&
         samePayload(view!.snapshot.chat.row, next.snapshot.chat.row)) {
+      if (next.snapshot.meta['loadingHistory'] != true) _verified = loss;
       return;
     }
     if (view != null && next.snapshot.meta['loadingHistory'] == true) return;
@@ -659,7 +669,11 @@ class SideReader {
     final cursor = page.isEmpty && next.snapshot.wire['hasMore'] != true
         ? ''
         : str(next.snapshot.wire['before']);
-    final result = session.timeline.recent(
+    final switching =
+        view != null &&
+        view!.snapshot.separateProse != next.snapshot.separateProse;
+    final priorWindow = switching ? const TimelineWindow([]) : session.timeline;
+    final result = priorWindow.recent(
       page,
       more: cursor.isNotEmpty || next.snapshot.wire['hasMore'] == true,
       anchor: session.protectedKey,
@@ -731,6 +745,12 @@ class SideReader {
         before = session.commit(patch.window, before);
         _updateReading(patch.wire, patch.page);
       }
+      if (current &&
+          ticket == _revision &&
+          !invalid &&
+          next.snapshot.meta['loadingHistory'] != true) {
+        _verified = loss;
+      }
     } catch (error) {
       if (current && ticket == _revision) _rejectPage(error);
       rethrow;
@@ -742,6 +762,9 @@ class SideReader {
         error is GatewayIdentityRejected ||
         error is GatewayHttpFailure && error.denied) {
       invalid = true;
+      if (current && error is GatewayHttpFailure) {
+        w.rejectUnscopedRead(space.ticket, error);
+      }
       session.releaseOnline();
       pausedRows.clear();
       replyFiles.reset();
@@ -776,6 +799,7 @@ class SideReader {
       data = await w.api.page(
         thread.chat,
         'mode=older&limit=50&before=${encode(cursor)}',
+        prose: view!.snapshot.separateProse,
       );
       guard();
       if (ticket != _revision) return;
@@ -832,49 +856,100 @@ class SideReader {
     _updateReading(data, older);
   }
 
-  Future<void> quote(String text, {Answer? answer, Json? row}) async {
-    guard();
-    final initial = draft, initialQuotes = quotes;
-    final snapshot = view!.snapshot;
-    final source = await verifyReading();
-    final pending = await space.pending(key);
+  Future<void> quote(
+    String text, {
+    Answer? answer,
+    Json? row,
+    TextSelection? selection,
+  }) async {
+    _check((answer == null) != (row == null));
+    final ticket = w.generation;
+    await _commitQuote(
+      answer?.key ?? str(row?['key']),
+      answer?.parts ?? [row!],
+      () => answer != null
+          ? answers[answer.key]?.signature == answer.signature
+          : messages.any((r) => sameQuoteRow(row!, r)),
+      () async {
+        final original = answer != null
+            ? await answer.resolve(w, ticket, side: this)
+            : str(row!['text']);
+        final selected = QuoteSlice(original, selection).resolve(original);
+        _check(selected == text, '选中文字已变化，请重新选择');
+        return selected;
+      },
+    );
+  }
+
+  Future<void> quoteReading(ReadingQuote source, QuoteSlice selection) async {
+    _check(identical(source.reading.side, this));
+    await _commitQuote(
+      source.sourceKey,
+      [source.reading.root],
+      () => source.current,
+      () => source.resolve(selection),
+    );
+  }
+
+  Future<void> _commitQuote(
+    String sourceKey,
+    List<Json> originals,
+    bool Function() currentSource,
+    Future<String> Function() resolve,
+  ) async {
     guard();
     _check(
       !invalid &&
+          view?.editable == true &&
+          currentSource() &&
+          !actionsPaused &&
+          !w.suspended &&
+          !w.pickerPaused &&
+          w.recovery.compose,
+    );
+    final initial = draft, initialQuotes = quotes;
+    final snapshot = view!.snapshot;
+    final text = await resolve();
+    final source = await verifyReading();
+    final pending = await space.pending(key);
+    guard();
+    final recent = rows(source.wire['rows']);
+    for (final original in originals) {
+      final matches = recent.where((r) => r['key'] == original['key']);
+      if (matches.isNotEmpty) {
+        _check(sameQuoteRow(original, matches.singleOrNull));
+      }
+    }
+    bool currentDraft() =>
+        view?.editable == true &&
+        !invalid &&
+        !actionsPaused &&
+        !w.suspended &&
+        !w.pickerPaused &&
+        w.recovery.compose &&
+        initial == draft &&
+        initialQuotes == quotes &&
+        currentSource() &&
+        view!.snapshot.binding == snapshot.binding &&
+        view!.snapshot.wire['sourceVersion'] == snapshot.wire['sourceVersion'];
+    _check(
+      currentDraft() &&
           pending == null &&
           !w.busy &&
           !w.projectBusy &&
           w.pending.isEmpty &&
-          initial == draft &&
-          initialQuotes == quotes &&
+          source.binding == snapshot.binding &&
           source.wire['sourceVersion'] == snapshot.wire['sourceVersion'] &&
-          view!.snapshot.wire['sourceVersion'] ==
-              snapshot.wire['sourceVersion'] &&
           source.access['canSend'] == true &&
           source.access['readOnly'] != true &&
           source.meta['readOnly'] != true &&
-          source.meta['connected'] == true &&
-          (answer != null
-              ? answers[answer.key]?.signature == answer.signature
-              : row != null &&
-                    messages.any(
-                      (m) =>
-                          m['key'] == row['key'] &&
-                          m['version'] == row['version'] &&
-                          m['turnId'] == row['turnId'] &&
-                          m['text'] == text,
-                    )),
+          source.meta['connected'] == true,
       '侧聊或草稿已变化，请刷新后重试',
     );
     await w.projectMutation(() async {
       guard();
-      _check(
-        view?.editable == true &&
-            !invalid &&
-            initial == draft &&
-            initialQuotes == quotes,
-      );
-      await _storeQuotes(quotes.add(text, answer?.key ?? str(row?['key'])));
+      _check(currentDraft());
+      await _storeQuotes(quotes.add(text, sourceKey));
     });
   }
 
@@ -906,7 +981,7 @@ class SideReader {
 
   Future<void> edit(String text, {TextSelection? selection}) async {
     guard();
-    _check(view?.editable == true && !w.projectBusy);
+    _check(!invalid && view?.editable == true && !w.projectBusy);
     draft = text;
     final next = DraftCursor.position(text, selection);
     if (cursor != null || next != null) _setCursor(next);
@@ -926,9 +1001,13 @@ class SideReader {
   }
 
   Future<SideView> verify(SideView shown) async {
+    final loss = _loss;
+    _check(!actionsPaused, '正在恢复连接');
     final fresh = await _read(write: true);
     _check(
-      !invalid &&
+      !actionsPaused &&
+          loss == _loss &&
+          !invalid &&
           view?.proof == shown.proof &&
           fresh.proof == shown.proof &&
           fresh.editable &&
@@ -1015,6 +1094,7 @@ class SideReader {
     Json args = const {},
   ]) => w.projectMutation(() async {
     final original = draft, quoted = quotes;
+    final loss = _loss;
     final text = messageText;
     if (['send', 'queue', 'steer'].contains(action)) {
       _check(!SlashInput(original).reserved, '请先处理侧聊指令');
@@ -1090,6 +1170,8 @@ class SideReader {
       },
       () =>
           current &&
+          !actionsPaused &&
+          loss == _loss &&
           shown.proof == view?.proof &&
           draft == original &&
           quotes == quoted,

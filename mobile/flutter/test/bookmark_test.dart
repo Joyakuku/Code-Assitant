@@ -155,6 +155,28 @@ void main() {
       expect(w.messages.any((r) => r['key'] == 'old-1'), isFalse);
     },
   );
+  testWidgets('stop after ten pages and continue only after a tap', (t) async {
+    await start(15);
+    final initialCount = io.count;
+    await t.pumpWidget(
+      UncontrolledProviderScope(container: store, child: const AssistantApp()),
+    );
+    await t.pumpAndSettle();
+    for (final f in [find.byTooltip('搜索对话内容'), find.text('跨页查找上次阅读位置')]) {
+      await t.tap(f);
+      await t.pumpAndSettle();
+    }
+    expect(io.count, initialCount + 10);
+    expect(w.navigation, 0);
+    expect(find.text('跨页未找到原位置'), findsOneWidget);
+    await t.tap(find.text('继续查找'));
+    await t.pumpAndSettle();
+    expect(io.count, 15);
+    expect(w.navigation, 1);
+    expect(find.text('记录 15').hitTestable(), findsOneWidget);
+    expect(io.writes, isEmpty);
+    await w.disconnect();
+  });
   testWidgets(
     'search resumes the bounded scan and returns to the selected line',
     (t) async {

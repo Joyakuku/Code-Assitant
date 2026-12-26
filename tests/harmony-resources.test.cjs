@@ -52,7 +52,7 @@ test('Harmony removes old documents and packages only terminal, icons, licensed 
 test('A06 A12 native preview cancels on background, stale row or timeout and gives only one block to the local page',async()=>{
  const read=path=>fs.readFileSync('mobile/harmony/entry/src/main/ets/'+path+'.ets','utf8')
   .replace(/^import .*;\r?\n/gm,'').replaceAll('export class','class');
- const src=read('pages/ReadingPreview').split('  build()')[0].replace('@Component','').replace('export struct','class').replace('@State ','')+'}';
+ const src=read('pages/ReadingPreview').split('  build()')[0].replace('@Component','').replace('export struct','class').replaceAll('@State ','')+'}';
  const timers=new Map(),listeners=new Set(),scripts=[];
  const context=vm.createContext({ConfigurationConstant:{ColorMode:{COLOR_MODE_DARK:0}},ReadingBlock:class{},webview:{WebviewController:class{}},
   setTimeout:(fn,ms)=>{timers.set(ms,fn);return ms;},clearTimeout:id=>timers.delete(id)});
@@ -87,4 +87,52 @@ test('A06 A12 native preview cancels on background, stale row or timeout and giv
  assert.match(view,/incognitoMode: true/);assert.match(view,/blockNetwork\(true\)/);
  assert.doesNotMatch(view,/javaScriptProxy|runJavaScriptOnDocumentStart|\.onPrompt/);
  assert.doesNotMatch(read('pages/ReadingMessage'),/\bWeb\(/);
+});
+
+test('P0 switching source preserves the renderer, retry ignores late results and clipboard uses only the current source',async()=>{
+ const read=path=>fs.readFileSync('mobile/harmony/entry/src/main/ets/'+path+'.ets','utf8')
+  .replace(/^import .*;\r?\n/gm,'').replaceAll('export class','class');
+ const src=read('pages/ReadingPreview').split('  build()')[0].replace('@Component','').replace('export struct','class').replaceAll('@State ','')+'}';
+ const timers=new Map(),listeners=new Set(),scripts=[],copies=[],messages=[];
+ const context=vm.createContext({
+   ConfigurationConstant:{ColorMode:{COLOR_MODE_DARK:0}},ReadingBlock:class{},
+   pasteboard:{MIMETYPE_TEXT_PLAIN:'plain',createData:(type,text)=>({type,text}),
+     getSystemPasteboard:()=>({setData:async data=>copies.push(data)})},
+   webview:{WebviewController:class {
+     getUrl(){return 'https://reading-preview.invalid/preview.html';}
+     async runJavaScript(script){scripts.push(script);return 'true';}
+   }},
+   setTimeout:(fn,ms)=>{timers.set(ms,fn);return ms;},clearTimeout:id=>timers.delete(id),
+ });
+ const Preview=vm.runInContext(stripTypeScriptTypes(read('services/ReadingShell')+src)+'\nReadingPreview',context);
+ const ui={fp2px:value=>value,px2vp:value=>value,getPromptAction:()=>({showToast:({message})=>messages.push(message)}),
+   getHostContext:()=>({config:{colorMode:0},eventHub:{on:(name,fn)=>listeners.add(fn),off:(name,fn)=>listeners.delete(fn)}})};
+ for(const kind of ['mermaid','math']){
+   let closed=0,current=true;
+   const preview=new Preview(), text=kind==='math'?'  T_{read} + T_{sync}  ':'flowchart LR\n  A[草稿📱] --> B[核对]';
+   preview.getUIContext=()=>ui;preview.current=()=>current;preview.close=()=>closed++;
+   preview.block={preview:kind,text};preview.aboutToAppear();
+   const initial=preview.attempt, timer=timers.get(kind==='math'?6000:15000);
+   scripts.length=0;copies.length=0;
+   await preview.render(initial);
+   preview.select(true);assert.equal(preview.sourceVisible,true);
+   await preview.copySource();assert.equal(copies.length,1);assert.equal(copies[0].text,text);
+   assert.equal(messages.at(-1),'已复制源码');
+   preview.select(false);await preview.render(initial);assert.equal(scripts.length,1);
+   preview.ready('preview-failed',initial);assert.equal(preview.state,'failed');
+   preview.select(true);preview.select(false);assert.equal(scripts.length,1);
+   preview.retry();const retried=preview.attempt;assert.notEqual(initial,retried);
+   await preview.render(retried);assert.equal(scripts.length,2);
+   timer();preview.ready('preview-failed',initial);
+   assert.equal(preview.state,'loading');
+   preview.ready('preview-ready',retried);assert.equal(preview.state,'ready');
+   current=false;await preview.copySource();assert.equal(copies.length,1);assert.equal(closed,1);
+   preview.aboutToDisappear();assert.equal(timers.size,0);assert.equal(listeners.size,0);
+ }
+ for(const text of ['%%{init: {}}%%\nflowchart LR','---\nconfig\n---\nflowchart LR','x'.repeat(16385)]){
+   const preview=new Preview();preview.block={preview:'mermaid',text};
+   preview.getUIContext=()=>ui;preview.current=()=>true;
+   scripts.length=0;preview.aboutToAppear();await preview.render();preview.retry();await preview.render();
+   assert.equal(preview.state,'failed');assert.equal(scripts.length,0);preview.aboutToDisappear();
+ }
 });

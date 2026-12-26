@@ -4,6 +4,7 @@ import 'package:code_assistant/reading.dart';
 import 'package:code_assistant/reply_files.dart';
 import 'package:code_assistant/side_chat.dart';
 import 'package:code_assistant/transport.dart';
+import 'package:code_assistant/reference_inline.dart';
 import 'package:code_assistant/workbench.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
@@ -65,7 +66,9 @@ void main() {
       expect(find.text('展开正文'), findsNothing);
       expect(find.textContaining('继续加载正文'), findsNothing);
       expect(find.textContaining('也能控制内存占用', findRichText: true), findsWidgets);
-      expect(find.text('cache.md'), findsOneWidget);
+      expect(find.byType(InlineDocumentIcon), findsOneWidget);
+      expect(find.textContaining('缓存策略', findRichText: true), findsWidgets);
+      expect(find.text('cache.md'), findsNothing);
       expect(w.draft, '主聊原文');
       await tester.pumpWidget(const SizedBox());
     });
@@ -78,14 +81,19 @@ void main() {
         final text = await answer.resolve(w, w.generation, side: reader);
         expect(text, io.firstPart + io.lastPart);
         await reader.quote(text, answer: answer);
-        await reader.quote('选区', answer: answer);
+        await expectLater(reader.quote('选区', answer: answer), throwsStateError);
+        await reader.quote(
+          '建议',
+          answer: answer,
+          selection: const TextSelection(baseOffset: 2, extentOffset: 0),
+        );
         expect(reader.draft, '开头');
         expect(reader.messageText, startsWith('> 建议'));
-        expect(reader.messageText, endsWith('> 选区\n\n开头'));
+        expect(reader.messageText, endsWith('> 建议\n\n开头'));
         expect(w.draft, '主聊原文');
         expect((await open(id)).messageText, reader.messageText);
         if (id == SideFixture.temporary) {
-          expect(io.vault.values.any((s) => s.contains('选区')), isFalse);
+          expect(io.vault.values.any((s) => s.contains('建议')), isFalse);
         }
         expect(io.writes, isEmpty);
       },
@@ -181,7 +189,7 @@ void main() {
     () async {
       final a = reader.answers.values.single;
       io.barrier = Completer();
-      final pending = reader.quote('选区', answer: a);
+      final pending = reader.quote(io.firstPart + io.lastPart, answer: a);
       await Future<void>.delayed(Duration.zero);
       await reader.edit('新草稿');
       io.barrier!.complete();
@@ -195,10 +203,16 @@ void main() {
     () async {
       final a = reader.answers.values.single;
       await io.save('pending:${reader.key}', 'unknown');
-      await expectLater(reader.quote('选区', answer: a), throwsStateError);
+      await expectLater(
+        reader.quote(io.firstPart + io.lastPart, answer: a),
+        throwsStateError,
+      );
       await io.save('pending:${reader.key}', null);
       io.metaChanges = {'readOnly': true};
-      await expectLater(reader.quote('选区', answer: a), throwsStateError);
+      await expectLater(
+        reader.quote(io.firstPart + io.lastPart, answer: a),
+        throwsStateError,
+      );
       io.metaChanges = {};
       io.live = true;
       await reader.refresh();
