@@ -1,6 +1,7 @@
 """Identify the Windows Tailscale Serve worker without trusting HTTP headers."""
 import ctypes
 from ctypes import wintypes
+from functools import lru_cache
 import socket
 import struct
 import time
@@ -12,20 +13,32 @@ _ESTABLISHED = 5
 _ROW = struct.Struct('<I4s2s2x4s2s2xI')  # MIB_TCPROW_OWNER_PID, ports in network order
 
 
-def _tcp_table():
+@lru_cache(maxsize=1)
+def _tcp_query():
+    # The function pointer is immutable. Every connection still reads a
+    # fresh table and opens its own live system-service pipe.
     query = ctypes.WinDLL('iphlpapi').GetExtendedTcpTable
     query.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), wintypes.BOOL,
                       wintypes.ULONG, ctypes.c_int, wintypes.ULONG]
     query.restype = wintypes.DWORD
-    size = wintypes.DWORD()
-    buf = None
-    for _ in range(4):  # Connections may appear between sizing and reading.
+    return query
+
+
+def _tcp_table():
+    query = _tcp_query()
+    capacity = 32 * 1024
+    maximum = 16 * 1024 * 1024
+    for _ in range(4):
+        # Avoid querying the whole TCP table twice for ordinary workloads.
+        # Allocation is request-local. Never share port, PID or service data.
+        buf = ctypes.create_string_buffer(capacity)
+        size = wintypes.DWORD(capacity)
         result = query(buf, ctypes.byref(size), False, socket.AF_INET, _TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
-        if result == 0 and buf is not None:
+        if result == 0 and 4 <= size.value <= capacity:
             return memoryview(buf).cast('B')[:size.value]
-        if result != 122 or not 4 <= size.value <= 16 * 1024 * 1024:  # ERROR_INSUFFICIENT_BUFFER
+        if result != 122 or not capacity < size.value <= maximum:  # ERROR_INSUFFICIENT_BUFFER
             raise OSError('无法读取 Windows TCP 连接表')
-        buf = ctypes.create_string_buffer(size.value)
+        capacity = min(maximum, size.value + 4096)
     raise OSError('Windows TCP 连接表持续变化')
 
 
