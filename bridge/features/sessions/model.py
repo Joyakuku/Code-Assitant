@@ -1134,6 +1134,29 @@ def form_supported(schema):
     return all(isinstance(field, dict) and not set(field) - allowed and field.get("type", "string") in ("string", "number", "integer", "boolean") for field in schema.get("properties", {}).values())
 
 
+def validate_form(value, schema):
+    """Validate the small JSON-schema form subset that the phone can render."""
+    if not form_supported(schema):
+        raise ValueError("此表单需要在桌面填写")
+    if not isinstance(value, dict):
+        raise ValueError("请填写表单")
+    properties = schema.get("properties", {})
+    if set(value) - set(properties) or set(schema.get("required", [])) - set(value):
+        raise ValueError("表单字段不完整")
+    for key, item in value.items():
+        field = properties[key]
+        kind = field.get("type", "string")
+        valid = ((kind == "string" and isinstance(item, str)) or
+                 (kind == "boolean" and isinstance(item, bool)) or
+                 (kind in ("number", "integer") and type(item) in (int, float) and (kind != "integer" or int(item) == item)))
+        if not valid or ("enum" in field and item not in field["enum"]):
+            raise ValueError("表单字段格式不正确：" + key)
+        if isinstance(item, str) and not field.get("minLength", 0) <= len(item) <= field.get("maxLength", 20000):
+            raise ValueError("表单文本长度不正确：" + key)
+        if type(item) in (int, float) and not field.get("minimum", float("-inf")) <= item <= field.get("maximum", float("inf")):
+            raise ValueError("表单数值超出范围：" + key)
+
+
 def question_replies(text):
     prefix, suffix = "<send_user_message_question_reply>", "</send_user_message_question_reply>"
     if not text.strip().startswith(prefix) or not text.strip().endswith(suffix):

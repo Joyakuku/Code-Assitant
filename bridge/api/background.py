@@ -2,7 +2,8 @@
 import re
 import time
 
-from bridge.clients.errors import BridgeUnavailable
+from bridge.api.passive_read import read_page
+from bridge.clients.errors import BridgeUnavailable, TemporaryReadFailure
 from bridge.features.sessions import sync
 from bridge.features.sessions.temporary_session import TemporarySession
 
@@ -183,12 +184,15 @@ def read(server, path, query):
     target, session, generation = bound
     if provider == 'deepseek':
         try:
-            result = target.history_sync(provider, sid, mode, options, background_adapter=session)
+            result = read_page(target.history_sync, provider, sid, mode, options, background_adapter=session)
+        except TemporaryReadFailure:
+            raise
         except BridgeUnavailable:
             raise Unavailable() from None
     else:
         reader = TemporarySession(target, session) if generation is None else target
-        result = reader.timeline_read(sid, 'sync', sync_mode=mode, _background_session=session, **options)
+        result = read_page(reader.timeline_read, sid, 'sync', sync_mode=mode,
+                           _background_session=session, **options)
         if mode == 'recent' and generation is not None:
             # Account evidence can involve disk IO. Never acquire the account
             # lock while holding a live session condition.

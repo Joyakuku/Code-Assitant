@@ -32,7 +32,9 @@
 
 ## 修改边界
 
-共享业务在 features，客户端协议在 clients，平台实现只负责系统操作。平台不能反向导入业务、客户端或应用组装模块。新增依赖要通过[模块检查](../../scripts/check-boundaries.py)，不得扩大[历史例外](dependency-exceptions.json)掩盖问题。
+共享业务在 features，客户端协议在 clients，平台实现只负责系统操作。平台不能反向导入业务、客户端或应用组装模块。新增依赖要通过[模块检查](../../scripts/check-boundaries.py)，[历史例外](dependency-exceptions.json)现已清空。测试同时核对空清单、实际导入方向和独立进程加载，禁止新增例外绕过检查。
+
+[私有文件](../../bridge/features/private_files.py)、[桌面偏好](../../bridge/features/clients/preferences.py)、[字段错误](../../bridge/features/validation.py)、[业务 SSH](../../bridge/features/network/ssh.py)和[终端调度](../../bridge/features/terminals/operations.py)均由共享层提供。远端脚本只接收独立源码。终端路由由各自入口确认原目标，授权后再进入共享调度。历史读取分别见 [Codex](../../bridge/features/sessions/history_source.py) 与[桌面应用](../../bridge/clients/desktop_history.py)。
 
 网关不提供网页。移动端渲染资源限本地白名单。SSH 端注入的源码应能脱离本机包独立执行，核对[网关资源清单](../../scripts/gateway-resources.json)。
 

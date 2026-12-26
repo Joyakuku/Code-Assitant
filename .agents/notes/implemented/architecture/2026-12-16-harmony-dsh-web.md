@@ -8,6 +8,8 @@ Status: implemented
 
 ## Decision
 
+独立插件见[本机契约 v2](2026-12-26-dsh-contract-v2.md)。原有 Web 版本字段继续用于协商了乐观锁的会话。
+
 继续走[个人私网](2026-12-13-private-only.md)与已认证的本机回环插件。手动绑定 web 档案，保留电脑端对进程和账号的管理权。遵循[独立插件源码边界](https://github.com/Joyakuku/codex-mobile-bridge/blob/4419d1ad3a3d73db5b8526401a8e4d57dabb3ca6/.agents/notes/implemented/architecture/2026-10-29-dsh-plugin-source-boundary.md)与[安装来源登记](https://github.com/Joyakuku/codex-mobile-bridge/blob/4419d1ad3a3d73db5b8526401a8e4d57dabb3ca6/.agents/notes/implemented/architecture/2026-12-09-dsh-installation-provenance.md)。在协议 11 上增加可探测的 webProtocol，缺少原生状态的档案不显示新版操作。
 
 历史以原生分页为准。当前会话按需观察 follow 和 control，版本缺口结束本次观察，下次从新基线开始。停止只针对重新核对过的当前轮次，编辑和插话同时核对条目摘要。Jobs 输出使用 readAt，保留模型读取位置。写入身份由绑定实例、渠道和配置摘要确定。发送沿用原投递回执，其余控制在加密记录中先登记请求，回执不明不自动重放。

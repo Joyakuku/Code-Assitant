@@ -60,6 +60,9 @@ def run(argv=None):
             from bridge.app.tray import run as run_tray
         except ImportError as exc:
             raise ValueError('请在独立 Python 环境安装 PySide6-Essentials') from exc
+        if sys.platform == 'win32':
+            from bridge.app.windows_tray import WindowsTray
+            return run_tray(manager, factory=WindowsTray)
         return run_tray(manager)
     if action not in ('status', 'register-desktop'):
         prepare(directory)

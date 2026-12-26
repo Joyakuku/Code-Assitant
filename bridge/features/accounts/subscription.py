@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 from urllib.request import HTTPSHandler, Request, build_opener
 
 from bridge.features.accounts.models import NoRedirect
-from bridge.features.notifications.channels import read_json
+from bridge.features.private_files import read_json
 from bridge.features.auth.tls import client_context
 
 

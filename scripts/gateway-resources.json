@@ -46,6 +46,12 @@
   "bridge/clients/deepseek/plugin/package.json",
   "bridge/clients/deepseek/plugin/cordis.patch.yml",
   "bridge/clients/deepseek/plugin/index.mjs",
+  "bridge/clients/deepseek/plugin/contract/server.mjs",
+  "bridge/clients/deepseek/plugin/drivers/harness.mjs",
+  "bridge/clients/deepseek/plugin/drivers/projection.mjs",
+  "bridge/clients/deepseek/plugin/icon.svg",
+  "bridge/clients/deepseek/plugin/locale/en.json",
+  "bridge/clients/deepseek/plugin/locale/zh.json",
   "bridge/clients/deepseek/plugin/README.md",
   "bridge/clients/LICENSE.coding-mobile",
   "bridge/clients/zcode/renderer.mjs"

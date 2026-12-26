@@ -206,7 +206,7 @@ class ClientLifecycleTests(unittest.TestCase):
         # Installation discovery stays inside the synthetic lifecycle fixture.
         # Upgrade handoffs are covered separately in test_installation_updates.
         for target, options in (
-            ('bridge.app.desktop.Desktop.preferences', {'return_value': {'codexHome': str(self.root)}}),
+            ('bridge.clients.manager.desktop_preferences', {'return_value': {'codexHome': str(self.root)}}),
             ('bridge.clients.discovery.discover_clients', {'side_effect': lambda _: deepcopy(self.manager.config['discovered'])}),
         ):
             patcher = patch(target, **options)
@@ -533,7 +533,7 @@ class ClientLifecycleTests(unittest.TestCase):
             with self.subTest(provider=provider):
                 workspace = DesktopWorkspace(self.manager, provider, 'one', str(self.root))
                 self.manager.toggle_client({'provider': provider, 'enabled': False, 'quitDesktop': False})
-                with patch('bridge.features.workspace.workspace.operate') as operate, patch('bridge.app.service.Bridge.terminal') as terminal:
+                with patch('bridge.features.workspace.workspace.operate') as operate, patch('bridge.features.terminals.operations.dispatch') as terminal:
                     for action in ('upload', 'git-action'):
                         with self.assertRaisesRegex(ValueError, '应用已关闭'):
                             workspace.workspace(workspace.identifier, action, {})

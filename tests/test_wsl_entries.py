@@ -388,7 +388,8 @@ class WslSessionTests(unittest.TestCase):
         handler.client = lambda: {'ip': '127.0.0.1'}
         handler.authorized = lambda _: {'csrf': 'fixture'}
         handler.output = Mock()
-        handler.server = SimpleNamespace(serve_listener=True, server_address=str(Path(self.temp.name) / 'serve.sock'), secure_hosts={HOST},
+        handler.server = SimpleNamespace(request_slot=SimpleNamespace(reusable=False),
+            serve_listener=True, server_address=str(Path(self.temp.name) / 'serve.sock'), secure_hosts={HOST},
             bridge=SimpleNamespace(for_host=entries.get),
             transfer_directory=Path(self.temp.name),
             desktop_sessions=SimpleNamespace(require_enabled=lambda _: None),

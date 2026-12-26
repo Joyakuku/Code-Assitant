@@ -47,16 +47,27 @@ def archive(out):
             z.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
 
+def android_package():
+    # Read the integrated mobile source, including when auditing older release tags.
+    source = (ROOT / 'mobile/flutter/android/app/build.gradle.kts').read_text(encoding='utf-8')
+    packages = re.findall(r'^\s*applicationId\s*=\s*"([^"]+)"\s*$', source, re.M)
+    if len(packages) != 1 or packages[0] not in (
+            'io.github.try2love.code_assistant', 'io.github.try2love.code_assistant.preview'):
+        raise ValueError('Unexpected Android package')
+    return packages[0]
+
+
 def inventory(out, notes, commit, tag):
     expected, seq, versions = version()
     if tag != expected:
         raise ValueError('Tag and source differ')
+    android_id = android_package()
     assets = []
     for (platform, channel), name in m.ASSETS.items():
         path = out / name
         v, build = versions[platform]
         assets.append(dict(platform=platform, channel=channel, version=v, build=build,
-                           package={'android': 'io.github.try2love.code_assistant',
+                           package={'android': android_id,
                                     'harmony': 'io.github.try2love.codexbridge.harmony.experimental',
                                     'gateway': 'Code-Assitant'}[platform],
                            targets={'android': ['arm64-v8a', 'x86_64'], 'harmony': ['arm64-v8a'],

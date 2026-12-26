@@ -4,7 +4,7 @@
 
 在鸿蒙原生阅读页，支持的主聊和侧聊可从「消息管理」核对本机未确认记录。查不到回执时请先查看聊天记录。确认忽略只会清除所选的本机记录，网关中的同号消息和当前输入都会保留。若核对结果发生变化，请刷新后再处理。
 
-在线普通输入只在当前视图中编辑，不自动落盘或跨端同步。未知回执只核对，不自动重发。
+在线普通输入只保留在内存中。若出现「下一条尚未合并」，先在「撰写下一条」复制新文字，核对原稿、附件和上一条回执，再决定保留哪些内容。切换会话或退出前另存重要输入。详见[断线后继续工作](getting-started.md#7-切回应用或断线后继续工作)。
 
 ## Android
 
@@ -25,7 +25,7 @@
 
 In the HarmonyOS reader, open **Message management** in a supported main or side chat to check a local receipt. If no receipt is found, check the conversation first. Dismissing the local record preserves your current input and any gateway message with the same ID. Refresh if the receipt changes during confirmation.
 
-Ordinary online input stays in the current view. It is not synced or automatically saved. An unknown receipt never triggers an automatic resend.
+Ordinary online input stays in memory. If the next message has not been merged, copy that text before checking the original draft, attachments and receipt. Save important text before switching chats or leaving the app. An unknown receipt never triggers an automatic resend.
 
 ### Android
 

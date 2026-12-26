@@ -490,7 +490,7 @@ def _attachment_sources(attachments, *, uploads, sid, local_image):
         if value and hasattr(value, 'chunks'):
             yield a, {'chunks': value.chunks, 'name': a.get('name') or 'image', 'imageOnly': True}
             continue
-        upload = by_path.get(str(Path(path).resolve())) if isinstance(path, str) and by_path else None
+        upload = by_path.get(os.path.normcase(str(Path(path).resolve()))) if isinstance(path, str) and by_path else None
         if upload:
             yield a, {'path': Path(upload['localPath']), 'name': upload['name'],
                       'mime': upload.get('image'), 'uploadId': upload['id']}

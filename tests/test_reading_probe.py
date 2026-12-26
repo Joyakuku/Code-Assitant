@@ -1,6 +1,8 @@
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,6 +11,36 @@ from scripts.perf import reading_probe as probe
 
 
 class ReadingProbeTests(unittest.TestCase):
+    def assert_private_report(self, path):
+        if os.name != 'nt':
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            return
+        # Windows reports synthetic POSIX bits. Check the actual file ACL,
+        # including access inherited from the report directory created with
+        # mode 0700. The only additional principals are OWNER RIGHTS, SYSTEM
+        # and the local Administrators group. Do not print user identifiers.
+        powershell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+        check = """
+$ErrorActionPreference = 'Stop'
+$acl = [IO.File]::GetAccessControl($env:READING_PROBE_TEST_REPORT)
+$sid = [Security.Principal.SecurityIdentifier]
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ($acl.GetOwner($sid).Value -ne $user) { exit 2 }
+$ownerRead = $false
+foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+    if ($rule.AccessControlType -ne 'Allow') { continue }
+    $principal = $rule.IdentityReference.Value
+    if ($principal -in @($user, 'S-1-3-4')) {
+        if ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadData) { $ownerRead = $true }
+    } elseif ($principal -notin @('S-1-5-18', 'S-1-5-32-544')) { exit 3 }
+}
+if (-not $ownerRead) { exit 4 }
+"""
+        result = subprocess.run([powershell, '-NoProfile', '-NonInteractive', '-Command', check],
+                                env={**os.environ, 'READING_PROBE_TEST_REPORT': str(path)},
+                                timeout=10, capture_output=True)
+        self.assertEqual(result.returncode, 0, 'reading report requires a private Windows ACL')
+
     def test_fixed_fields_reset_and_private_report(self):
         rows = probe.parse([
             'ReadingProbe RL1,90,0,5,1,0,0,0',
@@ -171,7 +203,7 @@ class ReadingProbeTests(unittest.TestCase):
                 if flags:
                     self.assertEqual(report.pop('diagnostics')[0]['peakNewKeys'], {'atMs': 12, 'count': 4})
                 self.assertEqual(report, probe.summarize(rows))
-                html = Path(filename).read_text()
+                html = Path(filename).read_text(encoding='utf-8')
                 self.assertIn('+12</td>', html)
                 self.assertNotIn('private-device', summary + html)
-                self.assertEqual(Path(filename).stat().st_mode & 0o077, 0)
+                self.assert_private_report(Path(filename))

@@ -59,7 +59,7 @@ class ZCodeSavedHistoryTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in saved['messages']], ['0'])
 
     def test_sync_pages_native_anchored_tool_and_reasoning_parts_without_private_metadata(self):
-        from bridge.clients.manager import DesktopSessions
+        from bridge.clients import desktop_history
         from bridge.features.sessions import sync
         from bridge.features.sessions.timeline import Timeline
         with closing(sqlite3.connect(self.transcript)) as db:
@@ -87,7 +87,7 @@ class ZCodeSavedHistoryTests(unittest.TestCase):
         older = saved_detail(self.home, 'sess_ok', {**options, 'historyBefore': source['history']['before']})
         messages = older['messages'] + source['messages'] + newest['messages']
         timeline = Timeline()
-        timeline.update({'sequence': 1, 'turns': DesktopSessions._history_turns(messages, {'status': 'idle'})}, conversation=True)
+        timeline.update({'sequence': 1, 'turns': desktop_history.turns(messages, {'status': 'idle'})}, conversation=True)
         recent = sync.read(timeline, 'recent')
         group = recent['turns'][0]['processes'][0]['key']
         self.assertNotIn('saved tool result', json.dumps(recent))

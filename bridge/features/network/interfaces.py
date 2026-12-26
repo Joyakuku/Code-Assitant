@@ -1,7 +1,6 @@
-"""Normalize platform adapter data and resolve publishable LAN addresses."""
+"""Normalize local interface inventory for host diagnostics."""
 import importlib
 import ipaddress
-import json
 import platform
 from functools import lru_cache
 
@@ -78,28 +77,6 @@ def enumerate_interfaces():
     return _rows(module.enumerate_interfaces()) if module else []
 
 
-def default_route():
-    module = _platform_module()
-    return module.default_route() if module else {}
-
-
-def watch_changes(callback):
-    """Watch native network events, or return None for polling-only fallback.
-
-    The callback is a quick, argument-free wake-up signal. It must not close
-    the watcher from inside the callback. close() releases native resources
-    and finishes outstanding callbacks before returning.
-    """
-    module = _platform_module()
-    watcher = getattr(module, 'watch_changes', None)
-    if watcher is None:
-        return None
-    try:
-        return watcher(callback)
-    except (OSError, AttributeError, NotImplementedError):
-        return None
-
-
 def _name_text(row):
     return ' '.join((str(row.get('id', '')), str(row.get('name', '')))).lower()
 
@@ -117,12 +94,7 @@ def is_virtual_interface(row):
 
 
 def eligible_lan_addresses(rows=None):
-    """Addresses that may be published as same-LAN HTTP entries.
-
-    Host-only and provider networks (Parallels/WSL/Docker/VPN) must not become
-    entries merely because they have an RFC1918 address. Public and carrier NAT
-    addresses are never published as LAN entries.
-    """
+    """Filter private physical interface addresses for diagnostics only."""
     rows = enumerate_interfaces() if rows is None else rows
     result = []
     for row in rows:
@@ -138,65 +110,3 @@ def eligible_lan_addresses(rows=None):
                 continue
             result.append(address)
     return sorted(result, key=ipaddress.IPv4Address)
-
-
-def selected_interfaces(value):
-    if value is None:
-        return None
-    if not isinstance(value, list) or len(value) > 256:
-        raise ValueError('请选择有效的局域网网卡')
-    result = []
-    for item in value:
-        if not isinstance(item, str) or not item.strip() or len(item) > 256:
-            raise ValueError('请选择有效的局域网网卡')
-        item = item.strip()
-        if item not in result:
-            result.append(item)
-    return result
-
-
-def migrate_addresses_to_interfaces(rows, value):
-    """Resolve every selected legacy IP, without selecting unrelated adapters.
-
-    A physical adapter may share its IP with a virtual bridge. Prefer the sole
-    physical owner in that case; genuinely ambiguous or missing owners fail
-    closed instead of falling back to automatic LAN access.
-    """
-    if value is None:
-        return None
-    result = []
-    for address in dict.fromkeys(value):
-        matches = [row for row in rows if row.get('id') and
-                   address in row.get('addresses', [])]
-        identifiers = {row['id'] for row in matches}
-        if len(identifiers) != 1:
-            identifiers = {row['id'] for row in matches if not is_virtual_interface(row)}
-        if len(identifiers) != 1:
-            return []
-        identifier = next(iter(identifiers))
-        if identifier not in result:
-            result.append(identifier)
-    return result
-
-
-def addresses_for_interfaces(rows, identifiers):
-    selected = set(identifiers or [])
-    return sorted({address for row in rows if row['id'] in selected
-                   for address in row.get('addresses', [])}, key=ipaddress.IPv4Address)
-
-
-def network_signature(rows=None, route=None):
-    """Identity of the default route and its adapter, independent of LAN scope."""
-    rows = enumerate_interfaces() if rows is None else rows
-    route = default_route() if route is None else route
-    route_interface = route.get('interface')
-    route_index = route.get('index')
-    routable = [row for row in rows if not is_virtual_interface(row) and (
-        (route_interface and row['id'] == route_interface) or
-        (route_index is not None and row.get('index') == route_index))]
-    interfaces = [{'id': row['id'], 'name': row['name'], 'addresses': row['addresses'],
-                   'if_type': row.get('if_type'), 'index': row.get('index')}
-                  for row in routable]
-    # Route fixtures may hand back a mutable dict; signatures must be snapshots.
-    return {'interfaces': interfaces,
-            'route': json.loads(json.dumps(route, sort_keys=True)) if route is not None else {}}

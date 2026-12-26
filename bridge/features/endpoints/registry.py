@@ -12,7 +12,7 @@ try:
 except ModuleNotFoundError:  # Python 3.9 and 3.10 gateway builds
     from bridge.vendor.wsl_tomli import loads as load_toml
 
-from bridge.app.lifecycle import private_json
+from bridge.features.private_files import private_json
 from bridge.clients.codex.remote import RemoteUnavailable
 
 

@@ -213,6 +213,35 @@ class AntigravityAnnotationTests(unittest.TestCase):
             with self.assertRaises(BridgeUnavailable):
                 adapter.call('rename', sid, {'title': 'Expected New'})
 
+    def test_archive_checks_pending_approvals_before_queue_on_each_request(self):
+        sid = gateway_id('app', CID)
+        adapter = Antigravity(self.directory, home=self.home)
+        self.addCleanup(adapter.close)
+        hooks = mock.Mock()
+        hooks.pending_approvals_for.return_value = []
+        hooks.has_recent_heartbeat.return_value = False
+        hooks.permission_mode.return_value = 'desktop'
+        hooks.has_pending_approvals.side_effect = [True, False, False, False]
+        hooks.get_queued_items.side_effect = [[{'id': '1'}, {'id': '2'}], [{'id': '2'}], []]
+        with mock.patch.object(adapter, 'hooks', hooks), \
+                mock.patch.object(adapter.cli, 'available', return_value=True), \
+                mock.patch.object(adapter.cli, 'annotations_for', return_value={}), \
+                mock.patch.object(adapter, '_waiting_state', return_value=({}, set())), \
+                mock.patch.object(adapter.store, 'is_native_busy', return_value=False), \
+                mock.patch.object(adapter.cli, 'update_annotations') as update:
+            approval = adapter.call('archive-state', sid)
+            self.assertFalse(approval['archiveSafe'])
+            self.assertEqual(approval['queuedCount'], 0)
+            hooks.get_queued_items.assert_not_called()
+            queued = adapter.call('archive-state', sid)
+            self.assertFalse(queued['archiveSafe'])
+            self.assertEqual(queued['queuedCount'], 2)
+            with self.assertRaises(ArchiveNotSent):
+                adapter.call('archive', sid, {'archived': True})
+            update.assert_not_called()
+            self.assertTrue(adapter.call('archive-state', sid)['archiveSafe'])
+            self.assertEqual(hooks.get_queued_items.call_args_list, [mock.call(sid)] * 3)
+
     def test_disconnect_rechecks_native_state_before_archiving(self):
         sid = gateway_id('app', CID)
         for pending in ('running', 'approval', 'queue', 'unknown'):
@@ -235,6 +264,8 @@ class AntigravityAnnotationTests(unittest.TestCase):
                         adapter.call('archive', sid, {'archived': True, 'disconnect': True})
                     stop.assert_called_once()
                     update.assert_not_called()
+                    self.assertEqual(hooks.has_pending_approvals.call_count, 1 if pending == 'unknown' else 2)
+                    self.assertEqual(hooks.get_queued_items.call_count, 1 if pending in ('approval', 'unknown') else 2)
                 adapter.hooks = None
                 adapter.close()
 

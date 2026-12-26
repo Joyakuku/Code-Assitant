@@ -257,6 +257,7 @@ class WindowsOrdinaryLaunchTests(unittest.TestCase):
         path=self.invoke(config=config,record=record,environment={'LOCALAPPDATA':str(local)})
         from contextlib import nullcontext
         with patch.object(runtime,'desktop_owner',return_value=(self.parent,None)), \
+             patch.object(windows, 'exclusive_lock', return_value=nullcontext()), \
              patch.object(runtime,'initialization_lock',return_value=nullcontext()), \
              patch.object(windows,'_write') as write,patch.object(windows,'run',return_value=0):
             windows.ordinary_run(path,['app-server'])
@@ -303,6 +304,7 @@ class WindowsOrdinaryLaunchTests(unittest.TestCase):
         from contextlib import nullcontext
         with patch.object(codex_launch,'selected_application',return_value=True), \
              patch.object(runtime,'desktop_owner',return_value=(self.parent,None)), \
+             patch.object(windows, 'exclusive_lock', return_value=nullcontext()), \
              patch.object(runtime,'initialization_lock',return_value=nullcontext()), \
              patch.object(windows,'_write') as write,patch.object(windows,'run',return_value=0):
             self.assertEqual(windows.ordinary_run(path,['app-server']),0)

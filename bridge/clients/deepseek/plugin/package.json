@@ -1,14 +1,25 @@
 {
   "name": "dsh-codex-mobile-bridge",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Connect an existing DeepSeek Harness profile to Code Assitant",
   "type": "module",
-  "main": "index.mjs",
+  "main": "./index.mjs",
   "license": "AGPL-3.0-only",
+  "exports": {
+    ".": "./index.mjs",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg"
+  },
   "files": [
     "index.mjs",
     "host.mjs",
+    "contract",
+    "drivers",
     "cordis.patch.yml",
+    "locale",
+    "icon.svg",
     "README.md",
     "LICENSE.coding-mobile",
     "LICENSE",
@@ -23,8 +34,7 @@
     "dsh": "*"
   },
   "dshBridge": {
-    "protocol": 1,
-    "revision": 11
+    "contractVersion": 2
   },
   "author": "try2love",
   "homepage": "https://github.com/try2love/dsh-codex-mobile-bridge",

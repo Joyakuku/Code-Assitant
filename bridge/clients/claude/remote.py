@@ -17,9 +17,9 @@ from bridge.clients.claude.history import merge_live_page
 from bridge.clients.claude.cli_session import (_Owned, _message_content, _skill_catalog, _cli_catalog,
                                                 _set_cli_settings, _supports_compact, _compact_cli, _supports_rename, _rename_cli, MODES,
                                                 _verify_creation_settings, PERMISSION_OPTIONS, ResumePreflightBlocked)
-from bridge.clients.codex.remote import ssh_command
 from bridge.clients.errors import BridgeUnavailable
 from bridge.features.network.retry import ConnectionUnavailable, TransportUnavailable, ssh_connection
+from bridge.features.network.ssh import ssh_command
 from bridge.features.network.stdio import run_with_input
 from bridge.clients.uploads import DesktopUploads
 from bridge.resources import source_text

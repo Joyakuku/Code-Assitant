@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "gatewaySkills": ["project-coordinator", "gateway-maintainer", "release-manager", "write-notes-like-deepseek", "apple-design"],
-  "mobileSkills": ["harmony-perf-lab", "harmony-reading-diagnosis", "harmony-stream-apps", "harmony-visual-reply"],
+  "mobileSkills": ["mobile-ui-review", "harmony-perf-lab", "harmony-reading-diagnosis", "harmony-stream-apps", "harmony-visual-reply"],
   "sharedFiles": [
     ".agents/governance/manifest.json", ".agents/governance/coordination.md",
     ".github/ISSUE_TEMPLATE/cross-platform.md", ".github/workflows/gateway-host.yml",

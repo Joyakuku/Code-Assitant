@@ -337,9 +337,9 @@ class Antigravity:
         hooked = bool(self.hooks and self.hooks.has_recent_heartbeat(key))
         active = row.get('status') == 'active' or hooked or (cid in active_cids) or bool(requests)
         permission = self.hooks.permission_mode(key) if self.hooks else 'desktop'
-        work_mode = self._settings.get(key, {}).get('workMode')
-        collaboration_mode = work_mode if (live and work_mode in ('default', 'plan')) else 'default'
         saved_settings = self._settings.get(key, {})
+        work_mode = saved_settings.get('workMode')
+        collaboration_mode = work_mode if (live and work_mode in ('default', 'plan')) else 'default'
         raw_model = saved_settings.get('model') or ''
         raw_effort = saved_settings.get('effort') or ''
         proj_model, proj_effort, display_name = self.cli.resolve_model_display(surface, raw_model, raw_effort)
@@ -369,6 +369,15 @@ class Antigravity:
                                  'queue': hooked, 'steer': hooked, 'skills': live, 'multiSkills': live,
                                  'slashCommands': live, 'compact': live, 'rename': live, 'fork': live, 'revert': live, 'tasks': True,
                                  'plan': live, 'goal': live, 'archive': live, 'unarchive': live}}
+
+    def _archive_hook_state(self, key):
+        """Return (busy, queued count) from a fresh check, including after a stop."""
+        if not self.hooks:
+            return False, 0
+        if self.hooks.has_pending_approvals(key):
+            return True, 0
+        queued = self.hooks.get_queued_items(key)
+        return bool(queued), len(queued)
 
     def management(self):
         """Inspect each native source and existing per-session settings without starting it."""
@@ -740,8 +749,7 @@ class Antigravity:
                 if body.get('manualEffort') is True:
                     raise ResumePreflightBlocked('Antigravity 暂不支持手动填写思考强度')
                 raw_title = body.get('title')
-                cleaned_title = self._validate_title(raw_title) if isinstance(raw_title, str) and raw_title.strip() else (
-                    self._validate_title(raw_title) if raw_title not in (None, '') else '')
+                cleaned_title = self._validate_title(raw_title) if raw_title not in (None, '') else ''
                 plugins = self._validate_plugins_arg(body.get('plugins'))
                 items = self._build_message_items(
                     prompt, plugins=plugins, default_command=None,
@@ -814,11 +822,7 @@ class Antigravity:
                             session['status'] = 'active'
                     except (ValueError, sqlite3.DatabaseError):
                         native_known = False
-                has_approvals = bool(self.hooks and self.hooks.has_pending_approvals(key))
-                queued_items = [] if (has_approvals or not self.hooks) else self.hooks.get_queued_items(key)
-                if not has_approvals:
-                    session['queuedCount'] = len(queued_items)
-                pending_hooks = has_approvals or bool(queued_items)
+                pending_hooks, session['queuedCount'] = self._archive_hook_state(key)
                 archive_safe = bool(live and native_known and session.get('runtimeKnown') is True
                                     and session['status'] == 'idle' and not session['requests'] and not pending_hooks)
                 return {**session, 'archiveSafe': archive_safe, '_archiveFlags': {key: bool(session['archived'])}}
@@ -840,11 +844,7 @@ class Antigravity:
                     )
                     raise ArchiveNotSent(msg) from exc
                 native_busy = True
-            has_approvals = bool(self.hooks and self.hooks.has_pending_approvals(key))
-            queued_items = [] if (has_approvals or not self.hooks) else self.hooks.get_queued_items(key)
-            if not has_approvals:
-                session['queuedCount'] = len(queued_items)
-            pending_hooks = has_approvals or bool(queued_items)
+            pending_hooks, session['queuedCount'] = self._archive_hook_state(key)
             if body.get('disconnect') is True and archived is True:
                 if session['status'] == 'active' or native_busy or session['requests'] or pending_hooks:
                     if self.hooks:
@@ -861,11 +861,7 @@ class Antigravity:
                     native_busy = self.store.is_native_busy(fresh_row['surfaceRoot'], cid)
                     waiting_state = self._waiting_state(surface, live=True, fresh=True)
                     session = self._session(fresh_row, live=True, waiting_state=waiting_state, queued_count=0)
-                    has_approvals = bool(self.hooks and self.hooks.has_pending_approvals(key))
-                    queued_items = [] if (has_approvals or not self.hooks) else self.hooks.get_queued_items(key)
-                    if not has_approvals:
-                        session['queuedCount'] = len(queued_items)
-                    pending_hooks = has_approvals or bool(queued_items)
+                    pending_hooks, session['queuedCount'] = self._archive_hook_state(key)
                 except (OSError, ValueError, sqlite3.DatabaseError, BridgeUnavailable) as exc:
                     raise ArchiveNotSent('停止后的聊天状态尚未确认，请在原客户端处理后重试') from exc
                 if session['status'] != 'idle' or native_busy or session['requests'] or pending_hooks:

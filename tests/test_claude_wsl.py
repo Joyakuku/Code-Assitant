@@ -175,9 +175,8 @@ class WslClaudeContract(unittest.TestCase):
         manager.claude_wsl.scan = Mock(return_value={'errors': []})
         discovered = {name: {'installed': False} for name in ('claude', 'deepseek')}
         with patch('bridge.clients.manager.sys.platform', 'win32'), \
-             patch('bridge.app.desktop.Desktop') as desktop, \
+             patch('bridge.clients.manager.desktop_preferences', return_value={}), \
              patch('bridge.clients.discovery.discover_clients', return_value=discovered):
-            desktop.return_value.preferences.return_value = {}
             manager.scan(scan_wsl=False)
             manager.claude_wsl.scan.assert_not_called()
             manager.scan()

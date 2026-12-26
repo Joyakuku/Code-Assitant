@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Code Assitant Bridge",
+    "description": "Connect this DeepSeek Harness profile to your local Code Assitant gateway over authenticated loopback for mobile access, retaining native sessions, models, permissions, and working directories."
+  }
+}

@@ -2,18 +2,18 @@
 
 [中文](README.md) · [Setup guide (中文)](docs/getting-started.md) · [Releases](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [Changelog](CHANGELOG.md) · [Verification](VERIFICATION.md)
 
-**[Release v0.13.3](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.3) updates Android only.** If both ends already use private API v2, keep your existing gateway. The release number identifies the signed index. Each product has its own version.
+**[Release v0.13.4](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.4)** brings the same conversation controls, inline file links and agent notifications to Android and HarmonyOS. Windows now groups connection details and recovery actions by app.
 
 | Platform | Stable download | Installation |
 | --- | --- | --- |
-| Android | [0.5.2 (9) signed APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk) | Keep the original signing identity when upgrading. |
-| Windows x64 | [v0.13.2 portable desktop app](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2) | Extract the entire Windows-x64 ZIP and open `Code-Assitant.exe`. |
+| Android | [0.5.3 (10) signed APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk) | The former local build can upgrade in place with the same certificate. Keep the old public 0.5.2 app and its drafts, install 0.5.3 alongside it, then reconnect. |
+| Windows x64 | [v0.13.4 portable desktop app](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.4) | Extract the entire Windows-x64 ZIP and open `Code-Assitant.exe`. |
 | Linux x86_64 | [v0.13.1 native gateway](https://github.com/Joyakuku/Code-Assitant/releases/tag/linux-v0.13.1) | Configure system Tailscale Serve and the optional tray. |
-| HarmonyOS | [2.6.1 (150) unsigned HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap) | [Sign for your device](mobile/harmony/INSTALL.md) before installation. |
+| HarmonyOS | [2.6.2 (151) unsigned HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap) | [Sign for your device](mobile/harmony/INSTALL.md) before installation. |
 
 [Package checksums](docs/downloads.md) · [Private updates](docs/private-releases.md) · [Gateway migration and rollback](docs/gateway-upgrade.md)
 
-The Windows portable ZIP is covered by the v0.13.2 signed inventory. It has no Authenticode signature. An older updater may report that v0.13.3 has no verified portable package. Keep the stable v0.13.2 desktop release. The generic gateway ZIP serves the source upgrade channel. macOS has no published build.
+The v0.13.4 signed inventory covers the Windows portable ZIP and its bundled runtime. The executable has no Authenticode signature. Use the generic gateway ZIP for source upgrades. There is no macOS release.
 
 Follow a coding task from your phone or tablet while the original client keeps running on your computer. Read replies, answer questions, approve actions, inspect changes and open a project terminal. Available actions depend on the connected client and its permissions.
 
@@ -56,7 +56,7 @@ Reading history does not activate a session. If a write loses its acknowledgemen
 
 On Android and HarmonyOS, you can keep reading locally verified content during a reconnect. If the app can verify which account and conversation own the draft, you can keep typing. Sending, approvals and terminal commands require a fresh online check. The app will not automatically retry an interrupted send.
 
-Android 0.5.2 can keep an encrypted preview of the last eligible main chat per computer, with up to 100 recent messages and a separate reading position. Storage is capped at 8 MiB per computer and 32 MiB in total. The last uncommitted text may need to sync after a process restart. Task alerts are limited to requests and completions. Background sync still depends on system permissions and the selected mode.
+Android can keep an encrypted preview of the last eligible main chat per computer, with up to 100 recent messages and a separate reading position. Storage is capped at 8 MiB per computer and 32 MiB in total. The last uncommitted text may need to sync after a process restart. Task alerts are limited to requests and completions. Background sync still depends on system permissions and the selected mode.
 
 Android can recover saved drafts after device and account verification. Send local outbox items manually after reconnecting. On HarmonyOS, copy any unsent text you need before switching conversations or closing the app. The system can reclaim in-memory edits. See the [device checks and limits](VERIFICATION.md) for the builds tested.
 

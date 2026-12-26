@@ -75,3 +75,8 @@ jobs:
           python -B scripts/test-backend.py -p test_gateway_console.py
           python -B scripts/test-backend.py -p test_gateway_contract.py
           python -B scripts/test-backend.py -p test_session_resume.py
+      - name: Archive and file reference boundaries with real symlinks
+        if: runner.os == 'Linux'
+        run: |
+          python -B scripts/test-backend.py -p 'test_antigravity*.py'
+          python -B scripts/test-backend.py -p test_code_comment_files.py

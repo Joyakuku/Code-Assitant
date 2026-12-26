@@ -41,7 +41,9 @@ class DesktopDispatchTests(unittest.TestCase):
                 patch('run.Bridge') as bridge, patch.dict(os.environ, {'CODEX_HOME': root}), \
                 patch('sys.stderr'):
             with self.assertRaises(SystemExit):
-                self.role.main(['serve', '--data-dir', str(Path(root).resolve())])
+                # The Windows entry creates its own user-only DACL. A prebuilt
+                # generic temporary folder may be owned by Administrators.
+                self.role.main(['serve', '--data-dir', str(Path(root).resolve() / 'private')])
             private.assert_called_once()
             bridge.assert_not_called()
 

@@ -1,9 +1,10 @@
 """Exercise only the isolated Serve listener and passive session adapters."""
 import hashlib
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import private_workspace_http as private
+from bridge.clients.errors import BridgeUnavailable, TemporaryReadFailure
 
 PATH = '/api/session/resume'
 SID = '11111111-1111-4111-8111-111111111111'
@@ -118,6 +119,135 @@ class Resume(private.WorkspaceEndpoint):
         manager.clients_status.assert_not_called()
         adapter.history_sync.assert_called_once_with('deepseek', SID, 'recent', {'limit': 50, 'known': {}})
         self.target.timeline_read.assert_not_called()
+
+    def deepseek(self):
+        manager = self.server.desktop_sessions = Mock()
+        manager.navigation_clients.return_value = ['deepseek']
+        manager.list_with_activity.return_value = {'sessions': [self.row]}
+        self.body.update(entry='deepseek', binding=digest('deepseek', 'local', SID))
+        return manager
+
+    def test_deepseek_resume_has_a_single_native_window_and_rechecks_member(self):
+        self.assertEqual(self.auth['sessionResumeScan'], 1)
+        self.assertEqual(self.post(scanWindow=1)[0], 400)
+        manager = self.deepseek()
+        token = 'c' * 32
+        for invalid in ({'scan': token}, {'scanWindow': True}, {'scanWindow': 0},
+                        {'scanWindow': 1, 'continuity': 1}, {'scanWindow': 1, 'scan': 12},
+                        {'scanWindow': 1, 'scan': 'not-valid'}, {'scanWindow': 1, 'scan': token.upper()}):
+            self.assertEqual(self.post(**invalid)[0], 400)
+        manager.list_with_activity.assert_not_called()
+        manager.history_sync.side_effect = [
+            {'pending': True, 'scan': token},
+            {'session': self.meta, 'rows': [], 'draftAccountIdentity': ACCOUNT}]
+        status, data = self.post(scanWindow=1)
+        self.assertEqual((status, data), (200, dict(entry='deepseek', host='local', status='preparing',
+                                                     reason='scan', scan=token)))
+        manager.history_sync.assert_called_once()
+        first = manager.history_sync.call_args
+        self.assertEqual(first.kwargs['scan_scope'][0], 'resume')
+        self.assertEqual(first.kwargs['scan_scope'][2:], ('deepseek', self.body['binding'], KEY))
+        self.assertNotIn('scan', first.args[-1])
+        self.assertEqual(self.post(scanWindow=1, scan=token)[1]['status'], 'ready')
+        second = manager.history_sync.call_args
+        self.assertEqual(first.kwargs, second.kwargs)
+        self.assertEqual(second.args[-1], {**first.args[-1], 'scan': token})
+        self.assertEqual(manager.list_with_activity.call_count, 2)
+        self.row['archived'] = True
+        self.assertEqual(self.post(scanWindow=1, scan=token)[1]['reason'], 'revoked')
+        self.assertEqual(manager.history_sync.call_count, 2)
+
+    def test_unknown_scan_and_legacy_resume_never_loop_or_disclose_a_partial_page(self):
+        manager = self.deepseek()
+        manager.history_sync.return_value = {'pending': True, 'scanExhausted': True}
+        status, result = self.post(scanWindow=1)
+        self.assertEqual((status, result['reason']), (200, 'scan_exhausted'))
+        self.assertNotIn('scan', result)
+        manager.history_sync.return_value = {'pending': True, 'scanReset': True}
+        result = self.post(scanWindow=1, scan='e'*32)[1]
+        self.assertEqual(result['reason'], 'scan_reset')
+        self.assertNotIn('page', result)
+        manager.history_sync.return_value = {'pending': True, 'scan': 'c'*32}
+        result = self.post()[1]
+        self.assertEqual(result['reason'], 'reload')
+        self.assertNotIn('scan', result)
+        self.assertEqual(manager.history_sync.call_count, 3)
+
+    def test_revoked_during_a_slow_scan_discloses_no_cursor(self):
+        manager = self.deepseek()
+        def revoked(*args, **kwargs):
+            self.server.auth.logout(self.headers['Cookie'].split('=', 1)[1])
+            return {'pending': True, 'scan': 'a' * 32}
+        manager.history_sync.side_effect = revoked
+        status, body = self.post(scanWindow=1)
+        self.assertEqual(status, 401)
+        self.assertNotIn('scan', body)
+        self.assertNotIn('page', body)
+
+    def test_directory_outage_only_prepares_known_transient_reads(self):
+        manager = self.deepseek()
+        for transient in (TimeoutError(), TemporaryReadFailure('offline'), PermissionError(13, 'PRIVATE')):
+            manager.list_with_activity.side_effect = transient
+            self.assertEqual(self.post(scanWindow=1), (200, {'entry': 'deepseek', 'host': 'local',
+                                                             'status': 'preparing', 'reason': 'unavailable'}))
+        manager.list_with_activity.side_effect = PermissionError('disabled')
+        status, body = self.post(scanWindow=1)
+        self.assertEqual(status, 403)
+        self.assertNotIn('code', body)
+        manager.list_with_activity.side_effect = BridgeUnavailable('binding mismatch')
+        self.assertEqual(self.post(scanWindow=1)[0], 400)
+        manager.history_sync.assert_not_called()
+
+    def test_session_denial_is_not_an_identity_or_endpoint_denial(self):
+        self.target.timeline_read.side_effect = PermissionError('PRIVATE')
+        path = f'/api/sessions/{SID}/sync?host=local&mode=recent'
+        for status, body in [self.post(), self.request('GET', path, headers=self.headers)[::2]]:
+            self.assertEqual((status, body['code']), (403, 'session_denied'))
+            self.assertNotIn('PRIVATE', str(body))
+        self.assertNotIn('code', self.post(identity='different')[1])
+        self.assertNotIn('code', self.request('POST', PATH, self.body, {**self.headers, 'X-CSRF-Token': 'bad'})[2])
+        self.target.timeline_read.side_effect = PermissionError(13, 'PRIVATE')
+        status, _, body = self.request('GET', path, headers=self.headers)
+        self.assertEqual((status, body['code']), (409, 'desktop_unavailable'))
+        self.assertNotIn('PRIVATE', str(body))
+        def revoked(*args, **kwargs):
+            self.server.auth.logout(self.headers['Cookie'].split('=', 1)[1])
+            raise PermissionError('PRIVATE')
+        self.target.timeline_read.side_effect = revoked
+        self.assertEqual(self.post()[0], 401)
+
+    def test_watch_and_background_distinguish_local_denial_from_disk_errors(self):
+        path = f'/api/sessions/{SID}/sync?host=local&mode='
+        for exc, expected in ((PermissionError('PRIVATE'), (403, 'session_denied')),
+                              (PermissionError(13, 'PRIVATE'), (409, 'desktop_unavailable')),
+                              (TemporaryReadFailure('PRIVATE'), (409, 'desktop_unavailable'))):
+            self.target.timeline_read.side_effect = exc
+            with patch('bridge.api.background._resolve', return_value=(self.target, object(), 1)):
+                for mode in ('recent', 'watch', 'recent&background=1', 'watch&background=1'):
+                    with self.subTest(mode=mode, error=type(exc).__name__):
+                        status, _, body = self.request('GET', path + mode, headers=self.headers)
+                        self.assertEqual((status, body.get('code')), expected)
+                        self.assertNotIn('PRIVATE', str(body))
+            self.target.sync_watch_source = Mock(side_effect=exc)
+            status, _, body = self.request('GET', path + 'watch&waitMs=20&ifVersion=' + VERSION,
+                                           headers=self.headers)
+            self.target.sync_watch_source.assert_called_once()
+            self.assertEqual((status, body.get('code')), expected)
+        with patch('bridge.api.background._resolve', side_effect=PermissionError('device')):
+            status, _, body = self.request('GET', path + 'recent&background=1', headers=self.headers)
+            self.assertEqual(status, 403)
+            self.assertNotIn('code', body)
+
+    def test_rotating_csrf_during_denied_read_does_not_report_local_denial(self):
+        def rotate(*args, **kwargs):
+            for row in self.server.auth.sessions.values():
+                row['csrf'] = 'different'
+            raise PermissionError('PRIVATE')
+        self.target.timeline_read.side_effect = rotate
+        status, response = self.post()
+        self.assertEqual(status, 403)
+        self.assertNotIn('code', response)
+        self.assertNotIn('PRIVATE', str(response))
 
     def test_read_fence_is_optional_and_bound_to_stable_passive_source(self):
         self.assertEqual(self.auth['sessionContinuity'], 1)

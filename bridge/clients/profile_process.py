@@ -37,6 +37,9 @@ def scope_processes(descriptor, pids, commands):
             selected.add(pid)  # Unknown identity blocks lifecycle operations.
         elif re.search(r'(?:^|\s)--type(?:=|\s)', command):
             children.add(pid)
+        elif descriptor.get('id') == 'deepseek' and 'dsh-subprocess-local' in command:
+            from bridge.clients.lifecycle import is_dsh_subprocess_runner
+            (children if is_dsh_subprocess_runner(command) else selected).add(pid)
         elif 'dsh-desktop-host' in command:
             home = profile.roots['runtimeHome'] if profile else Path(descriptor['dataDirectory'])
             flags = re.IGNORECASE if os.name == 'nt' else 0

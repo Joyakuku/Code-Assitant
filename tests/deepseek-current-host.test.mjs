@@ -53,9 +53,14 @@ test('current DSH host APIs drive history, models, projects and child tasks',asy
       ]};
     }},
     deepseekAccount:{getState:async()=>({status:'credential-stored'})},
+    pluginManager:{listPlugins:async()=>[
+      {moduleName:'dsh-codex-mobile-bridge',enabled:true,fiberPhase:'active',meta:{title:{zh:'Code Assitant 接入',en:'Code Assitant Bridge'}}},
+      {moduleName:'@deepseek-ai/dsh-tool-web',enabled:false,fiberPhase:null},
+    ]},
   };
   const ctx={sessionController:controller,
-    agents:new Map([['child-one',{id:'child-one',status:'running'}]]),
+    sessionSkillCatalog:{list:async()=>({skills:[{name:'review',description:'Review'}]})},
+    agents:Object.assign(new Map([['child-one',{id:'child-one',status:'running'}]]),{list:()=>[{id:'child-one',status:'running'}]}),
     workspaceRegistry:{list:()=>workspaces,get:id=>workspaces.find(workspace=>workspace.id===id),environments,
       resolveByPath:async path=>workspaces.find(workspace=>environmentPaths.get(workspace.defaultEnvironmentId)===path),
       create:async path=>addWorkspace('created-workspace','environment-created',path,'Created project')},
@@ -70,6 +75,11 @@ test('current DSH host APIs drive history, models, projects and child tasks',asy
   try{
     const status=await request('status');
     assert.equal(status.httpStatus,200);assert.equal(status.configured,true);assert.equal(catalogReads,1);
+    const runtime=await request('lifecycle');
+    assert.equal(runtime.httpStatus,200);assert.equal(runtime.bridgeRevision,11);assert.equal(runtime.complete,true);
+    const plugins=await request('catalog',{section:'plugins'});
+    assert.equal(plugins.httpStatus,200);assert.equal(plugins.pluginError,undefined);
+    assert.ok(plugins.skills.some(item=>item.id==='installed:dsh-codex-mobile-bridge'&&item.name==='Code Assitant 接入'&&item.status==='运行中'));
     const account=await request('account');
     assert.equal(account.httpStatus,200);assert.deepEqual(account.sources.map(source=>source.id),['deepseek-account']);
     assert.deepEqual(account.models.map(model=>model.id),['deepseek-account/chat']);assert.equal(catalogReads,2);

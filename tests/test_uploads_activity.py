@@ -1,6 +1,7 @@
 import base64
 import copy
 import http.client
+import os
 import json
 import tempfile
 import time
@@ -400,7 +401,7 @@ class UploadActivityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.bridge.uploads.preview(str(uuid.uuid4()), image['id'])
         mapped = self.bridge.uploads.by_path(THREAD, [stored['localPath'], '/outside/private.png'])
-        self.assertEqual(mapped[str(Path(stored['localPath']).resolve())]['id'], image['id'])
+        self.assertEqual(mapped[os.path.normcase(str(Path(stored['localPath']).resolve()))]['id'], image['id'])
 
     def test_model_images_embed_and_imageview_activity_render_securely(self):
         image = self.root/'model-preview.png'

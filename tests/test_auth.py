@@ -200,21 +200,12 @@ class AuthTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 access_policy(policy)
 
-    def test_client_headers_cannot_override_an_untrusted_peer(self):
+    def test_retired_proxy_settings_are_inert_when_loading_existing_policy(self):
         auth = self.auth()
-        headers = {'Host': 'example.com', 'X-Forwarded-For': '192.0.2.77', 'CF-Connecting-IP': '192.0.2.88'}
-        self.assertEqual(auth.client('192.0.2.1', headers, True)['ip'], '192.0.2.1')
-        self.assertEqual(auth.client('127.0.0.1', headers, False)['ip'], '127.0.0.1')
-        self.assertEqual(auth.client('127.0.0.1', headers, True)['ip'], '192.0.2.77')
-        headers['X-Forwarded-For'] = '192.0.2.99, 192.0.2.7'
-        self.assertEqual(auth.client('127.0.0.1', headers, True)['ip'], '192.0.2.7')
-        auth.manage({'action': 'save', 'policy': {'trustedProxies': ['192.0.2.1']}})
-        self.assertEqual(auth.client('192.0.2.1', headers, True)['ip'], '192.0.2.7')
-        headers['Host'] = 'test.trycloudflare.com'
-        self.assertEqual(auth.client('127.0.0.1', headers, True)['ip'], '192.0.2.88')
-        self.assertEqual(auth.client('::ffff:192.0.2.7', {}, False)['ip'], '192.0.2.7')
-        headers = {'Host': 'example.com', 'X-Forwarded-For': 'invalid'}
-        self.assertEqual(auth.client('127.0.0.1', headers, True)['source'], 'proxy')
+        auth.manage({'action': 'save', 'policy': {'trustedProxies': ['192.0.2.1'],
+                                                  'blocklist': ['192.0.2.1']}})
+        self.assertFalse(self.auth().permitted('192.0.2.1'))
+        self.assertTrue(self.auth().permitted('192.0.2.2'))
 
     def test_corrupt_persistent_policy_fails_closed(self):
         (self.directory / 'auth-sessions.json').write_text('{not json')

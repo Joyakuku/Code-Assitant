@@ -367,7 +367,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
         manager.deepseek_restore_error = '已有 Harness 接入无法验证，请重新扫描'
         try:
             with patch('bridge.clients.discovery.discover_clients', return_value=discovered), \
-                    patch('bridge.app.desktop.Desktop.preferences', return_value={}), \
+                    patch('bridge.clients.manager.desktop_preferences', return_value={}), \
                     patch.object(DeepSeek, 'call', return_value={'connected': True, 'configured': True, 'bridgeRevision': BRIDGE_REVISION}), \
                     patch('bridge.clients.lifecycle.launch_deepseek') as launch:
                 result = manager.scan()
@@ -440,7 +440,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
                                 'desktopProfileReady': True} for provider in ('codex', 'claude', 'deepseek')}
         for target, options in [
                 ('bridge.clients.discovery.discover_clients', {'return_value': discovered}),
-                ('bridge.app.desktop.Desktop.preferences', {'return_value': {}}),
+                ('bridge.clients.manager.desktop_preferences', {'return_value': {}}),
                 ('bridge.clients.lifecycle.inspect_client', {'return_value': {'running': True, 'pids': [11, 12], 'mainPids': [11], 'runtimePids': [12], 'unknown': False}}),
                 ('bridge.clients.lifecycle.stop_deepseek', {'return_value': None}),
                 ('bridge.clients.lifecycle.stop_client', {'return_value': None})]:

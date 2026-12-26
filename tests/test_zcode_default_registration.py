@@ -192,7 +192,7 @@ class ZCodeDefaultRegistration(unittest.TestCase):
 
     def test_scan_preferences_preserve_saved_default_override_and_other_homes(self):
         self.manager.config.update(zcodeApplication=str(self.app), claudeHome=str(self.root/'claude'))
-        with patch('bridge.app.desktop.Desktop.preferences', return_value={'theme': 'dark', 'zcodeApplication': '/old'}):
+        with patch('bridge.clients.manager.desktop_preferences', return_value={'theme': 'dark', 'zcodeApplication': '/old'}):
             preferences = DesktopSessions._discovery_preferences(self.manager)
         self.assertEqual(preferences['zcodeApplication'], str(self.app))
         self.assertEqual(preferences['claudeHome'], str(self.root/'claude'))

@@ -12,6 +12,24 @@ spec.loader.exec_module(checker)
 
 
 class SourceLockTests(unittest.TestCase):
+    def test_exported_snapshot_checks_files_and_bytes(self):
+        from bridge.clients.deepseek.manual import package_files
+        (ROOT/'.tmp').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT/'.tmp') as directory:
+            source = Path(directory)
+            for name, data in package_files().items():
+                path = source/name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(data)
+            self.assertEqual(checker.verify(source), 'snapshot ' + json.loads((source/'package.json').read_bytes())['version'])
+            (source/'extra').write_text('unexpected')
+            with self.assertRaisesRegex(ValueError, 'list drift'):
+                checker.verify(source)
+            (source/'extra').unlink()
+            (source/'drivers/harness.mjs').write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'source drift'):
+                checker.verify(source)
+
     def test_pinned_commit_and_drift(self):
         (ROOT/'.tmp').mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT/'.tmp') as directory:

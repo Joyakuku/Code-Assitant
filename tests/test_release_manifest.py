@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from bridge.features.releases import manifest as m
+from bridge.features.releases import android, manifest as m
+from scripts import release
 
 
 def record(seq=10):
@@ -16,6 +17,27 @@ def record(seq=10):
                            size=len(data), version='0.1.0', build=3, minProtocol=1, maxProtocol=1,
                            url=m.ROOT + 'v0.1.0/' + name))
     return dict(schema=1, seq=seq, tag='v0.1.0', keyId='v1', commit='a' * 40, notes='测试', assets=assets)
+
+
+class AndroidPackage(unittest.TestCase):
+    def test_inventory_matches_validated_gradle_package(self):
+        for package in (android.ORIGINAL_PACKAGE, android.OFFICIAL_PACKAGE):
+            with patch('pathlib.Path.read_text', return_value=f'    applicationId = "{package}"\n'):
+                self.assertEqual(release.android_package(), package)
+            self.assertEqual(android.package_name(f"package: name='{package}' versionCode='10'"), package)
+        with patch('pathlib.Path.read_text', return_value='applicationId = "other"'):
+            with self.assertRaises(ValueError):
+                release.android_package()
+
+    def test_local_sign_rejects_cross_package_before_signer(self):
+        badge = f"package: name='{android.OFFICIAL_PACKAGE}' versionCode='10' versionName='0.5.3'"
+        with patch.object(android, 'command', return_value=badge) as command:
+            for actual, expected in [(android.OFFICIAL_PACKAGE, android.ORIGINAL_PACKAGE),
+                                     (android.ORIGINAL_PACKAGE, android.OFFICIAL_PACKAGE)]:
+                with self.assertRaisesRegex(ValueError, '授权来源'):
+                    android.sign('input.apk', 'output.apk', {'package': actual},
+                                 {'tools': '.', 'package': expected}, lambda: True)
+            self.assertEqual([call.args[1] for call in command.call_args_list], ['aapt', 'aapt'])
 
 
 class Signed(unittest.TestCase):

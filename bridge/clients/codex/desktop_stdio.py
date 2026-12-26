@@ -28,13 +28,21 @@ class DesktopStdio:
         self.ready = False
         self.control_methods = frozenset(control_methods)
         self.server_requests = {}
+        self.active_threads = set()
         self.observer = None
 
     def _send(self, value):
         data = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8') + b'\n'
         if len(data) > MAX_LINE + 1:
             raise AppServerMessageTooLarge('原生请求超过消息大小限制')
-        self.write(data)
+        if self.closed:
+            raise AppServerRequestNotSent('原生桌面连接已关闭')
+        try:
+            self.write(data)
+        except (OSError, EOFError, ValueError) as exc:
+            if self.closed:
+                raise AppServerUnknownResult('原生连接已关闭，操作结果尚未确认') from exc
+            raise
 
     def _identifier(self):
         self.sequence += 1
@@ -66,6 +74,18 @@ class DesktopStdio:
         # back unchanged and never collide with a translated outbound request.
         if 'method' in message or 'id' not in message:
             with self.lock:
+                if self.closed:
+                    return
+                params = message.get('params')
+                if isinstance(params, dict) and isinstance(params.get('threadId'), str):
+                    thread_id = params['threadId']
+                    status = params.get('status')
+                    state = (status.get('type') if isinstance(status, dict)
+                             and message.get('method') == 'thread/status/changed' else None)
+                    if message.get('method') == 'turn/started' or state == 'active':
+                        self.active_threads.add(thread_id)
+                    elif message.get('method') == 'turn/completed' or state == 'idle':
+                        self.active_threads.discard(thread_id)
                 if 'method' in message and 'id' in message:
                     self.server_requests[message['id']] = message
                 if message.get('method') == 'serverRequest/resolved':
@@ -79,6 +99,8 @@ class DesktopStdio:
             self.emit(message)
             return
         with self.lock:
+            if self.closed:
+                return
             pending = self.pending.pop(message['id'], None)
             if pending is None:
                 return  # A late Bridge reply must never appear in the App.
@@ -135,12 +157,20 @@ class DesktopStdio:
             self.server_requests.pop(request_id)
             self._send({'id': request_id, 'result': result})
 
+    def stop_accepting(self):
+        # This gate must not wait on a writer blocked in the native stdin pipe.
+        self.closed = True
+        self.ready = False
+
     def close(self):
+        self.stop_accepting()
         with self.lock:
-            self.closed = True
+            busy = bool(self.pending or self.server_requests or self.active_threads)
             self.ready = False
             for pending in self.pending.values():
                 if pending[0] == 'bridge':
                     pending[1].set_exception(AppServerUnknownResult('原生连接已关闭，操作结果尚未确认'))
             self.pending.clear()
             self.server_requests.clear()
+            self.active_threads.clear()
+            return busy

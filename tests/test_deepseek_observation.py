@@ -3,11 +3,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from bridge.clients.errors import BridgeUnavailable, TaskStateUnavailable
+from bridge.api.update_sources import source_for
+from bridge.clients.errors import BridgeUnavailable, DesktopInternalError, TaskStateUnavailable, TemporaryReadFailure
 from bridge.clients.manager import DesktopSessions
+from bridge.features.network.updates import Source
 
 
 class DeepSeekObservationTests(unittest.TestCase):
@@ -82,6 +85,141 @@ class DeepSeekObservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             probe()
         self.adapter.call.assert_not_called()
+
+    def file_source(self):
+        self.adapter.manual = False
+        spec = dict(kind='session', provider='deepseek', entry='', host='local', id='fixture')
+        return source_for(SimpleNamespace(desktop_sessions=self.manager), spec, 'observer')
+
+    def test_file_watcher_reselects_after_same_adapter_rebind(self):
+        old = self.adapter.directory / 'old.jsonl'
+        new = self.adapter.directory / 'new.jsonl'
+        old.write_bytes(b'a')
+        new.write_bytes(b'b')
+        self.adapter.record_path.return_value = old
+        probe = self.file_source()[0]
+        with patch.object(self.manager, 'require_enabled', wraps=self.manager.require_enabled) as enabled:
+            stamp = probe()
+            self.assertEqual(enabled.call_count, 2)
+        with self.manager._changing('deepseek', rebind=False):
+            self.assertEqual(probe(), stamp)
+        with self.manager._changing('deepseek'):
+            self.adapter.record_path.return_value = new
+            with self.assertRaises(BridgeUnavailable):
+                self.file_source()
+        with patch('bridge.clients.manager.history_sync.watch_file') as stat:
+            with self.assertRaises(BridgeUnavailable):
+                probe()
+            stat.assert_not_called()
+        rebound = self.file_source()[0]
+        fresh = rebound()
+        old.write_bytes(b'old file grew')
+        self.assertEqual(rebound(), fresh)
+        new.write_bytes(b'new file grew')
+        self.assertNotEqual(rebound(), fresh)
+        self.adapter.call.assert_not_called()
+
+    def test_file_watcher_rechecks_after_location_and_stat(self):
+        path = self.adapter.directory / 'history.jsonl'
+        path.touch()
+
+        def changed(_):
+            with self.manager._changing('deepseek'):
+                pass
+            return path
+
+        self.adapter.record_path.side_effect = changed
+        with self.assertRaises(BridgeUnavailable):
+            self.file_source()
+        self.adapter.record_path.side_effect = None
+        self.adapter.record_path.return_value = path
+        probe = self.file_source()[0]
+        with patch('bridge.clients.manager.history_sync.watch_file', side_effect=changed):
+            with self.assertRaises(BridgeUnavailable):
+                probe()
+        probe = self.file_source()[0]
+
+        def disable(_):
+            self.manager.config['enabled']['deepseek'] = False
+            return (1,)
+
+        with patch('bridge.clients.manager.history_sync.watch_file', side_effect=disable):
+            with self.assertRaises(ValueError):
+                probe()
+        with self.assertRaises(ValueError):
+            probe()
+
+    def test_file_disappearance_rebuilds_source_even_if_wal_remains(self):
+        path = self.adapter.directory / 'history.sqlite'
+        path.touch()
+        wal = path.with_name(path.name + '-wal')
+        self.adapter.record_path.return_value = path
+        probe = self.file_source()[0]
+        stamp = probe()
+        wal.write_bytes(b'event')
+        self.assertNotEqual(probe(), stamp)
+        path.unlink()
+        with self.assertRaises(TemporaryReadFailure):
+            probe()
+        # The broker retries the source factory. Never poll a missing file
+        # with a full history projection on every fast marker tick.
+        fallback, wait, interval = self.file_source()
+        self.assertIsNone(wait)
+        self.assertGreaterEqual(interval, 3)
+        with patch.object(self.manager, 'history_sync', return_value={'version': 'tail'}) as read:
+            self.assertEqual(fallback(), 'tail')
+            read.assert_called_once_with('deepseek', 'fixture', 'watch', {})
+        path.touch()
+        self.assertIsNotNone(self.file_source()[0]())
+
+    def test_broker_rebuilds_missing_file_and_only_observes_replacement(self):
+        old = self.adapter.directory / 'old.jsonl'
+        new = self.adapter.directory / 'new.jsonl'
+        old.touch()
+        new.touch()
+        self.adapter.record_path.return_value = old
+        waits, states = [], []
+        released = Mock()
+        source = Source(self.file_source, released)
+        listener = Mock()
+        listener.set.side_effect = lambda: states.append(source.state)
+        source.listeners.add(listener)
+
+        def advance(delay):
+            waits.append(delay)
+            if len(waits) == 1:
+                old.unlink()
+                self.adapter.record_path.return_value = new
+            elif len(waits) == 3:
+                old.write_bytes(b'stale')
+            elif len(waits) == 4:
+                new.write_bytes(b'current')
+            elif len(waits) >= 5:
+                source.stop.set()
+
+        source.stop.wait = advance
+        with patch('bridge.clients.manager.time') as clock:
+            clock.sleep.side_effect = advance
+            source.run(released)
+        self.assertEqual(waits, [.2, 1, .2, .2, .2])
+        self.assertEqual(states, [(1, False), (2, True), (3, False), (4, False)])
+        self.assertEqual(self.adapter.record_path.call_count, 2)
+        self.adapter.call.assert_not_called()
+        released.assert_called_once_with()
+
+    def test_cached_status_preserves_transport_internal_and_contract_classifications(self):
+        errors = [TemporaryReadFailure('offline'), DesktopInternalError('internal'), BridgeUnavailable('contract')]
+        self.adapter.call.side_effect = [*errors, self.status]
+        with patch('bridge.clients.manager.time') as clock:
+            clock.monotonic.return_value = 0
+            for attempt, error in enumerate(errors, 1):
+                for _ in range(2):
+                    with self.assertRaises(BridgeUnavailable) as failure:
+                        self.manager._client_status('deepseek')
+                    self.assertIs(type(failure.exception), type(error))
+                self.assertEqual(self.adapter.call.call_count, attempt)
+                clock.monotonic.return_value += .5 * 2 ** (attempt - 1)
+            self.assertEqual(self.manager._client_status('deepseek'), self.status)
 
     def test_overlapping_status_reads_share_one_probe_but_never_cache_readiness(self):
         entered, joined, release = (threading.Event() for _ in range(3))

@@ -411,6 +411,7 @@ class Timeline:
                 # failure must stay discoverable even outside the visible slice.
                 row['processCount'] = len(entries)
                 if prose:
+                    row['processStats'] = process_stats(self.process_groups[row['key']])
                     # The task shelf follows the latest plan tool, not the
                     # version of every command in this group. An empty stamp
                     # positively excludes a plan. Absent means legacy.
@@ -638,6 +639,36 @@ def public_message(row):
     return (row.get('role') == 'assistant' and row.get('kind') == 'agentMessage'
             and row.get('phase') == 'commentary' or
             row.get('role') == 'user' and row.get('kind') == 'userMessage' and row.get('interaction') == 'response')
+
+
+def process_stats(steps):
+    """Keep collapsed clients on the public page without fetching tool bodies."""
+    counts = {}
+    paths = set()
+    for step in steps:
+        kind, activity = step.get('kind'), step.get('activityType')
+        if activity == 'web-read':
+            key = 'pages'
+        elif activity == 'web-search' or kind == 'webSearch':
+            key = 'searches'
+        elif kind in ('imageView', 'ImageView'):
+            key = 'images'
+        elif kind == 'commandExecution':
+            key = 'running' if step.get('status') in ('inProgress', 'started', 'running') else 'commands'
+        elif kind in ('fileChange', 'FileChange') or isinstance(activity, str) and activity.startswith('file-'):
+            files = step.get('activityFiles')
+            if isinstance(files, list) and step.get('status') in (None, '', 'completed', 'success', 'succeeded'):
+                for item in files:
+                    path = item.get('path') if isinstance(item, dict) else None
+                    if isinstance(path, str) and path.strip():
+                        paths.add(path)
+            continue
+        else:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+    if paths:
+        counts['files'] = len(paths)
+    return counts
 
 
 def process_row(row):

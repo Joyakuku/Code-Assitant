@@ -19,3 +19,5 @@ Status: implemented
 ## Consequences
 
 被动读取不会激活会话。缺少证据时客户端继续按缺页处理。旧客户端可以忽略新字段，旧网关的后台页仍需前台复核。验证覆盖[历史连接](../../../../tests/test_bridge.py)、[分页](../../../../tests/test_session_sync.py)和[后台响应](../../../../tests/test_background_tasks.py)。未替换运行中的服务或连接真实设备。
+
+后续的读取故障分层、续扫范围和复用条件见[分层恢复决定](../architecture/2026-12-26-link-recovery.md)。

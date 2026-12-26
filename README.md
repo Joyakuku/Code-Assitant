@@ -12,16 +12,18 @@
 
 ### 当前正式版
 
-[主线 v0.13.3](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.3) 只更新 Android。已用私网协议 v2 的用户可单独升级手机。Android 现在可以加密保存上次主聊的最近正文和阅读位置，系统任务提醒只保留需要处理的请求与任务完成。详见[恢复与提醒](docs/getting-started.md#7-切回应用或断线后继续工作)。
+[主线 v0.13.4](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.4) 更新 Android、鸿蒙和 Windows。双端从侧栏搜索框右侧新建对话，点标题打开工作区，文件引用随正文显示。Windows 从应用图标查看接入状态和处理建议。见[下载与核对](docs/downloads.md)。
 
 | 平台 | 下载 | 操作说明 |
 | --- | --- | --- |
-| Android | [0.5.2（9）官方签名 APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk) | [安装与最近主聊](mobile/flutter/README.md) |
-| Windows x64 | [v0.13.2 桌面便携版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2) | [完整解压后打开 Code-Assitant.exe](docs/windows-app.md) |
+| Android | [0.5.3（10）官方签名 APK](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-Android.apk) | [安装与最近主聊](mobile/flutter/README.md) |
+| Windows x64 | [v0.13.4 桌面便携版](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.4) | [完整解压后打开 Code-Assitant.exe](docs/windows-app.md) |
 | Linux x86_64 | [v0.13.1 原生网关](https://github.com/Joyakuku/Code-Assitant/releases/tag/linux-v0.13.1) | [系统 Serve 与托盘](docs/gateway-hosts.md) |
-| HarmonyOS | [2.6.1（150）未签名 HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap) | [用原设备证书签名](mobile/harmony/INSTALL.md) |
+| HarmonyOS | [2.6.2（151）未签名 HAP](https://github.com/Joyakuku/Code-Assitant/releases/latest/download/Code-Assitant-HarmonyOS-arm64-unsigned.hap) | [用原设备证书签名](mobile/harmony/INSTALL.md) |
 
-macOS 尚未发布正式包。[移动端联合版](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.3) · [最新发行清单](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [更新与签名授权](docs/private-releases.md) · [网关迁移与回退](docs/gateway-upgrade.md)
+**Android 升级提示**　0.5.3 沿用原本机版包名与证书。使用 0.5.2 公开版的用户请保留旧应用和草稿，并排安装新包后重新授权。
+
+macOS 尚未发布正式包。[移动端联合版](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.4) · [最新发行清单](https://github.com/Joyakuku/Code-Assitant/releases/latest) · [更新与签名授权](docs/private-releases.md) · [网关迁移与回退](docs/gateway-upgrade.md)
 
 **本分支使用私网协议 v2。** 从 v0.12.3 网关和对应移动端[首次切换](docs/private-releases.md#首次切换到私网协议-v2)时，先备齐匹配的两端安装包，再手动升级。保留原签名和应用数据。新版网关与旧版移动端不能混用。
 

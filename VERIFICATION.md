@@ -1,5 +1,10 @@
 # 验证记录
 
+## v0.13.4 发行核验
+
+2026-12-26。移动端来源为 mobile-v0.13.4，Windows 宿主来源为 windows-v0.13.4。Linux 原生包沿用 v0.13.3 已验签的 v0.13.1 原件。移动端与 Windows 发布结果按各自标签和签名清单核对。
+
+
 ## v0.13.3 发行核验
 
 2026-12-23 · [主线正式版](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.3) `b43d046` · [移动端联合版](https://github.com/Joyakuku/Code-Assitant/releases/tag/mobile-v0.13.3) `e9c4545` · [文件摘要](docs/downloads.md#核对文件)

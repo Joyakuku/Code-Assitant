@@ -3,8 +3,7 @@ import copy
 from contextlib import ExitStack, contextmanager
 import json
 
-from bridge.app.lifecycle import private_json
-from bridge.clients.codex.ipc import IPCError
+from bridge.features.private_files import private_json
 from bridge.clients.codex.shared_server import SharedServer
 from bridge.platforms.windows import wsl
 from bridge.platforms.windows import wsl_account_runtime as native

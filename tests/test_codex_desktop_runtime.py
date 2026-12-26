@@ -46,6 +46,14 @@ class DesktopRuntimeTests(unittest.TestCase):
             absent.assert_called_once_with(41, {'processStartTime': '1234'})
             identify.assert_not_called()
 
+    def test_unverified_windows_generation_still_blocks_another_writer(self):
+        with patch.object(runtime, 'sys', SimpleNamespace(platform='win32')), \
+             patch('bridge.platforms.windows.codex_daemon_env.recorded_process_absent', return_value=False), \
+             patch.object(runtime, 'process_identity', side_effect=ProcessLookupError) as identify:
+            with self.assertRaisesRegex(ValueError, 'CDX-LIVE'):
+                runtime.require_inactive({'ready': True, 'runtime': {'pid': 41, 'created': 1234}})
+            identify.assert_not_called()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=ROOT / '.tmp')
         self.addCleanup(self.tmp.cleanup)

@@ -102,6 +102,21 @@ def inspect_clients(descriptors):
             for provider, (descriptor, app) in apps.items()}
 
 
+def is_dsh_subprocess_runner(command):
+    """Recognize DSH 0.4+'s local subprocess runner children spawned by the Host."""
+    import re
+    if not isinstance(command, str) or not command:
+        return False
+    flags = re.IGNORECASE if sys.platform == 'win32' else 0
+    match = re.search(
+        r'(?:^|[\s"\'])[^"\']*node_modules[\\/]@deepseek-ai[\\/]dsh-subprocess-local[\\/]lib[\\/]runner\.js["\']?(?:\s+--(?:\s|$))',
+        command, flags)
+    if not match:
+        return False
+    prefix = command[:match.start()]
+    return not re.search(r'(?:^|\s)(?:--(?:eval|print|run|expose-internals)|-[ep])(?:[=\s]|$)', prefix, flags)
+
+
 def _process_state(descriptor, app, pids, commands):
     import re
     from bridge.clients.profile_process import scope_processes
@@ -120,6 +135,8 @@ def _process_state(descriptor, app, pids, commands):
             continue
         if re.search(r'(?:^|\s)--type(?:=|\s)', command):
             continue  # Electron renderer/GPU/utility child, closed by its owner.
+        if descriptor['id'] == 'deepseek' and is_dsh_subprocess_runner(command):
+            continue  # DSH local subprocess runner child (shell/CUA), owned by the Host.
         if descriptor['id'] == 'deepseek' and '@deepseek-ai' in command and 'dsh-desktop-host' in command:
             profile = str(app.home/'profiles/desktop')
             # ps keeps spaces in arguments; require the whole expected path and
@@ -130,7 +147,8 @@ def _process_state(descriptor, app, pids, commands):
             else:
                 unknown = True
         elif (descriptor['id'] == 'zcode' and re.search(r'(?:^|\s)--(?:user-data-dir|profile)(?:[=\s]|$)', command)
-              or '--expose-internals' in command or '--eval' in command or ' --run' in command):
+              or '--expose-internals' in command or '--eval' in command
+              or re.search(r'(?:^|\s)--run(?:[=\s]|$)', command)):
             unknown = True
         else:
             main.append(pid)

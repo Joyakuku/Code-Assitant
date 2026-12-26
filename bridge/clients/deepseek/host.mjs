@@ -20,7 +20,7 @@ export async function readHistoryPage(controller,row,body={},signal=new AbortCon
     try{cursor=JSON.parse(Buffer.from(body.historyBefore,'base64url').toString('utf8'));}catch{throw Error('历史游标无效');}
     if(cursor?.sid!==row.sessionId||!Number.isSafeInteger(cursor.seq)||cursor.seq<0||!Number.isSafeInteger(cursor.before)||cursor.before<0)throw Error('历史游标无效');
   }
-  const projection=cursor?null:await controller.projections({sessionId:row.sessionId},signal);
+  const projection=cursor||typeof controller.projections!=='function'?null:await controller.projections({sessionId:row.sessionId},signal);
   const seq=cursor?.seq??projection?.asOfSeq??row.projections?.asOfSeq;
   if(!Number.isSafeInteger(seq)||seq<0)throw Error('历史版本无效');
   const page=await sessionPage(controller,{address:{kind:'session',sessionId:row.sessionId},throughSeq:seq,...cursor?{beforeSeq:cursor.before}:{},maxMessages:limit},signal);
@@ -149,7 +149,8 @@ export async function apply(ctx,config){
   // The gateway accepts at most 100 MiB of decoded images plus small JSON fields.
   const maxRequestBytes=Math.ceil(100*1024*1024*4/3)+1024*1024;
   const questions=new Map();
-  const web=config.webProfile===true&&typeof ctx.sessionController.state==='function';
+  const web = config.webProfile === true && typeof ctx.sessionController.state === 'function' &&
+    (!config.createServer || typeof ctx.sessionController.projections === 'function');
   const observer=webObserver(ctx.sessionController);
   const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,24);
   async function webState(row){
@@ -177,7 +178,11 @@ export async function apply(ctx,config){
   let quitting=false,activeMutations=0;
   const signal=()=>new AbortController().signal;
   const list=async()=> (await ctx.sessionController.list({},signal())).items;
-  const find=async id=>{const row=(await list()).find(r=>r.sessionId===id);if(!row)throw Error('DeepSeek 会话不存在');return row;};
+  const find = async id => {
+    const row = (await list()).find(item => item.sessionId === id);
+    if (!row) throw Object.assign(Error('DeepSeek 会话不存在'), {code: 'DSH_SESSION_NOT_FOUND'});
+    return row;
+  };
   const values=row=>row.projections?.values||{};
   const modeServices=row=>{
     const agent=row&&ctx.agents?.get?.(row.sessionId),scope=agent?.ctx||ctx,commands=scope.get?.('commands');
@@ -218,7 +223,9 @@ export async function apply(ctx,config){
     }
     return result;
   };
-  const permissionState=row=>{const catalog=ctx.permissionPresets.catalog(),mode=values(row).permissions?.currentValue||catalog.defaultPreset,option=catalog.options.find(o=>o.value===mode);return {permissionMode:mode,permissionLabel:localized(option?.label||option?.name)||mode};};
+  const permissionState=row=>{
+    if (typeof ctx.permissionPresets?.catalog !== 'function') return {};
+    const catalog=ctx.permissionPresets.catalog(),mode=values(row).permissions?.currentValue||catalog.defaultPreset,option=catalog.options.find(o=>o.value===mode);return {permissionMode:mode,permissionLabel:localized(option?.label||option?.name)||mode};};
   const normalize=row=>{const v=values(row),m=v.modelSelection?.next||v.modelSelection?.lastUsed||ctx.get?.('agentDefaultModel')?.currentSelection()||{};return {id:row.sessionId,capabilities:capabilities(row),title:v.title||'新会话',cwd:row.cwd||'',backend:'deepseek',mode:'desktop',connectionState:typeof ctx.agents?.get!=='function'?'unknown':ctx.agents.get(row.sessionId)?'ready':'detached',status:typeof row.running==='boolean'?(row.running?'active':'idle'):'unknown',runtimeKnown:typeof row.running==='boolean',updatedAt:row.updatedAt,model:m.provider&&m.model?m.provider+'/'+m.model:'',effort:m.reasoningEffort||'',...membership(row),...permissionState(row),...workState(row),contextUsage:contextUsage(row),requests:[...questions.values()].filter(q=>q.sid===row.sessionId).map(q=>q.public)};};
   const organization=async row=>{
     if(!workspaceCapable())throw Error('当前 Harness 未提供已确认的原生项目接口');
@@ -256,9 +263,10 @@ export async function apply(ctx,config){
       const skills=await bounded(ctx.sessionSkillCatalog.list({sessionId:sid},signal()));
       result.skills=skills.skills.map(s=>({id:s.name,name:s.name,kind:'skill',description:s.description,provider:s.provider,selectable:s.invocation?.userInvocable!==false}));
       const inventory=ctx.get?.('pluginInventory')||ctx.pluginInventory;
-      if(inventory){
+      const pluginManager=!inventory&&(ctx.get?.('pluginManager')||ctx.pluginManager);
+      if(inventory||typeof pluginManager?.listPlugins==='function'){
         try{
-          const snapshot=await bounded(inventory.list()),packages=new Map();
+          const snapshot=inventory?await bounded(inventory.list()):{entries:await bounded(pluginManager.listPlugins())},packages=new Map();
           for(const entry of [...(snapshot.entries||[]),...(snapshot.agentPresets||[]).flatMap(p=>p.rows.map(r=>({...r,preset:p.name||p.id})))]){
             const key=entry.moduleName;if(!key)continue;
             const status=entry.fiberPhase==='active'?'运行中':entry.fiberPhase==='failed'?'加载失败':entry.enabled===false?'已停用':'按会话启用';
@@ -329,16 +337,16 @@ export async function apply(ctx,config){
   function lifecycle(){
       // The runtime registry includes child agents omitted from the chat list.
       // This snapshot is requested only before a native quit/restart.
-      if(typeof ctx.agents.list!=='function')return {connected:true,bridgeRevision:8,complete:false,sessions:[]};
+      if(typeof ctx.agents.list!=='function')return {connected:true,bridgeRevision:11,complete:false,sessions:[]};
       const agents=ctx.agents.list();
-      if(!Array.isArray(agents))return {connected:true,bridgeRevision:8,complete:false,sessions:[]};
+      if(!Array.isArray(agents))return {connected:true,bridgeRevision:11,complete:false,sessions:[]};
       const sessions=agents.map(agent=>{
         let goal;try{goal=modeServices({sessionId:agent.id}).goals?.get(agent);}catch{return {id:agent.id,status:'unknown',runtimeKnown:false,requests:[]};}
         const armed=goal?.phase==='active'&&goal.activation==='armed';
         return {id:agent.id,status:armed||agent.status==='running'?'active':agent.status==='idle'?'idle':'unknown',runtimeKnown:['idle','running'].includes(agent.status),requests:[...questions.values()].filter(q=>q.sid===agent.id).map(q=>q.public)};
       });
       for(const question of questions.values())if(!sessions.some(s=>s.id===question.sid))sessions.push({id:question.sid,status:'waiting',runtimeKnown:true,requests:[question.public]});
-      return {connected:true,bridgeRevision:8,complete:sessions.every(s=>typeof s.id==='string'&&s.id.length>0),sessions};
+      return {connected:true,bridgeRevision:11,complete:sessions.every(s=>typeof s.id==='string'&&s.id.length>0),sessions};
   }
   const idle=runtime=>runtime.complete&&runtime.sessions.every(s=>s.runtimeKnown&&s.status==='idle'&&!s.requests.length);
   const quitFailed=error=>{quitting=false;ctx.logger?.error?.('Harness native quit failed: '+String(error.message||error));};
@@ -351,7 +359,7 @@ export async function apply(ctx,config){
       Promise.resolve(exit(0)).catch(quitFailed);
     }catch(error){quitFailed(error);}
   }
-  async function dispatch(action,sid,body){
+  async function dispatch(action,sid,body,verifiedRow){
     if(action==='lifecycle')return lifecycle();
     if(action==='quit'){
       if(quitting)throw Error('Harness 正在退出，请稍后重试');
@@ -391,7 +399,7 @@ export async function apply(ctx,config){
       const pending=[...questions.values()].filter(q=>q.sid===sid).map(q=>q.public.id);
       return {generation,lease:entry?.key,revision:entry?.change,version:hash([state,pending])};
     }
-    const row=await find(sid);
+    const row=verifiedRow ?? await find(sid);
     if(['queue-action','continue'].includes(action)&&body?.webVersion===undefined)
       throw Error('请先核对 DSH Web 会话');
     if(body?.webVersion!==undefined){
@@ -497,11 +505,14 @@ export async function apply(ctx,config){
       const entry=web&&body.webObserve&&!body.historyBefore?observer.observe(sid):undefined;
       const page=await readHistoryPage(ctx.sessionController,row,body,signal());
       const session=normalize(row);
+      if (config.createServer) session.archived = (ctx.workspaceRegistry.archivedSessionIds || []).includes(sid);
       if(web&&!body.historyBefore){
         session.web=await webState(row);
-        const provider=session.model.split('/')[0];
-        const route=(await account()).sources.find(s=>s.id===provider);
-        if(route)session.web.channel=hash([provider,route.credentialSource,route.credentialRef]);
+        if (!config.createServer) {
+          const provider=session.model.split('/')[0];
+          const route=(await account()).sources.find(s=>s.id===provider);
+          if(route)session.web.channel=hash([provider,route.credentialSource,route.credentialRef]);
+        }
         session.archived=(ctx.workspaceRegistry.archivedSessionIds||[]).includes(sid);
         const attempt=entry?.attempt;
         if(row.running&&attempt?.text&&entry.cursor===session.web.cursor&&entry.cursor===page.cut)
@@ -636,7 +647,10 @@ export async function apply(ctx,config){
     if(action==='respond'){const pending=questions.get(body.requestId);if(!pending||pending.sid!==sid)throw Error('提问已过期');if(pending.approval){const outcome={accept:'allowed-once',decline:'rejected'}[body.decision];if(!outcome)throw Error('请选择本次允许或拒绝');questions.delete(body.requestId);pending.resolve(outcome);return {status:'accepted'};}const answers=pending.public.input.questions.map(q=>{const selected=body.answers?.[q.id]?.answers;if(!Array.isArray(selected)||!selected.length||selected.some(s=>typeof s!=='string'||s.length>20000))throw Error('请回答每一项问题');const labels=(q.options||[]).map(o=>o.label);return {id:q.id,selected:selected.filter(s=>labels.includes(s)),custom:selected.filter(s=>!labels.includes(s)).join('\n')};});questions.delete(body.requestId);pending.resolve({answers});return {status:'accepted'};}
     throw Error('不支持的 DeepSeek 操作');
   }
-  const server=createServer(async(req,res)=>{try{
+  const generation = randomUUID();
+  const server = config.createServer ? config.createServer({
+    token, generation, maxRequestBytes, dispatch, find, normalize, account, webState,
+  }) : createServer(async(req,res)=>{try{
     const credential=String(req.headers.authorization||'').replace(/^Bearer /,'');const a=Buffer.from(credential),b=Buffer.from(token);
     if(req.method!=='POST'||req.url!=='/mobile'||req.headers.origin||a.length!==b.length||!timingSafeEqual(a,b)){res.writeHead(403);res.end();return;}
     let size=0,chunks=[];for await(const chunk of req){size+=chunk.length;if(size>maxRequestBytes)throw Error('请求过大');chunks.push(chunk);}const {action,sid,body={}}=JSON.parse(Buffer.concat(chunks));
@@ -650,7 +664,7 @@ export async function apply(ctx,config){
     res.end(JSON.stringify(result),action==='quit'?finishQuit:undefined);
   }catch(error){const internal=error instanceof TypeError||error instanceof ReferenceError||error instanceof RangeError;res.writeHead(internal?500:400,{'content-type':'application/json'});res.end(JSON.stringify({error:internal?'Harness 内部处理异常，请稍后重试':String(error?.message||error),...(internal?{internal:true}:{})}));}});
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
-  const port=server.address().port,generation=randomUUID();await writeFile(endpoint+'.tmp',JSON.stringify({port,pid:process.pid,generation}),{mode:0o600});await rename(endpoint+'.tmp',endpoint);
+  const port=server.address().port;await writeFile(endpoint+'.tmp',JSON.stringify({port,pid:process.pid,generation}),{mode:0o600});await rename(endpoint+'.tmp',endpoint);
   ctx.effect(()=>async()=>{
     observer.close();
     server.closeAllConnections();await new Promise(resolve=>server.close(resolve));

@@ -18,7 +18,8 @@ from .app_server import (AppServerError, AppServerUnavailable, AppServerUnknownR
                          AppServerRequestNotSent, response_result)
 from .desktop_runtime import (VERSION, _read, _write, directory, exclusive_lock,
                               process_identity, require_inactive, server_arguments, verify_record)
-from .desktop_runtime_host import _forward_input
+from . import desktop_recovery as recovery
+from .desktop_runtime_host import DesktopInput, _forward_input
 from .desktop_stdio import DesktopStdio, MAX_LINE, METADATA_METHODS
 
 
@@ -107,12 +108,13 @@ class MetadataClient:
 def ordinary_run(configuration, arguments):
     """Validate the immutable dispatcher and the caller before sharing stdio."""
     from bridge.platforms.windows import codex_launch
-    from .desktop_runtime import initialization_lock
+    from . import desktop_runtime as runtime
     path = Path(configuration).resolve()
     config = _read(path)
     home = Path(config['home']).resolve()
     if path != directory(home)/'settings.json' or config.get('version') != VERSION:
         raise ValueError('原生普通启动配置不匹配')
+    state = runtime.takeover_state(home)
     record = _read(directory(home)/'ordinary-launch.json')
     dispatcher = process_identity(os.getppid())
     if not codex_launch.owned_launcher(dispatcher['image'], directory(home)):
@@ -123,8 +125,7 @@ def ordinary_run(configuration, arguments):
         raise ValueError('普通启动分派器身份已变化')
     parent = process_identity(dispatcher['parent'])
     selected_app = codex_launch.selected_application(parent['image'], record)
-    from .desktop_runtime import takeover_disabled
-    disabled = takeover_disabled(home)
+    disabled = state is not None and not state['enabled']
     from .desktop_runtime_selection import active_cli
     if selected_app:
         active = active_cli(home, application=parent['image'])
@@ -147,22 +148,82 @@ def ordinary_run(configuration, arguments):
     desktop_owner(parent, parent['image'])
     if Path(config['launcher']).resolve() != Path(sys.executable).resolve():
         raise ValueError('启动入口已更新，请退出并重新打开 ChatGPT 或 Codex')
-    if config['application'] != parent['image'] or config['cli'] != cli:
-        # Store updates move the install directory. Match the registered AUMID,
-        # not a version path, and never replace a still-running previous writer.
-        with initialization_lock(home):
-            if _read(path) != config or _read(directory(home)/'ordinary-launch.json') != record:
-                raise ValueError('启动入口已变化，请退出并重新打开 ChatGPT 或 Codex')
-            active = directory(home)/'active.json'
-            if active.exists():
-                require_inactive(_read(active))
-            updated = {**config, 'application': parent['image'], 'cli': cli,
-                       'launcher': str(Path(sys.executable).resolve())}
-            _write(path, json.dumps(updated))
+    registered = state is not None and ('registration' in state or 'dispatcherDigest' in state)
+    if registered and runtime._registration_digest(record) != state.get('dispatcherDigest'):
+        raise ValueError('桌面启动登记发生变化，未替换原配置 [CDX-CHANGED]')
+    if (config['application'] != parent['image'] or config['cli'] != cli or
+            registered and runtime._registration_digest(config) != state.get('registration')):
+        updated = {**config, 'application': parent['image'], 'cli': cli,
+                   'launcher': str(Path(sys.executable).resolve())}
+        _publish_store_change(home, path, config, updated, record, dispatcher, parent, state)
     if process_identity(dispatcher['pid']) != dispatcher or process_identity(parent['pid']) != parent:
         raise ValueError('普通启动进程已变化')
     os.environ['CODEX_HOME'] = str(home)
     return run(configuration, arguments, dispatcher=dispatcher)
+
+
+def _publish_store_change(home, path, previous, updated, record, dispatcher, parent, state):
+    """Advance one verified Store registration. Never downgrade a lost receipt."""
+    from . import desktop_portable as portable, desktop_runtime as runtime
+    from bridge.platforms.windows import codex_launch
+
+    root = directory(home)
+    files = (path, root/'ordinary-launch.json', root/'takeover.json')
+    snapshots = [runtime._snapshot_launch(item) for item in files]
+    registered = state is not None and ('registration' in state or 'dispatcherDigest' in state)
+    original = previous
+    if registered and runtime._registration_digest(previous) != state.get('registration'):
+        # Older adapters wrote only the two Store paths to settings.json.
+        # Require a complete match to BOTH the old receipt and today's caller.
+        original = dict(previous, application=record['application'], cli=record['cli'])
+        if updated != previous or runtime._registration_digest(original) != state.get('registration'):
+            raise ValueError('无法核对原桌面登记，已保留原配置 [CDX-CHANGED]')
+
+    def unchanged():
+        if (_read(path) != previous or _read(root/'ordinary-launch.json') != record or
+                runtime.takeover_state(home) != state or
+                any(runtime._snapshot_launch(item) != before for item, before in zip(files, snapshots))):
+            raise ValueError('启动入口已变化，请退出并重新打开 ChatGPT 或 Codex')
+
+    def current():
+        if original is not previous:
+            # Even a CLI-only move must independently prove package identity.
+            identity = record.get('applicationUserModelId')
+            if (not isinstance(identity, str) or not identity or
+                    codex_launch.application_user_model_id(Path(parent['image']).resolve()) != identity):
+                return False
+        elif not codex_launch.selected_application(parent['image'], record):
+            return False
+        return (process_identity(dispatcher['pid']) == dispatcher and
+                process_identity(parent['pid']) == parent and
+                codex_launch.registered_cli({**record, 'application': parent['image']}) == updated['cli'])
+
+    with runtime.initialization_lock(home), exclusive_lock(home, 'runtime', timeout=STARTUP_LOCK_TIMEOUT), \
+            exclusive_lock(home, 'ordinary-launch'):
+        unchanged()
+        if registered:
+            if (portable._registration(home, original) != (state, record) or
+                    os.path.normcase(state['installedEnvironment']) != os.path.normcase(dispatcher['image']) or
+                    not runtime.owned_cli_override(home, state['installedEnvironment'], set()) or
+                    codex_launch.capture_environment() != {'value': state['installedEnvironment'], 'kind': 1}):
+                raise ValueError('桌面启动登记发生变化，未替换原配置 [CDX-CHANGED]')
+            runtime.require_adapter_image(original, process_identity(os.getpid()))
+        if not current():
+            raise ValueError('桌面启动来源已变化 [CDX-CHANGED]')
+        active = root/'active.json'
+        if active.exists() or active.is_symlink():
+            # The existing writer always belongs to the on-disk generation.
+            require_inactive(_read(active))
+            recovery.reconcile(home, previous)
+        unchanged()
+        if not registered:
+            _write(path, json.dumps(updated))
+            return
+        try:
+            relative = str(Path(updated['cli']).relative_to(Path(updated['application']).parent))
+        except ValueError:
+            relative = None
+        portable._publish(home, original, updated, state, dict(record, cliRelative=relative), current)
 
 
 def run(configuration, arguments, *, dispatcher=None):
@@ -196,7 +257,10 @@ def run(configuration, arguments, *, dispatcher=None):
     if (Path(env.get('CODEX_HOME', '')).resolve() != home
             or Path(env.get('CODEX_SQLITE_HOME') or home).resolve() != home):
         raise ValueError('原生共享连接与当前 App 或配置目录不匹配')
-    first = sys.stdin.buffer.readline(MAX_LINE + 2)
+    # The output thread can reject the handshake while Desktop still has
+    # stdin open. Keep one raw reader and its prefetch through the handoff.
+    input_stream = DesktopInput()
+    first = input_stream.readline(MAX_LINE + 2)
     if len(first) > MAX_LINE + 1:
         raise ValueError('原生初始化消息过大')
     try:
@@ -210,17 +274,22 @@ def run(configuration, arguments, *, dispatcher=None):
                                  stdout=sys.stdout, stderr=sys.stderr, bufsize=0,
                                  creationflags=subprocess.CREATE_NO_WINDOW)
         try:
-            child.stdin.write(first)
-            for line in sys.stdin.buffer:
-                child.stdin.write(line)
+            data = first
+            while data:
+                written = child.stdin.write(data)
+                if not written:
+                    raise BrokenPipeError('原生辅助连接已关闭')
+                data = data[written:] or input_stream.read1(65536)
         finally:
             child.stdin.close()
         return child.wait()
     with _startup_lock(path, config, app, host, dispatcher):
         if host is not None:
             from .desktop_host import serve
-            return serve(config, app, host, arguments, initialize, env, dispatcher=dispatcher)
-        return _serve(config, app, arguments, initialize, env, native, dispatcher=dispatcher)
+            return serve(config, app, host, arguments, initialize, env, dispatcher=dispatcher,
+                         input_stream=input_stream)
+        return _serve(config, app, arguments, initialize, env, native, dispatcher=dispatcher,
+                      input_stream=input_stream)
 
 
 @contextlib.contextmanager
@@ -237,21 +306,25 @@ def _startup_lock(path, config, app, host, dispatcher):
         parent = process_identity(dispatcher['parent'] if dispatcher else os.getppid())
         if desktop_owner(parent, config['application']) != (app, host):
             raise ValueError('桌面进程已变化，请重新打开 ChatGPT 或 Codex')
-        # Both serve paths check the existing runtime record under this lock.
+        # The same exclusive lock protects retirement and first publication.
+        # A short grace also covers asynchronous Windows job termination.
+        if (path.parent / 'active.json').exists() or (path.parent / 'active.json').is_symlink():
+            recovery.reconcile(home, config, wait=1.2)
+            if _read(path) != config or takeover_disabled(home):
+                raise ValueError('启动配置已变化，请重新打开 Codex [CDX-CHANGED]')
         yield
 
 
-def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None):
+def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None, input_stream=None):
     root = directory(config['home'])
     active = root / 'active.json'
-    if active.exists():
-        require_inactive(_read(active))
+    if active.exists() or active.is_symlink():
+        raise recovery.RecoveryBlocked('原生运行时记录已变化，请重新检查 [CDX-CHANGED]')
     generation = str(uuid.uuid4())
     record = {'version': VERSION, 'ready': False, 'home': config['home'], 'cli': config['cli'],
               'app': app, 'adapter': process_identity(os.getpid()), 'runtime': None, 'generation': generation}
     if dispatcher is not None:
         record['dispatcher'] = dispatcher
-    _write(active, json.dumps(record))
     child = None
     listener = None
     rpc_record = root / '.local-services' / NAME / 'ipc.json'
@@ -276,9 +349,7 @@ def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None):
     def initialized(result):
         if Path(result.get('codexHome', '')).resolve() != Path(config['home']).resolve():
             raise ValueError('原生运行时使用了其他配置目录')
-        _verify(record)
-        record['ready'] = True
-        _write(active, json.dumps(record))
+        recovery.publish_ready(config, record)
 
     router = DesktopStdio(write, emit, initialized)
 
@@ -347,19 +418,16 @@ def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None):
     def input():
         try:
             router.from_app(initialize)
-            _forward_input(sys.stdin.buffer, SimpleNamespace(send=router.from_app), emit, stopped)
+            _forward_input(input_stream if input_stream is not None else DesktopInput(),
+                           SimpleNamespace(send=router.from_app), emit, stopped)
         except (OSError, ValueError, AppServerError):
             pass
         finally:
             stopped.set()
 
     try:
-        # No UDS daemon: the wrapper is the only holder of native stdin. Even
-        # Desktop's Windows TerminateProcess(wrapper) closes this write handle,
-        # causing native connection cleanup without a force-kill of the runtime.
-        child = subprocess.Popen([config['cli'], *arguments], env=env, stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, bufsize=0, close_fds=True,
-                                 creationflags=subprocess.CREATE_NO_WINDOW)
+        from .desktop_runtime import spawn_native
+        child = spawn_native(config, arguments, env=env)
         record['runtime'] = process_identity(child.pid)
         if record['runtime']['parent'] != os.getpid() or record['runtime']['image'] != os.path.normcase(config['cli']):
             raise ValueError('原生运行时子进程身份不匹配')
@@ -368,23 +436,19 @@ def _serve(config, app, arguments, initialize, env, native, *, dispatcher=None):
         listener = native.listener(endpoint)
         native.write_record(rpc_record, {'endpoint': endpoint, 'token': token, 'owner': record['adapter'],
                                          'profile': str(root.resolve()), 'name': NAME})
+        recovery.resume(child, config, record)
         threading.Thread(target=accept, daemon=True).start()
         threading.Thread(target=output, daemon=True).start()
         threading.Thread(target=input, daemon=True).start()
-        stopped.wait()
+        recovery.wait_for_stop(stopped, child, record)
     finally:
         stopped.set()
-        router.close()
-        if listener is not None:
-            with contextlib.suppress(OSError): listener.close()
-        with contextlib.suppress(OSError, ValueError, KeyError):
-            if native.read_record(rpc_record).get('token') == token: rpc_record.unlink()
-        if child is not None:
-            with contextlib.suppress(OSError): child.stdin.close()
-            try:
-                child.wait(timeout=25)
-            except subprocess.TimeoutExpired:
-                print('原生运行时仍在正常退出，保留连接记录供下次核验', file=sys.stderr)
-        if child is not None and child.returncode is not None and active.exists() and _read(active) == record:
-            active.unlink()
+
+        def disconnect():
+            if listener is not None:
+                with contextlib.suppress(OSError): listener.close()
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                if native.read_record(rpc_record).get('token') == token: rpc_record.unlink()
+
+        recovery.close_child(child, active, record, router=router, disconnect=disconnect)
     return child.returncode if child is not None and child.returncode is not None else 1

@@ -180,7 +180,7 @@ class ManualWslProfiles(unittest.TestCase):
                 self.assertEqual(registry.entries[0], old)
 
     def test_failed_atomic_write_contract_through_windows_private_writer(self):
-        from bridge.app import lifecycle
+        from bridge.features import private_files
         from bridge.platforms.windows import local_service
         def windows_writer(path, content):
             temporary = path.with_name(path.name+'.windows-writer-fixture')
@@ -191,7 +191,7 @@ class ManualWslProfiles(unittest.TestCase):
                 temporary.unlink(missing_ok=True)
         # Exercise private_json's actual Windows dispatch while isolating native
         # ACL allocation; the writer uses the same os.replace publication seam.
-        with patch.object(lifecycle, 'os', SimpleNamespace(name='nt')), \
+        with patch.object(private_files, 'os', SimpleNamespace(name='nt')), \
              patch.object(local_service, 'write_private', side_effect=windows_writer) as writer:
             self.test_failed_atomic_write_never_publishes_or_enables_a_manual_entry()
             self.assertEqual(writer.call_count, 6)

@@ -190,7 +190,14 @@ def serve(directory, origin, bridge, server, private, control, *, auto_serve=Fal
     pid_file = directory / 'gateway.pid'
     pid_file.write_text(str(os.getpid()), encoding='utf-8')
     notifications = Notifications(bridge, directory, lambda: server.origins, lambda: origin, desktop_sessions=server.desktop_sessions)
+    maintenance = None
+    if sys.platform == 'win32':
+        from bridge.app.desktop_maintenance import DesktopMaintenance, ACTIONS
+        maintenance = DesktopMaintenance(bridge, server.desktop_sessions, private.upgrade_gate)
+
     def local_accounts(value):
+        if maintenance and value.get('action') in ACTIONS:
+            return maintenance.control(value)
         if value.get('action') == 'walletScope':
             from bridge.features.accounts.wallet import local_scope
             return local_scope(server, value)
@@ -217,9 +224,12 @@ def serve(directory, origin, bridge, server, private, control, *, auto_serve=Fal
                       upgrade=private.upgrade_gate, restart_impact=lambda: {**bridge.restart_impact(server.harness),
                                               **(server.streams.restart_impact() if server.streams else {})})
         server.desktop_sessions.start()
+        if maintenance:
+            maintenance.start()
         if auto_serve:
             from bridge.app import portable_registration
-            portable_registration.start(directory, bridge, server.desktop_sessions)
+            if not private.upgrade_gate.trial:
+                portable_registration.start(directory, bridge, server.desktop_sessions, upgrade=private.upgrade_gate)
             from bridge.platforms.windows.auto_serve import Forwarding, connect, configuration, available
             def ready():
                 nonlocal origin

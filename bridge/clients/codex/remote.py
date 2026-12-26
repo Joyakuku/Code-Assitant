@@ -19,18 +19,10 @@ from pathlib import Path, PurePath
 from bridge.clients.codex.catalog import CatalogError, CatalogIdentityChanged
 from bridge.features.network.retry import (
     ConnectionUnavailable as RemoteUnavailable, TransportUnavailable as SshTransportUnavailable, ssh_connection)
+from bridge.features.network.ssh import ssh_command
 from bridge.features.network.stdio import run_with_input
 from bridge.features.sessions.store import project_root_key
 from bridge.resources import source_text
-
-
-def ssh_command(alias):
-    if not isinstance(alias, str) or not alias or alias.startswith('-') or any(c.isspace() for c in alias):
-        raise RemoteUnavailable('SSH 别名无效')
-    return ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ClearAllForwardings=yes',
-               '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=yes',
-               '-o', 'UpdateHostKeys=no', alias,
-               'exec "$SHELL" -lc "exec python3 -"']
 
 
 def ssh_read(alias, source, timeout=18):

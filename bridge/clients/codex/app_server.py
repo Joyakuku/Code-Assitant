@@ -4,7 +4,6 @@ The proxy command only connects to the given socket. This module never starts a
 daemon, resumes a thread, or changes its model, provider, cwd, or approvals.
 """
 
-import json
 import os
 import subprocess
 import threading

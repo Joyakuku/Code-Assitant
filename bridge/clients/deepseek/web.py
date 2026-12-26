@@ -8,7 +8,11 @@ from bridge.features.sessions import sketch
 
 
 def bound(adapter):
-    return getattr(adapter, 'manual', False) is True and getattr(adapter, 'binding', {}).get('profile') == 'web'
+    if getattr(adapter, 'manual', False) is not True:
+        return False
+    if getattr(adapter, 'v2', False) is True:
+        return adapter.optimistic_lock
+    return adapter.binding.get('profile') == 'web'
 
 
 def stamp(value):
@@ -16,6 +20,8 @@ def stamp(value):
 
 
 def identity(adapter, detail):
+    if getattr(adapter, 'v2', False) is True:
+        return detail.get('draftAccountIdentity', '')
     session = detail.get('session') or {}
     channel = (session.get('web') or {}).get('channel')
     model = session.get('model') or ''

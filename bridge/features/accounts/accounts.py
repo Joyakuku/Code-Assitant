@@ -39,7 +39,7 @@ from bridge.features.accounts.operation_gate import OperationGate
 from bridge.features.accounts.reset_forecast import ResetForecast
 from bridge.clients.codex.configuration import magpie_managed
 from bridge.clients.codex.transport import connect_stream
-from bridge.features.notifications.channels import read_json
+from bridge.features.private_files import read_json
 
 
 def private_bytes(path, content):

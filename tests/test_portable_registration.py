@@ -114,6 +114,92 @@ class PortableRegistration(Signed):
         self.assertFalse(port.successor({'portableLauncher': str(self.origin)}, image))
         self.assertIsNone(port.legacy_origin(self.previous, self.target))
 
+    def signed_successor(self):
+        # Model an original installation which recorded its tray authority at registration.
+        runtime.sys.executable = str(self.old)
+        registered = dict(self.previous, portableLauncher=str(self.origin))
+        with runtime.exclusive_lock(self.home, 'runtime'), runtime.exclusive_lock(self.home, 'ordinary-launch'):
+            port._publish(self.home, self.previous, registered, *port._registration(self.home, self.previous),
+                          lambda: True)
+        self.assertTrue(runtime.launch_registered(self.home))
+        self.bridge.accounts.idle = Mock()
+        self.manager.assert_upgrade_idle = Mock()
+        image = self.update('dddddddddddd')
+        runtime.sys.executable = str(image)
+        return registered, image
+
+    def test_signed_successor_waits_for_pointer_and_natural_exit_then_retains_original_authority(self):
+        previous, image = self.signed_successor()
+        pointer = self.data/'portable-current.json'
+        pointer.unlink()
+        self.processes.return_value = [123]
+        waits = []
+
+        def release(seconds):
+            waits.append(seconds)
+            self.assertEqual(runtime.settings(self.home), previous)
+            self.assertFalse(hasattr(self.bridge, 'portable_registration'))
+            if len(waits) == 1:
+                prepare.assert_not_called()
+                self.processes.assert_not_called()
+                private_json(pointer, dict(folder=image.parents[2].name, launcher=str(self.origin)))
+            else:
+                prepare.assert_called_once()
+                self.assertEqual(self.bridge.desktop_adapter_update, 'pending')
+                runtime.require_gateway_image(previous, {'image': str(image)})
+                self.processes.return_value = []
+            return False
+
+        with patch.object(runtime, 'prepare_command', wraps=runtime.prepare_command) as prepare, \
+                patch.object(self.manager.closed, 'wait', side_effect=release):
+            worker._restore(self.bridge, self.manager, image)
+            worker._restore(self.bridge, self.manager, image)
+            prepare.assert_called_once()
+        self.assertEqual(waits, [.5, 2])
+        self.assertEqual(self.bridge.desktop_adapter_update, 'current')
+        current = runtime.settings(self.home)
+        self.assertNotEqual(previous['command'], current['command'])
+        self.assertEqual(current, dict(previous, command=current['command'], launcher=current['command'][0]))
+        self.assertEqual(Path(current['launcher']).parent.name, port.bundle_digest(image.parent))
+        runtime.require_gateway_image(current, {'image': str(self.old)})
+        runtime.require_gateway_image(current, {'image': str(image)})
+        self.assertTrue(runtime.launch_registered(self.home))
+        self.assertTrue(Path(previous['launcher']).is_file())
+        self.manager.watch_codex_launch.assert_called_once()
+        self.write.assert_not_called()
+
+    def test_signed_successor_pointer_rollback_during_publication_restores_original_records(self):
+        previous, image = self.signed_successor()
+        root = runtime.directory(self.home)
+        before = {name: (root/name).read_bytes() for name in
+                  ('settings.json', 'ordinary-launch.json', 'takeover.json')}
+        write = runtime._write
+
+        def rollback(path, *args):
+            write(path, *args)
+            if path.name == 'takeover.json':
+                private_json(self.data/'portable-current.json',
+                             dict(folder=self.target.parents[2].name, launcher=str(self.origin)))
+
+        with patch.object(runtime, '_write', side_effect=rollback), patch.object(worker.sys, 'stderr'):
+            worker._restore(self.bridge, self.manager, image)
+        self.assertEqual(self.bridge.desktop_adapter_update, 'failed')
+        self.assertEqual(before, {name: (root/name).read_bytes() for name in before})
+        runtime.require_gateway_image(previous, {'image': str(self.old)})
+        self.manager.watch_codex_launch.assert_not_called()
+        self.write.assert_not_called()
+
+    def test_unpinned_successor_cannot_prepare_or_replace_a_registered_bundle(self):
+        previous, image = self.signed_successor()
+        (image.parent/'_internal/dep').write_bytes(b'unrecorded update')
+        with patch.object(runtime, 'prepare_command') as prepare, patch.object(worker.sys, 'stderr'):
+            worker._restore(self.bridge, self.manager, image)
+        self.assertEqual(self.bridge.desktop_adapter_update, 'failed')
+        self.assertEqual(runtime.settings(self.home), previous)
+        prepare.assert_not_called()
+        self.manager.watch_codex_launch.assert_not_called()
+        self.write.assert_not_called()
+
     def test_opt_out_during_preparation_is_not_reversed(self):
         def disable():
             state = dict(runtime.takeover_state(self.home), enabled=False)

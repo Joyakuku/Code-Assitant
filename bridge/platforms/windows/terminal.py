@@ -198,6 +198,22 @@ def checked(result):
         raise C.WinError(C.get_last_error())
 
 
+def _bootstrap_command(shell):
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, '--terminal-child', shell]
+    launcher = [sys.executable]
+    if sys.prefix != sys.base_prefix:
+        # A Windows venv redirector otherwise remains between our suspended
+        # bootstrap and the interpreter. Keep the single direct shell child
+        # invariant instead of walking an arbitrary process tree for a name.
+        base = Path(getattr(sys, '_base_executable', '') or '')
+        if (base.is_absolute() and base.is_file() and
+                base.resolve().is_relative_to(Path(sys.base_prefix).resolve())):
+            # The terminal helper uses the standard library and this checkout.
+            launcher = [str(base.resolve()), '-E', '-S']
+    return [*launcher, str(project_root() / 'desktop.py'), '--terminal-child', shell]
+
+
 def child_main(shell):
     # The Python bootstrap may retain redirected CRT descriptors after ConPTY
     # attaches. Pass fresh console handles to cmd and its external children.
@@ -259,12 +275,10 @@ class WindowsTerminalSession(TerminalSession):
             startup = STARTUPINFOEX(); startup.StartupInfo.cb = C.sizeof(startup)
             startup.lpAttributeList = C.cast(attributes, C.c_void_p)
             # The helper reconnects its standard handles before starting the user's shell.
-            launcher = [sys.executable]
-            if not getattr(sys, 'frozen', False): launcher.append(str(project_root() / 'desktop.py'))
-            launcher.extend(['--terminal-child', self.shell])
+            launcher = _bootstrap_command(self.shell)
             command = C.create_unicode_buffer(subprocess.list2cmdline(launcher))
             directory = cmd_working_directory(self.root) if ntpath.basename(self.shell).casefold() == 'cmd.exe' else self.root
-            checked(k.CreateProcessW(sys.executable, command, None, None, False, 0x00080004, None, directory, C.byref(startup), C.byref(process)))
+            checked(k.CreateProcessW(launcher[0], command, None, None, False, 0x00080004, None, directory, C.byref(startup), C.byref(process)))
             self.process_handle = process.hProcess
             self.bootstrap_pid = process.dwProcessId
             checked(k.AssignProcessToJobObject(self.job, self.process_handle))

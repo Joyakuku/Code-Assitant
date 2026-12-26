@@ -221,28 +221,6 @@ class Auth:
             return (address not in self.auto_blocks and address not in self.policy['blocklist'] and
                     (not self.policy['allowlistEnabled'] or address in self.policy['allowlist']))
 
-    def client(self, peer, headers, secure=False):
-        """Only trust forwarded IPs from a configured proxy or local HTTPS tunnel."""
-        peer = canonical_ip(peer)
-        with self.lock:
-            trusted = set(self.policy['trustedProxies']) | {'127.0.0.1', '::1'}
-        if secure and peer in trusted:
-            # A trusted proxy must append or overwrite X-Forwarded-For. Walk from
-            # the immediate proxy backwards, never trust the user-controlled left end.
-            raw = headers.get('CF-Connecting-IP') if headers.get('Host', '').endswith('.trycloudflare.com') else None
-            raw = raw or headers.get('X-Forwarded-For', '')
-            try:
-                chain = [canonical_ip(part.strip()) for part in raw.split(',')]
-                address = peer
-                for candidate in reversed(chain):
-                    if address not in trusted:
-                        break
-                    address = candidate
-                return {'ip': address, 'peer': peer, 'source': 'forwarded'}
-            except ValueError:
-                return {'ip': peer, 'peer': peer, 'source': 'proxy'}
-        return {'ip': peer, 'peer': peer, 'source': 'proxy' if secure else 'direct'}
-
     def login_status(self, address):
         with self.lock:
             blocked = not self.permitted(address)

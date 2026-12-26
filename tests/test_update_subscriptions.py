@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from bridge.features.network.updates import UpdateBroker
+from bridge.features.network.updates import Source, UpdateBroker
 import test_bridge as support
 import test_terminal_websocket as wire
 
@@ -267,6 +267,38 @@ class UpdateSubscriptionTests(unittest.TestCase):
 
 
 class BrokerTests(unittest.TestCase):
+    def test_failing_followup_uses_backoff_until_source_is_stable(self):
+        delays = []
+        states = []
+        released = Mock()
+        attempts = [0]
+
+        def watch(value, interval):
+            if attempts[0] == 3 and value == 0:
+                return
+            raise OSError('offline')
+
+        def factory():
+            attempts[0] += 1
+            values = iter([0, 1])
+            return lambda: next(values), watch, 1
+
+        def pause(delay):
+            delays.append(delay)
+            if len(delays) == 10:
+                source.stop.set()
+
+        source = Source(factory, released)
+        source.stop.wait = pause
+        listener = Mock()
+        listener.set.side_effect = lambda: states.append(source.state)
+        source.listeners.add(listener)
+        source.run(released)
+        self.assertEqual(delays, [1, 2, 1, 2, 4, 8, 16, 30, 30, 30])
+        self.assertEqual(states[:4], [(1, False), (2, True), (3, False), (4, True)])
+        self.assertEqual(states[-1][1], True)
+        released.assert_called_once_with()
+
     def test_local_directory_probes_never_enumerate_other_hosts(self):
         from bridge.api.update_sources import source_for
         from bridge.api.updates import parse_specs

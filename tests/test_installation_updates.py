@@ -281,7 +281,7 @@ class InstallationHandoffTests(InstallationFixtures):
         before = self.manager._descriptor('codex')
         self.assertFalse(before['installed'])
         self.assertNotIn('codex', inspect_clients([before]))
-        with patch('bridge.app.desktop.Desktop.preferences', return_value={}), \
+        with patch('bridge.clients.manager.desktop_preferences', return_value={}), \
              patch('bridge.clients.manager.sys.platform', 'win32'):
             preferences = DesktopSessions._discovery_preferences(self.manager)
         self.assertEqual(preferences['desktopInstallation'], {'executable': str(old),
@@ -318,7 +318,7 @@ class InstallationHandoffTests(InstallationFixtures):
                 self.accounts.index = {'desktopExecutable': str(path)}
                 if source: self.accounts.index['desktopExecutableSource'] = source
                 if exists: self.file(str(path.relative_to(self.root)))
-                with patch('bridge.app.desktop.Desktop.preferences', return_value={}), \
+                with patch('bridge.clients.manager.desktop_preferences', return_value={}), \
                      patch('bridge.clients.manager.sys.platform', 'win32'):
                     preferences = DesktopSessions._discovery_preferences(self.manager)
                 self.assertNotIn('desktopInstallation', preferences)
