@@ -9,13 +9,15 @@ import threading
 
 from bridge.app.upgrade import Coordinator
 from bridge.app import tray
+from bridge.app.windows_tray import WindowsTray
 from bridge.platforms.windows.local_service import directory
+from bridge.platforms.windows.creation_owner import ensure_user_owner
 from bridge.app.lifecycle import read_record, request_pairing
 from bridge.app import portable_update
 from bridge.platforms.windows.login_start import login_start
 from bridge.features.auth.tls import client_context
 from PySide6.QtCore import QLockFile, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 ROOT = Path(sys.executable).resolve().parent
 EXE = ROOT / 'gateway' / 'native' / 'codex-mobile-gateway.exe'
@@ -30,38 +32,99 @@ def launch(root, args, *, check=False):
     return subprocess.Popen(command, **options)
 
 
+_STARTUP_MESSAGES = {
+    'GW-LOCK': '另一个窗口正在启动网关，等它完成后再打开。',
+    'GW-RECORD': '无法核对本机控制记录。请使用原 Windows 用户检查启动日志，保留原配置。',
+    'GW-RUNNING': '网关进程仍在运行，暂时无法验证。请稍后重新打开，避免重复启动。',
+    'GW-PROCESS': '无法核实上次网关是否已退出。请在原用户的桌面检查运行状态。',
+    'GW-OTHER': '其他目录的网关正在运行。请在原托盘选择“停止网关并退出”，再打开新版。',
+    'GW-MANUAL': '手动启动的网关仍在运行。请正常关闭原网关后再打开此应用。',
+    'GW-MANAGED': '已配置托管网关。请使用原管理命令启动，已保留托管配置。',
+    'GW-FILES': '缺少网关组件或目录已改变。请完整解压应用，保留 gateway 和 _tray 文件夹。',
+    'GW-EXIT': '网关启动时已退出。请检查本机端口和启动日志 windows-startup.log。',
+    'GW-SLOW': '网关尚未就绪。请稍后再打开，已有进程会继续启动。',
+    'GW-TRIAL': '新版网关正在验收。请等待版本切换完成，再打开网关。',
+    'GW-ACCESS': '当前用户不能访问网关文件。请用原安装用户检查文件权限。',
+    'GW-DISK': '写入空间不足。请清理可用空间并保留网关配置，再重新打开。',
+    'GW-START': '未能启动网关。请检查原安装目录、用户权限和本机启动日志。',
+}
+
+
+class StartupError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(_STARTUP_MESSAGES[code] + ' [' + code + ']')
+
+
+def startup_message(error):
+    if isinstance(error, StartupError):
+        return str(error)
+    if isinstance(error, PermissionError):
+        return str(StartupError('GW-ACCESS'))
+    if isinstance(error, OSError) and (error.errno == 28 or getattr(error, 'winerror', None) == 112):
+        return str(StartupError('GW-DISK'))
+    return str(StartupError('GW-START'))
+
+
+def _previous_running(record):
+    if (not isinstance(record, dict) or type(record.get('pid')) is not int
+            or not 0 < record['pid'] <= 0xffffffff):
+        raise StartupError('GW-RECORD')
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel.OpenProcess(0x1000, False, record['pid'])
+    if handle:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+        return True
+    if ctypes.get_last_error() != 87:
+        raise StartupError('GW-PROCESS')
+    return False
+
+
+def _existing(manager, exe, *, starting=None):
+    """Recheck only a transient status failure. Never start a second server on uncertainty."""
+    until = time.monotonic() + 3
+    for attempt in range(4):
+        record = read_record(manager.record)
+        try:
+            info = manager.inspect()
+        except Exception:
+            if not _previous_running(record):
+                if starting is not None:
+                    raise StartupError('GW-EXIT')
+                if read_record(manager.record) != record:
+                    raise StartupError('GW-RECORD')
+                return False
+            if attempt == 3 or time.monotonic() >= until:
+                raise StartupError('GW-RUNNING') from None
+            time.sleep(.18 * (attempt + 1))
+            continue
+        if (not isinstance(record, dict) or info.get('pid') != record.get('pid') or
+                info.get('instance') != record.get('instanceId') or read_record(manager.record) != record or
+                starting is not None and starting != info.get('pid')):
+            raise StartupError('GW-RECORD')
+        if Path(info['root']).resolve() != exe.parent.parent.resolve():
+            raise StartupError('GW-OTHER')
+        if info.get('trial'):
+            raise StartupError('GW-TRIAL')
+        if not info.get('autoServe'):
+            raise StartupError('GW-MANUAL')
+        return True
+
+
 def ensure_running(manager, root=ROOT):
     exe = root/'gateway/native/codex-mobile-gateway.exe'
     manager.portable = True
     lock = QLockFile(str(manager.directory / 'desktop-launch.lock'))
     if not lock.tryLock(30000):
-        raise ValueError('网关正在启动，请稍后再试。')
+        raise StartupError('GW-LOCK')
     try:
-        if manager.record.exists():
-            try:
-                info = manager.inspect()
-            except Exception:
-                record = read_record(manager.record)
-                if not isinstance(record, dict) or type(record.get('pid')) is not int:
-                    raise ValueError('网关控制记录异常，请先检查原实例。')
-                kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-                kernel.OpenProcess.restype = ctypes.c_void_p
-                handle = kernel.OpenProcess(0x1000, False, record['pid'])
-                if handle:
-                    kernel.CloseHandle(ctypes.c_void_p(handle))
-                    raise ValueError('原网关仍在运行，暂时无法核验。请稍后再试。')
-                if ctypes.get_last_error() != 87:
-                    raise ValueError('无法确认原网关是否已经退出。')
-            else:
-                if Path(info['root']).resolve() != exe.parent.parent.resolve():
-                    raise ValueError('其他目录的网关正在运行。请从原托盘选择“停止网关并退出”，再打开新版。')
-                if not info.get('autoServe'):
-                    raise ValueError('已有手动启动的网关，请先正常关闭它，再打开此应用。')
-                return
+        if manager.record.exists() and _existing(manager, exe):
+            return
         if manager.file.exists():
-            raise ValueError('已有托管配置，请使用原来的管理命令启动网关。')
+            raise StartupError('GW-MANAGED')
         if not exe.is_file() or exe.resolve() != exe:
-            raise ValueError('网关文件缺失或位置已变化。请完整解压应用。')
+            raise StartupError('GW-FILES')
         env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1', PYTHONUTF8='1')
         with (manager.directory / 'windows-startup.log').open('ab') as log:
             proc = subprocess.Popen([str(exe), 'serve-auto', '--data-dir', str(manager.directory)],
@@ -69,130 +132,73 @@ def ensure_running(manager, root=ROOT):
                     stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW)
         for _ in range(250):
             if proc.poll() is not None:
-                raise ValueError('网关启动失败。请检查本机端口和启动日志。\n' +
-                                 str(manager.directory / 'windows-startup.log'))
-            if (read_record(manager.record) or {}).get('pid') == proc.pid:
+                raise StartupError('GW-EXIT')
+            record = read_record(manager.record)
+            if isinstance(record, dict) and record.get('pid') == proc.pid:
+                _existing(manager, exe, starting=proc.pid)
                 return
             time.sleep(.1)
-        raise ValueError('网关尚未就绪，请稍后再打开应用。')
+        raise StartupError('GW-SLOW')
     finally:
         lock.unlock()
 
 
-class DesktopTray(tray.Tray):
-    stopped = Signal(str)
+class DesktopTray(WindowsTray):
+    """The portable app is the only UI allowed to replace its own installation."""
+    portable = True
+    stopped = Signal(object, str)
     progress = Signal(str)
-    dsh_result = Signal(str)
 
     def __init__(self, manager, *, quiet=False):
         super().__init__(manager)
         self.launcher = portable_update.active_app(manager.directory, ROOT)[1]/'Code-Assitant.exe'
-        self.window.setWindowIcon(tray.icon(True))
-        self.check_button.setText('更新网关')
-        self.check_button.setToolTip('自动验证并安装新版。更新时会重启网关。')
-        self.settings_layout.removeWidget(self.check_button)
-        self.header.addWidget(self.check_button)
-        self.progress.connect(self.message.setText)
-        self.dsh = QPushButton('连接 DSH')
-        self.dsh.setToolTip('启用并连接本机 DeepSeek Harness，可能启动应用并安装接入插件')
-        self.dsh.setAutoDefault(False)
-        self.dsh.clicked.connect(self.connect_dsh)
-        self.dsh_result.connect(self.dsh_done)
-        self.window.layout().insertWidget(self.window.layout().indexOf(self.message), self.dsh)
-        self.instructions.setText('点击“更新网关”自动验签并安装，空闲时会重启网关。\n'
-                                  '退出托盘保留网关和私网转发。选择“停止网关并退出”可同时撤销临时转发。')
+        self.progress.connect(self.update_note.setText)
         self.login = self.menu.addAction('登录 Windows 时启动网关')
         self.login.setCheckable(True)
+        self.login_available = True
         try:
             self.login.setChecked(login_start(str(self.launcher)))
             self.login.triggered.connect(self.toggle_login)
         except (ValueError, OSError):
-            self.login.setEnabled(False)
-        self.login_check = tray.QCheckBox(self.login.text())
-        self.login_check.setEnabled(self.login.isEnabled())
+            self.login_available = False
+            note = '已有其他登录入口或启动项无法核实。请在原安装中检查，已保留原设置。'
+            self.login_check.setText('登录启动项待核验 · GW-LOGIN')
+            self.login_check.setToolTip(note)
+            self.login_check.setAccessibleDescription(note)
+            self.journal.record('设置', 'GW-LOGIN', '启动项待核验', note)
         self.login_check.setChecked(self.login.isChecked())
         self.login_check.clicked.connect(self.login.trigger)
         self.login.toggled.connect(self.login_check.setChecked)
-        self.settings_layout.insertWidget(0, self.login_check)
-        self.stop_button = QPushButton('停止网关')
-        self.stop_button.setObjectName('stop')
-        self.stop_button.setToolTip('撤销临时私网转发，停止网关并退出托盘')
-        self.stop_button.setAutoDefault(False)
-        self.footer.addWidget(self.stop_button)
-        self.stop_button.clicked.connect(self.stop_gateway)
         self.stop_action = self.menu.addAction('停止网关并退出', self.stop_gateway)
         self.stopped.connect(self.stop_result)
-        self.monitor = QTimer(self)
-        self.monitor.timeout.connect(lambda: self.refresh() if self.auto_check.isChecked() else None)
-        self.monitor.start(15000)
-        QTimer.singleShot(2500, self.refresh)
+        self.sync_controls()
         if not quiet:
             QTimer.singleShot(0, self.show)
 
+    def require_owner(self, instance):
+        portable_update.owner(self.manager, ROOT, instance)
+
     def toggle_login(self, enabled):
         try:
-            login_start(str(self.launcher), enabled)
+            if self.pending:
+                raise ValueError('busy')
+            if login_start(str(self.launcher), enabled) is not enabled:
+                raise ValueError('changed')
         except (ValueError, OSError):
             self.login.setChecked(not enabled)
-            QMessageBox.warning(self.window, '启动设置', '无法更改登录启动项，请核对是否已有其他安装。')
-
-    def connect_dsh(self):
-        instance = self.current.instance
-        if not instance:
-            self.message.setText('请先核对本机网关状态。')
-            return
-        self.dsh.setEnabled(False)
-        self.check_button.setEnabled(False)
-        self.message.setText('正在核验 DeepSeek Harness…')
-
-        def connect():
-            try:
-                _, record = portable_update.owner(self.manager, ROOT, instance)
-                def command(value):
-                    return request_pairing(self.manager.directory, {'action': 'desktop-sessions', 'value': value},
-                                           timeout=90, expected=record)
-                rows = command({'action': 'scan'})['clients']
-                row = next((r for r in rows if r['id'] == 'deepseek'), {})
-                if not row.get('installed'):
-                    self.dsh_result.emit('未发现本机 DeepSeek Harness，请检查安装位置。')
-                    return
-                if not row.get('connected') or not row.get('enabled'):
-                    action = ({'action': 'connect-deepseek'} if row.get('enabled') else
-                              {'action': 'toggle-client', 'provider': 'deepseek', 'enabled': True})
-                    rows = command(action)['clients']
-                    row = next(r for r in rows if r['id'] == 'deepseek')
-                portable_update.owner(self.manager, ROOT, instance)
-                self.dsh_result.emit('DSH 已连接。' if row.get('connected') else
-                                     '请完成 DSH 首次设置或重启 DSH，再点击连接核验。')
-            except Exception:
-                self.dsh_result.emit('未确认 DSH 连接，请检查应用状态和接入配置。')
-        threading.Thread(target=connect, daemon=True).start()
-
-    def dsh_done(self, text):
-        self.dsh.setEnabled(True)
-        self.check_button.setEnabled(True)
-        self.message.setText(text)
-
-    def update_controls(self, enabled):
-        for control in (self.check_button, self.dsh, self.stop_button, self.stop_action,
-                        self.quit_action, self.quit, self.authorize_button, self.authorize_action):
-            control.setEnabled(enabled)
-
-    def register(self):
-        if self.check_button.isEnabled():
-            super().register()
+            note = '无法更改登录启动项，请核对是否已有其他安装。'
+            self.journal.record('设置', 'GW-LOGIN', '设置未更改', note)
+            QMessageBox.warning(self.window, '启动设置', note)
 
     def check_update(self):
-        if self.registering or not self.stop_button.isEnabled():
-            self.message.setText('请等待本次操作完成。')
+        token = self._begin('update', '')
+        if not token:
             return
-        instance = self.current.instance
-        self.update_controls(False)
-        self.message.setText('正在检查签名清单…')
+        self.update_note.setText('正在检查签名清单…')
 
         def update():
             try:
-                text = portable_update.install(self.manager, ROOT, instance, self.progress.emit,
+                text = portable_update.install(self.manager, ROOT, token[1], self.progress.emit,
                                               lambda path: launch(path, ['--self-check'], check=True),
                                               ensure_running, launch)
             except portable_update.Deferred as exc:
@@ -200,65 +206,76 @@ class DesktopTray(tray.Tray):
             except Exception:
                 text = '更新未完成。请核对网络、磁盘空间和发行版本后重试。'
             self.update_result.emit(text)
-        threading.Thread(target=update, daemon=True).start()
+        try:
+            threading.Thread(target=update, daemon=True).start()
+        except RuntimeError:
+            self.updated('更新未启动，请稍后重试。')
 
     def updated(self, text):
+        if not self.pending or self.pending[2] != 'update':
+            return
         if not text:
             QApplication.quit()
             return
-        self.update_controls(True)
-        super().updated(text)
+        self._release(self.pending)
+        self.update_note.setText(text)
+        code = '' if text.startswith(('已是最新版本', '新版已安装')) else 'GW-UPDATE'
+        self.journal.record('版本', code, '版本更新', text, repeat=True)
+        self.refresh()
 
     def stop_gateway(self):
-        instance = self.current.instance
-        if not instance:
-            self.message.setText('尚未核验运行实例，请重新检查连接。')
-            self.show()
+        token = self._begin('stop', '')
+        if not token:
             return
-        if QMessageBox.question(self.window, '停止网关',
-                                '将断开移动端连接并关闭本实例的临时转发。是否继续？',
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        if not self._confirm('停止网关', '将断开移动端连接并撤销本次临时转发。是否继续？'):
+            self._release(token)
+            self.refresh()
             return
-        self.stop_button.setEnabled(False)
-        self.stop_action.setEnabled(False)
-        self.message.setText('正在核对任务和运行实例…')
+        self.stop_button.setText('正在检查任务…')
 
         def stop():
             try:
-                record = read_record(self.manager.record)
-                info = self.manager.inspect()
-                if (not info.get('autoServe') or info['instance'] != instance
-                        or info['trial'] or not record or record.get('instanceId') != instance):
-                    raise ValueError('实例已变化')
+                instance = token[1]
+                _, record = portable_update.owner(self.manager, ROOT, instance)
                 impact = request_pairing(self.manager.directory, {'action': 'restart-impact'},
                                          timeout=30, expected=record)
-                if impact:
-                    self.stopped.emit('仍有未完成的工作，请先处理后重试。')
+                if impact != {}:
+                    self.stopped.emit(token, '仍有未完成的工作或任务状态不明，请先处理后重试。')
                     return
+                if portable_update.owner(self.manager, ROOT, instance)[1] != record:
+                    raise ValueError('实例已变化')
                 request_pairing(self.manager.directory,
-                                {'action': 'restart-for-settings', 'instanceId': instance, 'impact': {}},
+                                {'action':'restart-for-settings', 'instanceId':instance, 'impact':{}},
                                 timeout=30, expected=record)
                 for _ in range(300):
                     if not self.manager.record.exists():
-                        self.stopped.emit('')
+                        self.stopped.emit(token, '')
                         return
+                    if read_record(self.manager.record) != record:
+                        break
                     time.sleep(.1)
-            except (OSError, ValueError, RuntimeError, KeyError):
+            except Exception:
                 pass
-            self.stopped.emit('无法确认网关已停止，请重新核对实例和任务。')
-        threading.Thread(target=stop, daemon=True).start()
+            self.stopped.emit(token, '无法确认网关已停止，请先检查运行实例和任务。')
+        try:
+            threading.Thread(target=stop, daemon=True).start()
+        except RuntimeError:
+            self.stop_result(token, '停止操作未启动，请稍后重试。')
 
-    def stop_result(self, message):
+    def stop_result(self, token, message):
+        if not self._release(token):
+            return
         if not message:
             QApplication.quit()
             return
-        self.stop_button.setEnabled(True)
-        self.stop_action.setEnabled(True)
-        self.show()
-        self.message.setText(message)
+        self.stop_button.setText('停止网关并退出')
+        self.journal.record('网关', 'GW-STOP', '停止待核对', message, repeat=True)
+        self.refresh()
+        QMessageBox.warning(self.window, '停止网关', message)
 
 
 def main():
+    ensure_user_owner()
     if sys.argv[1:] == ['--self-check']:
         import base64
         import tempfile
@@ -271,6 +288,14 @@ def main():
         with tempfile.TemporaryDirectory() as tmp:
             Ed25519PublicKey.from_public_bytes(base64.b64decode(PUBLIC_KEY))
             panel = DesktopTray(Coordinator(Path(tmp)/'config.json'))
+            panel.choose('deepseek')
+            if panel.selected != 'deepseek' or not panel.strip.buttons['deepseek'].isChecked():
+                return 3
+            panel.choose('codex')
+            panel.set_page(2)
+            panel.set_page(0)
+            if panel.pending or panel.action.isVisible() or panel.manage_button.isVisible():
+                return 3
             grants = UpdateAuthorization(Path(tmp), panel.window)
             limit = time.monotonic() + 5
             while grants.busy and time.monotonic() < limit:
@@ -293,6 +318,11 @@ def main():
     if not after:
         active = portable_update.pending_app(manager, launcher, active,
                                             lambda path: launch(path, ['--self-check'], check=True), ensure_running)
+    if active != ROOT or active.parent == data:
+        try:
+            portable_update.verify_active(data, active, launcher)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StartupError('GW-FILES') from exc
     if active != ROOT:
         launch(active, sys.argv[1:])
         return 0
@@ -306,6 +336,6 @@ if __name__ == '__main__':
     except Exception as exc:
         if sys.argv[1:] == ['--self-check']:
             sys.exit(1)
-        message = str(exc) if isinstance(exc, ValueError) else '请检查应用目录、当前用户权限和网关启动日志。'
+        message = startup_message(exc)
         ctypes.windll.user32.MessageBoxW(None, message, 'Code Assitant · 电脑网关', 0x10)
         sys.exit(1)

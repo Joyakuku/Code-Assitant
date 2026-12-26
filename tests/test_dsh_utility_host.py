@@ -49,6 +49,33 @@ class DshUtilityHostTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.state({11: 'DSH.exe', 12: command})['runtimePids'], [])
 
+    def test_dsh_subprocess_local_runners_are_host_owned_children(self):
+        result = self.state({
+            11: '"D:\\Code\\DeepSeek Harness\\DeepSeek Harness.exe"',
+            12: '"D:\\Code\\DeepSeek Harness\\DeepSeek Harness.exe" --expose-internals '
+                '"D:\\Code\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\index.js" '
+                '"D:\\Code\\DeepSeek Harness\\resources\\app.asar\\dsh" fixture-home\\profiles\\desktop',
+            13: '"D:\\Code\\DeepSeek Harness\\DeepSeek Harness.exe" '
+                '"D:\\Code\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-subprocess-local\\lib\\runner.js" '
+                '-- "D:\\Code\\DeepSeek Harness\\resources\\app.asar.unpacked\\dsh\\node_modules\\@deepseek-ai\\dsh-cua-windows\\native\\bin\\win-x64\\dsh-cua-windows.exe" '
+                '--serve --runtime-key abc123',
+            14: '"D:\\Code\\DeepSeek Harness\\DeepSeek Harness.exe" '
+                '"D:\\Code\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-subprocess-local\\lib\\runner.js" '
+                '-- C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -Command echo',
+        })
+        self.assertEqual(result['mainPids'], [11])
+        self.assertEqual(result['runtimePids'], [12])
+        self.assertFalse(result['unknown'])
+
+    def test_spoofed_runner_with_eval_flag_before_script_stays_unknown(self):
+        result = self.state({
+            11: '"D:\\Code\\DeepSeek Harness\\DeepSeek Harness.exe"',
+            12: '"D:\\Code\\DeepSeek Harness\\DeepSeek Harness.exe" --eval "evil()" '
+                '"D:\\Code\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-subprocess-local\\lib\\runner.js" -- cmd',
+        })
+        self.assertEqual(result['mainPids'], [11])
+        self.assertTrue(result['unknown'])
+
 
 class DshNativeQuitTests(unittest.TestCase):
     def setUp(self):

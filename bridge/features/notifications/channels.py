@@ -5,7 +5,7 @@ import hashlib
 import base64
 import hmac
 import os
-from bridge.api.validation import FieldError, at_field
+from bridge.features.validation import FieldError, at_field
 import json
 import logging
 import re
@@ -20,6 +20,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHand
 from bridge.features.sessions.model import pending_requests, ordered_turns, items_array
 from bridge.features.auth.tls import client_context
 from bridge.features.auth.auth import session_file_lock
+from bridge.features.private_files import read_json
 
 DEFAULTS = {'enabled': False, 'server': 'https://ntfy.sh', 'topic': '', 'token': '',
             'barkEnabled': False, 'barkServer': 'https://api.day.app', 'barkKey': '',
@@ -171,13 +172,6 @@ def visible_webhook(config):
                     for row in config['webhookEndpoints'])
         visible['webhookEndpoints'] = rows
     return visible
-
-
-def read_json(path, default):
-    try:
-        return json.loads(Path(path).read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return default
 
 
 def read_status_json(path, default=None):

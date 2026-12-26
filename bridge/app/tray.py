@@ -68,6 +68,23 @@ class Tray(QObject):
         self.tray.setContextMenu(self.menu)
         self.tray.activated.connect(self.activated)
         self.menu.aboutToShow.connect(self.refresh)
+        self.build_window()
+        self.apply_theme()
+        QApplication.instance().paletteChanged.connect(self.apply_theme)
+        self.received.connect(self.completed)
+        self.update_result.connect(self.updated)
+        self.registration_result.connect(self.registered)
+        self.network_result.connect(self.show_network_test)
+        self.render(self.current)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.panel)
+        self.timer.start(15000)
+        self.watcher = QFileSystemWatcher(self)
+        self.watcher.fileChanged.connect(self.panel)
+        self.last_record = None
+        self.panel()
+
+    def build_window(self):
         self.window = QDialog()
         self.window.setWindowTitle('Code Assitant · 电脑网关')
         self.window.setMinimumWidth(456)
@@ -205,20 +222,6 @@ class Tray(QObject):
         self.quit.setToolTip('保留后台网关和私网转发')
         self.footer.addWidget(self.quit)
         layout.addLayout(self.footer)
-        self.apply_theme()
-        QApplication.instance().paletteChanged.connect(self.apply_theme)
-        self.received.connect(self.completed)
-        self.update_result.connect(self.updated)
-        self.registration_result.connect(self.registered)
-        self.network_result.connect(self.show_network_test)
-        self.render(self.current)
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self.panel)
-        self.timer.start(15000)
-        self.watcher = QFileSystemWatcher(self)
-        self.watcher.fileChanged.connect(self.panel)
-        self.last_record = None
-        self.panel()
 
     def apply_theme(self, *_):
         dark = QApplication.palette().color(QPalette.Window).lightness() < 128

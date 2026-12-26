@@ -1,6 +1,6 @@
 # Webhook 通知
 
-网关通过 HTTP POST 向已配置的服务发送通知。Android 可在「设置 → 通知 → 第三方通知」控制网关自动投递和已配置的渠道。地址、密钥和模板在电脑端配置。关闭第三方投递会保留渠道配置，手机上的[任务提醒与后台同步](getting-started.md#android-通知与后台排查)分别管理。设备接入仍只用[个人私网](tailscale.md)。
+网关通过 HTTP POST 向已配置的服务发送通知。Android 和鸿蒙可在「设置 → 通知 → 第三方通知」控制「网关自动投递」和已配置的渠道。地址、密钥和模板在电脑端配置。关闭第三方投递会保留渠道配置，手机上的[任务提醒与后台同步](getting-started.md#android-通知与后台排查)分别管理。设备接入仍只用[个人私网](tailscale.md)。
 
 ## 配置与测试
 
@@ -62,8 +62,8 @@
 | --- | --- |
 | `event` | `task.completed`、`approval.required`、`gateway.started`、`gateway.address_changed`、`security.ip_blocked` 或 `test`；已开启的账号提醒使用 `account.*` |
 | `event_id` | 供接收端去重的事件标识；同次事件重试时保持一致 |
-| `title` / `body` | 现有通知标题与摘要，不包含完整聊天或模型回复 |
-| `session_name` | 聊天名称；仅在开启“包含会话名称”时提供 |
+| `title` / `body` | 通知标题与摘要。开启[回答预览](#完成通知中的回答预览)时，完成通知可能带有回答片段 |
+| `session_name` | 聊天名称。仅在开启「包含聊天标题」时提供 |
 | `url` | 对应聊天或当前网关的访问链接；无链接时为空 |
 | `client` / `host` | 事件来源；不适用时为空 |
 | `count` | 合并通知或事件计数，以字符串替换 |
@@ -78,11 +78,11 @@
 
 ## English
 
-Configure endpoints, headers and secrets on the computer. On Android, open **Settings → Notifications → Third-party notifications** to control gateway delivery and configured channels. Local task alerts and background sync have separate settings.
+Configure endpoints, headers and secrets on the computer. On Android and HarmonyOS, open **Settings → Notifications → Third-party notifications** to control gateway delivery and configured channels. Local task alerts and background sync have separate settings.
 
 Create and name each destination, then set its HTTPS endpoint, optional JSON string-to-string headers and JSON body template. You can add multiple bots of the same service; an existing single Webhook remains available as the default destination. Save before testing: a test uses saved settings only, and saving does not send anything. Enable each destination after confirming receipt; you can edit, test, disable or delete it independently. Existing global/per-chat, gateway-entry, security and account notification preferences remain in control.
 
-Use `{{event}}`, `{{event_id}}`, `{{title}}`, `{{body}}`, `{{session_name}}`, `{{url}}`, `{{client}}`, `{{host}}` and `{{count}}` inside JSON string values. No scripts, expressions or key substitution are supported. Templates are limited to 16 KiB and rendered bodies to 64 KiB. Chat names require the existing title opt-in; full conversations and model replies are not included.
+Use `{{event}}`, `{{event_id}}`, `{{title}}`, `{{body}}`, `{{session_name}}`, `{{url}}`, `{{client}}`, `{{host}}` and `{{count}}` inside JSON string values. No scripts, expressions or key substitution are supported. Templates are limited to 16 KiB and rendered bodies to 64 KiB. Chat names require the title setting. Turning on answer previews may send up to 280 characters of a completed reply to the configured services. Previews are off by default.
 
 Saved endpoints stay masked during ordinary configuration reads. Use the address visibility button to retrieve and view the full saved URL explicitly. Headers and signing secrets are never returned to the UI. Blank inputs retain saved values; explicit clear controls remove them. Changing the endpoint clears old headers unless replacements are supplied. Keep credentials out of the readable body template. HTTPS is required except for loopback HTTP tests, and redirects are rejected.
 
@@ -94,6 +94,6 @@ Delivery fans out to enabled destinations and reuses existing policies, with sep
 
 ## 完成通知中的回答预览
 
-通知设置提供“包含最后回答预览”，默认关闭。打开后，已完成事件优先使用当前已读取的最后一条助手回答，合并空白并截取前 280 个字符；缺少最终回答时保持普通完成提醒。过程说明、待回答问题、失败事件和等待审批提醒不作为回答预览。
+在「设置 → 通知 → 通知内容」中可开启「显示回答预览」，默认关闭。打开后，已完成事件优先使用当前已读取的最后一条助手回答，合并空白并截取前 280 个字符；缺少最终回答时保持普通完成提醒。过程说明、待回答问题、失败事件和等待审批提醒不作为回答预览。
 
 预览可能出现在手机锁屏、系统通知和已配置的第三方通知服务中。发送前会重新检查开关；关闭后尚未发送的通知恢复通用文案，已送达的内容无法撤回。预览不额外激活或读取聊天，不写入完成去重账本；启用后的手机通知入箱会按既有通知保留规则保存通知正文。

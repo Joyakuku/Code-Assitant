@@ -100,6 +100,16 @@ def primary(row):
     return row.get('role') in ('user', 'assistant')
 
 
+def _primary_start(source, stop, count):
+    """Find the window without copying or counting the full loaded prefix."""
+    for index in range(stop - 1, -1, -1):
+        if primary(source[index]):
+            count -= 1
+            if count == 0:
+                return index
+    return None
+
+
 def cursors(row):
     if row.get('kind') == 'processPage':
         return {'processCursor': row['key']}
@@ -116,27 +126,36 @@ def select_page(timeline, mode, limit=20, before=None, start=None, end=None, tur
             return [], None, False, False
         # Both anchors were observed in the same projection. A cap means the
         # response is partial, so it cannot prove deletions in the caller's range.
-        selected = source[first:last + 1]
-        anchors = [i for i, row in enumerate(selected) if primary(row)]
-        complete = len(anchors) <= limit
-        return selected if complete else selected[:anchors[limit]], None, False, complete
+        remaining = limit
+        for index in range(first, last + 1):
+            if primary(source[index]):
+                if remaining == 0:
+                    return source[first:index], None, False, False
+                remaining -= 1
+        return source[first:last + 1], None, False, True
 
     stop = positions.get(before) if before else len(source)
     if stop is None:
         return [], None, False, False
     default_count = 20 if mode == 'recent' else limit
-    first = 0
     if mode == 'recent' and turnLimit is not None:
         recent_turns = set(list(dict.fromkeys(row['turnId'] for row in source[:stop]))[-turnLimit:])
         first = next((i for i, row in enumerate(source[:stop]) if row['turnId'] in recent_turns), 0)
     else:
-        remaining = default_count
-        for i in range(stop - 1, -1, -1):
-            if primary(source[i]):
-                remaining -= 1
-                if remaining == 0:
-                    first = i
-                    break
+        first = _primary_start(source, stop, default_count) or 0
+    # A quota split is not a contiguous turn. On completion send the
+    # verified prefix with the tail when it fits the reader's bounded page.
+    # Active turns, explicit turn windows and old small-page readers keep
+    # their original cursors. The regular byte budget still applies below.
+    if mode == 'recent' and turnLimit is None and first and limit > default_count:
+        tail = source[stop - 1]
+        initial = timeline.initial_positions.get(tail['turnId'])
+        if (initial is not None and initial < first and stop - initial <= min(limit, 100)
+                and not (timeline.meta.get('syncPartialHead') and source[0]['turnId'] == tail['turnId'])
+                and tail['turnId'] not in ('', 'history', None)
+                and all(row['turnId'] == tail['turnId'] and row.get('turnStatus') == 'completed'
+                        and row.get('turnCompletionKnown') is not False for row in source[initial:stop])):
+            first = initial
     if not before and first:
         first_turn = source[first]['turnId']
         initial = timeline.initial_positions.get(first_turn)
@@ -203,15 +222,18 @@ def page(timeline, mode, *, prose=False, known=None, ifVersion=None, omitTurn=()
         bounded.append(item)
     selected = bounded
     size = sum(costs)
-    while len(selected) > 1 and size > PAGE_BYTES:
+    trim = 0
+    while len(selected) - trim > 1 and size > PAGE_BYTES:
         if mode == 'range':
             selected.pop()
             size -= costs.pop()
             complete = False
         else:
-            selected.pop(0)
-            size -= costs.pop(0)
-            before, has_more = selected[0]['key'], True
+            size -= costs[trim]
+            trim += 1
+    if trim:
+        selected = selected[trim:]
+        before, has_more = selected[0]['key'], True
     rows = [dict(row, id=row['key'], **cursors(row)) for row in selected if row['turnId'] not in omitTurn]
     for row in rows:
         if row.get('role') == 'user':
@@ -219,7 +241,7 @@ def page(timeline, mode, *, prose=False, known=None, ifVersion=None, omitTurn=()
     index_fields = ('key', 'version', 'role', 'kind', 'status', 'turnId', 'turnStatus', 'turnStartedAt', 'turnCompletedAt',
                     'turnCompletionKnown', 'timestamp', 'originalQuestion', 'phase', 'interaction', 'editable', 'forkable',
                     'editMessageId', 'forkMessageId', 'revertMessageId', 'revertStepIndex', 'order',
-                    'detailCursor', 'processCursor', 'processCount', 'reasoningCount', 'planRevision', 'processAlert', 'model', 'effort', 'activityType', 'commandActions')
+                    'detailCursor', 'processCursor', 'processCount', 'reasoningCount', 'processStats', 'planRevision', 'processAlert', 'model', 'effort', 'activityType', 'commandActions')
     index = [{**{key: row[key] for key in index_fields if key in row},
               **({'model': row.get('model'), 'effort': row.get('effort')} if assistant_output(row) else {})}
              for row in rows]
@@ -241,13 +263,15 @@ def page(timeline, mode, *, prose=False, known=None, ifVersion=None, omitTurn=()
     # matched range the caller's known keys are the previously observed members.
     # A collapsed conversation projection omits process children that remain
     # present in the flat source. Absence must be checked against both views.
-    present = timeline.conversation_positions.keys() | timeline.positions.keys() if mode == 'range' else ()
-    deleted = sorted(set(known or ()) - present) if coverage['complete'] else []
+    # The client sends at most 100 known keys. Look them up directly instead
+    # of allocating the union of every loaded row on each small range check.
+    candidates = (known or ()) if coverage['complete'] else ()
     # Orders are relative to the loaded source, so prepending older records
     # may shift them even though the contents of this interval stay identical.
     if mode == 'range' and not selected and timeline.meta.get('syncSourceComplete'):
-        deleted = sorted(key for key in {*list(known or ()), options['start'], options['end']}
-                         if key not in present)
+        candidates = {*(known or ()), options['start'], options['end']}
+    deleted = sorted(key for key in candidates
+                     if key not in timeline.conversation_positions and key not in timeline.positions)
     # This is a coverage hint, never a deletion, continuity proof or grant.
     # Keep legacy page versions and all older/range cursors unchanged.
     partial = {}
@@ -387,7 +411,8 @@ def background_tail(timeline):
 
 def watch(timeline, *, ifVersion=None):
     control = timeline.meta.get('syncControl', {key: timeline.meta.get(key) for key in
-        ('status', 'connected', 'connecting', 'requests', 'goal', 'access', 'permissionMode', *CONTEXT_FIELDS)})
+        ('status', 'connected', 'connecting', 'activating', 'loadingHistory', 'requests', 'goal', 'access',
+         'permissionMode', *CONTEXT_FIELDS)})
     version = digest([timeline.meta.get('syncSourceRevision'), control,
                       [(row['key'], row['version'], row.get('turnStatus'), row.get('status'), row.get('timestamp'), row.get('model'), row.get('effort'))
                        for row in timeline.rows[-20:]]])
@@ -432,11 +457,9 @@ def needs_older(timeline, mode, options):
     before = options.get('before')
     stop = timeline.conversation_positions.get(before, 0) if before else len(source)
     limit = 20 if mode == 'recent' else options.get('limit', 20)
-    anchors = [row for row in source[:stop] if primary(row)]
-    if len(anchors) < limit:
+    first = _primary_start(source, stop, limit)
+    if first is None:
         return True
-    first_turn = anchors[-limit]['turnId']
-    return bool(source and source[0]['turnId'] == first_turn and
-                (timeline.meta.get('syncPartialHead') or
-                 not any(row['turnId'] == first_turn and row['key'] in timeline.initial_users
-                         for row in source[:stop])))
+    first_turn = source[first]['turnId']
+    return bool(source[0]['turnId'] == first_turn and
+                (timeline.meta.get('syncPartialHead') or timeline.initial_positions.get(first_turn, stop) >= stop))

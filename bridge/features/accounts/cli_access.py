@@ -15,7 +15,7 @@ from bridge.clients.claude.cli_session import _auth_ready, _profile
 from bridge.clients.codex.catalog import ModelStore, MODEL_REFRESH_SECONDS
 from bridge.features.accounts.accounts import private_json
 from bridge.features.accounts.models import model_ids
-from bridge.features.notifications.channels import read_json
+from bridge.features.private_files import read_json
 
 
 class CliAccess:

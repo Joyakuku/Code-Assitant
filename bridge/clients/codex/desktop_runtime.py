@@ -105,7 +105,7 @@ def exclusive_lock(home, name, *, timeout=0):
                     return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise DesktopRuntimeBusy('共享接入仍在使用或退出中，请稍后重试')
+                raise DesktopRuntimeBusy('共享接入仍在使用或退出中，请稍后重试 [CDX-LOCK]')
             time.sleep(min(.25, remaining))
     import fcntl
     root = private_directory(directory(home))
@@ -1145,6 +1145,9 @@ def process_identity(pid):
 
 
 def spawn_native(config, arguments, **options):
+    if sys.platform == 'win32':
+        from bridge.platforms.windows.runtime_child import spawn
+        return spawn(config['cli'], arguments, options.get('env'))
     if sys.platform == 'darwin':
         from bridge.platforms.macos.codex_supervisor import spawn
         script = project_root()/'bridge/platforms/macos/codex-supervisor.cjs'
@@ -1211,15 +1214,16 @@ def runtime_alive(identity):
         from bridge.platforms.windows.codex_daemon_env import recorded_process_absent
         # A terminated Windows process can retain a PID/handle while image
         # queries already fail. The recorded birth and wait state prove exit.
-        if recorded_process_absent(identity['pid'], {'processStartTime': str(identity['created'])}):
-            return False
+        # Unknown access or a different image is not proof of exit. A lock
+        # must remain held until the original creation time is definitely gone.
+        return not recorded_process_absent(identity['pid'], {'processStartTime': str(identity['created'])})
     try:
         current = process_identity(identity['pid'])
     except ProcessLookupError:
         return False
     # If an adapter exits before native shutdown completes, macOS reparents the
     # child. A changed parent alone never permits starting a second writer.
-    keys = ('pid', 'created', 'session', 'image') if sys.platform == 'win32' else ('pid', 'birth', 'started', 'image', 'uid', 'ruid')
+    keys = ('pid', 'birth', 'started', 'image', 'uid', 'ruid')
     return all(current[key] == identity[key] for key in keys)
 
 
@@ -1242,6 +1246,8 @@ def require_inactive(record):
                      all(current[key] == identity[key]
                          for key in ('pid', 'started', 'uid', 'ruid')))
     if alive:
+        if sys.platform == 'win32':
+            raise ValueError('原共享运行时尚未退出，请在网关查看 Codex 详情 [CDX-LIVE]')
         raise ValueError('原共享运行时尚未退出，请稍后重新检查')
 
 

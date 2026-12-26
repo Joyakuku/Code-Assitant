@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Code Assitant 接入",
+    "description": "将当前 DeepSeek Harness 档案通过本机认证回环连接到 Code Assitant 网关，供手机端访问并沿用原会话、模型、权限与工作目录。"
+  }
+}

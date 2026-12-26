@@ -22,7 +22,8 @@ class PermissionsTests(support.IntegrationTests):
     def test_permission_presets_use_original_owner(self):
         session = self.bridge.session(support.THREAD)
         original = copy.deepcopy(session.state)
-        def call(target, method, body):
+        def call(target, method, body, *, expected_owner):
+            self.assertEqual(expected_owner, (session.owner, session.runtime, session.connection_epoch))
             self.assertIs(target, session)
             self.assertEqual(method, 'thread-follower-update-thread-settings')
             self.assertEqual(set(body), {'threadSettings'})
@@ -49,6 +50,23 @@ class PermissionsTests(support.IntegrationTests):
         self.assertEqual(fork['approvalPolicy'],'on-request')
         self.assertEqual(fork['approvalsReviewer'],'auto_review')
         self.assertEqual(fork['permissions'],':workspace')
+
+    def test_latest_permission_profile_takes_precedence_over_prior_aliases(self):
+        from bridge.app.service import Bridge
+        state = {'modelProvider': 'custom', 'latestModel': 'fixture', 'currentPermissions': {
+            'permissions': ':danger-full-access', 'approvalPolicy': 'never',
+            'activePermissionProfile': {'id': ':danger-full-access'}}}
+        for profile in ({'permissions': ':workspace'}, {'activePermissionProfile': {'id': ':workspace'}}):
+            state['latestThreadSettings'] = {**profile, 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+            self.assertEqual(permission_mode(state), 'ask')
+            self.assertEqual(Bridge._fork_settings(state)['permissions'], ':workspace')
+
+    def test_conflicting_or_restricted_profiles_are_not_reported_as_presets(self):
+        for fields in ({'permissions': ':danger-full-access', 'activePermissionProfile': {'id': ':workspace'}},
+                       {'permissions': ':danger-full-access', 'sandboxPolicy': {'type': 'readOnly'}},
+                       {'activePermissionProfile': 'unknown'}, {'sandboxPolicy': 'unknown'}):
+            with self.subTest(fields=fields):
+                self.assertEqual(permission_mode({'latestThreadSettings': {**fields, 'approvalPolicy': 'never'}}), 'custom')
 
     def test_rejection_and_explicit_full_access(self):
         with patch.object(self.bridge, '_call', return_value={'applied':False}) as call:

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from bridge.clients.manager import DesktopSessions
 from bridge.clients.claude.accounts import ClaudeAccounts
-from bridge.clients.errors import BridgeUnavailable
+from bridge.clients.errors import BridgeUnavailable, ResumePreflightBlocked
 from bridge.clients.deepseek.adapter import DeepSeek, MARKER
 import test_bridge
 
@@ -122,6 +122,18 @@ class Adapters(unittest.TestCase):
         body.update(id=str(uuid.uuid4()), mode='queue')
         with self.assertRaises(ValueError): self.manager.call('deepseek', 'send', 'chat', body)
         adapter.call.assert_not_called()
+
+    def test_mode_change_with_blocked_send_preserves_unknown_receipt(self):
+        adapter = Mock(receipts_path=None)
+        self.manager.adapters['deepseek'] = adapter
+        adapter.call.side_effect = [
+            {'capabilities': {'plan': True}, 'session': {'collaborationMode': 'default'}},
+            {'status': 'accepted'}, ResumePreflightBlocked('模型已变化')]
+        body = {'id': str(uuid.uuid4()), 'text': 'test', 'workMode': 'plan'}
+        for _ in range(2):
+            reply = self.manager.call('deepseek', 'send', 'chat', body)
+            self.assertEqual(reply['status'], 'unknown')
+        self.assertEqual([c.args[0] for c in adapter.call.call_args_list], ['detail', 'work-mode', 'send'])
 
     def test_claude_preparation_is_available_without_starting_gateway(self):
         self.manager.gateway_running = False

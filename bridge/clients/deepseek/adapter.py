@@ -8,18 +8,19 @@ import shutil
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from bridge.features.accounts.models import NoRedirect
-from bridge.app.lifecycle import private_json
-from bridge.clients.errors import BridgeUnavailable, DesktopInternalError, ResumePreflightBlocked
+from bridge.features.private_files import private_json
+from bridge.clients.errors import BridgeUnavailable, DesktopInternalError, ResumePreflightBlocked, TemporaryReadFailure
 from bridge.clients.file_mentions import file_mentions, display_file_mentions
 from bridge.features.sessions.create import ArchiveNotSent
 from bridge.clients.deepseek.setup import MARKER, insertion, require_directory, connector_identity, legacy_account_configured, without_empty_array
 from bridge.clients.deepseek import provenance
 
 PLUGIN_ID = re.compile(r'''["']?id["']?\s*:\s*["']?codex-mobile-desktop(?:["'\s,}]|$)''')
-BRIDGE_REVISION = 11
+BRIDGE_REVISION = provenance.MANAGED_REVISION
 # Revisions 3–10 share the complete native-agent lifecycle schema; presentation
 # and fork capability additions do not invalidate an older idle snapshot.
 LIFECYCLE_REVISIONS = (3, 4, 5, 6, 7, 8, 9, 10, BRIDGE_REVISION)
@@ -28,17 +29,36 @@ UPDATE_REASON = 'Harness 接入需要更新，请结束任务后点击“重启�
 _observation_deadline = ContextVar('dsh_observation_deadline', default=None)
 
 
+@contextmanager
+def read_budget(seconds):
+    """Nested observation and loopback requests share a single deadline."""
+    end = time.monotonic() + seconds
+    parent = _observation_deadline.get()
+    token = _observation_deadline.set(min(parent, end) if parent is not None else end)
+    try:
+        yield
+    finally:
+        _observation_deadline.reset(token)
+
+
+def remaining_read_time():
+    deadline = _observation_deadline.get()
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TemporaryReadFailure('DSH 读取超时')
+    return remaining
+
+
 def observe(adapter, action, sid=None):
     """Bound passive reads, including the manual plugin's nested schema check."""
     if action not in ('status', 'web-watch'):
         raise ValueError('不支持的 DSH 观察请求')
     # A full account catalog can take six seconds. web-watch returns a state
     # snapshot immediately while the plugin holds the actual follow lease.
-    token = _observation_deadline.set(time.monotonic() + (8 if action == 'status' else 4))
-    try:
+    with read_budget(8 if action == 'status' else 4):
         return adapter.call('status') if action == 'status' else adapter.call('web-watch', sid)
-    finally:
-        _observation_deadline.reset(token)
 
 
 def _write_patch(patch, text):
@@ -55,6 +75,7 @@ class DeepSeek:
         self.home = Path(home or os.environ.get('DSH_HOME', '').strip() or Path.home()/'.dsh').expanduser().resolve()
         self.reused = False
         self.legacy_protocol = False
+        self.source_outdated = False
         self.receipts_path = None
 
     def install(self):
@@ -104,10 +125,15 @@ class DeepSeek:
             raise ValueError('已有 Harness 接入无法验证，尚未修改配置')
         self.directory, self.legacy_protocol = verified
         self.reused = True
+        source = Path(__file__).with_name('host.mjs').read_bytes()
+        installed = (self.directory/'mobile-host.mjs').read_bytes()
+        self.source_outdated = (provenance.source_digest(installed) !=
+                                provenance.source_digest(source))
         self.receipts_path = self.directory.parent/'requests.sqlite'
         return {'installed': True, 'changed': False, 'restartRequired': self.legacy_protocol,
                 'updateRequired': self.legacy_protocol, 'reused': True,
-                'sourceDirectory': str(self.directory), 'protocolReady': True, 'legacyProtocol': self.legacy_protocol}
+                'sourceDirectory': str(self.directory), 'protocolReady': True,
+                'legacyProtocol': self.legacy_protocol, 'sourceOutdated': self.source_outdated}
 
     def checkpoint_installation(self):
         self.use_existing()
@@ -148,6 +174,7 @@ class DeepSeek:
             temp.replace(target)
         self._record_installation(content, previous=previous, pending_endpoint=pending)
         self.legacy_protocol = False
+        self.source_outdated = False
         return {'installed': True, 'changed': changed, 'restartRequired': True,
                 'reused': True, 'sourceDirectory': str(self.directory)}
 
@@ -241,7 +268,7 @@ class DeepSeek:
         path = value.get('path')
         return path if isinstance(path, str) and Path(path).is_absolute() else None
 
-    def call(self, action, sid=None, body=None):
+    def call(self, action, sid=None, body=None, *, snapshot=None, envelope=None):
         receipt = None
         expected_endpoint = None
         if not getattr(self, 'manual', False):
@@ -270,7 +297,8 @@ class DeepSeek:
                 current = connector_identity(entry, self.home)
                 if current != (directory, credentials, content) or provenance.verify(self.home, directory, entry, current[1], current[2]) != receipt:
                     raise ResumePreflightBlocked('Harness 接入在核验期间变化，本次操作未发送，请重新检查')
-        if action == 'create' and body and 'model' in body and self.call('status').get('createModels') is not True:
+        if (envelope is None and action == 'create' and body and 'model' in body
+                and self.call('status').get('createModels') is not True):
             raise ResumePreflightBlocked('Harness 接入需要更新后才能预设新会话模型；尚未创建会话')
         if action == 'send' and body and body.get('resolvedReferences'):
             body = {**body, 'text': file_mentions(body.get('text', ''), body['resolvedReferences'])}
@@ -280,24 +308,25 @@ class DeepSeek:
             body = {**body, 'projectDirectory': project['directoryIdentity']}
             body.pop('directoryProject')
         try:
-            config = json.loads((self.directory/'connection.json').read_text())
-            endpoint = json.loads((self.directory/'endpoint.json').read_text())
+            if snapshot is None:
+                config = json.loads((self.directory/'connection.json').read_text())
+                endpoint = json.loads((self.directory/'endpoint.json').read_text())
+            else:
+                config, endpoint = snapshot
             if expected_endpoint is not None and (endpoint != expected_endpoint or config != credentials):
                 raise ResumePreflightBlocked('Harness 运行实例或凭据已变化，本次操作未发送，请重新检查')
             port = endpoint['port']
-            if not isinstance(port, int) or not 1 <= port <= 65535:
+            if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError('Harness 端口无效')
-            request = urllib.request.Request(f'http://127.0.0.1:{port}/mobile', data=json.dumps({'action': action, 'sid': sid, 'body': body or {}}).encode(), headers={'Authorization': 'Bearer '+config['token'], 'Content-Type': 'application/json'})
-            deadline = _observation_deadline.get()
-            timeout = 30 if deadline is None else deadline - time.monotonic()
-            if timeout <= 0:
-                raise BridgeUnavailable('DSH 状态检查超时')
+            request = urllib.request.Request(f'http://127.0.0.1:{port}/mobile', data=json.dumps({'action': action, 'sid': sid, 'body': body or {}, **(envelope or {})}).encode(), headers={'Authorization': 'Bearer '+config['token'], 'Content-Type': 'application/json'})
+            timeout = remaining_read_time() or 30
             with urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
                 raw = response.read(32*1024*1024+1)
             if len(raw) > 32*1024*1024:
                 raise BridgeUnavailable('会话内容过大，请在桌面查看')
             value = json.loads(raw)
         except urllib.error.HTTPError as exc:
+            payload = None
             try:
                 payload = json.loads(exc.read(4096))
                 message = payload.get('error', 'Harness 拒绝了操作') if isinstance(payload, dict) else 'Harness 拒绝了操作'
@@ -310,13 +339,23 @@ class DeepSeek:
                     exc.close()
             if internal:
                 raise DesktopInternalError(message) from exc
+            if (envelope and exc.code == 400 and isinstance(payload, dict)
+                    and payload.get('notSent') is True and payload.get('code') in ('conflict', 'busy', 'unsupported')):
+                raise ResumePreflightBlocked(message) from exc
             raise BridgeUnavailable(message) from exc
         except (OSError, KeyError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            reason = getattr(exc, 'reason', exc)
+            if (action in ('status', 'list', 'detail', 'web-watch') and
+                    isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead))):
+                raise TemporaryReadFailure(self.connection_error()) from exc
             # 捕获 HTTPException（如 IncompleteRead）及响应体解码异常，避免泄漏 500 或原始英文错误，
             # 同时保留上方的明确端口 ValueError 校验。
             raise BridgeUnavailable(self.connection_error()) from exc
         if not isinstance(value, dict):
             raise BridgeUnavailable(self.connection_error())
+        if envelope is not None:
+            # Contract v2 has its own envelope checks and already projects native events.
+            return value
         if action == 'archive' and value.get('archiveNotSent') is True:
             raise ArchiveNotSent(value.get('message') or '原生客户端拒绝归档，操作未发送')
         if action == 'detail':

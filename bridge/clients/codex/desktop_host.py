@@ -580,7 +580,9 @@ def serve(config, app, host, arguments, initialize, env=None, dispatcher=None, *
     home = Path(config['home'])
     root = runtime.directory(home)
     active = root / 'active.json'
-    if active.exists():
+    if active.exists() or active.is_symlink():
+        if os.name == 'nt':
+            raise ValueError('桌面接入记录已变化，请重新检查 [CDX-CHANGED]')
         runtime.require_inactive(runtime._read(active))
     generation = str(uuid.uuid4())
     endpoint = (r'\\.\pipe\cmb-codex-desktop-' + generation if os.name == 'nt'
@@ -593,7 +595,8 @@ def serve(config, app, host, arguments, initialize, env=None, dispatcher=None, *
         record['host'] = host
     if dispatcher is not None:
         record['dispatcher'] = dispatcher
-    runtime._write(active, json.dumps(record))
+    if os.name != 'nt':
+        runtime._write(active, json.dumps(record))
     stopped = threading.Event()
     previous = {sig: signal.signal(sig, lambda *_: stopped.set()) for sig in (signal.SIGTERM, signal.SIGINT)}
     output_lock, followers_lock = threading.Lock(), threading.Lock()
@@ -621,12 +624,16 @@ def serve(config, app, host, arguments, initialize, env=None, dispatcher=None, *
     def initialized(info):
         if Path(info.get('codexHome', '')).resolve() != home:
             raise ValueError('原生运行时配置目录已变化')
+        if os.name == 'nt':
+            from .desktop_recovery import publish_ready
+            publish_ready(config, record)
+            return
         # The bundled shell launcher execs the native image before initialize.
         # Its process generation must survive that image transition unchanged.
         current = runtime.process_identity(child.pid)
-        keys = ('pid', 'parent', 'created') if os.name == 'nt' else ('pid', 'parent', 'started', 'uid', 'ruid')
+        keys = ('pid', 'parent', 'started', 'uid', 'ruid')
         if (any(current.get(key) != record['runtime'].get(key) for key in keys) or
-                os.name != 'nt' and current['birth'][0] != record['runtime']['birth'][0]):
+                current['birth'][0] != record['runtime']['birth'][0]):
             raise ValueError('原生运行时在初始化期间已替换')
         record['runtime'] = current
         runtime.verify_record(record)
@@ -741,25 +748,38 @@ def serve(config, app, host, arguments, initialize, env=None, dispatcher=None, *
             listener.bind(endpoint)
             os.chmod(endpoint, 0o600)
             listener.listen(8)
+        if os.name == 'nt':
+            from .desktop_recovery import resume
+            resume(child, config, record)
         threading.Thread(target=accept, daemon=True).start()
         threading.Thread(target=output, daemon=True).start()
         threading.Thread(target=input_loop, daemon=True).start()
-        stopped.wait()
+        from .desktop_recovery import wait_for_stop
+        wait_for_stop(stopped, child, record)
     finally:
         stopped.set()
+        bound = child is not None and hasattr(child, 'close_job')
+
+        def disconnect():
+            sessions._disconnect()
+            if listener is not None:
+                listener.close()
+
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        router.close()
-        sessions._disconnect()
-        if listener is not None:
-            listener.close()
-        if child is not None:
+        if bound:
+            from .desktop_recovery import close_child
+            close_child(child, active, record, router=router, disconnect=disconnect)
+        else:
+            router.close()
+            disconnect()
+        if child is not None and not bound:
             child.stdin.close()
             try:
                 child.wait(timeout=25)
             except subprocess.TimeoutExpired:
                 return 1  # Preserve the record while this writer still exists.
-        if active.exists() and runtime._read(active) == record:
+        if not bound and active.exists() and runtime._read(active) == record:
             active.unlink()
         if os.name != 'nt':
             Path(endpoint).unlink(missing_ok=True)

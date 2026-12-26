@@ -4,15 +4,17 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from unittest.mock import Mock, patch
 
 from bridge.app.service import Bridge, LiveSession
 from bridge.clients.codex.cli_session import CliSessions
-from bridge.features.sessions import sync
+from bridge.features.sessions import history_source, sync
 from bridge.features.sessions.model import normalize_state, restore_indexed_process
-from bridge.features.sessions.store import SessionStore
+from bridge.features.sessions.store import SessionStore, StoreUnavailable
 from bridge.features.sessions.timeline import Timeline
 
 
@@ -184,6 +186,155 @@ class IndexedCompletionTests(unittest.TestCase):
     def read(self):
         self.bridge._sync_history_source(self.session, 'recent', {})
         return self.session.timeline_view(True, sync_history=True)
+
+    def test_repeated_partial_live_turn_does_not_grow_an_exhausted_native_index(self):
+        # The live tail lacks its anchor. Even a complete index cannot prove
+        # continuity across a disjoint item, so the display stays partial.
+        turn = self.session.state['turns'][0]
+        turn['_itemsComplete'] = False
+        turn['status'] = 'inProgress'
+        turn['items'] = [{'id': 'live', 'type': 'commandExecution', 'command': 'live'}]
+        original = copy.deepcopy(self.session.state)
+        with patch.object(self.bridge.store, 'history', wraps=self.bridge.store.history) as history:
+            for _ in range(70):
+                self.read()
+        self.assertEqual(history.call_count, 1)
+        self.assertEqual(self.session.sync_history_item_limit, 40)
+        self.assertEqual(self.session.sync_history_turn_limit, 2)
+        self.assertEqual(self.session.state, original)
+        self.assertFalse(self.session.timeline_view(True, sync_history=True)['turns'][0]['itemsComplete'])
+
+    def test_stable_partial_tail_keeps_merged_view_until_owner_changes(self):
+        turn = self.session.state['turns'][0]
+        turn.update(status='inProgress', _itemsComplete=False)
+        self.read()
+        self.read()  # first load installs the saved state and invalidates prior observations
+        with patch('bridge.app.service.normalize_state', wraps=normalize_state) as normalize:
+            for _ in range(25):
+                self.assertEqual(len(self.read()['turns'][0]['messages']), 6)
+            normalize.assert_not_called()
+            with self.session.condition:
+                turn['items'].append(dict(id='new', type='agentMessage', text='new'))
+                self.session.changed()
+            self.assertEqual(self.read()['turns'][0]['messages'][-1]['id'], 'new')
+            self.assertTrue(normalize.called)
+        self.assertEqual(len(self.session.view()['turns'][0]['messages']), 3)
+
+    def test_delayed_index_is_rechecked_even_when_rollout_revision_is_unchanged(self):
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=1')
+        first = self.read()
+        self.assertEqual(len(first['turns'][0]['messages']), 2)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('UPDATE thread_history_projection_state SET next_rollout_byte_offset=?',
+                       (self.rollout.stat().st_size,))
+        second = self.read()
+        self.assertEqual(len(second['turns'][0]['messages']), 6)
+        self.assertEqual(len(self.session.view()['turns'][0]['messages']), 2)
+
+    def test_read_does_not_install_a_saved_tail_after_an_owner_change(self):
+        self.session.state['turns'][0].update(status='inProgress', _itemsComplete=False)
+        def switch_owner(*args, **kwargs):
+            with self.session.condition:
+                self.session.connection_epoch += 1
+                self.session.owner = 'next-owner'
+                self.session.changed()
+            return self.saved
+        with patch.object(self.bridge.store, 'history', side_effect=switch_owner):
+            with self.assertRaises(StoreUnavailable):
+                self.read()
+        self.assertIsNone(self.session.history_state)
+        self.assertIsNone(self.session.sync_history_revision)
+
+    def test_changing_only_metadata_cannot_keep_expanding_the_same_prefix(self):
+        self.session.connected = False
+        self.session.state = None
+        limits = []
+        def metadata_churn(sid, *, turn_limit, item_limit):
+            limits.append((turn_limit, item_limit))
+            if len(limits) > 2:
+                self.fail('same native coverage expanded again')
+            return dict(self.saved, title=str(len(limits)), turnsPagination={'hasLoadedOldest': False})
+        with patch.object(self.bridge.store, 'history', side_effect=metadata_churn):
+            self.read()
+        self.assertEqual(limits, [(2, 40), (22, 140)])
+        self.assertFalse(self.session.saved_view['historyComplete'])
+        self.assertEqual(self.session.sync_history_item_limit, 40)
+
+    def test_busy_store_does_not_block_watch_or_drop_same_owner_append(self):
+        self.bridge.host = 'local'
+        turn = self.session.state['turns'][0]
+        turn.update(status='inProgress', _itemsComplete=False)
+        started, release = threading.Event(), threading.Event()
+        def busy(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise AssertionError('timed out waiting for simulated disk')
+            return self.saved
+        def append_and_watch():
+            with self.session.condition:
+                turn['items'].append(dict(id='next', type='agentMessage', text='later'))
+                self.session.changed()
+            return self.bridge.timeline_read('chat', 'sync', sync_mode='watch', _background_session=self.session)
+        with patch.object(self.bridge.store, 'history', side_effect=busy) as history, ThreadPoolExecutor(2) as pool:
+            request = pool.submit(self.bridge.timeline_read, 'chat', 'sync', sync_mode='recent',
+                                  _background_session=self.session)
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertIn('version', pool.submit(append_and_watch).result(timeout=3))
+            finally:
+                release.set()
+            result = request.result(timeout=3)
+            self.assertEqual(result['rows'][-1]['text'], 'later')
+            self.assertEqual(history.call_count, 1)
+
+    def test_growth_preserves_room_for_the_sqlite_lookahead(self):
+        self.session.connected = False
+        self.session.state = None
+        self.session.sync_history_item_limit = 1 << 62
+        partial = dict(self.saved, turnsPagination={'hasLoadedOldest': False})
+        with patch.object(self.bridge.store, 'history', return_value=partial) as history:
+            self.assertFalse(self.read()['historyComplete'])
+        history.assert_called_once_with('chat', turn_limit=2, item_limit=1 << 62)
+
+    def test_single_native_turn_grows_to_cover_the_input_then_reuses_the_projection(self):
+        self.session.connected = False
+        self.session.state = None
+        count = 2600
+        items = [self.saved['turns'][0]['items'][-2],
+                 *(dict(id=str(i), type='commandExecution', command='fixture') for i in range(count)),
+                 self.saved['turns'][0]['items'][-1]]
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute('DELETE FROM thread_items')
+            db.executemany("INSERT INTO thread_items VALUES('chat','turn',?,?)",
+                           [(i, json.dumps(item)) for i, item in enumerate(items)])
+        with patch.object(self.bridge.store, '_history', side_effect=AssertionError('unbounded fallback')), \
+                patch.object(self.bridge.store, 'history', wraps=self.bridge.store.history) as history:
+            rows = self.read()['turns'][0]['messages']
+            self.assertEqual(len(rows), count + 2)
+            self.assertEqual((rows[0]['id'], rows[-1]['id']), ('reply', 'final'))
+            for _ in range(5):
+                self.assertEqual(self.read()['turns'][0]['messages'], rows)
+            self.assertEqual([c.kwargs['item_limit'] for c in history.call_args_list],
+                             [40, 140, 280, 560, 1120, 2240, 4480])
+            self.assertEqual(self.session.sync_history_item_limit, count + 2)
+            self.assertEqual(self.session.sync_history_turn_limit, 2)
+
+    def test_anchor_is_counted_once_per_revision_and_tracks_appends(self):
+        items = [dict(type='agentMessage', id='duplicate', text=str(i)) for i in range(80)]
+        turn = self.session.state['turns'][0]
+        turn.update(status='inProgress', items=items)
+        self.session.timeline.update(self.session.timeline_view(), limit=40)
+        with patch.object(history_source, 'retained_items', wraps=history_source.retained_items) as count:
+            for _ in range(5):
+                self.assertEqual(len(self.session.timeline_view()['turns'][0]['messages']), 40)
+            self.assertEqual(count.call_count, 1)
+            with self.session.condition:
+                items.append(dict(type='agentMessage', id='duplicate', text='next'))
+                self.session.changed()
+            updated = self.session.timeline_view()['turns'][0]['messages']
+            self.assertEqual((len(updated), updated[0]['text'], updated[-1]['text']), (41, '40', 'next'))
+            self.assertEqual(count.call_count, 2)
 
     def test_real_completion_event_and_repeated_read_only_restore_the_display(self):
         def receive(_, state):

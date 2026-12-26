@@ -2,7 +2,8 @@
 import re
 import time
 
-from bridge.clients.errors import BridgeUnavailable
+from bridge.api.passive_read import read_page
+from bridge.clients.errors import BridgeUnavailable, TemporaryReadFailure
 from bridge.features.sessions import sync
 from bridge.features.sessions.temporary_session import TemporarySession
 
@@ -134,17 +135,25 @@ def _readonly(result):
     if 'meta' not in result:
         return result
     value = dict(result, files=[], readOnly=True)
+    value.pop('noPendingRequests', None)
     for field in ('rows', 'index'):
         value[field] = [_display(row) for row in result.get(field, [])]
     for name in ('meta', 'session'):
         if name not in result:
             continue
         row = dict(result[name])
+        # A passive reader needs to distinguish an empty request list from
+        # an unknown one without receiving the forms or any control grants.
+        if (name == 'meta' and row.get('requests') == [] and row.get('status') == 'idle'
+                and row.get('connected') is True and row.get('connectionState') != 'awaiting'
+                and not any(row.get(k) for k in ('loadingHistory', 'activating', 'connecting'))
+                and result.get('sourceVersion') and not result.get('pendingFinal')):
+            value['noPendingRequests'] = True
         access = row.get('access') or {}
         row['access'] = {key: False if key.startswith('can') and key != 'canUseSideChat' else flag
                          for key, flag in access.items()}
         row['access']['readOnly'] = True
-        for key in ('capabilities', 'sideControl', 'stopVersion', 'composerVersion', 'approvalVersions',
+        for key in ('actions', 'capabilities', 'sideControl', 'stopVersion', 'composerVersion', 'approvalVersions',
                     'uploadVersion', 'notificationRead', 'requests', 'web', 'submissions', 'queue', 'queued'):
             row.pop(key, None)
         value[name] = row
@@ -175,12 +184,15 @@ def read(server, path, query):
     target, session, generation = bound
     if provider == 'deepseek':
         try:
-            result = target.history_sync(provider, sid, mode, options, background_adapter=session)
+            result = read_page(target.history_sync, provider, sid, mode, options, background_adapter=session)
+        except TemporaryReadFailure:
+            raise
         except BridgeUnavailable:
             raise Unavailable() from None
     else:
         reader = TemporarySession(target, session) if generation is None else target
-        result = reader.timeline_read(sid, 'sync', sync_mode=mode, _background_session=session, **options)
+        result = read_page(reader.timeline_read, sid, 'sync', sync_mode=mode,
+                           _background_session=session, **options)
         if mode == 'recent' and generation is not None:
             # Account evidence can involve disk IO. Never acquire the account
             # lock while holding a live session condition.

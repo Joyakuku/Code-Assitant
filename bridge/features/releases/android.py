@@ -92,6 +92,17 @@ def command(tools, name, *args, debug=False):
     return _execute([str(program), *map(str, args)], debug=debug).decode('utf-8', 'replace')
 
 
+ORIGINAL_PACKAGE = 'io.github.try2love.code_assistant'
+OFFICIAL_PACKAGE = ORIGINAL_PACKAGE + '.preview'
+
+
+def package_name(badging):
+    match = re.match(r"package: name='([^']+)' ", badging)
+    if not match or match[1] not in (ORIGINAL_PACKAGE, OFFICIAL_PACKAGE):
+        raise ValueError('Android 包名不符')
+    return match[1]
+
+
 def identity(tools, apk):
     text = command(tools, 'apksigner', 'verify', '--print-certs', apk)
     values = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([a-fA-F0-9]{64})$', text.replace('\r',''), re.M)
@@ -108,16 +119,18 @@ def enroll(config):
         raise ValueError('无效的签名别名')
     tools = Path(config['tools'])
     reference = Path(config['reference'])
-    if "package: name='io.github.try2love.code_assistant'" not in command(tools, 'aapt', 'dump', 'badging', reference):
-        raise ValueError('原 APK 身份不符')
+    package = package_name(command(tools, 'aapt', 'dump', 'badging', reference))
     return dict({key: config[key] for key in ('tools', 'keystore', 'password', 'reference', 'alias')},
-                certificate=identity(tools, reference))
+                package=package, certificate=identity(tools, reference))
 
 
 def sign(source, target, asset, config, authorized):
     tools = Path(config['tools'])
     text = command(tools, 'aapt', 'dump', 'badging', source)
-    package = "package: name='io.github.try2love.code_assistant' versionCode='%s' versionName='%s'" % (asset['build'], asset['version'])
+    name = package_name(text)
+    if name != asset['package'] or (not config.get('standardDebug') and name != config.get('package', ORIGINAL_PACKAGE)):
+        raise ValueError('Android 安装包与授权来源不符')
+    package = "package: name='%s' versionCode='%s' versionName='%s'" % (name, asset['build'], asset['version'])
     if not text.startswith(package) or 'application-debuggable' in text or not all(abi in text for abi in ("'arm64-v8a'", "'x86_64'")):
         raise ValueError('Android 正式构建身份不符')
     command(tools, 'zipalign', '-c', '-P', '16', '4', source)

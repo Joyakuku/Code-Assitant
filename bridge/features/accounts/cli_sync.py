@@ -194,7 +194,7 @@ class LocalCliSync:
             accounts.state = {'operation': 'cliAuth', 'requestId': request_id, 'targetId': row['id'],
                               'generation': generation, 'configHash': config_hash, 'keyVersion': key_version}
             accounts.phase('authUnknown', error='账号同步结果待核验，请勿重复切换')
-            from bridge.features.notifications.channels import read_json
+            from bridge.features.private_files import read_json
             ledger = read_json(accounts.root/'requests.json', {})
             ledger[request_id] = row['id']
             private_json(accounts.root/'requests.json', ledger)

@@ -1,7 +1,6 @@
 """Claude discovery and visible native Console bootstrap, independent of CDP."""
 import json
 import os
-import plistlib
 import re
 import struct
 import subprocess

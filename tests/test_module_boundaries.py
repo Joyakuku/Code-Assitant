@@ -2,6 +2,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -14,7 +16,22 @@ spec.loader.exec_module(boundary)
 class ModuleBoundaries(unittest.TestCase):
     def test_repository_has_no_new_or_obsolete_exceptions(self):
         exceptions = json.loads((ROOT / 'docs/architecture/dependency-exceptions.json').read_text())
+        self.assertEqual(exceptions, [])
         self.assertEqual(boundary.check(ROOT, exceptions), [])
+
+    def test_new_shared_helpers_can_load_without_gateway_or_desktop_composition(self):
+        source = """
+import sys
+from bridge.features import private_files, validation
+from bridge.features.clients import preferences
+from bridge.features.network import ssh
+from bridge.features.terminals import operations
+forbidden = ('bridge.app', 'bridge.api', 'bridge.clients', 'bridge.features.notifications')
+assert not [name for name in sys.modules if name.startswith(forbidden)]
+from bridge.features.sessions import model
+assert not [name for name in sys.modules if name.startswith(('bridge.app', 'bridge.api'))]
+"""
+        subprocess.run([sys.executable, '-B', '-c', source], cwd=ROOT, check=True, timeout=30)
 
     def test_relative_alias_and_literal_dynamic_imports_are_checked(self):
         source = '''from ...app.lifecycle import private_json as write

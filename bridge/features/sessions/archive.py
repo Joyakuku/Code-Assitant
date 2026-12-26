@@ -3,7 +3,7 @@ import json
 import threading
 import uuid
 from pathlib import Path
-from bridge.app.lifecycle import private_json
+from bridge.features.private_files import private_json
 from bridge.features.sessions.create import ArchiveNotSent, ArchiveRejected
 
 

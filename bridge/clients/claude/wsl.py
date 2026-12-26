@@ -10,7 +10,7 @@ import subprocess
 import threading
 import zlib
 
-from bridge.app.lifecycle import private_json
+from bridge.features.private_files import private_json
 from bridge.clients.claude.remote import RemoteClaudeCli, worker_source
 from bridge.clients.errors import BridgeUnavailable
 from bridge.platforms.windows import wsl

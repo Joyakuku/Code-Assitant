@@ -150,6 +150,10 @@ def source_for(server, spec, owner):
             source = manager.sync_watch_source(provider, identifier)
         if source is None:
             return lambda: manager.history_sync(provider, identifier, 'watch', {}).get('version'), None, 3
+        if provider != 'codex':
+            # DesktopSessions checks both permission and binding before and
+            # after each probe. Avoid a third instance registry scan per tick.
+            return source
         probe, wait, interval = source
 
         def revision():

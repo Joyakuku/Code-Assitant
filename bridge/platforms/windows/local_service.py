@@ -171,18 +171,35 @@ def read_record(path):
 
 def read_private_record(path):
     """Read a protected record directly inside a private application directory."""
-    import msvcrt
     path = Path(path)
     directory(path.parent)
+    return json.loads(read_private_bytes(path))
+
+
+def read_private_bytes(path, limit=4096):
+    """Validate the owner, link count and private DACL on the file handle being read."""
+    import msvcrt
     handle = _open(path)
     try:
         _check(handle, directory=False)
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY);handle = None
-        with os.fdopen(fd, 'rb') as stream:raw = stream.read(4097)
+        with os.fdopen(fd, 'rb') as stream:raw = stream.read(limit + 1)
     finally:
         if handle is not None:_native().close(handle)
-    if len(raw) > 4096:raise ValueError('本机服务记录无效')
-    return json.loads(raw)
+    if len(raw) > limit:raise ValueError('本机服务记录无效')
+    return raw
+
+
+def read_access_denied(path):
+    """Distinguish a denied read from a temporary Windows sharing violation."""
+    try:
+        handle = _open(path)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 5:
+            return True
+        raise
+    _native().close(handle)
+    return False
 
 
 def write_record(path, value):
@@ -201,6 +218,23 @@ def write_record(path, value):
     finally:temp.unlink(missing_ok=True)
 
 
+def create_private_file(path, content):
+    """Create a new file for the desktop user, even from an elevated process."""
+    import msvcrt
+    with private_security() as security:
+        handle = _open(path, write=True, security=security)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+            handle = None
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if handle is not None:
+                _native().close(handle)
+
+
 def write_private(path, content):
     """Atomically write a file owned by the current Windows user.
 
@@ -208,7 +242,6 @@ def write_private(path, content):
     file from a protected data directory. The normal desktop token for the same
     user then receives ERROR_ACCESS_DENIED when it opens that file.
     """
-    import msvcrt
     path = Path(path)
     if path.is_symlink():
         raise ValueError('私有文件不能使用符号链接')
@@ -217,18 +250,7 @@ def write_private(path, content):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = path.with_name('.' + uuid.uuid4().hex)
     try:
-        with private_security() as security:
-            handle = _open(temporary, write=True, security=security)
-            try:
-                fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
-                handle = None
-                with os.fdopen(fd, 'wb') as stream:
-                    stream.write(content)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-            finally:
-                if handle is not None:
-                    _native().close(handle)
+        create_private_file(temporary, content)
         deadline = time.monotonic() + 2
         while True:
             try:

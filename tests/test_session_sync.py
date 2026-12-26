@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import test_bridge
 from private_workspace_http import WorkspaceEndpoint
+from bridge.clients import desktop_history
 from bridge.clients.manager import DesktopSessions
 from bridge.features.sessions import sync
 from bridge.features.sessions.timeline import Timeline
@@ -33,6 +34,76 @@ def projection(turns, sequence=1, **meta):
 
 
 class TimelineSyncTests(unittest.TestCase):
+    def test_primary_windows_stop_at_the_quota_without_copying_the_loaded_prefix(self):
+        timeline = projection(example_turns())
+        class Rows(list):
+            def __getitem__(self, key):
+                if isinstance(key, slice) and key.start is None:
+                    raise AssertionError('sliced the full history prefix')
+                return super().__getitem__(key)
+
+        source = timeline.conversation_rows = Rows(timeline.conversation_rows)
+        with patch.object(sync, 'primary', wraps=sync.primary) as probe:
+            self.assertFalse(sync.needs_older(timeline, 'recent', {'limit': 50}))
+            self.assertEqual(probe.call_count, 30)  # 20 primary rows and 10 process groups
+            probe.reset_mock()
+            options = dict(before=source[-3]['key'], limit=4)
+            self.assertFalse(sync.needs_older(timeline, 'older', options))
+            self.assertEqual(probe.call_count, 6)
+            probe.reset_mock()
+            rows, _, _, complete = sync.select_page(timeline, 'range', start=source[0]['key'],
+                                                    end=source[-1]['key'], limit=2)
+            self.assertEqual(rows, source[0:3])
+            self.assertFalse(complete)
+            self.assertEqual(probe.call_count, 4)
+
+    def test_coverage_requires_the_initial_user_inside_the_requested_prefix(self):
+        turn = example_turns()[0]
+        question, tool, answer = turn['messages']
+        timeline = projection([{**turn, 'messages': [answer, tool, question]}])
+        before = timeline.conversation_rows[-1]['key']
+        self.assertTrue(sync.needs_older(timeline, 'older', dict(before=before, limit=1)))
+        self.assertFalse(sync.needs_older(timeline, 'older', dict(limit=2)))
+        self.assertTrue(sync.needs_older(timeline, 'older', dict(limit=3)))
+        self.assertTrue(sync.needs_older(timeline, 'older', dict(before='unknown', limit=1)))
+        timeline.meta['syncPartialHead'] = True
+        self.assertTrue(sync.needs_older(timeline, 'older', dict(limit=2)))
+        self.assertTrue(sync.needs_older(projection([]), 'recent', {}))
+
+    def test_tiny_range_checks_only_known_keys_in_both_positions_indexes(self):
+        timeline = projection(example_turns(), syncSourceComplete=True)
+        class Positions(dict):
+            def keys(self):
+                raise AssertionError('copied the entire position index')
+        timeline.positions = Positions(timeline.positions)
+        timeline.conversation_positions = Positions(timeline.conversation_positions)
+        start = timeline.conversation_rows[-3]['key']
+        end = timeline.conversation_rows[-1]['key']
+        group = timeline.conversation_rows[-2]['key']
+        child = timeline.process_groups[group][0]['key']
+        known = dict.fromkeys((start, group, child, 'missing'), 'old')
+        page = sync.read(timeline, 'range', start=start, end=end, known=known)
+        self.assertEqual(page['deleted'], ['missing'])
+        missing = sync.read(timeline, 'range', start='missing', end='gone', known=known)
+        self.assertEqual(missing['deleted'], ['gone', 'missing'])
+        truncated = sync.read(timeline, 'range', start=start, end=end, known=known, limit=1)
+        self.assertEqual(truncated['deleted'], [])
+
+    def test_separate_prose_reports_counts_without_tool_bodies_or_paths(self):
+        steps = [dict(id=str(i), role='activity', kind=kind, text='hidden-body', status='completed')
+                 for i, kind in enumerate(('commandExecution', 'reasoning', 'fileChange', 'fileChange',
+                                            'webSearch', 'commandExecution', 'imageView'))]
+        for step in steps[2:4]:
+            step['activityFiles'] = [dict(path='hidden-name', added=1, removed=0)]
+        steps[5]['status'] = 'running'
+        timeline = projection([dict(id='t', status='inProgress', messages=steps)])
+        view = sync.read(timeline, 'recent', prose=True)
+        self.assertNotIn('hidden-', json.dumps(view))
+        for name in ('rows', 'index'):
+            self.assertEqual(view[name][0]['processStats'],
+                             dict(commands=1, running=1, searches=1, files=1, images=1))
+        self.assertNotIn('processStats', sync.read(timeline, 'recent')['rows'][0])
+
     def test_process_summary_includes_unseen_failures_without_revealing_commands(self):
         messages = [dict(id=str(i), kind='commandExecution', status='completed', role='activity',
                          text='SYNTHETIC_LOG') for i in range(24)]
@@ -199,6 +270,38 @@ class TimelineSyncTests(unittest.TestCase):
         self.assertFalse(view['turns'][0]['itemsComplete'])
         self.assertEqual(session.state['turns'][0]['items'][0], steering)
 
+    def test_command_body_requires_the_original_row_even_after_index_refresh(self):
+        turn = example_turns()[0]
+        question, tool, answer = turn['messages']
+        tool['text'] = 'sample ' + 'a' * 240
+        timeline = projection([turn])
+        group = next(iter(timeline.process_groups))
+        preview = sync.process(timeline, key=group)['rows'][0]
+        self.assertTrue(preview['truncated'])
+        self.assertTrue(tool['text'].startswith(preview['text']))
+
+        def replace(sequence, *rows):
+            timeline.update({'sequence': sequence, 'turns': [dict(turn, messages=list(rows))]},
+                            conversation=True)
+
+        def body():
+            return sync.body(timeline, key=preview['key'], version=preview['version'])
+
+        # Appending prose can change process groups without invalidating this command.
+        reply = dict(answer, id='more', text='another paragraph')
+        replace(2, question, tool, answer, reply)
+        self.assertEqual(body()['text'], tool['text'])
+        replace(3, question, answer, reply)
+        with self.assertRaises(sync.SyncCursorChanged):
+            body()
+        self.assertTrue(sync.read(timeline, 'recent', limit=1, indexOnly=True)['index'])
+        with self.assertRaises(sync.SyncCursorChanged):
+            body()
+        replace(4, question, tool, answer, reply)
+        self.assertEqual(body()['version'], preview['version'])
+        replace(5, question, dict(tool, text=tool['text'] + 'changed'), answer, reply)
+        self.assertNotEqual(body()['version'], preview['version'])
+
     def test_changed_process_cursors_are_recoverable_without_replaying_a_write(self):
         timeline = projection(example_turns()[:1])
         key = next(iter(timeline.process_groups))
@@ -237,14 +340,14 @@ class TimelineSyncTests(unittest.TestCase):
             {'id': 'next', 'turnId': 'two', 'role': 'assistant', 'text': 'another body'},
         ]
         session = {'status': 'idle', 'model': 'current-setting', 'effort': 'high'}
-        old = projection(DesktopSessions._history_turns(messages, session))
+        old = projection(desktop_history.turns(messages, session))
         old_page = sync.page(old, 'recent')
         old_group, = old.process_groups
         old_process = sync.process(old, key=old_group)
         messages[0].update(model='recorded-first', effort='max')
         messages[1].update(model='recorded-note', effort='low', timestamp=1700000000000)
         messages[2].update(model='recorded-next', effort='off')
-        current = projection(DesktopSessions._history_turns(messages, session))
+        current = projection(desktop_history.turns(messages, session))
         known = {row['key']: row['version'] for row in old_page['index']}
         page = sync.page(current, 'recent', known=known, ifVersion=old_page['version'])
         self.assertTrue(all(row.get('kind') == 'processPage' for row in page['rows']))
@@ -260,12 +363,36 @@ class TimelineSyncTests(unittest.TestCase):
         self.assertNotEqual(sync.watch(current)['version'], sync.watch(old)['version'])
         self.assertEqual(sync.body(current, key=page['index'][0]['key'], ifVersion=page['index'][0]['version'])['notModified'], True)
         messages[1]['timestamp'] += 1000
-        clock_update = projection(DesktopSessions._history_turns(messages, session))
+        clock_update = projection(desktop_history.turns(messages, session))
         self.assertNotEqual(sync.watch(clock_update)['version'], sync.watch(current)['version'])
         self.assertNotEqual(clock_update.conversation_rows[1]['version'], current.conversation_rows[1]['version'])
         updated_process = sync.process(clock_update, key=old_group, known={row['key']: row['version'] for row in process['index']})
         self.assertEqual(updated_process['rows'], [])
         self.assertEqual(updated_process['index'][0]['timestamp'], 1700000001000)
+
+    def test_completed_recent_includes_contiguous_turn_within_reader_budget(self):
+        turn = {'id': 'final', 'status': 'completed', 'messages': [
+            {'id': 'q', 'kind': 'userMessage', 'role': 'user', 'text': 'start'},
+            *({'id': str(i), 'kind': 'agentMessage', 'phase': 'commentary', 'role': 'assistant',
+               'text': str(i)} for i in range(25)),
+            {'id': 'a', 'kind': 'agentMessage', 'role': 'assistant', 'phase': 'final_answer', 'text': 'done'},
+        ]}
+        timeline = projection([example_turns()[0], turn])
+        page = sync.read(timeline, 'recent', limit=40, prose=True)
+        self.assertEqual([r['text'] for r in page['rows']], [m['text'] for m in turn['messages']])
+        self.assertEqual(page['before'], page['rows'][0]['key'])
+        self.assertTrue(page['rows'][0]['originalQuestion'])
+        earlier = sync.read(timeline, 'older', before=page['before'], prose=True)
+        self.assertEqual({r['turnId'] for r in earlier['rows']}, {'turn-0'})
+        for changes, limit in [({}, 22), ({'status': 'inProgress'}, 40), ({'completionKnown': False}, 40)]:
+            partial = sync.read(projection([{**turn, **changes}]), 'recent', limit=limit, prose=True)
+            self.assertNotEqual(partial['before'], partial['rows'][0]['key'])
+
+    def test_watch_changes_when_desktop_controls_finish_verifying(self):
+        ready = dict(connected=True, connecting=False, activating=False, loadingHistory=False)
+        current = sync.watch(projection([], **ready))['version']
+        for key in ('activating', 'loadingHistory'):
+            self.assertNotEqual(current, sync.watch(projection([], **{**ready, key: True}))['version'])
 
     def test_recent_counts_primary_and_adds_initial_input_through_long_process(self):
         turn = {'id': 'long', 'status': 'inProgress', 'messages': [
@@ -456,7 +583,7 @@ class DesktopProviderSyncTests(unittest.TestCase):
     def test_body_locator_beyond_previous_source_ceiling_is_bounded_and_survives_restart(self):
         messages = [{'id': str(i), 'turnId': f'native-{i}', 'turnStatus': 'completed',
                      'role': 'user' if i % 2 == 0 else 'assistant', 'text': f'entry-{i}'} for i in range(3350)]
-        source = projection(DesktopSessions._history_turns(messages, {'status': 'idle'}))
+        source = projection(desktop_history.turns(messages, {'status': 'idle'}))
         key, version = source.rows[0]['key'], source.rows[0]['version']
         manager = self.manager('claude', messages)
         result = self.resume(manager, 'claude', 'body', key=key)
@@ -470,7 +597,7 @@ class DesktopProviderSyncTests(unittest.TestCase):
     def test_scan_token_scope_and_source_drift_never_produce_deletion(self):
         messages = [{'id': str(i), 'turnId': f'turn-{i}', 'role': 'user', 'text': str(i)} for i in range(650)]
         manager = self.manager('claude', messages)
-        options = {'key': projection(DesktopSessions._history_turns(messages, {})).rows[0]['key']}
+        options = {'key': projection(desktop_history.turns(messages, {})).rows[0]['key']}
         initial = DesktopSessions.history_sync(manager, 'claude', 'chat', 'body', options)
         self.assertTrue(initial['pending'])
         wrong = DesktopSessions.history_sync(manager, 'claude', 'other', 'body', {**options, 'scan': initial['scan']})

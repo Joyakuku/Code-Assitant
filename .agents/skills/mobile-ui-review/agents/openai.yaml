@@ -1,0 +1,4 @@
+interface:
+  display_name: "双端移动界面回归"
+  short_description: "分层运行安卓和鸿蒙界面回归，复查真机恢复、交互和证据"
+  default_prompt: "使用 $mobile-ui-review 验收本项目的双端界面，分别报告自动化、模拟器和真机结果。"

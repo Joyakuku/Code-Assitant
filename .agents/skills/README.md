@@ -5,6 +5,7 @@
 | Skill | 用途 | 来源提交 |
 | --- | --- | --- |
 | [project-coordinator](project-coordinator/SKILL.md) | 开发入口，协调本机三条分支、专项技能与 Issue。 | 本项目维护 |
+| [mobile-ui-review](mobile-ui-review/SKILL.md) | 双端界面对照、无网样例、自动化与模拟器回归、已授权的真机恢复采样。 | 本项目维护 |
 | [gateway-maintainer](gateway-maintainer/SKILL.md) | 组装本机网关，核对核心升级与验收。 | 本项目维护 |
 | [release-manager](release-manager/SKILL.md) | 独立版本、候选来源、签名与回退。 | 本项目维护 |
 | [write-notes-like-deepseek](write-notes-like-deepseek/SKILL.md) | 记录非平凡决定、备选方案、后果和验证；校验脚本见 `scripts/`。 | [czm15053/write-notes-like-deepseek@72573a5](https://github.com/czm15053/write-notes-like-deepseek/commit/72573a5b179de7798bbb7c4aeacdc0df6bf62439) |

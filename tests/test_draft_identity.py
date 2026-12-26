@@ -225,6 +225,54 @@ class DraftIdentityTests(unittest.TestCase):
         set_grant('token-three')
         self.assertEqual(manager._draft_account_identity('deepseek', 'session', detail), stable)
 
+    def test_manual_deepseek_desktop_uses_verified_binding_and_fails_closed(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        home = root / 'dsh'
+        profile = home / 'profiles' / 'desktop'
+        profile.mkdir(parents=True)
+        (home / '.credentials.yaml').write_text('refs: {CUSTOM_KEY: one}\n', encoding='utf-8')
+        (home / 'settings.yaml').write_text('default: one\n', encoding='utf-8')
+        (profile / 'cordis.patch.yml').write_text('- id: custom\n', encoding='utf-8')
+        checked = []
+        adapter = SimpleNamespace(
+            manual=True,
+            home=home,
+            binding={'profile': 'desktop', 'profileDirectory': str(profile), 'instanceId': 'inst-1'},
+            credential='a' * 64,
+            _connection=lambda: checked.append(True),
+        )
+        manager = DesktopSessions.__new__(DesktopSessions)
+        manager.adapters = {'deepseek': adapter}
+        manager.deepseek_restore_error = None
+        manager._account_store = lambda provider: (_ for _ in ()).throw(AssertionError('manual must not use account store'))
+
+        first = manager._draft_account_identity('deepseek', 'session', {'session': {'model': 'custom-provider/model-a'}})
+        self.assertEqual(len(first), 64)
+        self.assertTrue(all(c in '0123456789abcdef' for c in first))
+        self.assertEqual(len(checked), 1)
+        self.assertEqual(
+            manager._draft_account_identity('deepseek', 'session', {'session': {'model': 'custom-provider/model-b'}}),
+            first,
+        )
+        self.assertNotEqual(
+            manager._draft_account_identity('deepseek', 'session', {'session': {'model': 'deepseek-account/deepseek-chat'}}),
+            first,
+        )
+        (home / '.credentials.yaml').write_text('refs: {CUSTOM_KEY: two}\n', encoding='utf-8')
+        self.assertNotEqual(
+            manager._draft_account_identity('deepseek', 'session', {'session': {'model': 'custom-provider/model-a'}}),
+            first,
+        )
+        self.assertEqual(manager._draft_account_identity('deepseek', 'session', {'session': {'model': 'no-slash'}}), '')
+        self.assertEqual(manager._draft_account_identity('deepseek', 'session', {'session': {'model': '/missing-provider'}}), '')
+        manager.deepseek_restore_error = 'restore failed'
+        self.assertEqual(manager._draft_account_identity('deepseek', 'session', {'session': {'model': 'custom-provider/model-a'}}), '')
+        manager.deepseek_restore_error = None
+        adapter.binding['profile'] = 'web'
+        self.assertEqual(manager._draft_account_identity('deepseek', 'session', {'session': {'model': 'custom-provider/model-a'}}), '')
+
     def test_claude_cli_requires_matching_managed_profile(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

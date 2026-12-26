@@ -15,6 +15,7 @@ from bridge.api import background
 from bridge.api.updates import parse_specs
 from bridge.app.service import LiveSession
 from bridge.clients.manager import ClientAdapters, DesktopSessions
+from bridge.features.sessions import sync
 
 ROOT = support.THREAD
 SIDE = '11111111-1111-4111-8111-111111111111'
@@ -37,6 +38,50 @@ def live(sid, parent=None):
     if parent:
         session.attached_parent = dict(id=parent, available=True, host='local')
     return session
+
+
+class PassivePresentationTests(unittest.TestCase):
+    def test_final_projection_marks_empty_requests_and_removes_the_hint_on_a_new_question(self):
+        session = live(ROOT)
+        session.state['turns'] = [dict(turnId='t', status='completed', items=[
+            dict(type='userMessage', id='q', content=[dict(type='text', text='question')]),
+            dict(type='agentMessage', id='work', text='working', phase='commentary'),
+            dict(type='agentMessage', id='a', text='done', phase='final_answer')])]
+
+        def read():
+            with session.condition:
+                session.changed()
+                timeline = session.sync_timeline
+                timeline.update(session.timeline_view(True, sync_history=True), conversation=True)
+                self.assertEqual(sync.background_tail(timeline), ('t', True))
+                return background._readonly(sync.read(timeline, 'recent', limit=50))
+
+        final = read()
+        self.assertTrue(final['noPendingRequests'])
+        self.assertTrue(final['rows'][0]['originalQuestion'])
+        self.assertEqual(final['rows'][1]['kind'], 'processPage')
+        session.state['requests'] = [dict(id='pending', method='item/tool/requestUserInput',
+                                          params=dict(questions=[dict(id='q', question='private options')]))]
+        waiting = read()
+        self.assertNotIn('noPendingRequests', waiting)
+        self.assertNotIn('private options', json.dumps(waiting))
+        self.assertNotEqual(final['sourceVersion'], waiting['sourceVersion'])
+
+    def test_only_verified_idle_discloses_absence_of_requests(self):
+        meta = dict(connected=True, status='idle', requests=[], actions=dict(send=True),
+                    approvalVersions=[dict(version='private')], access=dict(canSend=True))
+        wire = dict(meta=meta, sourceVersion='v')
+        page = background._readonly(wire)
+        self.assertTrue(page['noPendingRequests'])
+        self.assertNotIn('requests', page['meta'])
+        self.assertNotIn('actions', page['meta'])
+        self.assertNotIn('approvalVersions', page['meta'])
+        self.assertFalse(page['meta']['access']['canSend'])
+        for change in [dict(requests=[dict(id='a')]), dict(requests=None), dict(status='active'),
+                       dict(connectionState='awaiting'), dict(connected=False), dict(loadingHistory=True)]:
+            self.assertNotIn('noPendingRequests', background._readonly(dict(wire, meta={**meta, **change})))
+        for change in [dict(sourceVersion=None), dict(pendingFinal=True)]:
+            self.assertNotIn('noPendingRequests', background._readonly({**wire, **change}))
 
 
 class BackgroundTests(unittest.TestCase):
@@ -162,6 +207,15 @@ class BackgroundTests(unittest.TestCase):
             self.assertNotEqual(final['sourceVersion'], recent['sourceVersion'])
             self.assertEqual(self.get(path(ROOT) + '&mode=watch')['version'], final['sourceVersion'])
             self.assertIn('final reply', json.dumps(final))
+            self.assertTrue(final['noPendingRequests'])
+            self.assertNotIn('requests', final['meta'])
+            with session.condition:
+                session.state['requests'] = [dict(id='pending', method='item/tool/requestUserInput',
+                                                  params=dict(questions=[dict(id='q', question='secret form')]))]
+                session.changed()
+            pending = self.get(path(ROOT))
+            self.assertNotIn('noPendingRequests', pending)
+            self.assertNotIn('secret form', json.dumps(pending))
             self.bridge.live[ROOT] = live(ROOT)
             with self.assertRaises(background.Unavailable):
                 probe()

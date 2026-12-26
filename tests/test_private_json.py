@@ -9,7 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from bridge.app.lifecycle import private_json
+from bridge.features import private_files
+from bridge.features.private_files import private_json, read_json
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,30 @@ class PrivateJsonTests(unittest.TestCase):
         self.original = b'{"original": true}\n'
         self.path.write_bytes(self.original)
 
+    def test_legacy_imports_share_the_actual_reader_and_writer(self):
+        from bridge.app import lifecycle
+        from bridge.features.notifications import channels
+        self.assertIs(lifecycle.private_json, private_json)
+        self.assertIs(channels.read_json, read_json)
+        value = {'example': '测试'}
+        lifecycle.private_json(self.path, value)
+        self.assertEqual(self.path.read_bytes(), json.dumps(value).encode('utf-8'))
+        self.assertEqual(channels.read_json(str(self.path), None), value)
+
+    def test_only_missing_files_use_the_supplied_default(self):
+        fallback = object()
+        self.assertIs(read_json(self.directory/'missing.json', fallback), fallback)
+        self.path.write_text('null', encoding='utf-8')
+        self.assertIsNone(read_json(self.path, fallback))
+        for data, error in ((b'{', json.JSONDecodeError), (b'\xff', UnicodeDecodeError)):
+            with self.subTest(error=error):
+                self.path.write_bytes(data)
+                with self.assertRaises(error):
+                    read_json(self.path, fallback)
+        with patch.object(Path, 'read_text', side_effect=PermissionError('unreadable')):
+            with self.assertRaises(PermissionError):
+                read_json(self.path, fallback)
+
     def test_windows_session_file_replacement_uses_user_owned_native_writer(self):
         from bridge.features.auth import auth
         contents = b'{"fixture":true}'
@@ -36,11 +61,10 @@ class PrivateJsonTests(unittest.TestCase):
         write_private.assert_called_once_with(self.path, contents)
 
     def test_windows_gateway_json_writers_use_current_user_security(self):
-        from bridge.app import lifecycle
         from bridge.features.accounts import accounts
         from bridge.features.notifications import channels
         value = {'fixture': '私有设置'}
-        writers = [(lifecycle, lifecycle.private_json), (accounts, accounts.private_json),
+        writers = [(private_files, private_json), (accounts, accounts.private_json),
                    (channels, channels.write_json)]
         for module, write in writers:
             native = SimpleNamespace(write_private=Mock())
@@ -118,8 +142,8 @@ class PrivateJsonTests(unittest.TestCase):
             self.assertEqual(target, self.path)
             self.assertEqual(self.path.read_bytes(), self.original)
             return replace(temporary, target)
-        with patch('bridge.app.lifecycle.json.dump', side_effect=write), \
-             patch('bridge.app.lifecycle.os.fsync', side_effect=sync), \
+        with patch('bridge.features.private_files.json.dump', side_effect=write), \
+             patch('bridge.features.private_files.os.fsync', side_effect=sync), \
              patch.object(Path, 'replace', autospec=True, side_effect=install):
             private_json(self.path, {'new': '私有配置'})
         self.assertEqual(json.loads(self.path.read_text()), {'new': '私有配置'})
@@ -148,7 +172,7 @@ class PrivateJsonTests(unittest.TestCase):
                     with self.assertRaises(TypeError):
                         private_json(self.path, {'invalid': object()})
                 else:
-                    with patch('bridge.app.lifecycle.os.fsync', side_effect=OSError('disk failure')):
+                    with patch('bridge.features.private_files.os.fsync', side_effect=OSError('disk failure')):
                         with self.assertRaises(OSError):
                             private_json(self.path, {'new': True})
                 self.assertEqual(self.path.read_bytes(), self.original)
@@ -159,7 +183,7 @@ class PrivateJsonTests(unittest.TestCase):
             stream.write('{"partial":')
             raise KeyboardInterrupt()
         target = ('bridge.platforms.windows.local_service.os.fsync' if os.name == 'nt'
-                  else 'bridge.app.lifecycle.json.dump')
+                  else 'bridge.features.private_files.json.dump')
         failure = KeyboardInterrupt() if os.name == 'nt' else interrupt
         with patch(target, side_effect=failure):
             with self.assertRaises(KeyboardInterrupt):
@@ -173,7 +197,7 @@ import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
-from bridge.app.lifecycle import private_json
+from bridge.features.private_files import private_json
 def interrupt(value, stream):
     stream.write('{"interrupted":')
     stream.flush()
@@ -188,7 +212,7 @@ if os.name == 'nt':
     with patch.object(local_service.os, 'fsync', side_effect=interrupt_sync):
         private_json(Path(sys.argv[1]), {'new': True})
 else:
-    with patch('bridge.app.lifecycle.json.dump', side_effect=interrupt):
+    with patch('bridge.features.private_files.json.dump', side_effect=interrupt):
         private_json(Path(sys.argv[1]), {'new': True})
 '''
         result = subprocess.run([sys.executable, '-B', '-c', script, str(self.path)], cwd=ROOT,

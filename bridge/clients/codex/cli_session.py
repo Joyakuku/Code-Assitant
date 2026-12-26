@@ -1,7 +1,6 @@
 """Explicitly resume saved CLI threads through their native app-server."""
 
 import copy
-import hashlib
 import json
 import os
 import shlex

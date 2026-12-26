@@ -36,7 +36,16 @@ class ProfileRegistryTests(unittest.TestCase):
         self.assertIn(str(self.other), [r['home'] for r in result['candidates']])
         self.assertNotIn(str(self.default), [r['home'] for r in result['candidates']])
         with self.assertRaisesRegex(ValueError, '默认'): self.registry.save_local(str(self.default), 'Duplicate')
-        alias = self.root/'alias'; alias.symlink_to(self.other, target_is_directory=True)
+        alias = self.root/'alias'
+        try:
+            alias.symlink_to(self.other, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+            # Directory aliases also exist on Windows without developer mode.
+            import _winapi
+            _winapi.CreateJunction(str(self.other), str(alias))
+            self.addCleanup(alias.rmdir)
         result = self.registry.save_local(str(alias), 'IDE')
         self.assertEqual(result['entry'], local_entry_id(self.other))
         with self.assertRaisesRegex(ValueError, '已登记'): self.registry.save_local(str(self.other), 'Duplicate')

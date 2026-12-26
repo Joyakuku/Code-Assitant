@@ -28,7 +28,9 @@ class ManualPluginTests(unittest.TestCase):
         self.package = self.root/'plugin'
         self.package.mkdir()
         for name, value in package_files().items():
-            (self.package/name).write_bytes(value)
+            target = self.package/name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(value)
         self.binding = {'protocol': 1, 'home': str(self.root/'home'), 'profile': 'fixture',
                         'profileDirectory': str(self.directory.parent), 'directory': str(self.directory),
                         'instanceId': str(uuid.uuid4()), 'packageDirectory': str(self.package)}
@@ -38,6 +40,7 @@ class ManualPluginTests(unittest.TestCase):
         owner = self
         self.calls = []
         self.running_plugin = None
+        self.modern()
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args): pass
             def do_POST(self):
@@ -46,7 +49,12 @@ class ManualPluginTests(unittest.TestCase):
                 if self.headers.get('Authorization') != 'Bearer '+'a'*64:
                     self.send_response(403); self.end_headers(); return
                 data = json.dumps({'connected': True, 'configured': True, 'bridgeRevision': (owner.running_plugin or {}).get('revision', 11),
-                                   'plugin': owner.running_plugin, 'sessions': [], 'status': 'accepted', 'current': {'label': 'Fixture'}}).encode()
+                                   'plugin': owner.running_plugin, 'sessions': [], 'status': 'accepted', 'current': {'label': 'Fixture'},
+                                   **({'session': {'id': request.get('sid') or request.get('sessionId'), 'cwd': str(owner.root), 'model': 'custom-provider/model-a',
+                                                   'connectionState': 'ready', 'status': 'idle', 'runtimeKnown': True,
+                                                   'capabilities': {'attachments': True, 'models': True}},
+                                       'capabilities': {'attachments': True, 'models': True}, 'messages': [], 'turns': []}
+                                      if request['action'] == 'detail' else {})}).encode()
                 self.send_response(200); self.send_header('Content-Length', str(len(data)))
                 self.end_headers(); self.wfile.write(data)
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -78,8 +86,13 @@ class ManualPluginTests(unittest.TestCase):
         self.assertEqual(candidates, [{'profile': 'fixture', 'file': str(self.directory/'binding.json')}])
         self.assertNotIn('deepseekManualBinding', manager.config)
         self.assertEqual(self.calls, [])
-        (self.root/'home/profiles/alias').symlink_to(self.directory.parent)
-        self.assertEqual(len(discover_plugins(str(self.root/'home'))), 1)
+        try:
+            (self.root/'home/profiles/alias').symlink_to(self.directory.parent)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+        else:
+            self.assertEqual(len(discover_plugins(str(self.root/'home'))), 1)
         self.save('binding.json', {**self.binding, 'home': str(self.root/'unrelated')})
         self.assertEqual(discover_plugins(str(self.root/'home')), [])
         self.assertEqual(discover_plugins(str(self.root/'not-installed')), [])
@@ -97,7 +110,7 @@ class ManualPluginTests(unittest.TestCase):
     def test_export_contains_same_host_and_no_private_state(self):
         result = export_package(str(self.root))
         with zipfile.ZipFile(result['path']) as archive:
-            self.assertEqual(len(archive.namelist()), 8)
+            self.assertEqual(set(archive.namelist()), {'dsh-codex-mobile-bridge/'+name for name in package_files()})
             self.assertEqual(archive.read('dsh-codex-mobile-bridge/host.mjs'),
                              (ROOT/'bridge/clients/deepseek/host.mjs').read_bytes())
             self.assertFalse(any('connection' in name or 'binding' in name for name in archive.namelist()))
@@ -160,6 +173,8 @@ class ManualPluginTests(unittest.TestCase):
         before = len(self.calls)
         with self.assertRaisesRegex(ValueError, '凭据已改变'): adapter.call('send')
         self.assertEqual(len(self.calls), before)
+        self.binding.pop('plugin')
+        self.save('binding.json', self.binding)
         (self.package/'host.mjs').write_text('different plugin')
         preserved = {path: path.read_bytes() for path in self.directory.iterdir() if path.is_file()}
         with self.assertRaisesRegex(ValueError, '升级插件.*原绑定和凭据保留'):
@@ -170,7 +185,12 @@ class ManualPluginTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '实例已改变'):
             ManualDeepSeek(self.directory/'binding.json', str(uuid.uuid4()))
         path = self.directory/'binding.json'; path.rename(path.with_suffix('.saved'))
-        path.symlink_to(path.with_suffix('.saved'))
+        try:
+            path.symlink_to(path.with_suffix('.saved'))
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == 1314:
+                self.skipTest('Windows symbolic-link privilege unavailable')
+            raise
         with self.assertRaisesRegex(ValueError, '权限不安全'): ManualDeepSeek(path)
 
     def test_bind_requires_disabled_access_and_preserves_official_settings(self):
@@ -241,6 +261,69 @@ class ManualPluginTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, '无法验证'): restored.call('deepseek', 'list')
         self.assertIn('不会切换到其他实例', restored.deepseek_restore_error)
         with self.assertRaisesRegex(Exception, '无法验证'): restored.client_accounts('deepseek', {})
+
+    def test_manual_detail_returns_verified_draft_account_identity(self):
+        self.modern('0.2.2')
+        manager = self.manager(); self.bind(manager)
+        manager.config['enabled']['deepseek'] = True
+        detail = manager.call('deepseek', 'detail', 'session-1')
+        self.assertRegex(detail['draftAccountIdentity'], r'^[0-9a-f]{64}$')
+        self.assertTrue(detail['modelCatalogIdentity'])
+        self.assertTrue(detail['capabilities']['send'])
+        self.save('connection.json', {'token': 'b'*64, 'endpoint': str(self.directory/'endpoint.json'),
+                                      'instanceId': self.binding['instanceId']})
+        with self.assertRaisesRegex(ValueError, '凭据已改变'):
+            manager.call('deepseek', 'detail', 'session-1')
+
+    def test_persisted_credential_survives_gateway_restart(self):
+        manager = self.manager()
+        self.bind(manager)
+        pin = manager.config['deepseekManualBinding']['pin']
+        self.assertEqual(pin['contractVersion'], 1)
+        self.save('connection.json', {'token': 'b'*64, 'endpoint': str(self.directory/'endpoint.json'),
+                                      'instanceId': self.binding['instanceId']})
+        restored = DesktopSessions(self.root/'gateway', gateway_running=True)
+        self.addCleanup(restored.close)
+        with self.assertRaisesRegex(Exception, '无法验证'):
+            restored.adapters['deepseek']
+
+    def test_v2_upgrade_and_no_implicit_downgrade(self):
+        manager = self.manager()
+        self.bind(manager)
+        adapter = manager.adapters['deepseek']
+        for release in ('0.3.0', '4.0.0-rc.1'):
+            self.binding['plugin'] = {'name': 'dsh-codex-mobile-bridge', 'version': release, 'contractVersion': 2}
+            self.binding['optimisticLock'] = False
+            manifest = {'name': self.binding['plugin']['name'], 'version': release, 'dshBridge': {'contractVersion': 2}}
+            (self.package/'package.json').write_text(json.dumps(manifest))
+            self.save('binding.json', self.binding)
+            self.running_plugin = self.binding['plugin']
+            self.save('endpoint.json', {'port': self.server.server_port, 'pid': os.getpid(), 'generation': release})
+            hello = {'contractVersion': 2, 'instanceId': self.binding['instanceId'], 'generation': release,
+                     'connected': True, 'plugin': self.running_plugin, 'catalogRevision': 'e'*64,
+                     'capabilities': {'optimisticLock': False, 'send': True}}
+            with patch('bridge.clients.deepseek.manual.DeepSeek.call', return_value=hello):
+                self.assertFalse(adapter.call('status')['updateRequired'])
+            self.assertEqual(manager.config['deepseekManualBinding']['pin']['contractVersion'], 2)
+        self.modern()
+        with self.assertRaisesRegex(ValueError, '重新绑定'):
+            adapter.call('status')
+        restored = DesktopSessions(self.root/'gateway', gateway_running=True)
+        self.addCleanup(restored.close)
+        with self.assertRaisesRegex(Exception, '无法验证'):
+            restored.adapters['deepseek']
+
+    def test_generation_changed_after_handshake_blocks_dispatch(self):
+        adapter = ManualDeepSeek(self.directory/'binding.json')
+
+        def handshake(*args, **kwargs):
+            self.save('endpoint.json', {'port': self.server.server_port, 'pid': os.getpid(), 'generation': 'next'})
+            return {'plugin': self.running_plugin, 'connected': True, 'bridgeRevision': 11}
+
+        with patch('bridge.clients.deepseek.manual.DeepSeek.call', side_effect=handshake) as call:
+            with self.assertRaisesRegex(Exception, '已变化'):
+                adapter.call('send', 's', {'text': 'stale'})
+            self.assertEqual(call.call_count, 1)
 
 
 if __name__ == '__main__': unittest.main()

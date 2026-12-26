@@ -88,6 +88,41 @@ class CapabilityTests(unittest.TestCase):
             facts = read_permission_facts(lambda m, p: invalid if m == 'configRequirements/read' else permission_response(m, p), '/workspace')
             self.assertNotIn('requirements', facts)
 
+    def test_mixed_pages_do_not_promote_an_ambiguous_grant(self):
+        for cursor in ('second', False, 0):
+            def read(method, params):
+                if method != 'permissionProfile/list':
+                    return permission_response(method)
+                if not params.get('cursor'):
+                    return {'data': [{'id': ':danger-full-access', 'allowed': cursor != 'second'}],
+                            'nextCursor': cursor}
+                return {'data': [{'id': ':danger-full-access', 'allowed': True}]}
+            with self.subTest(cursor=cursor):
+                self.facts = read_permission_facts(read, '/workspace')
+                self.assertFalse(self.options()['full-access']['available'])
+
+    def test_policy_combinations_only_offer_the_intersection(self):
+        from itertools import product
+        for workspace, full, guardian, allowed, visible in product((False, True), repeat=5):
+            self.facts['profiles'] = {':workspace': workspace, ':danger-full-access': full}
+            self.facts['guardianEnabled'] = guardian
+            self.facts['requirements'] = {'allowedApprovalPolicies': ['on-request'] + (['never'] if allowed else [])}
+            self.preferences['fullAccess'] = visible
+            with self.subTest(workspace=workspace, full=full, guardian=guardian, allowed=allowed, visible=visible):
+                granted = self.options(native=False)
+                self.assertEqual(granted['ask']['available'], workspace)
+                self.assertEqual(granted['auto-review']['available'], workspace and guardian)
+                self.assertEqual(granted['full-access']['available'], full and allowed and visible)
+
+    def test_duplicate_guardian_rows_cannot_enable_automatic_review(self):
+        def read(method, params):
+            if method == 'experimentalFeature/list':
+                return {'data': [{'name': 'guardian_approval', 'enabled': v} for v in (False, True)]}
+            return permission_response(method)
+        self.facts = read_permission_facts(read, '/workspace')
+        for native in (False, True):
+            self.assertFalse(self.options(native=native)['auto-review']['available'])
+
     def test_desktop_preferences_read_only_and_host_scoped(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / '.codex-global-state.json'

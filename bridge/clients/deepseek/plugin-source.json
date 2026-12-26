@@ -1,24 +1,39 @@
 {
   "repositoryName": "dsh-codex-mobile-bridge",
   "remotePublished": false,
-  "commit": "f1498566d99ca7992ce18c6ab82abce19ea0f0c8",
   "files": {
-    "host.mjs": "bridge/clients/deepseek/host.mjs",
-    "index.mjs": "bridge/clients/deepseek/plugin/index.mjs",
-    "cordis.patch.yml": "bridge/clients/deepseek/plugin/cordis.patch.yml",
     "LICENSE": "LICENSE",
-    "LICENSE.coding-mobile": "bridge/clients/LICENSE.coding-mobile"
+    "LICENSE.coding-mobile": "bridge/clients/LICENSE.coding-mobile",
+    "NOTICE": "NOTICE",
+    "README.md": "bridge/clients/deepseek/plugin/README.md",
+    "contract/server.mjs": "bridge/clients/deepseek/plugin/contract/server.mjs",
+    "cordis.patch.yml": "bridge/clients/deepseek/plugin/cordis.patch.yml",
+    "drivers/harness.mjs": "bridge/clients/deepseek/plugin/drivers/harness.mjs",
+    "drivers/projection.mjs": "bridge/clients/deepseek/plugin/drivers/projection.mjs",
+    "host.mjs": "bridge/clients/deepseek/host.mjs",
+    "icon.svg": "bridge/clients/deepseek/plugin/icon.svg",
+    "index.mjs": "bridge/clients/deepseek/plugin/index.mjs",
+    "locale/en.json": "bridge/clients/deepseek/plugin/locale/en.json",
+    "locale/zh.json": "bridge/clients/deepseek/plugin/locale/zh.json",
+    "package.json": "bridge/clients/deepseek/plugin/package.json"
   },
-  "manifestFields": [
-    "name",
-    "version",
-    "type",
-    "main",
-    "license",
-    "files",
-    "dsh",
-    "dshBridge",
-    "engines"
-  ],
-  "repository": "https://github.com/try2love/dsh-codex-mobile-bridge"
+  "repository": "https://github.com/try2love/dsh-codex-mobile-bridge",
+  "previousCommit": "f1498566d99ca7992ce18c6ab82abce19ea0f0c8",
+  "snapshotVersion": "0.3.0",
+  "sha256": {
+    "LICENSE": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
+    "LICENSE.coding-mobile": "be6b0be5ea6dd268401152c7fd02817487654150f47f58cc3c70c5ecc891f7b9",
+    "NOTICE": "43cd1a66d5e5efe0c42bc575a6db6ec39c62ee460b7ef68fd7d6e68b31297718",
+    "README.md": "67d0ef2eed018041d75cab8f77dd296fb546571046a89f5e5baa577f8375a0f7",
+    "contract/server.mjs": "34a6a9c83d514ccb4251174653b7b854341c5fdd76a895273c5a427ce1c857cc",
+    "cordis.patch.yml": "88dd63b62c0021216c2f94171bc1585e5ba19fcce739a8b6ef02b2206a1e4af0",
+    "drivers/harness.mjs": "c84fa825b2483bc23d23a605607a7085ef3976c6d07cf2145842c195ca2abd00",
+    "drivers/projection.mjs": "2b18b0aceb63aac93e5c556c1b3fed3a933ca97659d24fb20552d29dbf85c2ab",
+    "host.mjs": "cc27c6d87da51c12424a7f95f932ce78a758aca5b815f6b3797a4ed908853ec2",
+    "icon.svg": "4ef4786e9b7db56d120be782c838356ccf9804709aac6cee57bdd26ece87c532",
+    "index.mjs": "7cc744defc6382dbef1dde7b1844ecfb13ce7088617523679d7ca45800934b22",
+    "locale/en.json": "7ab11c11c96b258e8b308bff51c03df8282a33524747e649e4a6c1f11df961d5",
+    "locale/zh.json": "8b1dfb159c704d8c6365e142bf05ba33da11db4b2d7d01b5f2f56c18ea8f43af",
+    "package.json": "f0338643c6e73b0c43c87fb0a3aede9fc92bc13fdd50372289ce30d3bbcbfd75"
+  }
 }

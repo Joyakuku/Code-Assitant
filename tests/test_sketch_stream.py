@@ -236,6 +236,13 @@ class ImageAnswer(unittest.TestCase):
             self.assertEqual(endpoint.request('GET',path,headers=headers)[0],200)
             record = dict(action='register',app='mpv')
             self.assertEqual(endpoint.request('POST',path,record,{**headers,'X-CSRF-Token':''})[0],403)
+            if not endpoint.server.streams.capabilities.watch:
+                # The unsupported host advertises no media and refuses even
+                # authenticated actions before any native command is examined.
+                self.assertEqual(endpoint.request('POST',path,record,headers)[0],403)
+                self.assertEqual(endpoint.request('GET',path+'/media',headers=headers)[0],403)
+                self.assertEqual(endpoint.request('GET',path+'/input',headers=headers)[0],403)
+                return
             self.assertEqual(endpoint.request('POST',path,record,headers)[0],400)
             endpoint.server.streams.registry.register('mpv')
             self.assertEqual([a['app'] for a in endpoint.request('GET',path,headers=headers)[2]['apps']],['mpv'])
@@ -253,7 +260,11 @@ class ImageAnswer(unittest.TestCase):
     def test_private_listener_dsh_image_and_idempotent_receipt(self):
         endpoint = private_workspace_http.workspace_fixture(self,self.bridge)
         login = endpoint.login()
-        manager = DesktopSessions(self.root/'dsh-gateway',gateway_running=True)
+        # TurnControl.tearDown removes self.root before unittest cleanups.
+        # Keep the connector database alive until its owner has closed.
+        gateway_dir = tempfile.TemporaryDirectory(dir='.tmp')
+        self.addCleanup(gateway_dir.cleanup)
+        manager = DesktopSessions(Path(gateway_dir.name),gateway_running=True)
         self.addCleanup(manager.close)
         manager.config['enabled'] = {'deepseek': True}
         endpoint.server.desktop_sessions = manager

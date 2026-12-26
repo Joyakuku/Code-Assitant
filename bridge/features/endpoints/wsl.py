@@ -14,7 +14,7 @@ from bridge.features.sessions.message_management import snapshot as management_s
 from pathlib import Path
 from types import SimpleNamespace
 
-from bridge.app.lifecycle import private_json
+from bridge.features.private_files import private_json
 from bridge.clients.codex.ipc import IPCError
 from bridge.clients.codex.remote import RemoteStore, RemoteUnavailable, payload, upload_file
 from bridge.clients.codex.shared_server import SharedServer
@@ -22,7 +22,7 @@ from bridge.clients.codex.configuration import magpie_managed
 from bridge.clients.codex.catalog import Catalog, normalize_native_skills
 from bridge.features.sessions import linux_permissions
 from bridge.features.accounts.draft_identity import draft_identity
-from bridge.features.sessions.model import normalize_state, normalize_request, computer_use_approval, context_usage
+from bridge.features.sessions.model import normalize_state, normalize_request, computer_use_approval, context_usage, validate_form
 from bridge.features.sessions.timeline import Timeline
 from bridge.features.sessions import sync as history_sync
 from bridge.features.sessions.store import StoreUnavailable
@@ -1594,7 +1594,6 @@ class WslEntry(WslFeatures):
                     if 'persist' in response:
                         result['_meta'] = {'persist': response['persist']}
                 else:
-                    from bridge.app.service import validate_form
                     if set(response) - {'action', 'content'}:
                         raise ValueError('此请求不支持所选授权范围')
                     if action == 'accept':

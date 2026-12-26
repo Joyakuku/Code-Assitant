@@ -1,5 +1,28 @@
 # Code Assitant 验证入口
 
+## Windows 网关与桌面接入
+
+在 Windows 用本机 Python 3.13 和隔离目录执行。前四组使用自建进程和合成登记，不连接已安装的 Codex 或 DSH。Qt 用例需要已安装 PySide6 的测试环境，在离屏窗口运行。每次核对跳过原因，不能把跳过当通过。
+
+```powershell
+python -B -m unittest discover -s tests -p test_windows_desktop_recovery.py
+python -B -m unittest discover -s tests -p test_windows_startup_commit.py
+python -B -m unittest discover -s tests -p test_windows_runtime_drain.py
+python -B -m unittest discover -s tests -p test_codex_adapter_refresh.py
+python -B -m unittest discover -s tests -p test_codex_store_rebind.py
+python -B -m unittest discover -s tests -p test_codex_pending_relocation.py
+python -B -m unittest discover -s tests -p test_desktop_health.py
+python -B -m unittest discover -s tests -p test_desktop_inventory.py
+python -B -m unittest discover -s tests -p test_desktop_actions.py
+python -B -m unittest discover -s tests -p test_windows_gateway_panel.py
+```
+
+- 运行时需要覆盖发布前后强退、握手时撤销、宿主消失且未关输入、管道写满、旧代单独存活和下一次握手。进程不可核验、仍有工作子进程或回执未知时，检查是否保留记录且无重复信号。
+- Windows 宿主树先运行 `python -B scripts/repo.py prepare`。把宿主树的 tests 目录作为 unittest 的发现路径，在生成的组合目录执行 `test_runtime_child.py`、`test_terminal_bootstrap.py`。终端还须用源码和通过 `CMB_TEST_RUNTIME` 指定本次打包的原生程序分别运行 `test_windows_terminal.py`。
+- 界面核对浅色、深色、窄窗、长地址和应用切换。主动检查进行时、不同实例返回旧结果、取消操作和未确认回执均不能多发命令。诊断摘要排除地址、用户、路径和正文。
+- 独立目录迁移在隔离环境核对源目录已删除、旧代次活动、登记文件被替换、目标摘要变化、撤销、过期及回滚不重放。
+- 实际换装另行取得授权。切换前再次检查原安装、实例、任务、桌面登记与备份。切换后核对系统私网、原活动代次及独立副本状态。原桌面仍在运行时只记为等待切换。真实退出重开和恢复后的首次握手须另行记录。
+
 ## 双端界面验收
 
 从 main 工作树使用项目技能「mobile-ui-review」。在 main 执行以下命令会自动定位登记的 mobile 工作树，批次存放于这里的 `.tmp/mobile-ui-review/`。按需选择 smoke、recovery 或 full。自动化默认不访问设备。采样、模拟器和安装需单独按当次授权执行。

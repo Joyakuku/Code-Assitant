@@ -15,7 +15,6 @@ import socket
 import platform
 import threading
 import time
-from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,17 +25,18 @@ from bridge.features.workspace.files import workspace_relative_path, media_type
 from bridge.features.notifications.channels import change_delivery, delivery_overview
 from bridge.features.notifications.channels import settings as notification_settings, save_settings as save_notification_settings, save_webhook_endpoint, webhook_config, publish, publish_bark, publish_pushplus, publish_webhook, visible_webhook, WebhookDeliveryError, resolved_webhook_provider
 from socketserver import TCPServer
-from urllib.parse import parse_qs, parse_qsl, urlsplit, quote
+from urllib.parse import parse_qs, urlsplit, quote
 
 from bridge.clients.manager import DesktopSessions, READS, WRITES
-from bridge.app.service import SubmissionRejected
+from bridge.app.service import AttachmentConflict, SubmissionRejected
 from bridge.clients.uploads import DesktopUploads
 from bridge.clients.deepseek.legacy_gateway import Harness
 from bridge.api import tailnet, app_stream, session_resume
+from bridge.api.passive_read import SessionDenied, read_page
 from bridge.features.sessions.app_stream import Streams
 from bridge.features.auth.auth import Auth, LoginRejected
 from bridge.clients.codex.ipc import IPCError
-from bridge.clients.errors import DesktopInternalError
+from bridge.clients.errors import DesktopInternalError, TemporaryReadFailure
 from bridge.features.sessions.goal import GoalError
 from bridge.features.sessions import sketch
 from bridge.clients.codex.catalog import CatalogError, CatalogIdentityChanged
@@ -142,11 +142,14 @@ class GatewayServer(ThreadingHTTPServer):
             self.secure_hosts = {urlsplit(o).netloc for o in self.origins if o.startswith("https://")}
             self.ui_language_path = Path(data_dir) / 'ui-language.json' if data_dir else None
             self.slots = threading.BoundedSemaphore(48)
+            # A pooled socket waits up to 20s for another request. Keep one
+            # third of the workers available for fresh connections and probes.
+            self.keepalive_slots = threading.BoundedSemaphore(32)
             self.terminal_sockets = threading.BoundedSemaphore(8)
         else:
             # Listeners serve one gateway: shared sessions, pairing, limits and
             # mutable tunnel origins, with a single notification manager.
-            for name in ('bridge', 'cli_connections', 'harness', 'desktop_sessions', 'desktop_uploads', 'history_transfer', 'notifications', 'network_adaptation', 'instance_id', 'auth', 'origins', 'hosts', 'secure_hosts', 'slots', 'terminal_sockets', 'ui_language_path'):
+            for name in ('bridge', 'cli_connections', 'harness', 'desktop_sessions', 'desktop_uploads', 'history_transfer', 'notifications', 'network_adaptation', 'instance_id', 'auth', 'origins', 'hosts', 'secure_hosts', 'slots', 'keepalive_slots', 'terminal_sockets', 'ui_language_path'):
                 setattr(self, name, getattr(shared, name))
         self.display_gateway_id = shared.display_gateway_id if shared is not None else self.auth.gateway_id
         self._resources_closed = False
@@ -237,6 +240,7 @@ class GatewayServer(ThreadingHTTPServer):
                     request.close()
                     return
                 client_address = ('127.0.0.1', 0)
+            self.request_slot.reusable = self.keepalive_slots.acquire(blocking=False)
             super().process_request_thread(request, client_address)
         finally:
             self.release_request_slot()
@@ -244,6 +248,9 @@ class GatewayServer(ThreadingHTTPServer):
     def release_request_slot(self):
         if getattr(self.request_slot, 'held', False):
             self.request_slot.held = False
+            if getattr(self.request_slot, 'reusable', False):
+                self.request_slot.reusable = False
+                self.keepalive_slots.release()
             self.slots.release()
 
     def handle_error(self, request, client_address):
@@ -369,8 +376,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def headers_common(self, cache_control="no-store"):
-        if getattr(self, '_transport_trace', None):
-            self.send_header('X-Bridge-Request-Id', self._transport_trace['id'])
+        if getattr(self, '_request_id', None):
+            self.send_header('X-Bridge-Request-Id', self._request_id)
         self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -493,9 +500,9 @@ class Handler(BaseHTTPRequestHandler):
         return f"{self.server.auth.cookie_name}={token}; Path=/; HttpOnly; SameSite=Strict{lifetime}{secure}"
 
     def client(self):
-        if hasattr(self, '_device'):
-            return self._device
-        return self.server.auth.client(self.client_address[0], self.headers, self.headers.get('Host') in self.server.secure_hosts)
+        # Only tailnet.source, after the per-connection daemon check, can
+        # establish a caller. The health listener has no mobile identity.
+        return self._device
 
     def login_session(self):
         return self.server.auth.get(self.token(), self.client(), self.headers.get('User-Agent', ''),
@@ -507,12 +514,7 @@ class Handler(BaseHTTPRequestHandler):
             cookie.load(self.headers.get("Cookie", ""))
             name = self.server.auth.cookie_name
             if name in cookie:
-                value = cookie[name].value
-                discovery = getattr(self.server, 'connection_discovery', None)
-                if discovery and value.startswith('cmbroute1_'):
-                    host = self.headers.get('Host', '')
-                    return discovery.resolve_cookie(value, ('https://' if host in self.server.secure_hosts else 'http://') + host)
-                return value
+                return cookie[name].value
             # Legacy cookies are accepted only while their token belongs to
             # this gateway. A successful response migrates to the new name.
             legacy = cookie[Auth.COOKIE].value if Auth.COOKIE in cookie else ""
@@ -609,6 +611,10 @@ class Handler(BaseHTTPRequestHandler):
     do_PATCH = do_DELETE = do_PUT
 
     def handle_method(self, write):
+        if not self.server.request_slot.reusable:
+            # Complete the admitted request normally. Never evict an active
+            # socket, interrupt a write, or skip verification to regain space.
+            self.close_connection = True
         # The local health listener has its own address and never speaks the
         # mobile protocol. Check the wire prefix afresh on every pooled request.
         if self.server.serve_listener:
@@ -618,22 +624,21 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         route = THREAD_ROUTE.fullmatch(path)
         operation = route[2] if route else None
-        ray = self.headers.get('CF-Ray', '')
-        ray = ray if re.fullmatch(r'[a-fA-F0-9]{16,32}(?:-[A-Z]{3})?', ray) else '-'
         traced = operation in ('send', 'reconnect', 'message-management')
-        self._transport_trace = {'id': secrets.token_hex(8), 'ray': ray} if traced else None
+        self._request_id = secrets.token_hex(8) if traced else None
         self._sample_id = self.headers.get('X-Bridge-Sample', '')
         self._sample_verified = self._sample_start = 0
         if (self._sample_id and re.fullmatch('[0-9a-f]{16}', self._sample_id)
                 and len(self.headers.get_all('X-Bridge-Sample')) == 1):
             self._sample_start = time.monotonic_ns() // 1000
         self._session_meter = None
+        self._device = None
         self._reconnect_mode = 'unparsed'
         self._transport_status, self._transport_written = 0, False
         started = time.monotonic()
         if traced:
-            LOG.log(logging.INFO if operation else logging.DEBUG, 'HTTP transport id=%s ray=%s route=%s stage=received',
-                     self._transport_trace['id'], ray, operation or 'other')
+            LOG.log(logging.INFO, 'HTTP transport id=%s route=%s stage=received',
+                     self._request_id, operation)
         try:
             gate = getattr(self.server, 'upgrade_gate', None)
             if gate is None:
@@ -646,11 +651,10 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if traced:
                 elapsed = (time.monotonic() - started) * 1000
-                level = logging.WARNING if not self._transport_written or self._transport_status >= 400 or elapsed >= 2000 else (
-                    logging.INFO if operation else logging.DEBUG)
+                level = logging.WARNING if not self._transport_written or self._transport_status >= 400 or elapsed >= 2000 else logging.INFO
                 detail = ' mode=' + self._reconnect_mode if operation == 'reconnect' else ''
-                LOG.log(level, 'HTTP transport id=%s ray=%s route=%s stage=response status=%d written=%s elapsed_ms=%.1f%s',
-                        self._transport_trace['id'], ray, operation or 'other', self._transport_status, self._transport_written, elapsed, detail)
+                LOG.log(level, 'HTTP transport id=%s route=%s stage=response status=%d written=%s elapsed_ms=%.1f%s',
+                        self._request_id, operation, self._transport_status, self._transport_written, elapsed, detail)
 
     def _handle_method(self, write):
         try:
@@ -694,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
                                          **({'displayPreferences': {'version': 1, 'gatewayId': self.server.display_gateway_id, 'sync': True}} if session else {}),
                                          **app_stream.capabilities(self.server, session, self.headers),
                                          **({'releases': 1} if session and getattr(self.server, 'releases', None) else {}),
-                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionContinuity': 1, 'sessionProse': 1, 'accountQuota': 1, 'walletQuota': 1, 'keyQuota': 1, 'backgroundTasks': 1} if session else {}),
+                                         **({'updateTopics': sorted(update_api.KINDS), 'recentDelivery': 1, 'sessionResume': 1, 'sessionResumeScan': 1, 'sessionContinuity': 1, 'sessionProse': 1, 'accountQuota': 1, 'walletQuota': 1, 'keyQuota': 1, 'backgroundTasks': 1} if session else {}),
                                          **({'enabledClients': self.server.desktop_sessions.navigation_clients() if self.server.desktop_sessions else ['codex']} if session else {}),
                                          **({'listCacheIdentity': hashlib.sha256((self.server.instance_id + '\0' + session['csrf']).encode()).hexdigest()} if session else {}),
                                          **({"computer": {"name": socket.gethostname(), "platform": platform.system()}} if session else {}),
@@ -734,7 +738,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/session/resume':
                 if not write or '?' in self.path:
                     raise ValueError('请使用无查询参数的会话恢复请求')
-                return self.output(200, session_resume.resume(self, self.read_json()))
+                data = session_resume.resume(self, self.read_json())
+                # A partial scan or delayed directory carries no session meter.
+                # Recheck device, login and CSRF before exposing even a cursor.
+                if self.authorized(True):
+                    return self.output(200, data)
+                return
             if path == '/api/sketch-upload':
                 if (set(query) != {'grant', 'account', 'submission', 'client', 'sid', 'host'} or
                         any(len(v) != 1 for v in query.values()) or
@@ -786,11 +795,6 @@ class Handler(BaseHTTPRequestHandler):
                     self._session_meter = (self.server.auth.key(self.token()), query.get('entry', [desktop[1]])[0],
                                            'local', query['sessionId'][0])
             terminal_socket = re.fullmatch(r'/api/sessions/([0-9a-f-]{36})/terminal', path)
-            if path == '/api/connection/routes':
-                discovery = getattr(self.server, 'connection_discovery', None)
-                if not discovery or not self.server.auth.mobile_client(self.headers.get('User-Agent', '')):
-                    raise PermissionError('需要手机网关绑定')
-                return self.output(200, discovery.renew(self.token(), self.read_json()) if write else discovery.mobile_routes(self.token()))
             desktop_socket = re.fullmatch(r'/api/desktop-sessions/(deepseek|claude|zcode|antigravity)/terminal', path)
             if not write and self.headers.get('Upgrade', '').lower() == 'websocket' and (terminal_socket or desktop_socket):
                 if self.server.auth.config.get('mode') == 'none':
@@ -911,6 +915,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not detail.get('session'):
                     raise ValueError('会话标识无效')
                 web_upload = provider == 'deepseek' and query.get('webVersion') is not None
+                if provider == 'deepseek' and (detail.get('capabilities') or {}).get('optimisticLock') is True and not web_upload:
+                    raise ValueError('请刷新 DSH 会话并核对版本')
                 if web_upload:
                     web_state = detail['session'].get('web') or {}
                     if (not web_state.get('live') or query.get('webVersion') != [web_state.get('version')] or
@@ -1021,7 +1027,8 @@ class Handler(BaseHTTPRequestHandler):
                     if mode == 'watch':
                         return self.sync_watch(lambda: manager.history_sync(parts[2], sid, mode, options),
                                                lambda: manager.sync_watch_source(parts[2], sid), options)
-                    read = lambda: manager.history_sync(parts[2], sid, mode, options)
+                    scope = ('sync', self.server.auth.key(self.token()), notification_host)
+                    read = lambda: read_page(manager.history_sync, parts[2], sid, mode, options, scan_scope=scope)
                     return self.output(200, self.notification_page(read, notification_host, sid) if mode == 'recent' else read())
                 body = self.read_json() if write else ({'section': query.get('section', ['all'])[0],
                                                          'refresh': query.get('refresh') == ['true']}
@@ -1036,13 +1043,8 @@ class Handler(BaseHTTPRequestHandler):
                     body = {key: query[key][0] for key in ('environment', 'projectKey', 'path') if key in query}
                     body['refresh'] = query.get('refresh') == ['true']
                 if not write and parts[3] == 'detail':
-                    if query.get('historyMode') == ['conversation']:
-                        body['historyMode'] = 'conversation'
-                        for key in ('historyProcess', 'historyDetail', 'historyAfter', 'historyVersion'):
-                            if key in query:
-                                body[key] = query[key][0]
-                        if 'historyOffset' in query:
-                            body['historyOffset'] = max(0, int(query['historyOffset'][0]))
+                    if set(query) - {'entry', 'sessionId', 'historyBefore', 'historyLimit'}:
+                        raise ValueError('请使用会话同步接口读取历史')
                     body['historyLimit'] = max(1, min(100, int(query.get('historyLimit', ['40'])[0])))
                     if query.get('historyBefore'):
                         before = query['historyBefore'][0]
@@ -1884,7 +1886,7 @@ class Handler(BaseHTTPRequestHandler):
                     if mode == 'watch':
                         return self.sync_watch(lambda: bridge.timeline_read(thread_id, 'sync', sync_mode=mode, **options),
                                                lambda: bridge.sync_watch_source(thread_id), options)
-                    read = lambda: bridge.timeline_read(thread_id, 'sync', sync_mode=mode, **options)
+                    read = lambda: read_page(bridge.timeline_read, thread_id, 'sync', sync_mode=mode, **options)
                     fetch = lambda: self.notification_page(read, bridge.host, thread_id) if mode == 'recent' else read()
                     data = session_resume.observed_page(self, thread_id, fetch) if observe else fetch()
                     if lookup:
@@ -2030,6 +2032,20 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self.output(404, {"error": "接口不存在"})
             self.output(200, result)
+        except (SessionDenied, TemporaryReadFailure) as exc:
+            self.close_connection = True
+            if write and path != '/api/session/resume':
+                return self.output(400, {'error': str(exc)})
+            # A reader can lose its login or CSRF token while waiting for
+            # the source. A session error must never mask that change.
+            try:
+                if not self.authorized(write):
+                    return
+            except PermissionError as denied:
+                return self.output(403, {'error': str(denied)})
+            if isinstance(exc, SessionDenied):
+                return self.output(403, {'error': '此会话已不可读取', 'code': 'session_denied'})
+            return self.output(409, {'error': '桌面连接暂不可用，请稍后再试', 'code': 'desktop_unavailable'})
         except LoginRejected as exc:
             self.close_connection = True
             self.output(403, {"error": str(exc), "loginStatus": exc.status})
@@ -2048,6 +2064,10 @@ class Handler(BaseHTTPRequestHandler):
         except DeliveryBlocked as exc:
             self.close_connection = True
             self.output(409, {"error": str(exc), "code": exc.code})
+        except AttachmentConflict as exc:
+            self.close_connection = True
+            LOG.warning("Desktop attachment rejected reason=%s", exc.reason)
+            self.output(409, {"error": str(exc), "code": "attachment_conflict", "reason": exc.reason})
         except SubmissionRejected as exc:
             self.close_connection = True
             self.output(400, {"error": str(exc), "code": "send_not_submitted"})
@@ -2071,6 +2091,8 @@ class Handler(BaseHTTPRequestHandler):
             self.output(413 if image_preview else 400, {"error": str(exc)})
         except ValueError as exc:
             self.close_connection = True
+            if getattr(self, '_reconnect_mode', None) == 'activate':
+                LOG.warning("Desktop attachment rejected reason=invalid_request")
             self.output(400, {"error": str(exc)})
         except ArchiveRejected as exc:
             self.close_connection = True
@@ -2259,7 +2281,7 @@ class Handler(BaseHTTPRequestHandler):
         wait_ms = options.pop('waitMs', 0)
         if not options.get('ifVersion'):
             wait_ms = 0
-        result = wait_for_watch(read, wait_ms, source() if wait_ms else None)
+        result = read_page(lambda: wait_for_watch(read, wait_ms, source() if wait_ms else None))
         # A revoked credential must not read a result from an in-flight wait.
         if self.authorized():
             return self.output(200, result)

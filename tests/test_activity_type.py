@@ -6,7 +6,7 @@ import unittest
 from bridge.clients.antigravity.model import normalize_steps
 from bridge.clients.claude.model import transcript
 from bridge.clients.deepseek.adapter import messages as dsh_messages
-from bridge.clients.manager import DesktopSessions
+from bridge.clients import desktop_history
 from bridge.features.sessions import sync
 from bridge.features.sessions.model import normalize_item
 from bridge.features.sessions.timeline import Timeline
@@ -14,7 +14,7 @@ from bridge.features.sessions.timeline import Timeline
 
 def project(messages, sequence=1):
     timeline = Timeline()
-    timeline.update({'sequence': sequence, 'turns': DesktopSessions._history_turns(messages, {})}, conversation=True)
+    timeline.update({'sequence': sequence, 'turns': desktop_history.turns(messages, {})}, conversation=True)
     return timeline
 
 
@@ -134,7 +134,7 @@ class ActivityMetadataTransport(unittest.TestCase):
         original, = before['rows']
         watch = sync.watch(timeline)['version']
         message['toolName'] = 'write'
-        timeline.update({'sequence': 2, 'turns': DesktopSessions._history_turns([message], {})}, conversation=True)
+        timeline.update({'sequence': 2, 'turns': desktop_history.turns([message], {})}, conversation=True)
         current = sync.process(timeline, key=group, known={original['key']: original['version']}, ifVersion=before['version'])
         updated, = current['rows']
         self.assertEqual((updated['key'], updated['text'], updated['toolName']), (original['key'], original['text'], 'write'))
@@ -163,7 +163,7 @@ class ActivityMetadataTransport(unittest.TestCase):
         original, = before['rows']
         version = sync.watch(timeline)['version']
         message['activityType'] = 'context'
-        timeline.update({'sequence': 2, 'turns': DesktopSessions._history_turns([message], {})}, conversation=True)
+        timeline.update({'sequence': 2, 'turns': desktop_history.turns([message], {})}, conversation=True)
         current = sync.process(timeline, key=group, known={original['key']: original['version']}, ifVersion=before['version'])
         updated, = current['rows']
         self.assertEqual((updated['key'], updated['text'], updated['activityType']), (original['key'], original['text'], 'context'))

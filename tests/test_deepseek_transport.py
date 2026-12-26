@@ -7,8 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from bridge.clients.deepseek.adapter import DeepSeek, observe
-from bridge.clients.errors import BridgeUnavailable
+from bridge.clients.deepseek.adapter import DeepSeek, observe, read_budget, remaining_read_time
+from bridge.clients.errors import BridgeUnavailable, TemporaryReadFailure
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -78,6 +78,22 @@ class DeepSeekTransportTests(unittest.TestCase):
         profile.parent.mkdir(parents=True)
         profile.write_text('[]')
         self.adapter.ensure_installed()
+
+    def test_nested_status_and_detail_share_the_resume_deadline(self):
+        clock = [10.]
+        def send(request, timeout):
+            self.assertEqual(timeout, 1)
+            clock[0] += 2
+            raise ConnectionResetError()
+        with patch('bridge.clients.deepseek.adapter.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('urllib.request.OpenerDirector.open', side_effect=send) as request:
+            with read_budget(1):
+                with self.assertRaises(TemporaryReadFailure):
+                    observe(self.adapter, 'status')
+                with self.assertRaises(TemporaryReadFailure):
+                    self.adapter.call('detail', 'fixture')
+                request.assert_called_once()
+        self.assertIsNone(remaining_read_time())
 
     def test_redirects_never_forward_connector_credentials(self):
         for code in (301, 302, 303, 307, 308):

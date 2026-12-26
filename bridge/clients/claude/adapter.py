@@ -18,7 +18,7 @@ from bridge.features.sessions.create import ArchiveNotSent
 from bridge.clients.claude.mailbox import FileDesktop, MAX_REQUEST, CONNECTOR_REVISION, workspace_trust_rejection
 from bridge.clients.claude.cli_session import ClaudeCli, project_account_identity, _supports_compact
 from bridge.clients.claude.remote import RemoteClaudeCli
-from bridge.app.lifecycle import private_json
+from bridge.features.private_files import private_json
 from bridge.platforms.windows import session as windows_session
 from bridge.platforms.windows.session import DesktopUnavailable
 

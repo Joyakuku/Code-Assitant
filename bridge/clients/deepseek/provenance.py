@@ -13,6 +13,7 @@ import stat
 import tempfile
 
 PROTOCOL = 1
+MANAGED_REVISION = 11
 SUPPORTED_REVISIONS = (9, 10, 11)
 
 
@@ -49,8 +50,8 @@ def source_digest(content):
 
 def packaged_source():
     source = Path(__file__).with_name('host.mjs').read_bytes()
-    metadata = json.loads(Path(__file__).with_name('plugin').joinpath('package.json').read_text('utf-8'))
-    return source, metadata['dshBridge']
+    # Only the single-file managed host is covered by this receipt.
+    return source, {'protocol': PROTOCOL, 'revision': MANAGED_REVISION}
 
 
 def receipt_path(home, directory):

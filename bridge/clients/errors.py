@@ -2,6 +2,10 @@ class BridgeUnavailable(ValueError):
     """The desktop adapter is disconnected or cannot confirm an operation."""
 
 
+class TemporaryReadFailure(BridgeUnavailable):
+    """A passive desktop read hit a transport deadline or lost its endpoint."""
+
+
 class TaskStateUnavailable(ValueError):
     """No task evidence; distinct from known busy tasks or ambiguous processes."""
 

@@ -20,6 +20,7 @@ QT_LICENSES = {
 
 def build(native, dest, cache):
     from bridge.app.tray import QApplication, icon
+    from bridge.features.releases import windows_entry
     app = QApplication(['icon'])
     entry = ROOT / 'scripts/windows_app.py'
     cert = native / 'native/_internal/bridge/features/auth/cacert.pem'
@@ -61,7 +62,9 @@ def build(native, dest, cache):
         shutil.copyfile(Path(sys.base_prefix)/'LICENSE.txt', notices/'Python.txt')
         shutil.copyfile(entry, notices/entry.name)
         shutil.copyfile(ROOT/'docs/windows-app.md', folder/'使用说明.md')
+        index = windows_entry.build_index(folder)
         subprocess.run([folder/'Code-Assitant.exe', '--self-check'], check=True, timeout=40)
+        windows_entry.verify(folder, index)
         with zipfile.ZipFile(work/'app.zip', 'x', compression=zipfile.ZIP_DEFLATED) as out:
             for path in sorted(folder.rglob('*')):
                 if path.is_symlink() or path.name in ('.local', '.tmp', '__pycache__') or path.suffix == '.log':
@@ -75,6 +78,8 @@ def build(native, dest, cache):
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         Path(str(archive)+'.sha256').write_text(digest+'  '+archive.name+'\n', encoding='ascii')
         print(archive, digest)
+        print('Windows-x64-SHA256:', digest)
+        print('Windows-entry-SHA256:', index)
         from bridge.clients.codex.desktop_runtime_bundle import bundle_digest
         print('Windows-native-SHA256:', bundle_digest(dest/'gateway/native'))
 

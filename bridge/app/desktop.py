@@ -15,9 +15,10 @@ from urllib.parse import urlsplit, parse_qsl
 from bridge.resources import native_gateway_command, project_root
 
 from bridge.features.auth.auth import Auth, session_file_lock
+from bridge.features.clients.preferences import desktop_preferences
 from bridge.app.lifecycle import read_record, request_stop, request_pairing
 from bridge.features.notifications.channels import Notifications, read_json, read_status_json, write_json, settings, save_settings, save_webhook_endpoint, webhook_config, publish, publish_bark, publish_pushplus, publish_webhook, visible_webhook, WebhookDeliveryError, resolved_webhook_provider
-from bridge.api.validation import FieldError
+from bridge.features.validation import FieldError
 
 
 class Desktop:
@@ -93,10 +94,7 @@ class Desktop:
         return {'auth': {'mode': 'tailscale'}, 'origins': []}
 
     def preferences(self):
-        defaults = {'autoStart': False, 'port': 8787, 'codexHome': os.environ.get('CODEX_HOME', str(Path.home()/'.codex')),
-                    'ipcPath': '', 'codexBin': ''}
-        saved = read_json(self.data_dir/'desktop.json', {})
-        return {key: saved.get(key, value) for key, value in defaults.items()}
+        return desktop_preferences(self.data_dir)
 
     def status(self, *, require_listener=False):
         preferences = self.preferences()

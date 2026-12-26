@@ -8,7 +8,7 @@ from bridge.clients.antigravity.model import normalize_steps
 from bridge.clients.antigravity.store import AntigravityStore
 from bridge.clients.claude.model import transcript
 from bridge.clients.deepseek.adapter import messages as dsh_messages
-from bridge.clients.manager import DesktopSessions
+from bridge.clients import desktop_history
 from bridge.clients.zcode.adapter import project_snapshot
 from bridge.clients.zcode.history import _process_part
 from bridge.features.sessions import sync
@@ -19,7 +19,7 @@ class SharedActivitySemantics(unittest.TestCase):
     def assert_parts(self, message, expected_input, expected_output):
         """Exercise the production process/body routes, including Unicode offsets."""
         timeline = Timeline()
-        timeline.update({'sequence': 1, 'turns': DesktopSessions._history_turns([message], {})}, conversation=True)
+        timeline.update({'sequence': 1, 'turns': desktop_history.turns([message], {})}, conversation=True)
         group, = timeline.process_groups
         row, = sync.process(timeline, key=group)['rows']
         body = sync.body(timeline, key=row['key'])
@@ -121,7 +121,7 @@ class SharedActivitySemantics(unittest.TestCase):
         messages = [{'id': str(i), 'role': 'activity', 'text': '🦊\n\noutput', 'turnId': 'native',
                      'turnStatus': 'inProgress', 'activityInputLength': 1, 'activityOutputOffset': 3} for i in range(3)]
         timeline = Timeline()
-        timeline.update({'sequence': 1, 'turns': DesktopSessions._history_turns(messages, {})}, conversation=True)
+        timeline.update({'sequence': 1, 'turns': desktop_history.turns(messages, {})}, conversation=True)
         group, = timeline.process_groups
         previous = sync.process(timeline, key=group)
         current = sync.process(timeline, key=group, limit=1,
@@ -146,7 +146,7 @@ class NativeTurnCompletionSemantics(unittest.TestCase):
                 self.assertEqual(turns[0]['status'], 'completed')  # Legacy notification contract is unchanged.
                 self.assertEqual(turns[0]['completionKnown'], known)
                 self.assertTrue(all(message['turnCompletionKnown'] == known for message in messages))
-                shared, = DesktopSessions._history_turns(messages, {'status': 'idle'})
+                shared, = desktop_history.turns(messages, {'status': 'idle'})
                 self.assertEqual(shared['completionKnown'], known)
 
     def test_antigravity_truncated_saved_window_keeps_unknown_completion_and_earlier_error(self):
@@ -189,10 +189,10 @@ class NativeTurnCompletionSemantics(unittest.TestCase):
             {'id': 'next', 'role': 'user', 'text': 'next task'},
             {'id': 'error', 'role': 'error', 'text': 'Disconnected'},
         ]
-        turns = DesktopSessions._history_turns(messages, {'status': 'idle', 'connected': False, 'error': True})
+        turns = desktop_history.turns(messages, {'status': 'idle', 'connected': False, 'error': True})
         self.assertEqual([turn['status'] for turn in turns], ['unknown', 'unknown'])
         self.assertFalse(any(turn['completionKnown'] for turn in turns))
-        active = DesktopSessions._history_turns(messages[-2:], {'status': 'active'})[0]
+        active = desktop_history.turns(messages[-2:], {'status': 'active'})[0]
         self.assertEqual((active['status'], active['completionKnown']), ('inProgress', False))
 
     def test_only_bound_native_terminal_state_marks_a_turn_complete(self):
@@ -200,11 +200,11 @@ class NativeTurnCompletionSemantics(unittest.TestCase):
             with self.subTest(state=state):
                 message = {'id': 'reply', 'turnId': 'native', 'turnStatus': state,
                            'role': 'assistant', 'text': 'recorded reply'}
-                turn, = DesktopSessions._history_turns([message], {})
+                turn, = desktop_history.turns([message], {})
                 self.assertEqual((turn['status'], turn['completionKnown']), (state, True))
-                uncertain, = DesktopSessions._history_turns([{**message, 'turnCompletionKnown': False}], {})
+                uncertain, = desktop_history.turns([{**message, 'turnCompletionKnown': False}], {})
                 self.assertEqual((uncertain['status'], uncertain['completionKnown']), (state, False))
-        unbound, = DesktopSessions._history_turns([{'id': 'reply', 'role': 'assistant', 'text': 'answer'}],
+        unbound, = desktop_history.turns([{'id': 'reply', 'role': 'assistant', 'text': 'answer'}],
                                                 {'turnStatus': 'completed'})
         self.assertFalse(unbound['completionKnown'])
 

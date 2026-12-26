@@ -496,31 +496,6 @@ class HookIPCServer:
             self._queues = next_queues
         return dict(entry)
 
-    def queued_messages_for(self, conversation_id):
-        with self._lock:
-            items = list(self._queues.get(conversation_id) or [])
-        out = []
-        for idx, item in enumerate(items):
-            if not isinstance(item, dict):
-                continue
-            text = str(item.get('text') or '').strip()
-            if not text:
-                continue
-            item_mode = str(item.get('mode') or 'queue')
-            title = (
-                '补充当前任务（当前步骤完成后发送）'
-                if item_mode == 'steer'
-                else '完成后发送（已排队，当前任务结束后发送）'
-            )
-            out.append({
-                'id': str(item.get('id') or f'queued-{idx}'),
-                'role': 'user',
-                'title': title,
-                'text': text,
-                'mode': item_mode,
-            })
-        return out
-
     def get_queued_items(self, conversation_id):
         with self._lock:
             items = list(self._queues.get(conversation_id) or [])
@@ -540,33 +515,6 @@ class HookIPCServer:
                 'status': 'queued',
             })
         return out
-
-    def pop_next_queued_item(self, conversation_id):
-        with self._lock:
-            items = list(self._queues.get(conversation_id) or [])
-            if not items:
-                return None
-            first = items.pop(0)
-            next_queues = dict(self._queues)
-            if items:
-                next_queues[conversation_id] = items
-            else:
-                next_queues.pop(conversation_id, None)
-            self._save_json(self.queues_file, next_queues)
-            self._queues = next_queues
-            return first
-
-    def reinsert_queued_item(self, conversation_id, item):
-        if not item or not isinstance(item, dict):
-            return
-        with self._lock:
-            items = list(self._queues.get(conversation_id) or [])
-            item_id = str(item.get('id') or '')
-            if not any(str(x.get('id') or '') == item_id for x in items if isinstance(x, dict)):
-                items.insert(0, dict(item))
-                next_queues = {**self._queues, conversation_id: items}
-                self._save_json(self.queues_file, next_queues)
-                self._queues = next_queues
 
     def update_queue_mode(self, conversation_id, queue_id, mode):
         normalized_mode = 'steer' if str(mode or '').strip() == 'steer' else 'queue'

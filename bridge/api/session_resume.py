@@ -3,6 +3,9 @@ import hashlib
 import json
 import re
 
+from bridge.api.passive_read import read_page
+from bridge.clients.deepseek.adapter import read_budget
+from bridge.clients.errors import TemporaryReadFailure
 from bridge.features.sessions.sync import parse_query
 
 _ENTRY = re.compile(r'(codex|deepseek)(?::[a-f0-9]{32})?')
@@ -52,6 +55,15 @@ def observed_page(handler, sid, read):
 
 
 def resume(handler, body):
+    window = isinstance(body, dict) and 'scanWindow' in body
+    scan = {}
+    if window:
+        if (type(body['scanWindow']) is not int or body['scanWindow'] != 1
+                or 'scan' in body and not isinstance(body['scan'], str)):
+            raise ValueError('会话续页参数无效')
+        if 'scan' in body:
+            scan = {'scan': [body['scan']]}
+        body = {k: v for k, v in body.items() if k not in ('scanWindow', 'scan')}
     observe = isinstance(body, dict) and 'continuity' in body
     if observe:
         if type(body['continuity']) is not int or body['continuity'] != 1:
@@ -72,7 +84,9 @@ def resume(handler, body):
             not sid.strip() or len(sid) > 512 or re.search(r'[\x00-\x1f\x7f]', sid) or
             not deep and not _UUID.fullmatch(sid)):
         raise ValueError('会话恢复目标无效')
-    _, options = parse_query({'mode': ['recent'], 'limit': ['50'], 'known': body['known']})
+    if window and (not deep or observe):
+        raise ValueError('会话续页范围无效')
+    _, options = parse_query({'mode': ['recent'], 'limit': ['50'], 'known': body['known'], **scan})
     server = handler.server
     manager = server.desktop_sessions
 
@@ -88,33 +102,54 @@ def resume(handler, body):
 
     verify()
     target = {'entry': entry, 'host': host}
+    try:
+        if deep:
+            # One deadline covers directory, detail, handshake and any coalesced waits.
+            with read_budget(12):
+                return _resume_page(handler, body, target, options, verify, True, observe, window)
+        return _resume_page(handler, body, target, options, verify, False, observe, window)
+    except PermissionError:
+        raise
+    except (KeyError, OSError, TemporaryReadFailure):
+        verify()
+        return {**target, 'status': 'preparing', 'reason': 'unavailable'}
+
+
+def _directory(fetch, *args, **kwargs):
+    # A failed filesystem probe is not a denial from the selected account.
+    try:
+        return fetch(*args, **kwargs)
+    except PermissionError as exc:
+        if exc.errno is None:
+            raise
+        raise TemporaryReadFailure('目录暂不可读') from exc
+
+
+def _resume_page(handler, body, target, options, verify, deep, observe, window):
+    server = handler.server
+    manager = server.desktop_sessions
+    entry, host, sid = target['entry'], target['host'], body['id']
     missing = {**target, 'status': 'missing'}
     preparing = {**target, 'status': 'preparing', 'reason': 'directory'}
     if deep:
         adapter = manager.resolve_instance('deepseek', entry, require_enabled=True) if ':' in entry else manager
         adapter.require_enabled('deepseek')
-        directory = adapter.list_with_activity('deepseek')
+        directory = _directory(adapter.list_with_activity, 'deepseek')
         if (directory.get('pending') or directory.get('complete') is False or
                 directory.get('connected') is False and directory.get('readOnly') is not True):
             return preparing
         members = [r for r in directory['sessions'] if r.get('id') == sid]
         def read():
-            page = adapter.history_sync('deepseek', sid, 'recent', options)
-            scans = set()
-            while page.get('scan'):
-                token = page['scan']
-                if token in scans or len(scans) >= 32:
-                    raise ValueError('历史分页无法继续')
-                scans.add(token)
-                verify()
-                page = adapter.history_sync('deepseek', sid, 'recent', {**options, 'scan': token})
-            return page
+            if not window:
+                return adapter.history_sync('deepseek', sid, 'recent', options)
+            scope = ('resume', server.auth.key(handler.token()), entry, body['binding'], body['anchor'])
+            return adapter.history_sync('deepseek', sid, 'recent', options, scan_scope=scope)
         notification_host = 'desktop:' + entry
     else:
         # Use the same cumulative directory windows and pin order as Android.
         # No direct lookup outside the last authorized page.
         for offset in (0, 9900):
-            directory = handler.host_directory(
+            directory = _directory(handler.host_directory,
                 {'host': [host], 'member': [sid], 'order': ['recent'], 'offset': [str(offset)]},
                 None, 'all', None, False, True, inventory=False)
             if not directory['complete']:
@@ -137,15 +172,18 @@ def resume(handler, body):
         raise PermissionError('会话主机已变化')
     if directory.get('readOnly') is True or (member.get('access') or {}).get('readOnly') is True:
         member = {**member, 'readOnly': True}
-    try:
-        fetch = lambda: handler.notification_page(read, notification_host, sid)
-        page = observed_page(handler, sid, fetch) if observe and entry == 'codex' else fetch()
-    except PermissionError:
-        raise
-    except (KeyError, OSError):
-        verify()
-        return {**preparing, 'reason': 'unavailable'}
+    fetch = lambda: handler.notification_page(lambda: read_page(read), notification_host, sid)
+    page = observed_page(handler, sid, fetch) if observe and entry == 'codex' else fetch()
     verify()
+    if deep and page.get('scanExhausted'):
+        return {**preparing, 'reason': 'scan_exhausted' if window else 'reload'}
+    if deep and (page.get('scanReset') or page.get('scan')):
+        # Older clients already understand reload and continue through /sync.
+        if not window:
+            return {**preparing, 'reason': 'reload'}
+        if page.get('scanReset'):
+            return {**preparing, 'reason': 'scan_reset'}
+        return {**preparing, 'reason': 'scan', 'scan': page['scan']}
     if page.get('pending') or page.get('scan'):
         return preparing
     if page.get('readable') is False:

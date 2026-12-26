@@ -5,6 +5,9 @@ import {fileURLToPath} from 'node:url';
 import {createConnection,createServer} from 'node:net';
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {apply as attach,inject as services} from './host.mjs';
+import {createContractServer} from './contract/server.mjs';
+import {needsLock} from './drivers/harness.mjs';
+
 const packageDirectory=dirname(fileURLToPath(import.meta.url));
 const manifest=JSON.parse(await readFile(join(packageDirectory,'package.json'),'utf8'));
 const plugin={name:manifest.name,version:manifest.version,...manifest.dshBridge};
@@ -52,10 +55,11 @@ const duplicate='此档案已有 Bridge 接入，请先退出对应 Harness 实�
 async function checkPrevious({pid,port}){
   if(!Number.isSafeInteger(pid)||pid<=0||pid>0x7fffffff)throw Error('Bridge 接入进程标识无效');
   try{process.kill(pid,0);}catch(error){if(error.code==='ESRCH')return;throw error;}
-  if(process.platform!=='linux')throw Error(duplicate);
+  if(process.platform!=='linux'&&process.platform!=='win32')throw Error(duplicate);
   if(!Number.isInteger(port)||port<1||port>65535)throw Error('Bridge 接入端口无效');
-  // A retained PID can now name an unrelated process or even a thread.
-  // Never send the Bridge credential. Only an explicit refusal permits reuse.
+  // A retained PID can now name an unrelated process or even a thread,
+  // or the same Host process after HMR disposal. Never send the Bridge
+  // credential. Only an explicit refusal permits reuse.
   await new Promise((resolve,reject)=>{
     const socket=createConnection({host:'127.0.0.1',port});
     function busy(){socket.destroy();reject(Error(duplicate));}
@@ -81,7 +85,11 @@ async function publish(ctx,identity){
     await save(configPath,connection);
   }
   if(typeof connection.token!=='string'||connection.token.length!==64||connection.endpoint!==endpoint||typeof connection.instanceId!=='string')throw Error('Bridge 接入配置不匹配');
-  const binding={protocol:1,...identity,instanceId:connection.instanceId,packageDirectory,plugin};
+  const optimisticLock = needsLock(ctx.profileContext);
+  const binding = {protocol: 1, ...identity, instanceId: connection.instanceId, packageDirectory, plugin, optimisticLock};
   await save(join(directory,'binding.json'),binding);
-  await attach(ctx,{configPath,plugin,webProfile:identity.profile==='web'});
+  await attach(ctx, {
+    configPath, plugin, webProfile: optimisticLock,
+    createServer: native => createContractServer(ctx, binding, native),
+  });
 }

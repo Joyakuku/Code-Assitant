@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from bridge.clients.lifecycle import _app, _commands, inspect_client
+from bridge.clients.lifecycle import _app, _commands, inspect_client, is_dsh_subprocess_runner
 from bridge.clients.deepseek.adapter import DeepSeek, LIFECYCLE_REVISIONS
 from bridge.clients.errors import BridgeUnavailable
 from bridge.features.accounts.models import NoRedirect
@@ -64,7 +64,8 @@ def _snapshot(descriptor):
     # A profile-mismatched Host or unknown executable mode must never be killed.
     allowed = set(state['mainPids']) | set(state['runtimePids'])
     unknown = [pid for pid in state['pids'] if pid not in allowed and
-               not re.search(r'(?:^|\s)--type(?:=|\s)', commands[pid])]
+               not re.search(r'(?:^|\s)--type(?:=|\s)', commands[pid]) and
+               not is_dsh_subprocess_runner(commands[pid])]
     return {'executable': str(app.executable), 'home': str(app.home), 'state': state,
             'identities': identities, 'unrecognized': unknown}
 
@@ -172,6 +173,66 @@ def _same_processes(descriptor, expected):
     return current
 
 
+def verify_plugin_attachment(descriptor, adapter, assert_idle):
+    """Attach only. Never grant quit/restart authority from a plugin's argv."""
+    if (sys.platform != 'win32' or descriptor.get('id') != 'deepseek' or
+            descriptor.get('nativeProfile') or descriptor.get('excludeProfiles') or
+            getattr(adapter, 'manual', False)):
+        raise ValueError(CHANGED)
+    snapshot = _snapshot(descriptor)
+    state, identities = snapshot['state'], snapshot['identities']
+    mains, hosts = state['mainPids'], state['runtimePids']
+    if (not state['unknown'] or len(mains) != 2 or len(hosts) != 1 or
+            snapshot['unrecognized'] or Path(snapshot['home']).resolve() != adapter.home):
+        raise ValueError(CHANGED)
+    host = hosts[0]
+    gui = identities[host]['parent']
+    helpers = [pid for pid in mains if identities[pid]['parent'] == host]
+    if gui not in mains or len(helpers) != 1 or gui == helpers[0]:
+        raise ValueError(CHANGED)
+    helper = helpers[0]
+    # Same-image child processes are scoped to the selected desktop profile.
+    # Reject reparenting through a recycled PID, switches and extra arguments.
+    def birth(pid):
+        match = re.fullmatch(r'/Date\(([0-9]+)\)/', identities[pid]['start'])
+        if not match:
+            raise ValueError(CHANGED)
+        return int(match[1])
+
+    if not birth(gui) <= birth(host) <= birth(helper):
+        raise ValueError(CHANGED)
+    commands = _commands(_app(descriptor), [gui, helper])
+    for pid in (gui, helper):
+        if hashlib.sha256(commands.get(pid, '').encode()).hexdigest() != identities[pid]['command']:
+            raise ValueError(CHANGED)
+
+    def literal(path):
+        name = re.escape(str(path))
+        return f'(?:"{name}"|{name})' if not re.search(r'\s', str(path)) else f'"{name}"'
+
+    exe = literal(snapshot['executable'])
+    script = literal(adapter.home/'profiles/desktop/node_modules/billion-context/dist/index.js')
+    pattern = exe + r'\s+' + script + r'\s+start --host 127\.0\.0\.1 --port ([1-9][0-9]{0,4})'
+    args = re.fullmatch(pattern, commands[helper].strip(), re.IGNORECASE)
+    if not re.fullmatch(exe, commands[gui].strip(), re.IGNORECASE) or not args or int(args[1]) > 65535:
+        raise ValueError(CHANGED)
+
+    def endpoint():
+        row = json.loads((adapter.directory/'endpoint.json').read_text('utf-8'))
+        if (not isinstance(row, dict) or type(row.get('pid')) is not int or row['pid'] != host
+                or not isinstance(row.get('generation'), str) or not row['generation']
+                or type(row.get('port')) is not int or row['port'] not in _ports(host)):
+            raise ValueError(CHANGED)
+        return row
+
+    original = endpoint()
+    status = assert_idle('deepseek', {**state, 'unknown': False, 'mainPids': [gui]})
+    if endpoint() != original:
+        raise ValueError(CHANGED)
+    _same_processes(descriptor, snapshot)
+    return status
+
+
 def _remaining_processes(current, expected, *, gui_allowed=False):
     if current['state']['mainPids'] and not gui_allowed:
         raise ValueError(CHANGED)
@@ -210,7 +271,8 @@ def _quitting_snapshot(descriptor, expected, *, gui_allowed=False):
                 identity['command'] = expected['identities'][pid]['command']
             allowed = set(state['mainPids']) | set(state['runtimePids'])
             unknown = [pid for pid in state['pids'] if pid not in allowed and
-                       not re.search(r'(?:^|\s)--type(?:=|\s)', commands[pid])]
+                       not re.search(r'(?:^|\s)--type(?:=|\s)', commands[pid]) and
+                       not is_dsh_subprocess_runner(commands[pid])]
             return {'executable': str(app.executable), 'home': str(app.home), 'state': state,
                     'identities': identities, 'unrecognized': unknown}
         state = inspect_client(descriptor)

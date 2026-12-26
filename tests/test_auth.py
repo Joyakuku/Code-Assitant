@@ -107,6 +107,36 @@ class AuthTests(unittest.TestCase):
         self.assertIsNone(self.auth().get(first))
         self.assertIsNone(self.auth().get(second))
 
+    def test_mobile_grants_stay_device_bound_and_revoke_independently(self):
+        auth = self.auth()
+        first = {'source': 'tailscale', 'ip': '192.0.2.7', 'peer': '127.0.0.1'}
+        other = {**first, 'ip': '192.0.2.8'}
+        android, one = auth.new_session(first['ip'], 'BridgeMobile/1-Android', first)
+        harmony, two = auth.new_session(other['ip'], 'BridgeMobile/1-HarmonyOS', other)
+        self.assertTrue(one['trustedDevice'] and two['trustedDevice'])
+        self.assertNotEqual(one['csrf'], two['csrf'])
+        for token, own, different in ((android, first, other), (harmony, other, first)):
+            with self.subTest(agent=own['ip']):
+                self.assertIsNone(auth.get(token, different, require_binding=True))
+                self.assertIsNone(auth.get(token, {**own, 'source': 'direct'}, require_binding=True))
+                self.assertIsNotNone(auth.get(token, own, require_binding=True))
+        auth.manage({'action': 'revoke', 'id': auth.key(android)})
+        restarted = self.auth()
+        self.assertIsNone(restarted.get(android, first, require_binding=True))
+        self.assertIsNotNone(restarted.get(harmony, other, require_binding=True))
+
+    def test_unblocking_a_device_does_not_reinstate_a_revoked_grant(self):
+        auth = self.auth()
+        token, _ = auth.new_session('192.0.2.7', 'BridgeMobile/1-HarmonyOS')
+        auth.manage({'action': 'block', 'id': auth.key(token)})
+        auth.manage({'action': 'unblock', 'ip': '192.0.2.7'})
+        auth = self.auth()
+        self.assertTrue(auth.permitted('192.0.2.7'))
+        self.assertIsNone(auth.get(token))
+        fresh, _ = auth.new_session('192.0.2.7', 'BridgeMobile/1-HarmonyOS')
+        self.assertIsNotNone(auth.get(fresh))
+        self.assertIsNone(auth.get(token))
+
     def test_auth_setting_changes_invalidate_logins_but_keep_ip_rules(self):
         for field, value in [('username', 'changed'), ('hash', 'changed'), ('mode', 'password')]:
             self.config = {'mode': 'none', 'sessionHours': 0}
@@ -170,21 +200,12 @@ class AuthTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 access_policy(policy)
 
-    def test_client_headers_cannot_override_an_untrusted_peer(self):
+    def test_retired_proxy_settings_are_inert_when_loading_existing_policy(self):
         auth = self.auth()
-        headers = {'Host': 'example.com', 'X-Forwarded-For': '192.0.2.77', 'CF-Connecting-IP': '192.0.2.88'}
-        self.assertEqual(auth.client('192.0.2.1', headers, True)['ip'], '192.0.2.1')
-        self.assertEqual(auth.client('127.0.0.1', headers, False)['ip'], '127.0.0.1')
-        self.assertEqual(auth.client('127.0.0.1', headers, True)['ip'], '192.0.2.77')
-        headers['X-Forwarded-For'] = '192.0.2.99, 192.0.2.7'
-        self.assertEqual(auth.client('127.0.0.1', headers, True)['ip'], '192.0.2.7')
-        auth.manage({'action': 'save', 'policy': {'trustedProxies': ['192.0.2.1']}})
-        self.assertEqual(auth.client('192.0.2.1', headers, True)['ip'], '192.0.2.7')
-        headers['Host'] = 'test.trycloudflare.com'
-        self.assertEqual(auth.client('127.0.0.1', headers, True)['ip'], '192.0.2.88')
-        self.assertEqual(auth.client('::ffff:192.0.2.7', {}, False)['ip'], '192.0.2.7')
-        headers = {'Host': 'example.com', 'X-Forwarded-For': 'invalid'}
-        self.assertEqual(auth.client('127.0.0.1', headers, True)['source'], 'proxy')
+        auth.manage({'action': 'save', 'policy': {'trustedProxies': ['192.0.2.1'],
+                                                  'blocklist': ['192.0.2.1']}})
+        self.assertFalse(self.auth().permitted('192.0.2.1'))
+        self.assertTrue(self.auth().permitted('192.0.2.2'))
 
     def test_corrupt_persistent_policy_fails_closed(self):
         (self.directory / 'auth-sessions.json').write_text('{not json')

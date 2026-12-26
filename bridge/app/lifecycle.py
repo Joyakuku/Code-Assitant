@@ -11,6 +11,8 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
+from bridge.features.private_files import private_json
+
 
 def read_record(path):
     try:
@@ -196,23 +198,6 @@ def request_stop(data_dir, timeout=15, *, expected=None):
         # Windows after shutdown has already succeeded.
         if not acknowledged and read_record(request) == record:
             request.unlink(missing_ok=True)
-
-
-def private_json(path, value):
-    if os.name == 'nt':
-        from bridge.platforms.windows.local_service import write_private
-        write_private(path, json.dumps(value).encode('utf-8'))
-        return
-    descriptor, name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
-    temporary = Path(name)
-    try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
-            json.dump(value, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def request_pairing(data_dir, payload, timeout=5, *, expected=None):

@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from bridge.clients.deepseek.adapter import DeepSeek, MARKER, BRIDGE_REVISION
-from bridge.clients.errors import BridgeUnavailable
+from bridge.clients.deepseek.adapter import DeepSeek, MARKER, BRIDGE_REVISION, UPDATE_REASON
+from bridge.clients.errors import BridgeUnavailable, DesktopInternalError
 from bridge.clients.deepseek.setup import insertion, legacy_account_configured
 from bridge.clients.deepseek import provenance
 
@@ -367,7 +367,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
         manager.deepseek_restore_error = '已有 Harness 接入无法验证，请重新扫描'
         try:
             with patch('bridge.clients.discovery.discover_clients', return_value=discovered), \
-                    patch('bridge.app.desktop.Desktop.preferences', return_value={}), \
+                    patch('bridge.clients.manager.desktop_preferences', return_value={}), \
                     patch.object(DeepSeek, 'call', return_value={'connected': True, 'configured': True, 'bridgeRevision': BRIDGE_REVISION}), \
                     patch('bridge.clients.lifecycle.launch_deepseek') as launch:
                 result = manager.scan()
@@ -440,7 +440,7 @@ class DeepSeekMigrationTests(unittest.TestCase):
                                 'desktopProfileReady': True} for provider in ('codex', 'claude', 'deepseek')}
         for target, options in [
                 ('bridge.clients.discovery.discover_clients', {'return_value': discovered}),
-                ('bridge.app.desktop.Desktop.preferences', {'return_value': {}}),
+                ('bridge.clients.manager.desktop_preferences', {'return_value': {}}),
                 ('bridge.clients.lifecycle.inspect_client', {'return_value': {'running': True, 'pids': [11, 12], 'mainPids': [11], 'runtimePids': [12], 'unknown': False}}),
                 ('bridge.clients.lifecycle.stop_deepseek', {'return_value': None}),
                 ('bridge.clients.lifecycle.stop_client', {'return_value': None})]:
@@ -463,6 +463,126 @@ class DeepSeekMigrationTests(unittest.TestCase):
             self.assertIn('更新', row['reason'])
             launch.assert_not_called()
         self.assertEqual((self.old.directory/'mobile-host.mjs').read_bytes(), before)
+
+    def test_same_revision_source_with_failing_status_offers_confirmed_restart_without_writes(self):
+        """A readable receipt is not proof that an active old Host still works."""
+        self.installed_artifact('revision11-host.mjs', 11)
+        manager = self.migration_manager()
+        manager.config.setdefault('enabled', {})['deepseek'] = True
+        paths = (*self.old.directory.iterdir(), self.profile,
+                 provenance.receipt_path(self.home, self.old.directory))
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
+        failure = DesktopInternalError('Harness 内部处理异常，请稍后重试')
+        with patch.object(DeepSeek, 'call', side_effect=failure) as call, \
+                patch('bridge.clients.lifecycle.launch_deepseek') as launch:
+            manager.scan()
+            row = next(row for row in manager.clients(refresh=True, probe='deepseek')['clients']
+                       if row['id'] == 'deepseek')
+            self.assertTrue(call.called)
+            launch.assert_not_called()
+            self.assertFalse(row['connected'])
+            self.assertEqual(row['setupStatus'], 'restart-required')
+            self.assertEqual(row['reason'], UPDATE_REASON)
+            self.assertTrue(row['retryable'])
+        self.assertEqual(manager.config['setup']['deepseek']['setupStatus'], 'restart-required')
+        self.assertEqual(manager.config['setup']['deepseek']['requiredBridgeRevision'], BRIDGE_REVISION)
+        self.assertEqual(before, {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths})
+
+    def test_updated_source_on_disk_with_old_loaded_bridge_offers_restart_without_writes(self):
+        """Replacing the connector file does not prove the running process reloaded it."""
+        current = (Path(__file__).resolve().parents[1]/'bridge/clients/deepseek/host.mjs').read_bytes()
+        target = self.old.directory/'mobile-host.mjs'
+        target.write_bytes(current)
+        previous = provenance.read_receipt(self.home, self.old.directory)
+        with patch.object(provenance, 'packaged_source',
+                          return_value=(current, {'protocol': 1, 'revision': BRIDGE_REVISION})):
+            self.old._record_installation(current, previous=previous)
+        manager = self.migration_manager()
+        manager.config.setdefault('enabled', {})['deepseek'] = True
+        paths = (*self.old.directory.iterdir(), self.profile,
+                 provenance.receipt_path(self.home, self.old.directory))
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths}
+        actions = []
+        def call(adapter, action, *args):
+            actions.append(action)
+            if action == 'status':
+                raise DesktopInternalError('Harness 内部处理异常，请稍后重试')
+            if action == 'lifecycle':
+                return {'connected': True, 'complete': True, 'bridgeRevision': 8, 'sessions': []}
+            raise AssertionError('unexpected Host action: '+action)
+        with patch.object(DeepSeek, 'call', autospec=True, side_effect=call), \
+                patch('bridge.clients.lifecycle.launch_deepseek') as launch:
+            manager.scan()
+            adapter = manager.adapters['deepseek']
+            self.assertTrue(adapter.reused)
+            self.assertFalse(adapter.source_outdated)
+            row = next(row for row in manager.clients(refresh=True, probe='deepseek')['clients']
+                       if row['id'] == 'deepseek')
+            launch.assert_not_called()
+            self.assertFalse(row['connected'])
+            self.assertFalse(row['configured'])
+            self.assertEqual(row['setupStatus'], 'restart-required')
+            self.assertEqual(row['reason'], UPDATE_REASON)
+            self.assertTrue(row['retryable'])
+        self.assertIn('lifecycle', actions)
+        self.assertEqual(manager.config['setup']['deepseek']['setupStatus'], 'restart-required')
+        self.assertEqual(manager.config['setup']['deepseek']['requiredBridgeRevision'], BRIDGE_REVISION)
+        self.assertEqual(before, {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in paths})
+
+    def test_same_revision_source_with_working_status_stays_connected_without_restart(self):
+        self.installed_artifact('revision11-host.mjs', 11)
+        manager = self.migration_manager()
+        manager.config.setdefault('enabled', {})['deepseek'] = True
+        before = (self.old.directory/'mobile-host.mjs').read_bytes()
+        status = {'connected': True, 'configured': True,
+                  'bridgeRevision': BRIDGE_REVISION, 'updateRequired': False}
+        with patch.object(DeepSeek, 'call', return_value=status), \
+                patch.object(manager, '_stop_client') as stop, \
+                patch('bridge.clients.lifecycle.launch_deepseek') as launch:
+            manager.scan()
+            self.assertTrue(manager.adapters['deepseek'].source_outdated)
+            row = next(row for row in manager.clients(refresh=True, probe='deepseek')['clients']
+                       if row['id'] == 'deepseek')
+            stop.assert_not_called()
+            launch.assert_not_called()
+        self.assertTrue(row['connected'])
+        self.assertTrue(row['configured'])
+        self.assertEqual(row['setupStatus'], 'ready')
+        self.assertEqual((self.old.directory/'mobile-host.mjs').read_bytes(), before)
+
+    def test_same_revision_source_with_failing_status_waits_for_confirmed_restart_to_update(self):
+        self.installed_artifact('revision11-host.mjs', 11)
+        manager = self.migration_manager()
+        manager.config['enabled'] = {'deepseek': True}
+        self.old.use_existing()
+        manager.adapters['deepseek'] = self.old
+        target = self.old.directory/'mobile-host.mjs'
+        before = target.read_bytes()
+        current = Path(__file__).resolve().parents[1].joinpath('bridge/clients/deepseek/host.mjs').read_bytes()
+        def call(adapter, action, *args):
+            if action == 'status':
+                if target.read_bytes() != current:
+                    raise DesktopInternalError('Harness 内部处理异常，请稍后重试')
+                return {'connected': True, 'configured': True,
+                        'bridgeRevision': BRIDGE_REVISION, 'updateRequired': False}
+            return {'complete': True, 'bridgeRevision': BRIDGE_REVISION, 'sessions': []}
+        with patch.object(DeepSeek, 'call', autospec=True, side_effect=call), \
+                patch.object(manager, '_stop_client') as stop, \
+                patch('bridge.clients.lifecycle.launch_deepseek') as launch:
+            manager.connect_deepseek()
+            stop.assert_not_called()
+            launch.assert_not_called()
+            self.assertEqual(target.read_bytes(), before)
+            self.assertEqual(manager.config['setup']['deepseek']['setupStatus'], 'restart-required')
+            self.assertEqual(manager.config['setup']['deepseek']['requiredBridgeRevision'], BRIDGE_REVISION)
+            manager.connect_deepseek(restart=True)
+            stop.assert_called_once()
+            launch.assert_called_once()
+            self.assertEqual(target.read_bytes(), current)
+            row = next(row for row in manager.scan()['clients'] if row['id'] == 'deepseek')
+            self.assertTrue(row['connected'])
+            self.assertTrue(row['configured'])
+            self.assertEqual(row['setupStatus'], 'ready')
 
     def test_reconnect_keeps_running_legacy_host_and_source_until_explicit_restart(self):
         self.legacy()

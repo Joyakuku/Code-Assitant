@@ -125,7 +125,7 @@ class DisplayPreferencesHttpTests(unittest.TestCase):
         self.auth = self.login(self.server)
 
     def login(self, server):
-        connection = private_http.PrivateConnection(server.server_address)
+        connection = private_http.PrivateConnection(server)
         try:
             connection.request('GET', '/api/auth')
             response = connection.getresponse()
@@ -142,7 +142,7 @@ class DisplayPreferencesHttpTests(unittest.TestCase):
             fields['Origin'] = private_http.gateway.ORIGIN
         elif origin:
             fields['Origin'] = origin
-        connection = private_http.PrivateConnection(server.server_address)
+        connection = private_http.PrivateConnection(server)
         connection.request('POST' if body is not None or raw is not None else 'GET', path,
                            raw if raw is not None else json.dumps(body) if body is not None else None, fields)
         response = connection.getresponse()
@@ -183,7 +183,7 @@ class DisplayPreferencesHttpTests(unittest.TestCase):
         self.assertEqual(self.request(headers=second)[0], 200)
 
     def test_different_gateway_stays_isolated(self):
-        other = self.listen(self.socket_path + '.other')
+        other = private_http.workspace_fixture(self).server
         self.assertEqual(self.request(other, headers=self.auth)[0], 401)
         self.assertEqual(self.request(headers=self.login(other))[0], 401)
         self.request(body={'key': 'appearance', 'value': {'fontSize': 22}}, headers=self.auth)

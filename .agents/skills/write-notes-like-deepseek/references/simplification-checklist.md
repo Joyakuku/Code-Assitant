@@ -1,26 +1,8 @@
-# 按需阅读：简化机会自检
+# 删除或合并前
 
-> 提炼自 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 `dsh-find-simplifications` skill。收尾或重构时扫一遍；别在功能改动里硬塞无关简化。
+参考 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 的 `dsh-find-simplifications`，只处理任务范围内的候选项。
 
-## 值得删/合/降级的信号
-
-- 公开方法、事件、配置项、包、持久化事件或测试产物没有生产消费方（测试/文档是唯一消费方且行为非关键）。
-- 两处表示同一事实（尤其是持久化事件与瞬态事件各存一份）。
-- 某个能力的所有实现都必须实现某方法，但没有消费方在用它。
-- 包只为测试/demo/支撑而存在，增加发布与依赖成本。
-- 为“以后可能要”做的通用性：多会话、后台任务台账、年中转向、工具自带 UI 等，无当前归属。
-- 为不存在的 API 准备的不变式、回滚、快照或特判。
-- 手写了业界已有包或同版本 Node 已提供的能力，换掉能净删除实现与对应测试。
-
-## 怎么证实
-
-- 用 `rg` 搜符号/事件/配置键/包名，看生产代码（`packages/*/src`、`examples` 运行时、`loader/config` 路径）是否真在用。
-- 区分生产/非生产/模糊语料——测试与文档里的出现不算生产证据；`knip` 可辅助但不能替代读调用点。
-- 小而确定的清理用 `TODO/FIXME/XXX` 记下，别为此开一条 Note；只有 durable 的取舍才值得一条 proposed Note。
-- Hand-rolled vs 依赖：看净删除（实现+测试+文档）、健康度、边界贴合度；能真删才换，包一层同样复杂度不算赢。
-
-## 与 Notes 的衔接
-
-- 符合信号且这个取舍需要留下来 → 写 `proposed/simplification` Note（Problem/Proposal/Alternatives/Acceptance/Risks）。
-- 已落地的 simplification → `implemented/simplification`，Consequences 同时写删掉的成本与省下的负担。
-- 触发 Note 树膨胀时，用 `archiving.md` 的“未来参考价值”判定是否归档，而非字数/年龄。
+1. 找出重复维护的事实、无消费者的入口、失去前提的特判或没有实际用途的封装。按符号、事件名、配置键与资源路径搜索。
+2. 查明实际消费者。除直接调用外，核对平台回调、字符串分发、跨端协议、构建白名单、SSH 独立源码、旧安装和持久化数据。搜索结果只有测试或文档时，仍要确认它们是否约束兼容行为。
+3. 核对删除前后的任务归属、授权、失败处理和回退能力。若保留路径不能覆盖所需行为，先留用该实现，写清缺少的证据。考虑引入依赖时同时计算构建、升级和测试成本。
+4. 运行受影响的测试，区分已有故障与新增回归。值得长期记录的取舍放在 `simplification`，说明删去了什么、保留了什么、已知上限和需要重访的信号。

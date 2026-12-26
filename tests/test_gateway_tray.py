@@ -14,6 +14,19 @@ from bridge.app.console import DshStatus, Status
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'), 'optional Qt tray')
 class PrivateNetworkTray(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows portable entry')
+    def test_windows_owner_check_precedes_login_and_update_writes(self):
+        from scripts import windows_app
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp):
+            for args in ([], ['--login'], ['--after-update'], ['--self-check']):
+                with self.subTest(args=args), patch.object(sys, 'argv', ['tray', *args]), \
+                        patch.object(windows_app, 'ensure_user_owner', side_effect=ValueError('owner')), \
+                        patch.object(windows_app, 'ensure_running') as start:
+                    with self.assertRaisesRegex(ValueError, 'owner'):
+                        windows_app.main()
+                    start.assert_not_called()
+                    self.assertFalse((Path(tmp)/'Programs').exists())
+
     @classmethod
     def setUpClass(cls):
         with patch.dict(os.environ, QT_QPA_PLATFORM='offscreen'):

@@ -1120,12 +1120,6 @@ class AntigravityCli:
         self._invalidate_trajectories_cache(surface)
         return result
 
-    def has_waiting_interactions(self, conversation_id, *, surface='app'):
-        if not conversation_id:
-            return False
-        waiting_by_cid, _ = self.waiting_state_by_cid(surface=surface)
-        return bool(waiting_by_cid.get(conversation_id))
-
     def _resolve_waiting_meta(self, expected_cid, request_id, *, surface='app', expected_identity=None):
         parsed = parse_waiting_request_id(request_id)
         if not parsed or (parsed[0] and parsed[0] != surface):

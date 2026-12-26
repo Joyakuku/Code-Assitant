@@ -7,7 +7,7 @@ import secrets
 
 from bridge.clients.deepseek import provenance
 from bridge.clients.deepseek.adapter import PLUGIN_ID
-from bridge.clients.deepseek.setup import MARKER, insertion, connector_identity
+from bridge.clients.deepseek.setup import insertion, connector_identity
 
 
 def inspect(adapter, home):

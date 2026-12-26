@@ -3,7 +3,7 @@ import copy
 import time
 import uuid
 
-from bridge.app.lifecycle import private_json
+from bridge.features.private_files import private_json
 from bridge.clients.codex.ipc import IPCError
 from bridge.features.sessions.goal import (
     goal_activation, goal_identity, normalize_goal_result, plan_goal_command,

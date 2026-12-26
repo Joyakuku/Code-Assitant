@@ -17,7 +17,7 @@ from functools import partial
 from pathlib import Path
 
 from bridge.features.sessions.create import runtime_environment
-from bridge.features.sessions.model import attachment_prompt, normalize_state, normalize_request
+from bridge.features.sessions.model import attachment_prompt, normalize_state, normalize_request, validate_form
 from bridge.features.sessions.tool_images import TOOL_IMAGE_CACHE, public_turns
 from bridge.features.workspace.uploads import Uploads
 from bridge.features.workspace.workspace import Workspace
@@ -546,7 +546,6 @@ class SideChat:
                         raise ValueError('请完整回答问题')
                     result = {'answers': {k: {'answers': v} for k, v in answers.items()}}
                 elif method == 'mcpServer/elicitation/request':
-                    from bridge.app.service import validate_form
                     action = response.get('action')
                     if set(response) - {'action', 'content'} or action not in ('accept', 'decline', 'cancel'):
                         raise ValueError('确认操作无效')

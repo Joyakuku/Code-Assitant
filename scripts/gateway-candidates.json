@@ -16,19 +16,19 @@
     "notes": "Linux x86_64 网关，支持私网重新核验、DSH Web 连接检查和 Wegoo 密钥额度。"
   },
   {
-    "source": "defe94e8dc259f7e72e2139d59406ecf4e4fbbba",
+    "source": "5203e854e38968e06c3ccc7507644ce9c3f7d96b",
     "host": "windows",
     "arch": "x86_64",
-    "core": "cac79f2f34dc16a5a0f3dcbf4c66ac1fe72e59a2",
-    "version": "v0.13.2",
-    "size": 25158497,
-    "sha256": "270a912ab4258e8da942560370028e8770169c2d7438ea16fb6f86d4e3a93912",
+    "core": "193f41be130b0635c2cd532f4b1ebf1e93de1f9c",
+    "version": "v0.13.4",
+    "size": 24464846,
+    "sha256": "3202ed1ec8ad2a43d5952bbfcf52be3a9a8bf5bb2fc8c76633ded178f66024ba",
     "channel": "native",
-    "build": 13002,
+    "build": 13004,
     "minProtocol": 1,
     "maxProtocol": 1,
     "minInstaller": 1,
     "dataSchema": 1,
-    "notes": "Windows x64 网关，修复 DSH 插件权限和启动后连接等待。"
+    "notes": "Windows x64 网关，按应用查看连接状态与错误，补强桌面运行时退出回收、启动恢复和私网核验。"
   }
 ]

@@ -2,14 +2,14 @@
 
 [安装与连接](getting-started.md) · [GitHub Releases](https://github.com/Joyakuku/Code-Assitant/releases)
 
-在 Linux 上从干净的主线发布提交构建。先核对[当前版本与文件](downloads.md)、[Android](../mobile/flutter/README.md#构建)和[鸿蒙](../mobile/harmony/README.md#构建与验证)。只递增发生变更的应用版本和构建号。鸿蒙 `versionName` 与根目录 `package.json` 保持一致。未变更的产品沿用已经验签的原附件，保留来源、版本、签名和文件摘要。
+从干净、已确认的提交构建。先核对[下载表](downloads.md)、[Android](../mobile/flutter/README.md#构建)和[鸿蒙](../mobile/harmony/README.md#构建与验证)。下文的 shell 示例用于 Linux。Windows 原生网关必须在 Windows 组装，移动构建也可使用已核验的本机工具链。只递增发生变更的应用版本和构建号，鸿蒙版本与根目录 package.json 及锁文件同步。未变更的产品复用已经验签的原附件。
 
 ### 单独更新 Android
 
 以 [v0.13.3](https://github.com/Joyakuku/Code-Assitant/releases/tag/v0.13.3) 为例。移动端来源 `mobile-v0.13.3`，主线签名来源 `v0.13.3`。两者的 `mobile/` 内容相同，提交可以不同。Android 构建号从 8 变为 9，鸿蒙仍为 150。
 
 1. 在 mobile 更新 `pubspec.yaml` 和「关于」的版本回退值，验证后合入 main。核对 `gateway-version.json` 的主线标签，保留 `scripts/gateway-candidates.json` 已批准的原生记录。用 `git diff --exit-code mobile-v0.13.3 v0.13.3 -- mobile/` 复查本批来源。
-2. 从上次正式标签下载并核验两份签名清单，逐一对照 HAP、Linux 和 Windows 原生包的版本、大小和 SHA-256。将这三个原件复制到新附件目录。只构建 Android 双架构 APK，并由主线生成兼容源码包。切勿重签或替换未升级的其他产品。
+2. 从上次正式标签下载并核验两份签名清单，逐一对照 HAP、Linux 和 Windows 原生包的版本、大小和 SHA-256。将这三个原件复制到新附件目录。只构建 Android 双架构 APK，并由主线生成兼容源码包。脚本从当前 HEAD 读取提交内容和文件模式，先确认拟发布的版本已经提交。切勿重签或替换未升级的其他产品。
 3. 移动端草稿放正式 APK、未签名 APK 和原 HAP。主线草稿放四份兼容附件、`SHA256SUMS` 和两个获准原生网关。按下文签名并复下载后，将主线 `update.json` 及其签名原样附到移动端草稿。逐个比较同名文件的摘要。
 4. 先公开移动端页并明确指定 `--latest=false`，确认原 Latest 仍在，再公开主线并设为 Latest。用[旧版更新器复核路径](../tests/README.md#单端发行后的更新检查)，记录实际获取的版本。保留全部旧标签，避免改动上一批的产品页。
 
@@ -23,13 +23,12 @@ Android 和鸿蒙在 mobile-vX.Y.Z 合发，标签表示关联的主线批次。
 
 ## 准备文件
 
-以下示例展示双端重建。按需跳过未变更端的工具检查和构建步骤，改用已核验的原件。在仓库根目录执行。按本次版本设置 `TAG`、`ANDROID_BUILD`，并将 `HARMONY_TOOLS` 指向 HarmonyOS Command Line Tools 根目录。Android 继续使用首次公开发行时的 PKCS12 密钥和密码文件，二者只在本机保存并另作安全备份。密钥丢失会影响已有安装的覆盖升级。
+以下示例展示双端重建。设置 `TAG`、`ANDROID_BUILD`、`ANDROID_HOME`、`HARMONY_TOOLS`、`ANDROID_KEYSTORE` 和 `ANDROID_PASS_FILE`。后两项指向本机发行凭据文件。只从固定的发行证书核对结果，不得把密钥或密码提交到仓库。保留原发布渠道以便旧设备查证。
 
 ```bash
 set -euo pipefail
 : "${TAG:?}" "${ANDROID_BUILD:?}" "${HARMONY_TOOLS:?}" "${ANDROID_HOME:?}"
 out="$PWD/.tmp/releases/$TAG"
-keys="$PWD/.local/signing/code-assitant-android"
 tools="$ANDROID_HOME/build-tools/35.0.0"
 mkdir -p "$PWD/.tmp/releases"
 mkdir "$out"
@@ -41,8 +40,8 @@ mkdir "$out"
     --build-number "$ANDROID_BUILD" -t lib/main.dart
 )
 apk="$out/Code-Assitant-Android.apk"
-"$tools/apksigner" sign --ks "$keys/release.p12" --ks-key-alias code-assitant \
-  --ks-pass "file:$keys/password" --v4-signing-enabled false --out "$apk" \
+"$tools/apksigner" sign --ks "${ANDROID_KEYSTORE:?}" \
+  --ks-pass "file:${ANDROID_PASS_FILE:?}" --v4-signing-enabled false --out "$apk" \
   mobile/flutter/build/app/outputs/apk/release/app-release-unsigned.apk
 "$tools/apksigner" verify --verbose --print-certs "$apk"
 "$tools/zipalign" -c -P 16 4 "$apk"
@@ -57,7 +56,7 @@ python3 -B scripts/release.py checksums "$out" --tag "$TAG" --commit "$(git rev-
 (cd "$out" && sha256sum -c SHA256SUMS)
 ```
 
-Android 发布构建让 Flutter 重新生成插件注册表，避免带入调试环境的集成测试插件。核对包名、两种 ABI、版本号和签名证书。首次公开 APK 的签名证书 SHA-256 为 `673fe0b48847a15c9d20fb6d4fd442a9f7f191e09af6decf1f106e5fcab991df`。签名不符时先检查原密钥。鸿蒙只上传上述构建脚本输出的未签名 HAP，禁止上传绑定私有设备的调试包、描述文件或签名资料。
+Android 正式构建让 Flutter 重新生成插件注册表，避免带入集成测试插件。0.5.3 起包名为 `io.github.try2love.code_assistant.preview`，发行证书 SHA-256 为 `bfc9633b56bdca566bab462b73e265eabe7fa919195329da0f350c819d8eef44`。历史公开版包名无 `.preview` 后缀，旧证书 SHA-256 为 `673fe0b48847a15c9d20fb6d4fd442a9f7f191e09af6decf1f106e5fcab991df`。同时核对新旧包名、签名、版本和 ABI，不跨身份覆盖。鸿蒙只上传未签名发行 HAP。禁止上传调试包、设备描述文件及签名材料。
 
 ## 发布与复核
 
@@ -95,6 +94,12 @@ python3 -B scripts/native_inventory.py verify "$out/public"
 
 ### Windows 便携版
 
-**仅在便携包与主线批次匹配时发布其摘要。** 旧更新器按主线标签拼出 Windows 便携包的文件名和下载地址，还会核对解压目录的版本。v0.13.3 没有同号便携包，沿用旧摘要会指向不存在的文件。本批保留 [Windows v0.13.2](https://github.com/Joyakuku/Code-Assitant/releases/tag/windows-v0.13.2) 下载页和原签名证明。独立原生网关仍由 v2 清单选版。
+**仅在 Windows 便携包与主线批次匹配时发布其摘要。** 旧更新器按主线标签拼出文件名和地址，还会核对解压目录的版本。没有同号便携包时保留旧下载页及其原签名证明，勿沿用旧摘要。独立原生网关始终由 v2 清单选版。
 
-用 `windows-vX.Y.Z` 独立发行版分发 `Code-Assitant-vX.Y.Z-Windows-x64.zip` 和同名 `.sha256`。验收解压包并逐字节复核草稿后，将一行 `Windows-x64-SHA256: <64 位小写十六进制摘要>` 写进对应正式版说明。自 v0.12.3 起，另写一行打包脚本输出的 `Windows-native-SHA256: <64 位小写十六进制摘要>`，在 Windows 上复算解压后 `gateway/native` 完整目录摘要。两行分别授权安装包和已登记的桌面接入组件，必须纳入签名前的人工审核。发布前确认签名清单中的摘要与预发行版下载一致。先公开便携包，再公开正式版。缺失或重复摘要均不可自动安装。便携包不加入正式版附件和原生候选列表。
+用 `windows-vX.Y.Z` 发布 `Code-Assitant-vX.Y.Z-Windows-x64.zip` 和同名 `.sha256`。平台页另附原生包与主线的两套签名清单。便携 ZIP 不加入主线附件或原生候选表。将打包脚本的三行摘要各写一次到主线发行说明，格式保留半角冒号、一个空格与 64 位小写十六进制值。
+
+- `Windows-x64-SHA256` 覆盖桌面 ZIP。
+- `Windows-native-SHA256` 覆盖解压后的 `gateway/native` 目录，供已登记的桌面接入核对。
+- `Windows-entry-SHA256` 从 v0.13.4 起覆盖 `windows-entry.json`。它逐项核对托盘、源码、原生程序及随包说明。
+
+复下载后核对三者并检查完整文件集，再公开平台页，最后发布主线。缺失、重复或不符时停止该次更新。

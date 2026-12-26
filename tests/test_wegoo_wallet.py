@@ -144,6 +144,10 @@ class AccountFixture:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name)
+        if os.name == 'nt':
+            # Use the same current-user owner and protected ACL as the gateway.
+            from bridge.platforms.windows import local_service
+            self.home = local_service.directory(self.home / 'private', create=True)
         self.config = self.home / 'config.toml'
         self.config.write_text(CONFIG)
         self.auth = self.home / 'auth.json'

@@ -1,5 +1,5 @@
 """Opt-in native push. Private provider configuration never comes from phone requests."""
-from bridge.features.notifications.providers import PROVIDERS, desktop_provider
+from bridge.features.notifications.providers import desktop_provider
 
 import hashlib
 import re

@@ -42,8 +42,9 @@ class Source:
                 try:
                     probe, wait, interval = self.factory()
                     previous = probe()
+                    if self.stop.is_set():
+                        break
                     self.publish()
-                    failures = 0
                     while not self.stop.is_set():
                         if wait is None:
                             self.stop.wait(interval)
@@ -52,14 +53,19 @@ class Source:
                         if self.stop.is_set():
                             break
                         value = probe()
+                        # A reconnect that fails on its first wait is still a
+                        # flap. Only a successful follow-up breaks the backoff.
+                        failures = 0
                         if value != previous:
                             previous = value
                             self.publish()
                 except Exception:
+                    if self.stop.is_set():
+                        break
                     if not self.state[1]:
                         self.publish(failed=True)
-                    self.stop.wait(min(30, 2 ** min(failures, 5)))
-                    failures += 1
+                    self.stop.wait(min(30, 1 << failures))
+                    failures = min(5, failures + 1)
         finally:
             finished()
 

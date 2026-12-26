@@ -129,6 +129,12 @@ def dsh_status(manager, instance, *, refresh=False):
             return DshStatus(title, '未启用', '请先在电脑上启用对应的 DSH 接入。')
         if row.get('enabled') is not True or row.get('installed') is not True:
             return unknown
+        if row.get('setupStatus') == 'restart-required':
+            return DshStatus(title, '待重载', '请先保存工作，再在原客户端重载接入插件。')
+        if row.get('setupStatus') == 'recovery-required':
+            return DshStatus(title, '需恢复', '请检查原客户端的接入插件，确认任务状态后再恢复。')
+        if row.get('setupStatus') == 'unconfigured':
+            return DshStatus(title, '待设置', '请在原客户端完成首次设置后检查连接。')
         if row.get('connected') is True:
             return DshStatus(title, '已连接', '接入插件已连接，可在移动端查看会话。' if web
                              else '已连接本机接入，账号由原客户端管理。')
@@ -136,8 +142,6 @@ def dsh_status(manager, instance, *, refresh=False):
             return unknown
         if row.get('connectionState') in ('starting', 'connecting'):
             return DshStatus(title, '正在连接', '连接尚未完成，请稍后再检查。')
-        if row.get('setupStatus') == 'restart-required':
-            return DshStatus(title, '待重载', '请先保存工作，再在原客户端重载接入插件。')
         return DshStatus(title, '未连接', '请检查原 DSH Web 实例和接入插件，再重试。' if web
                          else '请检查原客户端和已绑定的接入插件，再重试。')
     except Exception:
@@ -194,14 +198,16 @@ def register_desktop(manager, expected_instance=None):
             raise ValueError('未确认启动入口，请重新检查连接')
 
 
-def watch_snapshot(manager, previous):
+def watch_snapshot(manager, previous, *, observed=None):
     """Refresh only the desktop during the countdown. Never extend Serve evidence."""
     try:
         info = manager.inspect()
         if (info['instance'] != previous.instance or info.get('trial') or
                 previous.origin and (info.get('origin') != previous.origin or
                                      not 0 <= time.time() - previous.checked < 120)):
-            return snapshot(manager)
+            return snapshot(manager) if observed is None else snapshot(manager, observed=observed)
+        if observed is not None:
+            observed.update(info)
         desktop, registered, seconds = _desktop_status(manager, info)
         if (read_record(manager.record) or {}).get('instanceId') != previous.instance:
             return Status('实例已变化', '请重新检查连接。')
@@ -210,7 +216,7 @@ def watch_snapshot(manager, previous):
         return Status('无法核验实例', '请重新检查连接。')
 
 
-def snapshot(manager, *, probe=False):
+def snapshot(manager, *, probe=False, observed=None):
     if not manager.record.exists():
         return Status('未发现运行实例', '如已配置套接字激活，设备请求仍可唤醒网关。')
     status = Status('无法核验实例', '请在本机运行 manage.py status 检查控制记录与健康端口。')
@@ -218,6 +224,8 @@ def snapshot(manager, *, probe=False):
         info = manager.inspect()
         if info['trial']:
             return Status('正在验收新版本', '请等待电脑端确认，勿重复切换。')
+        if observed is not None:
+            observed.update(info)
         version = info.get('version', '')
         if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version):
             version = '未知'
